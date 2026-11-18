@@ -42,13 +42,13 @@ test.describe("Analytics", () => {
         try {
         await page.goto("/analytics");
 
-        // Overview cards: two work sessions in the current week, all completed.
-        await expect(page.getByText("Completed Pomodoros")).toBeVisible();
-        await expect(page.getByText("Today / 2 Wk", { exact: true })).toBeVisible();
+        // Overview cards: two un-windowed work sessions in the selected range, all completed.
+        await expect(page.getByRole("button", { name: /^Pomodoros 2 / })).toBeVisible();
+        await expect(page.getByRole("button", { name: /^Focused Minutes 50 / })).toBeVisible();
         await expect(page.getByText("100%").first()).toBeVisible();
 
-        // Weekly trend and quality panels render.
-        await expect(page.getByText("Weekly Trend")).toBeVisible();
+        // Daily trend and quality panels render.
+        await expect(page.getByText("Daily Trend")).toBeVisible();
         await expect(page.getByText("Quality & Planning")).toBeVisible();
         await expect(page.getByText("Break Discipline")).toBeVisible();
         } finally { await app.cleanup(); }

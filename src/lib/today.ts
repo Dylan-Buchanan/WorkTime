@@ -1,6 +1,7 @@
 import type { Habit, HabitCompletion, HabitFrequency, PMTask, PMTaskWaiting, PomodoroLogEntry, Project, Task } from "../state/types";
 import type { Todo, TodoCompletion } from "./todos/types";
 import { waitingOf } from "./pm/waiting";
+import { countWorkWindows } from "./workWindows";
 import { getBucketKey, isHabitCompleted } from "./habits";
 import { isProjectWorkableOnDate, type ProjectSchedule } from "./projectSchedule";
 import {
@@ -278,7 +279,8 @@ export interface BuildTodayPomodorosInput {
 
 /**
  * Completed focus work whose local `finished_at` date is today. Breaks are
- * excluded, matching the analytics page's definition of today's pomodoros.
+ * excluded, and pomodoros are counted as work windows via the same
+ * `countWorkWindows` rule the analytics page uses.
  */
 export function buildTodayPomodoros(input: BuildTodayPomodorosInput): TodayPomodoroSummary {
     const todayKey = toLocalDateKey(input.reference);
@@ -290,16 +292,14 @@ export function buildTodayPomodoros(input: BuildTodayPomodorosInput): TodayPomod
     }
 
     const sessions: TodayPomodoroSession[] = [];
-    const windowKeys = new Set<string>();
-    let unwindowed = 0;
+    const dayLogs: PomodoroLogEntry[] = [];
     for (const log of input.logs) {
         if (log.was_break) continue;
         const finished = new Date(log.finished_at);
         if (Number.isNaN(finished.getTime())) continue;
         if (toLocalDateKey(finished) !== todayKey) continue;
         const duration = Number.isFinite(log.duration_minutes) ? Math.max(0, log.duration_minutes) : 0;
-        if (log.work_window_id) windowKeys.add(log.work_window_id);
-        else unwindowed += 1;
+        dayLogs.push(log);
         sessions.push({
             id: log.id,
             taskId: log.task_id,
@@ -313,7 +313,7 @@ export function buildTodayPomodoros(input: BuildTodayPomodorosInput): TodayPomod
 
     const minutes = sessions.reduce((total, session) => total + session.durationMinutes, 0);
     // Count windows, not rows: logs sharing a work_window_id are one pomodoro; logs without one stand alone.
-    return { count: windowKeys.size + unwindowed, minutes, sessions };
+    return { count: countWorkWindows(dayLogs), minutes, sessions };
 }
 
 export interface TodayOverview {

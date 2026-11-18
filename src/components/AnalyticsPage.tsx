@@ -2,12 +2,6 @@ import React, { useMemo, useState, useCallback } from "react";
 import { useAppState } from "../state/AppStateContext";
 import { usePM } from "../state/ProjectManagerContext";
 import {
-    format,
-    subWeeks,
-    parseISO,
-    eachDayOfInterval,
-} from "date-fns";
-import {
     BarChart,
     Bar,
     XAxis,
@@ -17,7 +11,23 @@ import {
     CartesianGrid,
     Legend,
 } from "recharts";
-import { AnalyticsFilters, filterLogs, computeDeepWorkSessions, computeMetrics } from "../lib/analytics";
+import {
+    AnalyticsFilters,
+    STREAK_MIN_POMODOROS,
+    addDaysToKey,
+    applyDeepOnly,
+    buildDailyTrend,
+    buildHourHeatmap,
+    buildProjectPareto,
+    computeCapacityForecast,
+    computeMetrics,
+    filterLogs,
+    localNoonFromKey,
+    rangeBoundsFromKeys,
+    type TaskMeta,
+} from "../lib/analytics";
+import { toLocalDateKey } from "../lib/timer";
+import { isWorkWindowLive, windowStartedAt } from "../lib/engine/core";
 import { filterEnergyEntries, type EnergyAnalyticsFilters } from "../lib/energy/analytics";
 import { useOptionalEnergy } from "../state/EnergyContext";
 import { MultiSelect } from "./MultiSelect";
@@ -28,15 +38,29 @@ export { MultiSelect } from "./MultiSelect";
 import { useTodos } from "../state/TodoContext";
 import { computeTodoCompletionMetrics } from "../lib/todos";
 
+const DEFAULT_SETTINGS = { work_minutes: 25, short_break_minutes: 5, long_break_minutes: 15 };
+const DEFAULT_RANGE_DAYS = 56;
+
+function isDateKey(value: string): boolean {
+    return localNoonFromKey(value) !== null;
+}
+
 export const AnalyticsPage: React.FC = () => {
     const { state: app } = useAppState();
     const { state: pm } = usePM();
     const { state: todoState } = useTodos();
     const energy = useOptionalEnergy();
-    const [range, setRange] = useState<{ from: Date; to: Date }>(() => ({
-        from: subWeeks(new Date(), 8),
-        to: new Date(),
+    // The page re-renders every second (app tick), so "today" follows the clock.
+    const todayKey = toLocalDateKey(new Date());
+    // `toKey: null` means "through today" and follows the live day.
+    const [rangeKeys, setRangeKeys] = useState<{ fromKey: string; toKey: string | null }>(() => ({
+        fromKey: addDaysToKey(toLocalDateKey(new Date()), -DEFAULT_RANGE_DAYS),
+        toKey: null,
     }));
+    const fromKey = rangeKeys.fromKey;
+    const toKey = rangeKeys.toKey ?? todayKey;
+    const range = useMemo(() => rangeBoundsFromKeys(fromKey, toKey), [fromKey, toKey]);
+    const [orderedFromKey, orderedToKey] = fromKey <= toKey ? [fromKey, toKey] : [toKey, fromKey];
     const [includeBreaks, setIncludeBreaks] = useState(false);
     const [workHoursOnly, setWorkHoursOnly] = useState(false);
     const [deepOnly, setDeepOnly] = useState(false);
@@ -46,16 +70,34 @@ export const AnalyticsPage: React.FC = () => {
     const [tagFilter, setTagFilter] = useState<string[]>([]);
     const [statusFilter, setStatusFilter] = useState<string[]>([]);
 
-    const filters: AnalyticsFilters = {
-        from: range.from,
-        to: range.to,
-        projectIds: selectedProjects,
-        includeBreaks,
-        workHoursOnly,
-        deepOnly,
-        tags: tagFilter,
-        statuses: statusFilter,
-    };
+    const projectOptions = useMemo(
+        () =>
+            Object.values(pm.projects)
+                .filter((p) => !p.isArchived)
+                .map((p) => ({ value: p.id, label: p.name })),
+        [pm.projects]
+    );
+    // Selecting every project means "all": no project filter, so work on tasks
+    // without a project (or on archived projects) is still counted.
+    const effectiveProjectIds = useMemo(() => {
+        const known = selectedProjects.filter((id) => pm.projects[id]);
+        const allSelected = projectOptions.length > 0 && projectOptions.every((o) => known.includes(o.value));
+        return allSelected ? [] : known;
+    }, [selectedProjects, projectOptions, pm.projects]);
+
+    const filters: AnalyticsFilters = useMemo(
+        () => ({
+            from: range.from,
+            to: range.to,
+            projectIds: effectiveProjectIds,
+            includeBreaks,
+            workHoursOnly,
+            deepOnly,
+            tags: tagFilter,
+            statuses: statusFilter,
+        }),
+        [range, effectiveProjectIds, includeBreaks, workHoursOnly, deepOnly, tagFilter, statusFilter]
+    );
 
     const projectByAppTask: Record<string, string | null> = useMemo(() => {
         const map: Record<string, string | null> = {};
@@ -65,14 +107,8 @@ export const AnalyticsPage: React.FC = () => {
         return map;
     }, [pm.tasks]);
 
-    const taskMetaByAppTask: Record<
-        string,
-        { tags: string[]; status: string; projectId: string | null }
-    > = useMemo(() => {
-        const map: Record<
-            string,
-            { tags: string[]; status: string; projectId: string | null }
-        > = {};
+    const taskMetaByAppTask: Record<string, TaskMeta> = useMemo(() => {
+        const map: Record<string, TaskMeta> = {};
         Object.values(pm.tasks).forEach((t) => {
             if (t.appTaskId)
                 map[t.appTaskId] = {
@@ -84,74 +120,52 @@ export const AnalyticsPage: React.FC = () => {
         return map;
     }, [pm.tasks]);
 
+    const allLogs = app?.logs;
     const focusLogs = useMemo(
-        () => filterLogs(app?.logs, filters, projectByAppTask, taskMetaByAppTask),
-        [app, filters, projectByAppTask, taskMetaByAppTask]
+        () => filterLogs(allLogs, filters, projectByAppTask, taskMetaByAppTask),
+        [allLogs, filters, projectByAppTask, taskMetaByAppTask]
     );
 
-    // Derive sequences for deep work: consecutive non-break sessions with <=10m gap
-    const deepSessionIds = useMemo(
-        () => (filters.deepOnly ? computeDeepWorkSessions(focusLogs.filter((l: any) => !l.was_break)) : new Set<string>()),
-        [focusLogs, filters.deepOnly]
+    // Deep-only keeps focus rows in back-to-back windows; breaks follow "Include breaks".
+    const filtered = useMemo(
+        () => (deepOnly ? applyDeepOnly(focusLogs) : focusLogs),
+        [focusLogs, deepOnly]
     );
 
-    const filtered = useMemo(() => {
-        if (!filters.deepOnly) return focusLogs;
-        return focusLogs.filter((l: any) =>
-            l.was_break ? false : deepSessionIds.has(l.finished_at)
-        );
-    }, [focusLogs, filters.deepOnly, deepSessionIds]);
+    const settings = app?.settings ?? DEFAULT_SETTINGS;
+    const timer = app?.timer ?? null;
+    const activeWindowId = timer && isWorkWindowLive(timer, new Date()) ? windowStartedAt(timer) : null;
 
-    // Metrics
+    // Metrics (recomputed when the day rolls over so "today" and the streak stay current)
     const metrics = useMemo(
         () =>
-            computeMetrics(filtered, app?.settings ?? { work_minutes: 25, short_break_minutes: 5, long_break_minutes: 15 }, new Date()),
-        [filtered, app]
+            computeMetrics(filtered, settings, new Date(), {
+                allLogs: allLogs ?? [],
+                activeWindowId,
+                range,
+            }),
+        [filtered, settings, allLogs, activeWindowId, range, todayKey]
     );
 
     const todoMetrics = useMemo(() => {
         const completions = Object.values(todoState.completions);
         return computeTodoCompletionMetrics(completions, range.from, range.to, new Date());
-    }, [range.from, range.to, todoState.completions]);
+    }, [range, todoState.completions, todayKey]);
 
-    // Weekly trend (8 weeks)
-    const trendData = useMemo(() => {
-        const days = eachDayOfInterval({
-            start: filters.from,
-            end: filters.to,
-        });
-        return days.map((d: Date) => {
-            const key = format(d, "yyyy-MM-dd");
-            const sessions = filtered.filter(
-                (l: any) =>
-                    format(parseISO(l.finished_at as any), "yyyy-MM-dd") === key
-            );
-            const focusMins = sessions
-                .filter((s: any) => !s.was_break)
-                .reduce((a: any, b: any) => a + b.duration_minutes, 0);
-            const breakMins = sessions
-                .filter((s: any) => s.was_break)
-                .reduce((a: any, b: any) => a + b.duration_minutes, 0);
-            const todoCompletions = Object.values(todoState.completions)
-                .filter((completion) => format(parseISO(completion.createdAt), "yyyy-MM-dd") === key).length;
-            return { date: format(d, "MM-dd"), focusMins, breakMins, todoCompletions };
-        });
-    }, [filtered, filters.from, filters.to, todoState.completions]);
+    // Daily trend: one bar per local day of the range.
+    const trendData = useMemo(
+        () =>
+            buildDailyTrend(
+                filtered,
+                orderedFromKey,
+                orderedToKey,
+                Object.values(todoState.completions).map((c) => c.createdAt)
+            ),
+        [filtered, orderedFromKey, orderedToKey, todoState.completions]
+    );
 
     // Heatmap (weekday vs hour) focused minutes
-    const heatmap = useMemo(() => {
-        const matrix: Record<string, number> = {};
-        filtered
-            .filter((l: any) => !l.was_break)
-            .forEach((l: any) => {
-                const d = parseISO(l.finished_at as any);
-                const key = `${d.getDay()}-${d.getHours()}`;
-                matrix[key] = (matrix[key] || 0) + l.duration_minutes;
-            });
-        const max =
-            Object.values(matrix).reduce((a, b) => Math.max(a, b), 0) || 1;
-        return { matrix, max };
-    }, [filtered]);
+    const heatmap = useMemo(() => buildHourHeatmap(filtered), [filtered]);
 
     // Wellbeing: energy entries are session-scoped, so only the date range and
     // the work-hours filter apply. Never joined against pomodoro logs.
@@ -161,7 +175,7 @@ export const AnalyticsPage: React.FC = () => {
     );
     const wellbeingFilters: EnergyAnalyticsFilters = useMemo(
         () => ({ from: range.from, to: range.to, workHoursOnly }),
-        [range.from, range.to, workHoursOnly]
+        [range, workHoursOnly]
     );
     const wellbeingEntries = useMemo(
         () => filterEnergyEntries(energyEntries, wellbeingFilters),
@@ -175,39 +189,40 @@ export const AnalyticsPage: React.FC = () => {
         return values.reduce((a, b) => a + b, 0) / values.length;
     }, [wellbeingEntries]);
     const identityFiltersActive =
-        selectedProjects.length > 0 ||
+        effectiveProjectIds.length > 0 ||
         tagFilter.length > 0 ||
         statusFilter.length > 0 ||
         deepOnly;
 
-    // Project Pareto
-    const pareto = useMemo(() => {
-        const per: Record<string, number> = {};
-        filtered
-            .filter((l: any) => !l.was_break)
-            .forEach((l: any) => {
-                const proj = projectByAppTask[l.task_id];
-                if (!proj) return;
-                per[proj] = (per[proj] || 0) + l.duration_minutes;
-            });
-        const entries = Object.entries(per).sort((a, b) => b[1] - a[1]);
-        const total = entries.reduce((a, b) => a + b[1], 0) || 1;
-        let cumulative = 0;
-        const rows = entries.map(([pid, mins]) => {
-            cumulative += mins;
-            return {
-                project: pm.projects[pid]?.name || "Unknown",
-                mins,
-                cumulativePct: (cumulative / total) * 100,
-            };
-        });
-        return { rows, total };
-    }, [filtered, projectByAppTask, pm.projects]);
+    // Project Pareto (unmapped work is its own "No project" row, so totals reconcile)
+    const projectNames = useMemo(() => {
+        const names: Record<string, string> = {};
+        Object.values(pm.projects).forEach((p) => (names[p.id] = p.name));
+        return names;
+    }, [pm.projects]);
+    const pareto = useMemo(
+        () => buildProjectPareto(filtered, projectByAppTask, projectNames),
+        [filtered, projectByAppTask, projectNames]
+    );
+
+    const workableDays = useMemo(
+        () =>
+            new Set(
+                (effectiveProjectIds.length > 0 ? effectiveProjectIds : Object.keys(pm.projects)).flatMap(
+                    (id) => pm.projects[id]?.workableDays ?? []
+                )
+            ),
+        [effectiveProjectIds, pm.projects]
+    );
+    const capacity = useMemo(
+        () => computeCapacityForecast(filtered, orderedFromKey, orderedToKey, new Date(), workableDays),
+        [filtered, orderedFromKey, orderedToKey, workableDays, todayKey]
+    );
 
     const scrollTo = useCallback((id: string) => {
         document
             .getElementById(id)
-            ?.scrollIntoView({ behavior: "smooth", block: "start" });
+            ?.scrollIntoView?.({ behavior: "smooth", block: "start" });
     }, []);
 
     const allTags = useMemo(
@@ -220,6 +235,7 @@ export const AnalyticsPage: React.FC = () => {
         [pm.tasks]
     );
 
+    const finishedWindows = metrics.completed + metrics.interrupted;
     const qualityItems = useMemo(() => {
         const colorFor = (
             val: number,
@@ -234,84 +250,57 @@ export const AnalyticsPage: React.FC = () => {
             {
                 id: "completion",
                 label: "Completion Rate",
-                value: metrics.completionRate,
-                fmt: (v: number) =>
-                    `${Math.round(v * 100)}% (${metrics.completed}/${
-                        metrics.completed + metrics.aborted || 0
-                    })`,
-                color: colorFor(
-                    metrics.completionRate,
-                    [0.85, 1.1],
-                    [0.7, 0.85]
-                ),
+                text: `${Math.round(metrics.completionRate * 100)}% (${metrics.completed}/${finishedWindows})`,
+                color: colorFor(metrics.completionRate, [0.85, 1.1], [0.7, 0.85]),
             },
             {
                 id: "interrupt",
                 label: "Interruption Rate",
-                value: metrics.interruptionRate,
-                fmt: (v: number) =>
-                    `${Math.round(v * 100)}% (${metrics.aborted}/${
-                        metrics.completed + metrics.aborted || 0
-                    })`,
-                color: colorFor(
-                    1 - metrics.interruptionRate,
-                    [0.7, 1.1],
-                    [0.5, 0.7]
-                ),
-            },
-            {
-                id: "overrun",
-                label: "Overrun Ratio",
-                value: metrics.overrunRatio,
-                fmt: (v: number) => (v ? v.toFixed(2) : "0.00"),
-                color: colorFor(
-                    metrics.overrunRatio,
-                    [0.95, 1.1],
-                    [0.85, 0.95]
-                ),
+                text: `${Math.round(metrics.interruptionRate * 100)}% (${metrics.interrupted}/${finishedWindows})`,
+                color: colorFor(1 - metrics.interruptionRate, [0.7, 1.1], [0.5, 0.7]),
             },
             {
                 id: "break",
                 label: "Break Discipline",
-                value: metrics.breakDiscipline,
-                fmt: (v: number) => `${Math.round(v * 100)}%`,
-                color: colorFor(
-                    metrics.breakDiscipline,
-                    [0.8, 1.1],
-                    [0.6, 0.8]
-                ),
+                text: `${Math.round(metrics.breakDiscipline * 100)}%`,
+                color: colorFor(metrics.breakDiscipline, [0.8, 1.1], [0.6, 0.8]),
             },
         ];
-    }, [metrics]);
+    }, [metrics, finishedWindows]);
 
+    const workMinutes = settings.work_minutes || 25;
+    const scopeNote = metrics.rangeIncludesToday ? undefined : "In range";
     return (
         <div className="flex flex-col h-full min-w-0">
             <div className="sticky top-0 z-10 bg-neutral-950/80 backdrop-blur border-b border-neutral-800 p-3 flex flex-wrap gap-x-3 gap-y-2 text-xs">
                 <div className="flex flex-col">
-                    <label className="text-[10px] opacity-60">From</label>
+                    <label className="text-[10px] opacity-60" htmlFor="analytics-from">From</label>
                     <input
+                        id="analytics-from"
                         type="date"
-                        value={format(range.from, "yyyy-MM-dd")}
-                        onChange={(e) =>
-                            setRange((r) => ({
-                                ...r,
-                                from: new Date(e.target.value),
-                            }))
-                        }
+                        value={fromKey}
+                        max={toKey}
+                        onChange={(e) => {
+                            const value = e.target.value;
+                            if (!isDateKey(value)) return;
+                            setRangeKeys((r) => ({ ...r, fromKey: value }));
+                        }}
                         className="bg-neutral-900 rounded px-2 py-1"
                     />
                 </div>
                 <div className="flex flex-col">
-                    <label className="text-[10px] opacity-60">To</label>
+                    <label className="text-[10px] opacity-60" htmlFor="analytics-to">To</label>
                     <input
+                        id="analytics-to"
                         type="date"
-                        value={format(range.to, "yyyy-MM-dd")}
-                        onChange={(e) =>
-                            setRange((r) => ({
-                                ...r,
-                                to: new Date(e.target.value + "T23:59:59"),
-                            }))
-                        }
+                        value={toKey}
+                        min={fromKey}
+                        onChange={(e) => {
+                            const value = e.target.value;
+                            if (!isDateKey(value)) return;
+                            // Picking today keeps the range end following the live day.
+                            setRangeKeys((r) => ({ ...r, toKey: value === toLocalDateKey(new Date()) ? null : value }));
+                        }}
                         className="bg-neutral-900 rounded px-2 py-1"
                     />
                 </div>
@@ -342,9 +331,7 @@ export const AnalyticsPage: React.FC = () => {
                 <MultiSelect
                     label="Projects"
                     minWidth="min-w-[120px]"
-                    options={Object.values(pm.projects)
-                        .filter((p) => !p.isArchived)
-                        .map((p) => ({ value: p.id, label: p.name }))}
+                    options={projectOptions}
                     value={selectedProjects}
                     onChange={setSelectedProjects}
                 />
@@ -371,56 +358,46 @@ export const AnalyticsPage: React.FC = () => {
                     <h2 className="text-sm font-semibold mb-2">Overview</h2>
                     <div className="grid grid-cols-2 md:grid-cols-4 xl:grid-cols-8 gap-3">
                         <MetricCard
-                            title="Completed Pomodoros"
-                            onNavigate={() => scrollTo("weekly-trend")}
-                            primary={`${metrics.todayCount}`}
-                            secondary={`Today / ${metrics.weekCount} Wk`}
+                            title="Pomodoros"
+                            onNavigate={() => scrollTo("daily-trend")}
+                            primary={`${metrics.periodCount}`}
+                            secondary={scopeNote ?? `Today: ${metrics.todayCount}`}
                         />
                         <MetricCard
                             title="Focused Minutes"
-                            onNavigate={() => scrollTo("weekly-trend")}
-                            primary={`${Math.round(metrics.todayMinutes)}`}
-                            secondary={`Today / ${Math.round(
-                                metrics.weekMinutes
-                            )} Wk`}
+                            onNavigate={() => scrollTo("daily-trend")}
+                            primary={`${Math.round(metrics.periodMinutes)}`}
+                            secondary={scopeNote ?? `Today: ${Math.round(metrics.todayMinutes)}`}
                         />
                         <MetricCard
                             title="Completion Rate"
                             onNavigate={() => scrollTo("quality-panel")}
-                            primary={`${Math.round(
-                                metrics.completionRate * 100
-                            )}%`}
-                            secondary={`(${metrics.completed}/${
-                                metrics.completed + metrics.aborted || 0
-                            })`}
+                            primary={`${Math.round(metrics.completionRate * 100)}%`}
+                            secondary={`(${metrics.completed}/${finishedWindows})`}
                         />
                         <MetricCard
                             title="Interruption Rate"
                             onNavigate={() => scrollTo("quality-panel")}
-                            primary={`${Math.round(
-                                metrics.interruptionRate * 100
-                            )}%`}
-                            secondary={`(${metrics.aborted}/${
-                                metrics.completed + metrics.aborted || 0
-                            })`}
+                            primary={`${Math.round(metrics.interruptionRate * 100)}%`}
+                            secondary={`(${metrics.interrupted}/${finishedWindows})`}
                         />
                         <MetricCard
                             title="Avg Focus Length"
-                            onNavigate={() => scrollTo("weekly-trend")}
+                            onNavigate={() => scrollTo("daily-trend")}
                             primary={`${metrics.avgFocusLength.toFixed(1)}`}
-                            secondary="mins"
+                            secondary="mins / pomodoro"
                         />
                         <MetricCard
                             title="Streak"
                             onNavigate={() => scrollTo("streaks")}
                             primary={`${metrics.streak}`}
-                            secondary="days"
+                            secondary={`days · best ${metrics.longestStreak}`}
                         />
                         <MetricCard
                             title="To-dos Completed"
-                            onNavigate={() => scrollTo("weekly-trend")}
-                            primary={`${todoMetrics.today}`}
-                            secondary={`Today / ${todoMetrics.inRange} Range`}
+                            onNavigate={() => scrollTo("daily-trend")}
+                            primary={`${todoMetrics.inRange}`}
+                            secondary={scopeNote ?? `Today: ${todoMetrics.today}`}
                         />
                         <MetricCard
                             title="To-do Streak"
@@ -439,9 +416,21 @@ export const AnalyticsPage: React.FC = () => {
                             secondary={`${wellbeingEntries.length} check-ins`}
                         />
                     </div>
+                    <p className="mt-2 text-[10px] text-neutral-500" data-testid="analytics-definitions">
+                        Totals cover the selected range ({orderedFromKey} to {orderedToKey}); days run from local
+                        midnight to midnight. A pomodoro is one work window: switching tasks inside a window does
+                        not start a new one, and older sessions logged before windows were tracked count one each.
+                        Project, tag and status filters apply to each task slice: a pomodoro split across tasks
+                        contributes only its matching minutes. Tasks without a project are left out while a project
+                        filter is active.
+                    </p>
                 </section>
-                <section id="weekly-trend" className="space-y-2">
-                    <h2 className="text-sm font-semibold">Weekly Trend</h2>
+                <section id="daily-trend" className="space-y-2">
+                    <h2 className="text-sm font-semibold">Daily Trend</h2>
+                    <p className="text-[10px] text-neutral-500" data-testid="trend-total">
+                        {Math.round(metrics.periodMinutes)} focus mins across {metrics.periodCount} pomodoros
+                        {includeBreaks ? "" : " · break bars appear when Include breaks is on"}
+                    </p>
                     <div className="h-56 bg-neutral-900 rounded p-2">
                         <ResponsiveContainer width="100%" height="100%">
                             <BarChart data={trendData}>
@@ -485,17 +474,12 @@ export const AnalyticsPage: React.FC = () => {
                     </div>
                 </section>
                 <section id="heatmap" className="space-y-2">
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                        <h2 className="text-sm font-semibold">
-                            Hour-of-Day Heatmap
-                        </h2>
-                        <button
-                            onClick={() => alert("Schedule Focus Block (stub)")}
-                            className="text-[10px] px-2 py-1 bg-neutral-800 rounded"
-                        >
-                            Schedule Focus Block
-                        </button>
-                    </div>
+                    <h2 className="text-sm font-semibold">
+                        Hour-of-Day Heatmap
+                    </h2>
+                    <p className="text-[10px] text-neutral-500">
+                        Focus minutes by the local weekday and hour each task slice finished.
+                    </p>
                     <Heatmap
                         matrix={heatmap.matrix}
                         max={heatmap.max}
@@ -513,19 +497,9 @@ export const AnalyticsPage: React.FC = () => {
                     identityFiltersActive={identityFiltersActive}
                 />
                 <section id="project-pareto" className="space-y-2">
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                        <h2 className="text-sm font-semibold">
-                            Project Pareto
-                        </h2>
-                        <button
-                            onClick={() =>
-                                alert("Archive/Snooze Long Tail (stub)")
-                            }
-                            className="text-[10px] px-2 py-1 bg-neutral-800 rounded"
-                        >
-                            Archive/Snooze Long Tail
-                        </button>
-                    </div>
+                    <h2 className="text-sm font-semibold">
+                        Project Pareto
+                    </h2>
                     <div className="bg-neutral-900 rounded p-3 overflow-auto">
                         <table className="w-full text-[10px]">
                             <thead>
@@ -539,7 +513,7 @@ export const AnalyticsPage: React.FC = () => {
                             </thead>
                             <tbody>
                                 {pareto.rows.map((r) => (
-                                    <tr key={r.project}>
+                                    <tr key={r.id}>
                                         <td className="p-1">{r.project}</td>
                                         <td className="p-1 text-right">
                                             {Math.round(r.mins)}
@@ -556,24 +530,23 @@ export const AnalyticsPage: React.FC = () => {
                                     </tr>
                                 ))}
                             </tbody>
+                            <tfoot>
+                                <tr className="text-neutral-400 border-t border-neutral-800">
+                                    <td className="p-1">Total</td>
+                                    <td className="p-1 text-right" data-testid="pareto-total">
+                                        {Math.round(pareto.total)}
+                                    </td>
+                                    <td className="p-1" />
+                                </tr>
+                            </tfoot>
                         </table>
                     </div>
                 </section>
                 <section id="quality-panel" className="space-y-2">
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                        <h2 className="text-sm font-semibold">
-                            Quality & Planning
-                        </h2>
-                        <button
-                            onClick={() =>
-                                alert("Shorten session length by 5m (stub)")
-                            }
-                            className="text-[10px] px-2 py-1 bg-neutral-800 rounded"
-                        >
-                            Shorten session length by 5m
-                        </button>
-                    </div>
-                    <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
+                    <h2 className="text-sm font-semibold">
+                        Quality & Planning
+                    </h2>
+                    <div className="grid grid-cols-2 md:grid-cols-3 gap-3">
                         {qualityItems.map((q) => (
                             <div
                                 key={q.id}
@@ -583,14 +556,19 @@ export const AnalyticsPage: React.FC = () => {
                                     {q.label}
                                 </span>
                                 <span className="text-lg font-semibold">
-                                    {q.fmt(q.value)}
+                                    {q.text}
                                 </span>
                             </div>
                         ))}
                     </div>
                     <p className="text-[10px] text-neutral-500">
-                        Some metrics heuristic due to limited log schema
-                        (interruptions / overruns inferred).
+                        A pomodoro is completed when all of its logged time reaches 95% of your {workMinutes}-minute
+                        work length; one that stopped short is interrupted. Switching tasks or pausing inside a
+                        window never counts as an interruption, and completion is judged on the whole window even
+                        when filters show only part of it.
+                        {metrics.inProgress > 0 ? " The pomodoro still running is in progress and not rated yet." : ""}{" "}
+                        Break Discipline is the share of completed pomodoros followed by a taken break within 20% of
+                        your short or long break length, checked whether or not Include breaks is on.
                     </p>
                 </section>
                 <section id="streaks" className="space-y-2">
@@ -599,11 +577,23 @@ export const AnalyticsPage: React.FC = () => {
                     </h2>
                     <div className="bg-neutral-900 rounded p-3 flex flex-col gap-2">
                         <div className="text-[11px]">
-                            Current streak: <strong>{metrics.streak}</strong>{" "}
-                            days (&gt;=4 sessions)
+                            Current streak: <strong>{metrics.streak}</strong> days · longest in range:{" "}
+                            <strong>{metrics.longestStreak}</strong> days
+                        </div>
+                        <div className="text-[10px] text-neutral-500">
+                            A streak day has at least {STREAK_MIN_POMODOROS} completed pomodoros. The current streak
+                            counts back from the end of the range; today only joins it once it qualifies.
                         </div>
                         <div className="text-[11px]">To-do completion streak: <strong>{todoMetrics.streak}</strong> days</div>
-                        <CapacityForecast filtered={filtered} workableDays={new Set((selectedProjects.length > 0 ? selectedProjects : Object.keys(pm.projects)).flatMap((id) => pm.projects[id]?.workableDays ?? []))} />
+                        <div className="text-[11px]" data-testid="capacity-forecast">
+                            Forecast focus capacity, next {capacity.horizonDays} days:{" "}
+                            <strong>{Math.round(capacity.minutes)} mins</strong> (~
+                            {(capacity.minutes / 60).toFixed(1)} hrs)
+                        </div>
+                        <div className="text-[10px] text-neutral-500">
+                            Your average focus minutes for each weekday in this range (every date counts, including
+                            days with no focus), summed over the upcoming days your selected projects can be worked.
+                        </div>
                     </div>
                 </section>
             </div>
@@ -632,39 +622,5 @@ const MetricCard: React.FC<{
         )}
     </button>
 );
-
-// Capacity Forecast: historical weekday average across the selected projects' workable days.
-const CapacityForecast: React.FC<{ filtered: any[]; workableDays: Set<number> }> = ({ filtered, workableDays }) => {
-    const byWeekday: number[] = Array(7).fill(0);
-    const counts: number[] = Array(7).fill(0);
-    filtered
-        .filter((f) => !f.was_break)
-        .forEach((f) => {
-            const d = parseISO(f.finished_at as any);
-            byWeekday[d.getDay()] += f.duration_minutes;
-            counts[d.getDay()]++;
-        });
-    const avgPerWeekday = byWeekday.map((m, i) =>
-        counts[i] ? m / counts[i] : 0
-    );
-    const next14: Date[] = [];
-    const now = new Date();
-    for (let i = 1; i <= 14; i++) {
-        next14.push(new Date(now.getTime() + i * 86400000));
-    }
-    let forecastMins = 0;
-    next14.forEach((d) => {
-        const dow = d.getDay();
-        if (!workableDays.has(dow)) return;
-        forecastMins += avgPerWeekday[dow];
-    });
-    return (
-        <div className="text-[11px]">
-            Forecast 2 weeks focus capacity:{" "}
-            <strong>{Math.round(forecastMins)} mins</strong> (~
-            {(forecastMins / 60).toFixed(1)} hrs)
-        </div>
-    );
-};
 
 export default AnalyticsPage;
