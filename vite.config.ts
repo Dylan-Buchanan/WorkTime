@@ -48,6 +48,16 @@ export default defineConfig(({ mode, command }) => {
             }),
         ],
 
+        // Dev-only: seed the dependency scanner from the real app entry. Vite's
+        // default scan entry glob is `**/*.html`, which ignores only
+        // node_modules and build.outDir, so it walks the multi-GB Cargo
+        // `src-tauri/target` tree and picks up Tauri's compressed codegen
+        // `.html` assets. On a cold OS file cache that walk alone took ~140s.
+        // optimizeDeps does not affect `vite build`. See docs/dev-startup.md.
+        optimizeDeps: {
+            entries: ["index.html"],
+        },
+
         // Vite options tailored for Tauri development and only applied in `tauri dev` or `tauri build`
         //
         // 1. prevent Vite from obscuring rust errors
@@ -71,7 +81,7 @@ export default defineConfig(({ mode, command }) => {
                 : undefined,
             watch: {
                 // 3. tell Vite to ignore watching `src-tauri`
-                ignored: ["**/src-tauri/**"],
+                ignored: ["**/src-tauri/**", "**/.pnpm-store/**"],
             },
         },
     };

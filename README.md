@@ -14,6 +14,8 @@ Stop the server with Ctrl+C in a real Windows console (PowerShell, Windows Termi
 pnpm dev:stop
 ```
 
+If `pnpm dev` is slow to become usable, especially the first run after an install, see [docs/dev-startup.md](docs/dev-startup.md). It explains the dependency optimizer's `scanning dependencies...` phase and the local cleanup steps (stray `.pnpm-store/`, antivirus exclusions).
+
 ## Updating
 
 Run `pnpm install` to make sure dependencies are up to date, then use the commands below. The explicit `run` is required: pnpm 9 forwards bare `pnpm version` to npm's built-in version command instead of this project script.
