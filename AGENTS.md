@@ -1,18 +1,18 @@
 # WorkTime repository guidance
 
-WorkTime is a Windows Tauri desktop app with a React/Vite frontend. The browser PWA and Tauri webview share the Supabase-backed React application and authenticated routes. The Tauri backend is a slim native shell containing only the opener and notification plugins; application data and timer behavior live in the frontend Supabase data access layer and pure TypeScript engine.
+WorkTime is a Windows Tauri desktop app with a React/Vite frontend. Domain vocabulary is defined in `GLOSSARY.md`; use its terms in code, docs, and issues. The browser PWA and Tauri webview share the Supabase-backed React application and authenticated routes. The Tauri backend is a slim native shell containing only the opener and notification plugins; application data and timer behavior live in the frontend Supabase data access layer and pure TypeScript engine.
 
 ## Project basics
 
 - `src/` contains React routes, auth, contexts, shared state types, display helpers, and frontend tests.
 - `src/lib/engine/` is the pure TypeScript timer/task source of truth. It has no I/O, network, wall-clock, or random-ID dependencies in command inputs.
 - `src/lib/energy/` contains pure energy rules; `src/state/EnergyContext.tsx` owns start-time row creation via timer transitions and setRating; reconciliation-driven starts get no row.
-- Goals lives in `src/components/GoalsPage.tsx` and `src/components/goals/`; `src/lib/goals/**` contains the pure goals/deck/evidence/goal-set layer with pure unit tests, plus browser export adapters.
+- Goals lives in `src/components/GoalsPage.tsx` and `src/components/goals/`; `src/lib/goals/**` contains the pure goals/deck/evidence/goal-tracker-file layer with pure unit tests, plus browser export adapters.
 - `pptxgenjs` is browser-only: keep its runtime load a function-local dynamic import in the deck renderer, never in the entry chunk or a static import of `GoalsPage`/`DeckPreview`.
-- Goal-set import always creates a new tracker with fresh IDs; never merge or replace. Write `lastBuiltPeriodStart` only through `stampBuiltPeriod` after successful download initiation.
-- A Work pomodoro is a fixed wall-clock window identified by `window_started_at`; switching tasks mid-window joins that window and hands the remainder to the new task. Never re-introduce per-task partial resume state (the retired `inProgressPomodoros` map).
-- Moving a Backlog/Next PM task to In Progress and clearing `PMTask.waiting` on work start happen only in the single `StateSyncBridge` work-start observer (`src/lib/pm/workStart.ts`); do not advance status or clear waiting from individual start paths.
-- Pomodoro logs carry the nullable `work_window_id`; the Today pomodoro summary counts windows, not log rows.
+- Goal tracker import always creates a new tracker with fresh IDs; never merge or replace. Write `lastBuiltPeriodStart` only through `stampBuiltPeriod` after successful download initiation.
+- A Work period is a fixed wall-clock span identified by `window_started_at`; switching tasks partway through joins that Work period and hands the remainder to the new task as a new Slice. Never re-introduce per-task partial resume state (the retired `inProgressPomodoros` map).
+- Moving a Backlog/Next Task to In Progress and clearing `PMTask.waiting` on work start happen only in the single `StateSyncBridge` work-start observer (`src/lib/pm/workStart.ts`); do not advance status or clear waiting from individual start paths.
+- Work period logs (one row per Slice) carry the nullable `work_window_id`; the Today summary counts Work periods, not Slices.
 - Timer leave/enter transitions are published only by `AppStateContext` command wrappers via `subscribeTimerTransitions` (types in `src/state/timerTransitions.ts`); never derive them from state diffs, and keep refresh, hydration, reconciliation, and natural completion silent.
 - `src-tauri/` contains only the native Tauri startup shell and retained plugin configuration.
 - `e2e/` contains Playwright tests against the real React app and local Supabase.

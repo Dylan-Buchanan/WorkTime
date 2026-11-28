@@ -1,0 +1,319 @@
+# WorkTime
+
+WorkTime is a personal focus-time tracker: it times focused work against tasks, and plans and reviews that work alongside to-dos, habits, goals, and daily routines.
+
+## Language
+
+### Timer
+
+**Work period**:
+A single timed stretch of focused work, 25 minutes by default.
+_Avoid_: Pomodoro, work window, session, focus session, interval
+
+**Cycle**:
+One **Work period** that ran to its planned end, together with the break that follows it, even if that break was a **Skipped break**. A **Work period** ended by **End focus** does not complete a cycle.
+_Avoid_: Pomodoro, round
+
+**Skipped break**:
+A break offered after a **Work period** and passed over instead of taken.
+_Avoid_: Missed break
+
+**Estimate**:
+The number of **Work periods** a **Task** or a **To-do** **Occurrence** is expected to take.
+_Avoid_: Pomodoro estimate, points
+
+**Active task**:
+The **Task** the timer is currently crediting.
+_Avoid_: Current task, selected task
+
+**Switch**:
+Handing the rest of the running **Work period** to another **Task**.
+_Avoid_: Swap, change task
+
+**End focus**:
+Stopping a **Work period** before its planned end.
+_Avoid_: Discard, stop, cancel
+
+**Break discipline**:
+The share of **Cycles** whose break was taken at its full length.
+_Avoid_: Break compliance, rest score
+
+**Resume note**:
+A short record left on a **Task** when stepping away from it, saying where you are, the next action, and any open question.
+_Avoid_: Exit memo, memo, handoff note
+
+**Energy rating**:
+The energy, clarity, and caffeine record attached to one **Work period**.
+_Avoid_: Energy check-in, energy entry, mood
+
+**Carried**:
+Describes an energy or clarity value copied forward from an earlier **Energy rating** on the same day.
+_Avoid_: Prefilled, inherited
+
+**Pomodoro**:
+The run of **Cycles** that ends in a **Long break**, four by default.
+_Avoid_: Set, cycle, segment
+
+**Short break**:
+The break that ends every **Cycle** in a **Pomodoro** except the last.
+_Avoid_: Rest
+
+**Long break**:
+The break that ends the last **Cycle** of a **Pomodoro**.
+_Avoid_: Rest
+
+**Slice**:
+The part of a **Work period** credited to one **Task**. A **Work period** has more than one slice when work switches between **Tasks** partway through.
+_Avoid_: Partial, partial pomodoro, log row
+
+### Tasks & Projects
+
+**Project**:
+A named, coloured group of **Tasks**.
+_Avoid_: Workspace, list
+
+**Task**:
+A unit of work, usually in a **Project**, that has a **Status** and is worked on in **Work periods**.
+_Avoid_: PM task, app task, timer task
+
+**Status**:
+Where a **Task** stands in its workflow: Backlog, Next, In Progress, **Blocked**, or **Done**.
+_Avoid_: State, stage, column
+
+**Blocked**:
+The **Status** of a **Task** that can't move forward because of an obstacle.
+_Avoid_: Stuck, on hold
+
+**Done**:
+The **Status** of a finished **Task**.
+_Avoid_: Complete, finalized, closed
+
+**Waiting**:
+A marker on a **Task** that has been handed to an agent or a person and is expected back. It is independent of **Status**.
+_Avoid_: On hold, delegated, paused
+
+**Prerequisite**:
+A **Task** that must be **Done** before another **Task** can start.
+_Avoid_: Related task, dependency, blocker
+
+**Archived**:
+Describes a **Task** or **Project** hidden from active work but kept for history.
+_Avoid_: Deleted, removed
+
+**External issue**:
+An item from Linear, GitHub, or Shortcut that a **Task** is linked to.
+_Avoid_: Ticket, story, card
+
+### Planning
+
+**Working hours**:
+The span from the configured Start of day to End of day in which **Work periods**, **Busy time**, and reminders are planned.
+_Avoid_: Work day, shift, office hours
+
+**Start-of-Day plan**:
+The ordered set of **Tasks** and **Estimates** chosen for a day.
+_Avoid_: Daily plan, SOD
+
+**End-of-Day brief**:
+The review of a day against its **Start-of-Day plan**, quoting each remaining **Task**'s **Resume note**.
+_Avoid_: EOD, recap, summary
+
+**Proposal**:
+A change to **Tasks** suggested by the agent that only takes effect once approved.
+_Avoid_: Suggestion, draft
+
+**What's next**:
+The ranked suggestion of which **Task** to work on now.
+_Avoid_: Recommendations, queue
+
+**Top pick**:
+The single **Task** **What's next** ranks first.
+_Avoid_: Best task
+
+**Quick win**:
+A small **Task** that **What's next** offers as a fast completion.
+_Avoid_: Easy task, low-hanging fruit
+
+**Busy time**:
+Time taken by calendar events, which isn't available for **Work periods**.
+_Avoid_: Busy intervals, meetings, blocks
+
+### To-dos
+
+**To-do**:
+A one-off or repeating item that has at most one pending **Occurrence** at a time. Working on an occurrence creates a **Task** for it.
+_Avoid_: Chore, reminder, recurring task
+
+**Recurrence rule**:
+The one-off, weekly, monthly, or yearly pattern that decides when a **To-do**'s **Occurrences** fall due.
+_Avoid_: Schedule, repeat
+
+**Occurrence**:
+A single due instance of a **To-do**. Checking it off records a completion and advances the **To-do** to its next occurrence.
+_Avoid_: Instance, iteration
+
+**Aging to-do**:
+An undated **To-do** that has been around a week or more without being done, and is surfaced for attention.
+_Avoid_: Stale to-do, old to-do
+
+### Goals
+
+**Goal tracker**:
+A named group of **Goals** that are reviewed together on one **Cadence**.
+_Avoid_: Goal set, tracker group, board
+
+**Goal**:
+An outcome being pursued inside a **Goal tracker**. It is active, achieved, or dropped.
+_Avoid_: Objective, target, OKR
+
+**Cadence**:
+How often a **Goal tracker**'s **Periods** repeat, either every N weeks on a weekday or monthly on a weekday.
+_Avoid_: Frequency, schedule
+
+**Period**:
+One repeating review span of a **Goal tracker**.
+_Avoid_: Sprint, cycle, interval
+
+**Check-in**:
+The record of one **Goal**'s progress for one **Period**. Each **Goal** has at most one per **Period**.
+_Avoid_: Update, report, review
+
+**Goal health**:
+The On track, At risk, or Blocked judgement recorded in a **Check-in**. Its Blocked is not the **Task** **Status** of the same name.
+_Avoid_: Status pill, goal status
+
+**Planned item**:
+Something a **Check-in** commits to doing in the next **Period**, with an optional due date.
+_Avoid_: Plan, next step, commitment
+
+**Miss reason**:
+The explanation in a **Check-in** for why earlier **Planned items** did not happen.
+_Avoid_: Excuse, blocker
+
+**Focus goal**:
+A **Goal** marked as a priority in a **Check-in**.
+_Avoid_: Priority goal, starred goal
+
+**Slip**:
+A **Period** whose **Check-in** shows that a **Planned item** from the previous **Check-in** was not done.
+_Avoid_: Miss, failure
+
+**Escalated**:
+Describes a **Goal** with two or more consecutive **Slips**.
+_Avoid_: Flagged, at risk
+
+**Linked project**:
+The **Project** a **Goal** draws **Evidence** from, either its own or its **Goal tracker**'s.
+_Avoid_: Goal project
+
+**Evidence**:
+**Done** **Tasks** from a **Goal**'s **Linked project** that were accepted as proof of progress in a **Check-in**.
+_Avoid_: Proof, attachments
+
+**Goal metric**:
+A numeric target for a **Goal**, with its progress either entered by hand or taken from a **Habit** or an outside tracker.
+_Avoid_: KPI, measure
+
+**Review deck**:
+A slide presentation summarising one **Goal tracker**'s **Period**. "Deck" alone is fine.
+_Avoid_: Presentation, report
+
+**Recap**:
+The slide that summarises one **Goal** in a **Review deck**.
+_Avoid_: Goal slide, summary
+
+**Appendix**:
+The trailing section of a **Review deck** that holds **Recaps** moved out of the main flow.
+_Avoid_: Backup slides
+
+**Built period**:
+The latest **Period** a **Goal tracker** has had a **Review deck** produced for.
+_Avoid_: Last export
+
+### Habits
+
+**Habit**:
+A daily, weekly, or monthly practice that is checked off once per day, week, or month. Unlike a **To-do**, it is never timed and never goes overdue.
+_Avoid_: Routine, streak item
+
+**Habit completion**:
+One check-off of a **Habit** for one day, week, or month.
+_Avoid_: Check, tick
+
+### Pet
+
+**Pet**:
+The animal being cared for, with a name and a birth date.
+_Avoid_: Dog, animal
+
+**Care activity**:
+A kind of care given to the **Pet**: potty, feeding, training, or playtime.
+_Avoid_: Event, task, chore
+
+**Activity record**:
+One logged **Care activity** at a moment in time.
+_Avoid_: Log, entry
+
+**Schedule item**:
+A repeating **Care activity**, due either at a fixed time of day or a set interval after its last **Activity record**.
+_Avoid_: Routine, reminder
+
+**Fixed**:
+Describes a **Schedule item** that never moves.
+_Avoid_: Locked, pinned
+
+**Flexible**:
+Describes a **Schedule item** that may be moved by a **Reflow**.
+_Avoid_: Movable, floating
+
+**Nap**:
+A stretch of time the **Pet** sleeps, which pushes back the schedule.
+_Avoid_: Sleep, rest
+
+**Reflow**:
+The proposed reshuffle of **Flexible** **Schedule items** after a **Nap** ends.
+_Avoid_: Reschedule, shift
+
+**Training skill**:
+A command the **Pet** is learning. It only moves forward, from Introduced to Progressing to Reliable.
+_Avoid_: Trick, command
+
+**Skill stamp**:
+The keepsake badge for a **Training skill** that has been marked done.
+_Avoid_: Badge, award, trophy
+
+**Fixation**:
+A current obsession or problem behaviour of the **Pet**. It stays active until it is resolved with a note on how it went away.
+_Avoid_: Issue, problem, habit
+
+**Notable event**:
+A hand-recorded milestone moment in the **Pet**'s life, kept apart from **Activity records**.
+_Avoid_: Milestone, memory
+
+**Weight entry**:
+One recorded weighing of the **Pet**. The latest entry is its current weight.
+_Avoid_: Weigh-in, measurement
+
+### Pages
+
+**Project Manager**:
+The page for organising **Projects** and their **Tasks** as a board or a list.
+_Avoid_: PM, task board
+
+**Analytics**:
+The page that charts past **Work periods** and their outcomes over a chosen date range.
+_Avoid_: Reports, stats, insights
+
+**Today**:
+The page for the current day's **Tasks**, **To-dos**, and **Habits**, with the day's completed **Work periods**. **Waiting** **Tasks** are pinned to the top.
+_Avoid_: Dashboard, home
+
+**Week overview**:
+The page that spreads the remaining **Estimates** of the current week's **Tasks** across its days.
+_Avoid_: Week view, weekly plan
+
+### Platform
+
+**Surface**:
+One installed way of using the app, either the browser app or the desktop app. Some preferences and notes stay on the surface where they were made.
+_Avoid_: Client, device, platform
