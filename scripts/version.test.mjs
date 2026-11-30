@@ -4,6 +4,7 @@ import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSy
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
+import { pnpmCommand } from "./version.mjs";
 
 function fixture(t) {
     const root = mkdtempSync(join(tmpdir(), "worktime-version-"));
@@ -50,9 +51,28 @@ function fixture(t) {
     return {
         root, git,
         read: (name) => readFileSync(join(root, name), "utf8"),
-        version: (args, env) => exec(process.execPath, [process.env.npm_execpath, "run", "version", ...args], env),
+        version: (args, env) => {
+            const invocation = pnpmCommand(process.env.npm_execpath, ["run", "version", ...args]);
+            return exec(invocation.command, invocation.args, env);
+        },
     };
 }
+
+test("native pnpm executables are spawned directly", () => {
+    const invocation = pnpmCommand("C:\\tools\\pnpm-native.exe", ["tauri", "build"]);
+    assert.deepEqual(invocation, {
+        command: "C:\\tools\\pnpm-native.exe",
+        args: ["tauri", "build"],
+    });
+});
+
+test("JavaScript pnpm entry points are run through Node", () => {
+    const invocation = pnpmCommand("C:\\tools\\pnpm.cjs", ["tauri", "build"]);
+    assert.deepEqual(invocation, {
+        command: process.execPath,
+        args: ["C:\\tools\\pnpm.cjs", "tauri", "build"],
+    });
+});
 
 for (const [bump, expected] of [["major", "2.0.0"], ["minor", "1.3.0"], ["patch", "1.2.4"]]) {
     test(`${bump} synchronizes before building and leaves changes uncommitted`, (t) => {

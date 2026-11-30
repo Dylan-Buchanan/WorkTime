@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { readFileSync, writeFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { join } from "node:path";
 
 const rootDir = fileURLToPath(new URL("../", import.meta.url));
@@ -10,6 +10,30 @@ function run(command, args) {
     const result = spawnSync(command, args, { cwd: rootDir, stdio: "inherit" });
     if (result.error) throw result.error;
     if (result.status !== 0) throw new Error(`${command} failed (${result.status ?? result.signal}).`);
+}
+
+// pnpm supplies its CLI path, avoiding Windows .cmd spawning and shell quoting.
+// Recent pnpm versions set this to a native executable (pnpm-native.exe), while
+// older ones point at a JavaScript entry point that Node must interpret.
+export function pnpmCommand(pnpmPath, args) {
+    if (!pnpmPath || !/pnpm/i.test(pnpmPath)) {
+        throw new Error("Run this command through pnpm: pnpm run version <major|minor|patch> [git]");
+    }
+    if (/\.(?:c|m)?js$/i.test(pnpmPath)) {
+        return { command: process.execPath, args: [pnpmPath, ...args] };
+    }
+    if (process.platform === "win32" && /\.(?:cmd|bat)$/i.test(pnpmPath)) {
+        return {
+            command: process.env.ComSpec || "cmd.exe",
+            args: ["/d", "/s", "/c", `"${pnpmPath}" ${args.join(" ")}`],
+        };
+    }
+    return { command: pnpmPath, args };
+}
+
+function runPnpm(args) {
+    const invocation = pnpmCommand(process.env.npm_execpath, args);
+    run(invocation.command, invocation.args);
 }
 
 function main() {
@@ -25,11 +49,6 @@ function main() {
         throw new Error("Usage: pnpm run version <major|minor|patch> [git]");
     }
 
-    // pnpm supplies its CLI path, avoiding Windows .cmd spawning and shell quoting.
-    const pnpmPath = process.env.npm_execpath;
-    if (!pnpmPath || !/pnpm/i.test(pnpmPath)) {
-        throw new Error("Run this command through pnpm: pnpm run version <major|minor|patch> [git]");
-    }
     if (git) run("git", ["rev-parse", "--show-toplevel"]);
 
     const packagePath = join(rootDir, "package.json");
@@ -46,17 +65,19 @@ function main() {
     run(process.execPath, [join(rootDir, "scripts/sync-version.mjs")]);
 
     console.log(`Building v${pkg.version}...`);
-    run(process.execPath, [pnpmPath, "tauri", "build"]);
+    runPnpm(["tauri", "build"]);
     if (git) {
         run("git", ["add", "."]);
         run("git", ["commit", "-m", `v${pkg.version}`]);
     }
 }
 
-try {
-    main();
-} catch (error) {
-    console.error(error.message);
-    console.error("Stopped. Any version changes are kept so you can inspect or retry the build.");
-    process.exitCode = 1;
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+    try {
+        main();
+    } catch (error) {
+        console.error(error.message);
+        console.error("Stopped. Any version changes are kept so you can inspect or retry the build.");
+        process.exitCode = 1;
+    }
 }

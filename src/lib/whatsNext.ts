@@ -1,4 +1,4 @@
-import type { PMTask, Project, Task, TaskPriority } from "../state/types";
+import type { PMTask, Project, Task, TaskPriority, TaskStatus } from "../state/types";
 import { waitingOf } from "./pm/waiting";
 import { isProjectWorkableOnDate } from "./projectSchedule";
 import { EPSILON, classifyDueScope, parseDueDateKey } from "./timer";
@@ -30,6 +30,21 @@ const MISSING_PRIORITY_RANK = 3;
 
 function priorityRank(task: PMTask): number {
     return PRIORITY_RANK[task.priority] ?? MISSING_PRIORITY_RANK;
+}
+
+/** Canonical PM status order shared with the board and list views. */
+const STATUS_RANK: Readonly<Record<TaskStatus, number>> = {
+    Backlog: 0,
+    Next: 1,
+    "In Progress": 2,
+    Blocked: 3,
+    Done: 4,
+};
+
+const MISSING_STATUS_RANK = 5;
+
+function statusRank(task: PMTask): number {
+    return STATUS_RANK[task.status] ?? MISSING_STATUS_RANK;
 }
 
 /** PM estimate when numeric, else the linked backend target, else un-estimated. */
