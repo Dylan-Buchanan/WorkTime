@@ -18,6 +18,7 @@ import { makeActiveTimer, makeAppState } from "../test/mockTauri";
 import type { AppStateData, PMTask, Project, Task } from "../state/types";
 import type { Todo } from "../lib/todos";
 import { getAgingTodoDismissals } from "../lib/todos/agingTodoDismissals";
+import { clearTimerPanelVisibility } from "../lib/timerPage";
 import { ResumeMemoProvider } from "../state/ResumeMemoContext";
 import { EnergyProvider } from "../state/EnergyContext";
 import { composeEnergyEntry } from "../lib/energy";
@@ -162,6 +163,7 @@ async function renderWithTasks(tasks: Record<string, PMTask>, projects: Record<s
 
 beforeEach(() => {
     localStorage.clear();
+    clearTimerPanelVisibility();
     resetQuickAddSession();
 });
 
@@ -953,6 +955,141 @@ describe("TimerPanel today surface", () => {
         // remains selected after closing its details.
         fireEvent.click(screen.getByRole("button", { name: "Close" }));
         expect(screen.getByTestId("pm-selected-task")).toHaveTextContent("today");
+    });
+});
+
+
+describe("TimerPanel panel visibility", () => {
+    async function renderVisibilityPage() {
+        const appTask = { ...makeAppTask("visibility-app", "Visibility work") };
+        const data = new InMemoryDataAccess(makeAppState({
+            tasks: { [appTask.id]: appTask },
+            active_task: appTask.id,
+        }));
+        await data.savePMState({
+            projects: {},
+            tasks: {
+                today: makePMTask({
+                    id: "today",
+                    title: "Visibility task",
+                    appTaskId: appTask.id,
+                    estimatePomos: 2,
+                    dueDate: toLocalDateKey(new Date()),
+                }),
+            },
+            meta: { initializedAt: "2026-01-01T00:00:00.000Z" },
+        });
+        const view = render(wrap(data));
+        await waitFor(() => expect(screen.getByText("Daily projected finish")).toBeInTheDocument());
+        return { data, ...view };
+    }
+
+    const projectionRange = () => document.querySelector('[aria-label="Projection range"]');
+    const todayRegion = () => screen.queryByRole("region", { name: "Today" });
+
+    it("shows both blocks and both controls by default", async () => {
+        await renderVisibilityPage();
+
+        expect(projectionRange()).not.toBeNull();
+        expect(todayRegion()).not.toBeNull();
+        expect(screen.getByRole("button", { name: "Hide projections" })).toHaveAttribute("aria-pressed", "true");
+        expect(screen.getByRole("button", { name: "Hide Today view" })).toHaveAttribute("aria-pressed", "true");
+    });
+
+    it("hides only the projections while keeping the Today view", async () => {
+        await renderVisibilityPage();
+
+        fireEvent.click(screen.getByRole("button", { name: "Hide projections" }));
+
+        expect(projectionRange()).toBeNull();
+        expect(screen.queryByText("Daily projected finish")).toBeNull();
+        expect(todayRegion()).not.toBeNull();
+        expect(screen.getByRole("button", { name: "Show projections" })).toHaveAttribute("aria-pressed", "false");
+    });
+
+    it("hides only the Today view while keeping the projections", async () => {
+        await renderVisibilityPage();
+
+        fireEvent.click(screen.getByRole("button", { name: "Hide Today view" }));
+
+        expect(todayRegion()).toBeNull();
+        expect(projectionRange()).not.toBeNull();
+        expect(screen.getByText("Daily projected finish")).toBeInTheDocument();
+        expect(screen.getByRole("button", { name: "Show Today view" })).toHaveAttribute("aria-pressed", "false");
+    });
+
+    it("hides both blocks and brings each back independently", async () => {
+        await renderVisibilityPage();
+
+        fireEvent.click(screen.getByRole("button", { name: "Hide projections" }));
+        fireEvent.click(screen.getByRole("button", { name: "Hide Today view" }));
+
+        expect(projectionRange()).toBeNull();
+        expect(todayRegion()).toBeNull();
+
+        fireEvent.click(screen.getByRole("button", { name: "Show projections" }));
+        expect(projectionRange()).not.toBeNull();
+        expect(todayRegion()).toBeNull();
+
+        fireEvent.click(screen.getByRole("button", { name: "Show Today view" }));
+        expect(projectionRange()).not.toBeNull();
+        expect(todayRegion()).not.toBeNull();
+    });
+
+    it("restores the hidden state after a remount", async () => {
+        const { data, unmount } = await renderVisibilityPage();
+
+        fireEvent.click(screen.getByRole("button", { name: "Hide projections" }));
+        fireEvent.click(screen.getByRole("button", { name: "Hide Today view" }));
+        unmount();
+
+        render(wrap(data));
+        await waitFor(() => expect(screen.getByRole("button", { name: "Show projections" })).toBeInTheDocument());
+
+        expect(projectionRange()).toBeNull();
+        expect(todayRegion()).toBeNull();
+        expect(screen.getByRole("button", { name: "Show Today view" })).toHaveAttribute("aria-pressed", "false");
+    });
+
+    it("leaves the aging banner, focus progress, and mode switch in place when both blocks are hidden", async () => {
+        vi.useFakeTimers({ toFake: ["Date"] });
+        vi.setSystemTime(new Date(2026, 8, 20, 10, 0, 0));
+        try {
+            const appTask = makeAppTask("regression-app", "Regression work");
+            const data = new InMemoryDataAccess(makeAppState({
+                tasks: { [appTask.id]: appTask },
+                active_task: appTask.id,
+            }));
+            await data.savePMState({
+                projects: {},
+                tasks: {
+                    today: makePMTask({
+                        id: "today",
+                        title: "Regression task",
+                        appTaskId: appTask.id,
+                        estimatePomos: 2,
+                        dueDate: toLocalDateKey(new Date()),
+                    }),
+                },
+                meta: { initializedAt: "2026-01-01T00:00:00.000Z" },
+            });
+            await data.saveTodos([makeAgingTodo("todo-1", { title: "Stale item" })], []);
+            render(wrap(data, undefined, <TodoHydrationProbe />, false, true));
+            await waitFor(() => expect(screen.getByTestId("todo-hydrated")).toHaveTextContent("yes"));
+            await waitFor(() => expect(screen.getByText("Daily projected finish")).toBeInTheDocument());
+
+            fireEvent.click(screen.getByRole("button", { name: "Hide projections" }));
+            fireEvent.click(screen.getByRole("button", { name: "Hide Today view" }));
+
+            expect(projectionRange()).toBeNull();
+            expect(todayRegion()).toBeNull();
+            expect(screen.getByTestId("aging-todos-banner")).toBeVisible();
+            expect(screen.getByText(/Focus progress:/)).toBeInTheDocument();
+            expect(screen.getByRole("button", { name: "Timer" })).toBeInTheDocument();
+            expect(screen.getByRole("button", { name: "Quick add" })).toBeInTheDocument();
+        } finally {
+            vi.useRealTimers();
+        }
     });
 });
 

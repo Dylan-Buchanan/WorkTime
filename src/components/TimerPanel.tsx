@@ -19,7 +19,7 @@ import {
 import { useOptionalTodos } from "../state/TodoContext";
 import { isProjectWorkableOnDate } from "../lib/projectSchedule";
 import { addProjectedDuration, combinedProjectFinish } from "../lib/projection";
-import { CalendarDays, CalendarRange, Check, Clock3, Coffee, Info, Target } from "lucide-react";
+import { CalendarDays, CalendarRange, Check, Clock3, Coffee, Info, ListTodo, Target } from "lucide-react";
 import { TodaySurface } from "./TodaySurface";
 import { WaitingBadge } from "./WaitingIndicator";
 import { waitingOf } from "../lib/pm/waiting";
@@ -39,6 +39,8 @@ import { useOptionalResumeMemo } from "../state/ResumeMemoContext";
 import { useOptionalEnergy } from "../state/EnergyContext";
 import type { EnergyRatingPatch } from "../state/types";
 import { getResumeNote } from "../lib/resume";
+import { getTimerPanelVisibility, type TimerPanelVisibility } from "../lib/timerPage";
+import { useTimerPanelVisibility } from "../hooks/useTimerPanelVisibility";
 import { ResumeCard } from "./ResumeCard";
 import { AgingTodosBanner } from "./AgingTodosBanner";
 import { EnergyStartRow } from "./energy/EnergyStartRow";
@@ -52,6 +54,9 @@ const ACTION_BUTTON = "inline-flex min-w-[8.5rem] items-center justify-center ro
 const ACTION_SECONDARY = `${ACTION_BUTTON} border-neutral-700 bg-neutral-900 text-neutral-200 hover:bg-neutral-800`;
 const ACTION_PRIMARY = `${ACTION_BUTTON} border-indigo-600 bg-indigo-600 text-white shadow-sm hover:bg-indigo-500`;
 const ACTION_POSITIVE = `${ACTION_BUTTON} border-emerald-700 bg-emerald-950/40 text-emerald-200 hover:bg-emerald-900/50`;
+const PANEL_TOGGLE = "inline-flex h-6 items-center gap-1 rounded-md px-1.5 text-[10px] font-medium transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-300";
+const PANEL_TOGGLE_SHOWN = `${PANEL_TOGGLE} bg-neutral-800 text-neutral-100 shadow-sm ring-1 ring-inset ring-neutral-500/15`;
+const PANEL_TOGGLE_HIDDEN = `${PANEL_TOGGLE} text-neutral-500 hover:bg-neutral-500/[0.08] hover:text-neutral-300`;
 
 type FinishProjection =
     | {
@@ -258,6 +263,7 @@ export const TimerPanel: React.FC = () => {
     const pmSelectedId = pmState.ui.selectedTaskId;
     const timerPageMode = useSyncExternalStore(subscribeToQuickAddSession, getTimerPageMode, getTimerPageMode);
     const quickAddDraft = useSyncExternalStore(subscribeToQuickAddSession, getQuickAddDraft, getQuickAddDraft);
+    const { visibility: panelVisibility, setVisibility: setPanelVisibility } = useTimerPanelVisibility();
     const quickAddTitleRef = useRef<HTMLInputElement>(null);
     const quickAddSavingRef = useRef(false);
     const [quickAddSaving, setQuickAddSaving] = useState(false);
@@ -423,6 +429,11 @@ export const TimerPanel: React.FC = () => {
 
     const updateQuickAddDraft = (patch: Partial<QuickAddDraft>) => {
         setQuickAddDraft({ ...getQuickAddDraft(), ...patch });
+    };
+
+    const togglePanelVisibility = (panel: keyof TimerPanelVisibility) => {
+        const current = getTimerPanelVisibility();
+        setPanelVisibility({ ...current, [panel]: !current[panel] });
     };
 
     const submitQuickAdd = async () => {
@@ -718,6 +729,32 @@ export const TimerPanel: React.FC = () => {
                                 {formatMs(ms)}
                             </span>
                         )}
+                        {timerPageMode === "timer" && (
+                            <div className="flex shrink-0 items-center gap-0.5 rounded-lg bg-neutral-900/80 p-0.5 ring-1 ring-inset ring-neutral-500/10" role="group" aria-label="Timer page panels">
+                                <button
+                                    type="button"
+                                    className={panelVisibility.projections ? PANEL_TOGGLE_SHOWN : PANEL_TOGGLE_HIDDEN}
+                                    aria-label={panelVisibility.projections ? "Hide projections" : "Show projections"}
+                                    aria-pressed={panelVisibility.projections}
+                                    title={panelVisibility.projections ? "Hide projections" : "Show projections"}
+                                    onClick={() => togglePanelVisibility("projections")}
+                                >
+                                    <CalendarDays size={12} aria-hidden />
+                                    <span className="hidden sm:inline">Projections</span>
+                                </button>
+                                <button
+                                    type="button"
+                                    className={panelVisibility.today ? PANEL_TOGGLE_SHOWN : PANEL_TOGGLE_HIDDEN}
+                                    aria-label={panelVisibility.today ? "Hide Today view" : "Show Today view"}
+                                    aria-pressed={panelVisibility.today}
+                                    title={panelVisibility.today ? "Hide Today view" : "Show Today view"}
+                                    onClick={() => togglePanelVisibility("today")}
+                                >
+                                    <ListTodo size={12} aria-hidden />
+                                    <span className="hidden sm:inline">Today view</span>
+                                </button>
+                            </div>
+                        )}
                     </div>
                     {timerPageMode === "timer" ? (
                     <>
@@ -893,10 +930,10 @@ export const TimerPanel: React.FC = () => {
                             <span className="text-neutral-600"> (goal {formatPomodoroCount(activePomodoroSummary.target)})</span>
                         </div>
                     )}
-                    {finishProjections && (
+                    {panelVisibility.projections && finishProjections && (
                         <ProjectionSwitcher projections={finishProjections} />
                     )}
-                    <TodaySurface onSelectTask={selectTaskFromToday} />
+                    {panelVisibility.today && <TodaySurface onSelectTask={selectTaskFromToday} />}
                     {/* Accessible linear progress */}
                     {/* Removed redundant bottom progress bar */}
                     </>

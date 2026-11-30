@@ -77,6 +77,7 @@ Summary: This repository implements a cross-platform Pomodoro-style time tracker
 -   **Waiting indicators** — The timer pill shows a WAITING · AGENT / PERSON badge with an × to clear it. Task lists and Today show waiting dots, and waiting tasks are pinned to the top of Today.
 -   **What's next** — A ranking suggests a top pick, a quick win, and next-up tasks, with other options listed below.
 -   **Switch and Waiting sheet** — The timer page's Switch and Waiting buttons open an overlay sheet that hands the running Work period to another task in two clicks.
+-   **Hideable timer panels** — Two controls beside the Timer / Quick add switch hide the projected-finish card and the Today work view independently. The choice is stored per browser in the surface-local, unsynced `worktime:timer-panels:v1` key, so a fresh profile shows both blocks.
 -   **Work-period-aware logs** — Work period logs (one row per Slice) carry a `work_window_id` (migration `20261108000000_log_work_window_id.sql`), and the Today summary counts Work periods rather than Slices.
 -   **Upgrade note** — Users with a saved partial Work period resume position lose only that resume position on upgrade (staging schema v10). Work periods already credited are untouched. The Today summary now counts a switched Work period once.
 
