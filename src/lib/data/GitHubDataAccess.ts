@@ -7,6 +7,11 @@ export interface GitHubSettings {
     updatedAt: string;
 }
 
+export interface GitHubDisconnectResult {
+    /** False when the stored connection was removed but GitHub could not confirm the grant was revoked. */
+    revoked: boolean;
+}
+
 export interface GitHubAuthorizationResult {
     githubUsername: string;
 }
@@ -102,7 +107,7 @@ export interface GitHubDataAccess {
     updateRepoOptions(repoFullName: string, options: GitHubRepoOptionsInput): Promise<void>;
     removeRepo(repoFullName: string): Promise<void>;
     sync(repoFullName: string, options?: GitHubSyncOptions): Promise<GitHubSyncResult>;
-    disconnect(): Promise<void>;
+    disconnect(): Promise<GitHubDisconnectResult>;
 }
 
 interface GitHubSettingsRow {
@@ -517,14 +522,30 @@ export class SupabaseGitHubDataAccess implements GitHubDataAccess {
         };
     }
 
-    async disconnect(): Promise<void> {
+    /**
+     * Revokes the GitHub grant and removes the stored connection server-side,
+     * then re-reads settings so a connection that still exists is never
+     * reported as disconnected.
+     */
+    async disconnect(): Promise<GitHubDisconnectResult> {
         let response;
         try {
-            response = await this.client.from("github_settings").delete().eq("owner_id", this.ownerId);
-        } catch (error) {
-            throw transportError("Unable to disconnect GitHub.", error);
+            response = await this.client.functions.invoke("github-oauth-exchange", {
+                method: "POST",
+                body: { action: "disconnect" },
+            });
+        } catch {
+            throw new GitHubIntegrationError("NETWORK_ERROR", "Unable to disconnect GitHub.");
         }
-        if (response.error) throw new GitHubIntegrationError("SETTINGS_DELETE_FAILED", "Unable to disconnect GitHub.");
+        if (response.error) throw await mapFunctionError(response.error);
+        const data = response.data;
+        if (!isRecord(data) || typeof data.revoked !== "boolean" || Object.keys(data).some((key) => key !== "revoked")) {
+            throw invalidResponse("GitHub disconnect returned an invalid response.");
+        }
+        if (await this.loadSettings() !== null) {
+            throw new GitHubIntegrationError("SETTINGS_DELETE_FAILED", "GitHub is still connected. Try disconnecting again.");
+        }
+        return { revoked: data.revoked };
     }
 
     private async writeRepoPreferences(fullName: string, payload: Record<string, unknown>): Promise<void> {

@@ -365,23 +365,58 @@ describe("SupabaseGitHubDataAccess", () => {
             .rejects.toMatchObject({ code: "GITHUB_RATE_LIMITED", retryAfterSeconds: 17 });
     });
 
-    it("deletes only the bound owner's settings on disconnect", async () => {
+    it("disconnects through the Edge Function and verifies the settings row is gone", async () => {
         const mocks = clientMock();
-        await new SupabaseGitHubDataAccess(mocks.client, "owner-1").disconnect();
+        mocks.invoke.mockResolvedValue({ data: { revoked: true }, error: null });
 
-        expect(mocks.remove).toHaveBeenCalledOnce();
-        expect(mocks.deleteEq).toHaveBeenCalledWith("owner_id", "owner-1");
+        await expect(new SupabaseGitHubDataAccess(mocks.client, "owner-1").disconnect()).resolves.toEqual({ revoked: true });
+        expect(mocks.invoke).toHaveBeenCalledWith("github-oauth-exchange", {
+            method: "POST",
+            body: { action: "disconnect" },
+        });
+        expect(mocks.remove).not.toHaveBeenCalled();
+        expect(mocks.settingsEq).toHaveBeenCalledWith("owner_id", "owner-1");
+        expect(mocks.maybeSingle).toHaveBeenCalledOnce();
+    });
+
+    it("reports a disconnect whose GitHub revoke was not confirmed", async () => {
+        const mocks = clientMock();
+        mocks.invoke.mockResolvedValue({ data: { revoked: false }, error: null });
+
+        await expect(new SupabaseGitHubDataAccess(mocks.client, "owner-1").disconnect()).resolves.toEqual({ revoked: false });
+    });
+
+    it("rejects a disconnect that leaves the connection in place", async () => {
+        const mocks = clientMock({ settings: { github_username: "octocat", last_synced_at: null, updated_at: "2026-08-31T12:00:00.000Z" } });
+        mocks.invoke.mockResolvedValue({ data: { revoked: true }, error: null });
+
+        await expect(new SupabaseGitHubDataAccess(mocks.client, "owner-1").disconnect())
+            .rejects.toMatchObject({ code: "SETTINGS_DELETE_FAILED" });
     });
 
     it("maps disconnect failures to typed codes", async () => {
-        const failed = clientMock({ deleteError: { message: "rls" } });
+        const failed = clientMock();
+        failed.invoke.mockResolvedValue({ data: null, error: {
+            context: { json: vi.fn().mockResolvedValue({ error: "Unable to disconnect GitHub", code: "SETTINGS_DELETE_FAILED" }) },
+        } });
         await expect(new SupabaseGitHubDataAccess(failed.client, "owner-1").disconnect())
             .rejects.toMatchObject({ code: "SETTINGS_DELETE_FAILED" });
+        expect(failed.maybeSingle).not.toHaveBeenCalled();
 
         const thrown = clientMock();
-        thrown.deleteEq.mockRejectedValue(new TypeError("Failed to fetch"));
+        thrown.invoke.mockRejectedValue(new TypeError("Failed to fetch"));
         await expect(new SupabaseGitHubDataAccess(thrown.client, "owner-1").disconnect())
             .rejects.toMatchObject({ code: "NETWORK_ERROR" });
+
+        const malformed = clientMock();
+        malformed.invoke.mockResolvedValue({ data: { revoked: "yes" }, error: null });
+        await expect(new SupabaseGitHubDataAccess(malformed.client, "owner-1").disconnect())
+            .rejects.toMatchObject({ code: "GITHUB_INVALID_RESPONSE" });
+
+        const unreadable = clientMock({ settingsError: { message: "rls" } });
+        unreadable.invoke.mockResolvedValue({ data: { revoked: true }, error: null });
+        await expect(new SupabaseGitHubDataAccess(unreadable.client, "owner-1").disconnect())
+            .rejects.toMatchObject({ code: "SETTINGS_READ_FAILED" });
     });
 
     it("rejects blank inputs before invoking the function", async () => {

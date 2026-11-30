@@ -1,5 +1,7 @@
-import { afterEach, describe, expect, it } from "vitest";
-import { createLocalUser, type LocalUser } from "../tests/supabase/localSupabase";
+import { createClient } from "@supabase/supabase-js";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { createGitHubOAuthExchangeHandler } from "../supabase/functions/github-oauth-exchange/handler";
+import { createLocalUser, localSupabaseConfig, type LocalUser } from "../tests/supabase/localSupabase";
 
 const users: LocalUser[] = [];
 
@@ -295,5 +297,64 @@ describe("GitHub settings storage", () => {
             p_include_closed: false,
         });
         expect(repoMissing.error?.message).toContain("GITHUB_REPO_NOT_FOUND");
+    });
+
+    it.each([
+        [204, true],
+        [422, true],
+        [503, false],
+    ])("disconnect revokes at GitHub (%s), deletes the row, and cascades repositories", async (githubStatus, revoked) => {
+        const owner = await createLocalUser();
+        const other = await createLocalUser();
+        users.push(owner, other);
+        for (const user of [owner, other]) {
+            expect((await user.client.rpc("save_github_settings", {
+                p_token: `token-${user.userId}`,
+                p_github_username: "octocat",
+            })).error).toBeNull();
+            expect((await user.admin.from("github_repos").insert({
+                owner_id: user.userId,
+                full_name: "acme/worktime",
+            })).error).toBeNull();
+        }
+
+        const config = localSupabaseConfig();
+        const githubFetch = vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) => new Response(null, { status: githubStatus }));
+        const handler = createGitHubOAuthExchangeHandler({
+            createClient,
+            fetch: githubFetch,
+            env: (name) => ({
+                SUPABASE_URL: config.url,
+                SUPABASE_SERVICE_ROLE_KEY: config.serviceRoleKey,
+                INTEGRATION_GITHUB_OAUTH_CLIENT_ID: "client-id",
+                INTEGRATION_GITHUB_OAUTH_CLIENT_SECRET: "client-secret",
+                INTEGRATION_GITHUB_OAUTH_REDIRECT_URI: "http://localhost:3000/auth/github/callback",
+            } as Record<string, string>)[name],
+        });
+        const disconnect = () => handler(new Request("http://localhost/functions/v1/github-oauth-exchange", {
+            method: "POST",
+            headers: { Authorization: `Bearer ${owner.session.access_token}`, "Content-Type": "application/json" },
+            body: JSON.stringify({ action: "disconnect" }),
+        }));
+
+        const response = await disconnect();
+        expect(response.status).toBe(200);
+        expect(await response.json()).toEqual({ revoked });
+        expect(githubFetch).toHaveBeenCalledOnce();
+        expect(JSON.parse(String(githubFetch.mock.calls[0][1]?.body))).toEqual({ access_token: `token-${owner.userId}` });
+
+        for (const table of ["github_settings", "github_repos"]) {
+            const remaining = await owner.admin.from(table).select("owner_id").eq("owner_id", owner.userId);
+            expect(remaining.error).toBeNull();
+            expect(remaining.data).toEqual([]);
+            const untouched = await other.admin.from(table).select("owner_id").eq("owner_id", other.userId);
+            expect(untouched.data).toHaveLength(1);
+        }
+
+        // Disconnecting again is a no-op success without another GitHub call.
+        const repeated = await disconnect();
+        expect(repeated.status).toBe(200);
+        expect(await repeated.json()).toEqual({ revoked: true });
+        expect(githubFetch).toHaveBeenCalledOnce();
     });
 });

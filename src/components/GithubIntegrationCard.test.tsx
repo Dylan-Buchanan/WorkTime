@@ -1,6 +1,6 @@
 import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type {
     GitHubRepoListResult,
     GitHubSettings,
@@ -69,7 +69,7 @@ function fakeAccess(settings: GitHubSettings | null = connected) {
         updateRepoOptions: vi.fn().mockResolvedValue(undefined),
         removeRepo: vi.fn().mockResolvedValue(undefined),
         sync: vi.fn().mockResolvedValue(syncResult),
-        disconnect: vi.fn().mockResolvedValue(undefined),
+        disconnect: vi.fn().mockResolvedValue({ revoked: true }),
     };
 }
 
@@ -81,7 +81,16 @@ function createdTask(title = "Created"): PMTask {
     };
 }
 
+function renderCard(access: ReturnType<typeof fakeAccess>, navigateTo = vi.fn()) {
+    return render(<GithubIntegrationCard dataAccess={access} currentTasks={[]} projects={projects} createTask={vi.fn()} updateTask={vi.fn()} navigateTo={navigateTo} />);
+}
+
 describe("GithubIntegrationCard", () => {
+    afterEach(() => {
+        vi.restoreAllMocks();
+        sessionStorage.clear();
+    });
+
     it("offers only synced repositories and scopes the issue list to the chosen one", async () => {
         const user = userEvent.setup();
         const access = fakeAccess();
@@ -312,14 +321,64 @@ describe("GithubIntegrationCard", () => {
         render(<GithubIntegrationCard dataAccess={access} currentTasks={[]} projects={projects} createTask={vi.fn()} updateTask={vi.fn()} navigateTo={navigateTo} />);
 
         await user.click(await screen.findByRole("button", { name: "Sync octocat/hello-world" }));
-        const invalidAlert = await screen.findByRole("alert");
-        expect(invalidAlert).toHaveTextContent("invalid or has been revoked");
-        await user.click(within(invalidAlert).getByRole("button", { name: "Reconnect" }));
+        expect(await screen.findByText("Needs reconnecting")).toBeInTheDocument();
+        expect(screen.queryByText("Connected")).not.toBeInTheDocument();
+        expect(screen.queryByRole("button", { name: "Sync octocat/hello-world" })).not.toBeInTheDocument();
+        await user.click(screen.getByRole("button", { name: "Reconnect" }));
         await waitFor(() => expect(navigateTo).toHaveBeenCalledWith(authorizationUrl));
+    });
 
+    it("keeps a healthy connection when a sync is rate limited", async () => {
+        const user = userEvent.setup();
+        const access = fakeAccess();
         access.sync.mockRejectedValueOnce(new GitHubIntegrationError("GITHUB_RATE_LIMITED", "limited", 12));
-        await user.click(screen.getByRole("button", { name: "Sync octocat/hello-world" }));
+        renderCard(access);
+
+        await user.click(await screen.findByRole("button", { name: "Sync octocat/hello-world" }));
         expect(await screen.findByRole("alert")).toHaveTextContent("Try again in 12 seconds");
+        expect(screen.getByText("Connected")).toBeInTheDocument();
+        expect(screen.getByRole("button", { name: "Sync octocat/hello-world" })).toBeEnabled();
+    });
+
+    it("shows needs-reconnecting with a Reconnect control when the load-time check rejects the token", async () => {
+        const user = userEvent.setup();
+        const access = fakeAccess();
+        access.listRepos.mockRejectedValue(new GitHubIntegrationError("GITHUB_TOKEN_INVALID", "invalid"));
+        const navigateTo = vi.fn();
+        renderCard(access, navigateTo);
+
+        expect(await screen.findByText("Needs reconnecting")).toBeInTheDocument();
+        expect(screen.queryByText("Connected")).not.toBeInTheDocument();
+        expect(screen.getByText(/Last connected as/)).toHaveTextContent("octocat");
+        expect(screen.queryByRole("button", { name: "Sync selected (0)" })).not.toBeInTheDocument();
+        expect(screen.queryByLabelText("Select all repositories")).not.toBeInTheDocument();
+        expect(screen.queryByRole("button", { name: "Attach existing issue" })).not.toBeInTheDocument();
+        expect(screen.queryByText(/No repositories are tracked yet/)).not.toBeInTheDocument();
+        expect(screen.getByRole("button", { name: "Disconnect" })).toBeEnabled();
+
+        await user.click(screen.getByRole("button", { name: "Reconnect" }));
+        await waitFor(() => expect(navigateTo).toHaveBeenCalledWith(authorizationUrl));
+        const state = access.beginAuthorization.mock.calls[0][0];
+        expect(state).toMatch(/^web\.[0-9a-f]{32}$/);
+        expect(sessionStorage.getItem(GITHUB_OAUTH_STATE_STORAGE_KEY)).toBe(state);
+    });
+
+    it("marks the connection unverified when GitHub cannot be reached, and retries", async () => {
+        const user = userEvent.setup();
+        const access = fakeAccess();
+        access.listRepos.mockRejectedValueOnce(new GitHubIntegrationError("NETWORK_ERROR", "offline"));
+        renderCard(access);
+
+        expect(await screen.findByText("Unverified")).toBeInTheDocument();
+        expect(screen.queryByText("Connected")).not.toBeInTheDocument();
+        expect(screen.getByRole("alert")).toHaveTextContent("GitHub could not be reached");
+        expect(screen.queryByRole("button", { name: "Reconnect" })).not.toBeInTheDocument();
+        expect(screen.queryByRole("button", { name: "Attach existing issue" })).not.toBeInTheDocument();
+
+        await user.click(screen.getByRole("button", { name: "Retry" }));
+        expect(await screen.findByText("Connected")).toBeInTheDocument();
+        expect(screen.getByRole("button", { name: "Sync octocat/hello-world" })).toBeEnabled();
+        expect(screen.queryByRole("alert")).not.toBeInTheDocument();
     });
 
     it("keeps stale repos editable but not syncable, and removable", async () => {
@@ -454,14 +513,78 @@ describe("GithubIntegrationCard", () => {
         expect(screen.getByLabelText("Select all repositories")).toBeDisabled();
     });
 
-    it("disconnects the GitHub connection", async () => {
+    it("asks for confirmation and leaves the connection untouched when cancelled", async () => {
         const user = userEvent.setup();
         const access = fakeAccess();
-        render(<GithubIntegrationCard dataAccess={access} currentTasks={[]} projects={projects} createTask={vi.fn()} updateTask={vi.fn()} />);
+        const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
+        renderCard(access);
+
+        await user.click(await screen.findByRole("button", { name: "Disconnect" }));
+        expect(confirm).toHaveBeenCalledOnce();
+        expect(access.disconnect).not.toHaveBeenCalled();
+        expect(screen.getByText("Connected")).toBeInTheDocument();
+    });
+
+    it("disconnects after confirmation and stays disconnected on remount", async () => {
+        const user = userEvent.setup();
+        const access = fakeAccess();
+        vi.spyOn(window, "confirm").mockReturnValue(true);
+        const { unmount } = renderCard(access);
 
         await user.click(await screen.findByRole("button", { name: "Disconnect" }));
         await waitFor(() => expect(access.disconnect).toHaveBeenCalledOnce());
         expect(await screen.findByRole("button", { name: "Connect GitHub" })).toBeEnabled();
+        expect(screen.queryByText("Connected")).not.toBeInTheDocument();
         expect(screen.queryByLabelText("Select octocat/hello-world")).not.toBeInTheDocument();
+        expect(screen.queryByText(/couldn't revoke/)).not.toBeInTheDocument();
+
+        unmount();
+        access.loadSettings.mockResolvedValue(null);
+        renderCard(access);
+        expect(await screen.findByRole("button", { name: "Connect GitHub" })).toBeEnabled();
+        expect(screen.queryByText("Connected")).not.toBeInTheDocument();
+        expect(access.listRepos).toHaveBeenCalledOnce();
+    });
+
+    it("disconnects from the needs-reconnecting state", async () => {
+        const user = userEvent.setup();
+        const access = fakeAccess();
+        access.listRepos.mockRejectedValue(new GitHubIntegrationError("GITHUB_TOKEN_INVALID", "invalid"));
+        vi.spyOn(window, "confirm").mockReturnValue(true);
+        renderCard(access);
+
+        await screen.findByText("Needs reconnecting");
+        await user.click(screen.getByRole("button", { name: "Disconnect" }));
+        expect(await screen.findByRole("button", { name: "Connect GitHub" })).toBeEnabled();
+        expect(screen.queryByText("Needs reconnecting")).not.toBeInTheDocument();
+    });
+
+    it("tells the user to revoke at GitHub when the revoke was not confirmed", async () => {
+        const user = userEvent.setup();
+        const access = fakeAccess();
+        access.disconnect.mockResolvedValue({ revoked: false });
+        vi.spyOn(window, "confirm").mockReturnValue(true);
+        renderCard(access);
+
+        await user.click(await screen.findByRole("button", { name: "Disconnect" }));
+        expect(await screen.findByRole("status")).toHaveTextContent("GitHub → Settings → Applications");
+        expect(screen.getByRole("button", { name: "Connect GitHub" })).toBeEnabled();
+    });
+
+    it.each([
+        ["rejects", new GitHubIntegrationError("NETWORK_ERROR", "offline")],
+        ["reports the row still present", new GitHubIntegrationError("SETTINGS_DELETE_FAILED", "GitHub is still connected. Try disconnecting again.")],
+    ])("does not claim disconnection when the data access %s", async (_label, failure) => {
+        const user = userEvent.setup();
+        const access = fakeAccess();
+        access.disconnect.mockRejectedValue(failure);
+        vi.spyOn(window, "confirm").mockReturnValue(true);
+        renderCard(access);
+
+        await user.click(await screen.findByRole("button", { name: "Disconnect" }));
+        expect(await screen.findByRole("alert")).toBeInTheDocument();
+        expect(screen.getByText("Connected")).toBeInTheDocument();
+        expect(screen.queryByRole("button", { name: "Connect GitHub" })).not.toBeInTheDocument();
+        expect(screen.getByLabelText("Select octocat/hello-world")).toBeInTheDocument();
     });
 });

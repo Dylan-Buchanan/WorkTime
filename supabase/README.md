@@ -175,6 +175,8 @@ The authorization request asks only for the classic OAuth App `repo` scope, whic
 
 Classic GitHub OAuth App user access tokens do not expire by default, unlike expiring GitHub App user tokens. WorkTime therefore stores no refresh token and performs no refresh rotation; revocation requires reconnecting the integration.
 
+The same function handles `{ "action": "disconnect" }`. It reads the caller's stored token with the service role, revokes the whole OAuth grant with `DELETE /applications/{client_id}/grant` (Basic auth with the client ID and secret), then deletes the caller's `github_settings` row, which cascades to `github_repos`. Revoking the grant, not just the token, means the next Connect shows GitHub's consent screen again. GitHub 404/422 (already revoked) count as revoked. If GitHub is unreachable or returns another error, the row is still deleted and the response is `{ "revoked": false }`, so the Integrations card tells the user to remove WorkTime under GitHub → Settings → Applications. A missing row is a successful no-op. The browser client re-reads `github_settings` after the call and reports `SETTINGS_DELETE_FAILED` if the row is still present; there is no browser-side delete fallback, so the frontend and this function must be deployed together.
+
 Deploy the authenticated function with gateway JWT verification enabled:
 
 ```sh

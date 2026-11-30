@@ -153,3 +153,43 @@ export async function fetchGitHubUsername(token: string, fetcher: typeof fetch =
     }
     return login;
 }
+
+export type GitHubGrantRevocation = "revoked" | "already-revoked" | "failed";
+
+/**
+ * Revokes the whole OAuth grant (every token the GitHub user holds for this
+ * OAuth App), so the next Connect shows GitHub's consent screen again.
+ * GitHub answers 204 on success; 404/422 mean the token or grant is already
+ * gone, which still leaves WorkTime without access.
+ */
+export async function revokeGitHubGrant(input: {
+    clientId: string;
+    clientSecret: string;
+    token: string;
+}, fetcher: typeof fetch = fetch): Promise<GitHubGrantRevocation> {
+    const clientId = input.clientId.trim();
+    const clientSecret = input.clientSecret.trim();
+    const token = input.token.trim();
+    if (!clientId || !clientSecret) return "failed";
+    if (!token) return "already-revoked";
+
+    let response: Response;
+    try {
+        response = await fetcher(`https://api.github.com/applications/${encodeURIComponent(clientId)}/grant`, {
+            method: "DELETE",
+            headers: {
+                "Accept": "application/vnd.github+json",
+                "Authorization": `Basic ${btoa(`${clientId}:${clientSecret}`)}`,
+                "Content-Type": "application/json",
+                "X-GitHub-Api-Version": "2022-11-28",
+                "User-Agent": "WorkTime",
+            },
+            body: JSON.stringify({ access_token: token }),
+        });
+    } catch {
+        return "failed";
+    }
+    if (response.status === 204) return "revoked";
+    if (response.status === 404 || response.status === 422) return "already-revoked";
+    return "failed";
+}

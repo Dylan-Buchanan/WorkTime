@@ -51,6 +51,31 @@ type RepoBusyKind = "sync" | "save" | "toggle" | "remove";
 
 type BulkBusy = { kind: "toggle" } | { kind: "sync"; completed: number; total: number };
 
+/**
+ * Result of the live check against GitHub. Enumerating repositories is the
+ * only read that exercises the stored token, so it doubles as the check.
+ */
+type Verification = "pending" | "ok" | "token-invalid" | "unreachable";
+
+type GitHubConnectionStatus = "not-connected" | "checking" | "connected" | "needs-reconnecting" | "unverified";
+
+function connectionStatus(settings: GitHubSettings | null, verification: Verification): GitHubConnectionStatus {
+    if (!settings) return "not-connected";
+    switch (verification) {
+        case "ok": return "connected";
+        case "token-invalid": return "needs-reconnecting";
+        case "unreachable": return "unverified";
+        default: return "checking";
+    }
+}
+
+function isTokenInvalid(error: unknown): boolean {
+    return error instanceof GitHubIntegrationError && error.code === "GITHUB_TOKEN_INVALID";
+}
+
+const DISCONNECT_CONFIRMATION = "Disconnect GitHub? WorkTime's access is revoked at GitHub, and tracked repositories and their preferences are removed. Tasks already created stay.";
+const REVOKE_NOT_CONFIRMED = "WorkTime couldn't revoke its access at GitHub. To fully revoke access, remove WorkTime under GitHub → Settings → Applications.";
+
 function errorMessage(error: unknown): string {
     if (!(error instanceof GitHubIntegrationError)) return "Something went wrong. Please try again.";
     switch (error.code) {
@@ -103,7 +128,9 @@ export function GithubIntegrationCard({
     const [repos, setRepos] = useState<GitHubRepoRow[]>([]);
     const [labels, setLabels] = useState<Record<string, string[]>>({});
     const [loading, setLoading] = useState(true);
-    const [busy, setBusy] = useState<"connect" | "disconnect" | "create" | null>(null);
+    const [busy, setBusy] = useState<"connect" | "disconnect" | "verify" | "create" | null>(null);
+    const [verification, setVerification] = useState<Verification>("pending");
+    const [disconnectNotice, setDisconnectNotice] = useState<string | null>(null);
     const [repoBusy, setRepoBusy] = useState<{ fullName: string; kind: RepoBusyKind } | null>(null);
     const [bulkBusy, setBulkBusy] = useState<BulkBusy | null>(null);
     const [error, setError] = useState<string | null>(null);
@@ -138,20 +165,33 @@ export function GithubIntegrationCard({
     const allVisibleSelected = visibleRepos.length > 0 && visibleRepos.every((repo) => repo.selected);
     const someVisibleSelected = visibleRepos.some((repo) => repo.selected);
 
+    const status = connectionStatus(settings, verification);
+
     useEffect(() => {
         let active = true;
+        const fail = (caught: unknown) => {
+            setError(errorMessage(caught));
+            setErrorCode(caught instanceof GitHubIntegrationError ? caught.code : "NETWORK_ERROR");
+        };
         setLoading(true);
+        setVerification("pending");
         void dataAccess.loadSettings().then(async (loaded) => {
             if (!active) return;
             setSettings(loaded);
-            if (loaded) {
+            if (!loaded) return;
+            try {
                 const list = await dataAccess.listRepos();
                 if (!active) return;
                 setRepos(list.repos);
                 setLabels(list.labels);
+                setVerification("ok");
+            } catch (caught) {
+                if (!active) return;
+                fail(caught);
+                setVerification(isTokenInvalid(caught) ? "token-invalid" : "unreachable");
             }
         }).catch((caught) => {
-            if (active) setError(errorMessage(caught));
+            if (active) fail(caught);
         }).finally(() => {
             if (active) setLoading(false);
         });
@@ -163,6 +203,8 @@ export function GithubIntegrationCard({
     const recordError = (caught: unknown) => {
         setError(errorMessage(caught));
         setErrorCode(caught instanceof GitHubIntegrationError ? caught.code : "NETWORK_ERROR");
+        // A token GitHub rejects on any path means the connection needs reconnecting.
+        if (isTokenInvalid(caught)) setVerification("token-invalid");
     };
 
     const clearError = () => {
@@ -177,6 +219,7 @@ export function GithubIntegrationCard({
     async function connect() {
         if (anyBusy) return;
         clearError();
+        setDisconnectNotice(null);
         setBusy("connect");
         try {
             const state = prepareGitHubOAuthState(isTauri());
@@ -190,12 +233,33 @@ export function GithubIntegrationCard({
         }
     }
 
+    async function retryVerification() {
+        if (anyBusy) return;
+        clearError();
+        setBusy("verify");
+        try {
+            const list = await dataAccess.listRepos();
+            setRepos(list.repos);
+            setLabels(list.labels);
+            setVerification("ok");
+        } catch (caught) {
+            recordError(caught);
+            if (!isTokenInvalid(caught)) setVerification("unreachable");
+        } finally {
+            setBusy(null);
+        }
+    }
+
     async function disconnect() {
         if (anyBusy) return;
+        if (!window.confirm(DISCONNECT_CONFIRMATION)) return;
         clearError();
         setBusy("disconnect");
         try {
-            await dataAccess.disconnect();
+            // Resolves only once the stored connection is verified gone.
+            const result = await dataAccess.disconnect();
+            setDisconnectNotice(result.revoked ? null : REVOKE_NOT_CONFIRMED);
+            setVerification("pending");
             setSettings(null);
             setRepos([]);
             setLabels({});
@@ -369,6 +433,7 @@ export function GithubIntegrationCard({
                 + (skippedRemaining ? " Remaining repositories were skipped." : ""),
             );
             setErrorCode(firstFailure instanceof GitHubIntegrationError ? firstFailure.code : "NETWORK_ERROR");
+            if (isTokenInvalid(firstFailure)) setVerification("token-invalid");
         }
     }
 
@@ -413,6 +478,17 @@ export function GithubIntegrationCard({
         }
     }
 
+    const disconnectButton = (
+        <button
+            type="button"
+            onClick={() => void disconnect()}
+            disabled={anyBusy}
+            className="rounded border border-red-900/70 px-3 py-1.5 text-[10px] text-red-300 disabled:opacity-40"
+        >
+            {busy === "disconnect" ? "Disconnecting…" : "Disconnect"}
+        </button>
+    );
+
     return (
         <article aria-labelledby="integration-github-title" className="flex min-h-52 flex-col rounded-lg border border-neutral-800 bg-neutral-900/60 p-4">
             <div className="flex items-start gap-3">
@@ -422,7 +498,7 @@ export function GithubIntegrationCard({
                 <div className="min-w-0 flex-1">
                     <div className="flex flex-wrap items-center gap-2">
                         <h2 id="integration-github-title" className="text-sm font-semibold text-neutral-100">GitHub</h2>
-                        {settings && <span className="rounded-full border border-emerald-700/60 bg-emerald-500/10 px-2 py-0.5 text-[9px] font-medium uppercase tracking-wide text-emerald-300">Connected</span>}
+                        <StatusBadge status={loading ? "checking" : status} />
                     </div>
                     <p className="mt-1 text-[11px] leading-relaxed text-neutral-400">Import issues from your GitHub repositories into WorkTime after reviewing a task preview.</p>
                 </div>
@@ -433,6 +509,9 @@ export function GithubIntegrationCard({
             ) : !settings ? (
                 <div className="mt-auto border-t border-neutral-800/80 pt-4">
                     <p className="text-[10px] text-neutral-500">You'll be redirected to GitHub to authorize WorkTime.</p>
+                    {disconnectNotice && (
+                        <p role="status" className="mt-2 rounded border border-amber-800/70 bg-amber-950/30 p-2 text-[10px] text-amber-200">{disconnectNotice}</p>
+                    )}
                     {error && (
                         <p role="alert" className="mt-2 rounded border border-red-900/70 bg-red-950/30 p-2 text-[10px] text-red-300">{error}</p>
                     )}
@@ -444,6 +523,52 @@ export function GithubIntegrationCard({
                     >
                         {busy === "connect" ? "Opening GitHub…" : "Connect GitHub"}
                     </button>
+                </div>
+            ) : status !== "connected" ? (
+                <div className="mt-4 space-y-3 border-t border-neutral-800/80 pt-4">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                        <p className="text-[10px] text-neutral-400">
+                            {status === "needs-reconnecting" ? "Last connected as" : "Signed in as"} <span className="text-neutral-200">{settings.githubUsername}</span>
+                        </p>
+                        <p className="text-[9px] text-neutral-500">Last synced: <span className="text-neutral-300">{formatLastSynced(settings.lastSyncedAt)}</span></p>
+                    </div>
+                    {status === "needs-reconnecting" ? (
+                        <p role="status" className="rounded border border-amber-800/70 bg-amber-950/30 p-2 text-[10px] text-amber-200">
+                            GitHub no longer accepts WorkTime's access for this account. Reconnect to keep syncing, or disconnect to remove it.
+                        </p>
+                    ) : (
+                        <p role="status" className="rounded border border-neutral-800 p-2 text-[10px] text-neutral-400">
+                            WorkTime couldn't confirm your GitHub connection. Repository actions are unavailable until it's verified.
+                        </p>
+                    )}
+                    {error && errorCode !== "GITHUB_TOKEN_INVALID" && !preview && (
+                        <p role="alert" className="rounded border border-red-900/70 bg-red-950/30 p-2 text-[10px] text-red-300">{error}</p>
+                    )}
+                    <div className="flex flex-wrap items-center gap-2">
+                        {status === "needs-reconnecting" ? (
+                            <button
+                                type="button"
+                                onClick={() => void connect()}
+                                disabled={anyBusy}
+                                className="rounded bg-neutral-100 px-3 py-1.5 text-[10px] font-medium text-neutral-950 disabled:cursor-not-allowed disabled:opacity-40"
+                            >
+                                {busy === "connect" ? "Opening GitHub…" : "Reconnect"}
+                            </button>
+                        ) : (
+                            <button
+                                type="button"
+                                onClick={() => void retryVerification()}
+                                disabled={anyBusy}
+                                className="rounded bg-neutral-100 px-3 py-1.5 text-[10px] font-medium text-neutral-950 disabled:cursor-not-allowed disabled:opacity-40"
+                            >
+                                {busy === "verify" ? "Checking…" : "Retry"}
+                            </button>
+                        )}
+                        {disconnectButton}
+                    </div>
+                    <div className="flex items-end justify-between pt-1">
+                        <div><p className="text-[9px] uppercase tracking-wide text-neutral-600">Authentication</p><p className="mt-0.5 text-[10px] text-neutral-400">OAuth 2.0</p></div>
+                    </div>
                 </div>
             ) : (
                 <div className="mt-4 space-y-3 border-t border-neutral-800/80 pt-4">
@@ -529,12 +654,7 @@ export function GithubIntegrationCard({
                     )}
 
                     {error && !preview && (
-                        <div role="alert" className="rounded border border-red-900/70 bg-red-950/30 p-2 text-[10px] text-red-300">
-                            <p>{error}</p>
-                            {errorCode === "GITHUB_TOKEN_INVALID" && (
-                                <button type="button" onClick={() => void connect()} disabled={anyBusy} className="mt-2 underline underline-offset-2 disabled:opacity-40">Reconnect</button>
-                            )}
-                        </div>
+                        <p role="alert" className="rounded border border-red-900/70 bg-red-950/30 p-2 text-[10px] text-red-300">{error}</p>
                     )}
 
                     <div className="flex flex-wrap items-center gap-2">
@@ -548,14 +668,7 @@ export function GithubIntegrationCard({
                             updateTask={updateTask}
                             onError={(message) => { clearError(); setError(message); }}
                         />
-                        <button
-                            type="button"
-                            onClick={() => void disconnect()}
-                            disabled={anyBusy}
-                            className="rounded border border-red-900/70 px-3 py-1.5 text-[10px] text-red-300 disabled:opacity-40"
-                        >
-                            {busy === "disconnect" ? "Disconnecting…" : "Disconnect"}
-                        </button>
+                        {disconnectButton}
                     </div>
                     <div className="flex items-end justify-between pt-1">
                         <div><p className="text-[9px] uppercase tracking-wide text-neutral-600">Authentication</p><p className="mt-0.5 text-[10px] text-neutral-400">OAuth 2.0</p></div>
@@ -586,6 +699,20 @@ export function GithubIntegrationCard({
             )}
         </article>
     );
+}
+
+function StatusBadge({ status }: { status: GitHubConnectionStatus }) {
+    const base = "rounded-full border px-2 py-0.5 text-[9px] font-medium uppercase tracking-wide";
+    switch (status) {
+        case "connected":
+            return <span className={`${base} border-emerald-700/60 bg-emerald-500/10 text-emerald-300`}>Connected</span>;
+        case "needs-reconnecting":
+            return <span className={`${base} border-amber-700/60 bg-amber-500/10 text-amber-300`}>Needs reconnecting</span>;
+        case "unverified":
+            return <span className={`${base} border-neutral-700 bg-neutral-800/60 text-neutral-300`}>Unverified</span>;
+        default:
+            return null;
+    }
 }
 
 function RepoRow({
