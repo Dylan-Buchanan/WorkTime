@@ -245,8 +245,7 @@ describe("CheckInWizard", () => {
         expect(body).not.toHaveAttribute("hidden");
 
         await user.click(within(card).getByRole("button", { name: `Minimize ${first.title}` }));
-        // The body stays mounted (so evidence prefill refs and drafts survive) and
-        // only the summary remains visible.
+        // The body stays mounted (so drafts survive) and only the summary remains visible.
         expect(body.isConnected).toBe(true);
         expect(body).toHaveAttribute("hidden");
         expect(within(card).getByRole("button", { name: `Expand ${first.title}` })).toHaveAttribute("aria-expanded", "false");
@@ -749,7 +748,7 @@ describe("CheckInWizard", () => {
         expect(within(card).queryByRole("checkbox", { name: /^Evidence/ })).not.toBeInTheDocument();
     });
 
-    it("prefills current from In Progress tasks, freezes after an edit, and re-syncs only on refresh", async () => {
+    it("starts current empty and fills it from In Progress tasks on request", async () => {
         const data = new InMemoryDataAccess(makeAppState());
         const tracker = buildGoalTrackerFixture();
         const goal = buildGoalFixture({ id: "goal-ship", trackerId: tracker.id, title: "Ship the release", projectLink: { mode: "project", projectId: "project-1" } });
@@ -767,19 +766,40 @@ describe("CheckInWizard", () => {
 
         const card = await screen.findByRole("article", { name: goal.title });
         const current = screen.getByLabelText(`Current for ${goal.title}`);
-        await waitFor(() => expect(current).toHaveValue("Alpha, Beta"));
+        expect(current).toHaveValue("");
+        expect(within(card).queryByText(/In Progress:/)).not.toBeInTheDocument();
 
-        await user.clear(current);
-        await user.type(current, "Handwritten");
-        expect(current).toHaveValue("Handwritten");
-        await user.clear(current);
-        await waitFor(() => expect(current).toHaveValue(""));
-
-        await user.click(within(card).getByRole("button", { name: "Refresh suggestions" }));
-        await waitFor(() => expect(current).toHaveValue("Alpha, Beta"));
+        const fill = await within(card).findByRole("button", { name: `Fill current from In Progress for ${goal.title}` });
+        await user.click(fill);
+        expect(current).toHaveValue("Alpha, Beta");
     });
 
-    it("opens a past period with an empty current and never prefills it", async () => {
+    it("replaces hand-typed current with the In Progress titles", async () => {
+        const data = new InMemoryDataAccess(makeAppState());
+        const tracker = buildGoalTrackerFixture();
+        const goal = buildGoalFixture({ id: "goal-ship", trackerId: tracker.id, title: "Ship the release", projectLink: { mode: "project", projectId: "project-1" } });
+        await data.saveGoals([tracker], [goal], []);
+        await data.savePMState({
+            projects: { "project-1": project() },
+            tasks: {
+                "pm-a": pmTask({ id: "pm-a", title: "Alpha", status: "In Progress", appTaskId: undefined, sortOrder: 0 }),
+                "pm-b": pmTask({ id: "pm-b", title: "Beta", status: "In Progress", appTaskId: undefined, sortOrder: 1 }),
+            },
+            meta: { initializedAt: "2026-10-01T00:00:00.000Z" },
+        });
+        const period = periodFor(tracker, "2026-10-20");
+        const { user } = await mountWizard(data, tracker.id, period, vi.fn());
+
+        const card = await screen.findByRole("article", { name: goal.title });
+        const current = screen.getByLabelText(`Current for ${goal.title}`);
+        await user.type(current, "Handwritten");
+        expect(current).toHaveValue("Handwritten");
+
+        await user.click(await within(card).findByRole("button", { name: `Fill current from In Progress for ${goal.title}` }));
+        expect(current).toHaveValue("Alpha, Beta");
+    });
+
+    it("offers no fill button for a past period and never writes current", async () => {
         vi.setSystemTime(new Date(2026, 10, 2, 12));
         const data = new InMemoryDataAccess(makeAppState());
         const tracker = buildGoalTrackerFixture();
@@ -800,13 +820,48 @@ describe("CheckInWizard", () => {
         expect(screen.getByLabelText("Check-in period")).toHaveValue("2026-11-01");
         await user.selectOptions(screen.getByLabelText("Check-in period"), "2026-10-18");
 
-        const card = screen.getByRole("article", { name: goal.title });
-        expect(await within(card).findByText("In Progress: Alpha, Beta")).toBeInTheDocument();
-        await waitFor(() => expect(screen.getByLabelText(`Current for ${goal.title}`)).toHaveValue(""));
+        const card = await screen.findByRole("article", { name: goal.title });
+        expect(within(card).queryByRole("button", { name: `Fill current from In Progress for ${goal.title}` })).not.toBeInTheDocument();
         expect(screen.getByLabelText(`Current for ${goal.title}`)).toHaveValue("");
     });
 
-    it("re-prefills the current period after editing current in another period", async () => {
+    it("offers no fill button for a goal with no project link", async () => {
+        const data = new InMemoryDataAccess(makeAppState());
+        const tracker = buildGoalTrackerFixture({ projectId: null });
+        const goal = buildGoalFixture({ id: "goal-life", trackerId: tracker.id, title: "Life goal", projectLink: { mode: "inherit" } });
+        await data.saveGoals([tracker], [goal], []);
+        await data.savePMState({
+            projects: { "project-1": project() },
+            tasks: { "pm-a": pmTask({ id: "pm-a", title: "Alpha", status: "In Progress", appTaskId: undefined }) },
+            meta: { initializedAt: "2026-10-01T00:00:00.000Z" },
+        });
+        const period = periodFor(tracker, "2026-10-20");
+        await mountWizard(data, tracker.id, period, vi.fn());
+
+        const card = await screen.findByRole("article", { name: goal.title });
+        expect(within(card).queryByRole("button", { name: `Fill current from In Progress for ${goal.title}` })).not.toBeInTheDocument();
+        expect(screen.getByLabelText(`Current for ${goal.title}`)).toHaveValue("");
+    });
+
+    it("offers no fill button when the linked project has no In Progress tasks", async () => {
+        const data = new InMemoryDataAccess(makeAppState());
+        const tracker = buildGoalTrackerFixture();
+        const goal = buildGoalFixture({ id: "goal-ship", trackerId: tracker.id, title: "Ship the release", projectLink: { mode: "project", projectId: "project-1" } });
+        await data.saveGoals([tracker], [goal], []);
+        await data.savePMState({
+            projects: { "project-1": project() },
+            tasks: { "pm-done": pmTask({ id: "pm-done", title: "Already done", status: "Done" }) },
+            meta: { initializedAt: "2026-10-01T00:00:00.000Z" },
+        });
+        const period = periodFor(tracker, "2026-10-20");
+        await mountWizard(data, tracker.id, period, vi.fn());
+
+        const card = await screen.findByRole("article", { name: goal.title });
+        expect(within(card).queryByRole("button", { name: `Fill current from In Progress for ${goal.title}` })).not.toBeInTheDocument();
+        expect(screen.getByLabelText(`Current for ${goal.title}`)).toHaveValue("");
+    });
+
+    it("does not carry a current edit from another period into the open period", async () => {
         vi.setSystemTime(new Date(2026, 10, 2, 12));
         const data = new InMemoryDataAccess(makeAppState());
         const tracker = buildGoalTrackerFixture();
@@ -824,16 +879,14 @@ describe("CheckInWizard", () => {
         const { user } = await mountWizard(data, tracker.id, period, vi.fn());
 
         const current = () => screen.getByLabelText(`Current for ${goal.title}`);
-        await waitFor(() => expect(current()).toHaveValue("Alpha, Beta"));
-        await user.clear(current());
+        expect(current()).toHaveValue("");
         await user.type(current(), "Handwritten");
-        expect(current()).toHaveValue("Handwritten");
 
         await user.selectOptions(screen.getByLabelText("Check-in period"), "2026-10-18");
         await waitFor(() => expect(current()).toHaveValue(""));
 
         await user.selectOptions(screen.getByLabelText("Check-in period"), "2026-11-01");
-        await waitFor(() => expect(current()).toHaveValue("Alpha, Beta"));
+        await waitFor(() => expect(current()).toHaveValue(""));
     });
 
     it("renders the habit metric strip only for habit-linked goals", async () => {
@@ -1030,7 +1083,7 @@ describe("CheckInWizard", () => {
         }
     });
 
-    it("keeps evidence prefill on the first open of the current period with a habit metric present", async () => {
+    it("keeps current empty on the open period with a habit metric present and fills it on request", async () => {
         const data = new InMemoryDataAccess(makeAppState());
         const tracker = buildGoalTrackerFixture();
         const goal = buildGoalFixture({
@@ -1053,12 +1106,17 @@ describe("CheckInWizard", () => {
         const card = await screen.findByRole("article", { name: goal.title });
         const strip = () => within(card).getByLabelText(`Habit metric for ${goal.title}`);
         const current = () => screen.getByLabelText(`Current for ${goal.title}`);
-        await waitFor(() => expect(current()).toHaveValue("Alpha, Beta"));
+        const fill = () => within(card).getByRole("button", { name: `Fill current from In Progress for ${goal.title}` });
+        expect(current()).toHaveValue("");
         await waitFor(() => expect(strip()).toHaveTextContent("1 of 3 sessions so far · 11 days left"));
+
+        await user.click(fill());
+        expect(current()).toHaveValue("Alpha, Beta");
 
         await user.selectOptions(screen.getByLabelText("Check-in period"), "2026-10-04");
         await waitFor(() => expect(current()).toHaveValue(""));
         await waitFor(() => expect(strip()).toHaveTextContent("0 of 3 sessions · short by 3"));
+        expect(within(card).queryByRole("button", { name: `Fill current from In Progress for ${goal.title}` })).not.toBeInTheDocument();
     });
 
     it("inserts the reading once, never duplicates it, and leaves the slip comparison unchanged", async () => {

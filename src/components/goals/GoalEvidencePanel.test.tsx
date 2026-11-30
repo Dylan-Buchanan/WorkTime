@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { render, screen, waitFor } from "@testing-library/react";
+import { render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { GoalEvidencePanel } from "./GoalEvidencePanel";
 import { AppStateProvider } from "../../state/AppStateContext";
@@ -102,8 +102,6 @@ function Harness({ goal, tracker, nextTracker, initial, period }: {
         <span data-testid="did">{checkIn.did}</span>
         <span data-testid="ids">{checkIn.evidenceTaskIds.join(",")}</span>
         <span data-testid="tick">{tick}</span>
-        <button type="button" onClick={() => setCheckIn(previous => ({ ...previous, current: "Handwritten" }))}>manual edit</button>
-        <button type="button" onClick={() => setCheckIn(previous => ({ ...previous, current: "" }))}>clear current</button>
         <button type="button" onClick={() => setTick(value => value + 1)}>rerender</button>
         {nextTracker && <button type="button" onClick={() => setActiveTracker(nextTracker)}>switch tracker</button>}
     </div>;
@@ -217,12 +215,17 @@ describe("GoalEvidencePanel", () => {
         expect(screen.queryByRole("alert")).not.toBeInTheDocument();
     });
 
-    it("prefills current on first open and freezes after a manual edit until refresh", async () => {
+    it.each([
+        ["the open period", PERIOD],
+        ["a past period", { periodStart: "2026-08-02", periodEnd: "2026-08-16" } as PeriodBounds],
+        ["a future period", { periodStart: "2026-10-18", periodEnd: "2026-11-01" } as PeriodBounds],
+    ])("never writes current on mount or rerender for %s", async (_label, period) => {
         const goal = buildGoalFixture({ projectLink: { mode: "project", projectId: "project-1" } });
-        const checkIn = buildGoalCheckInFixture({ goalId: goal.id, periodStart: PERIOD.periodStart, current: "" });
+        const checkIn = buildGoalCheckInFixture({ goalId: goal.id, periodStart: period.periodStart, current: "" });
         const { user } = await mount({
             goal,
             checkIn,
+            period,
             pmTasks: [
                 pmTask({ id: "pm-a", title: "Alpha", status: "In Progress", appTaskId: undefined, sortOrder: 0 }),
                 pmTask({ id: "pm-b", title: "Beta", status: "In Progress", appTaskId: undefined, sortOrder: 1 }),
@@ -230,20 +233,16 @@ describe("GoalEvidencePanel", () => {
             backendTasks: [],
         });
 
-        await waitFor(() => expect(screen.getByTestId("current")).toHaveTextContent("Alpha, Beta"));
-        expect(screen.getByText("In Progress: Alpha, Beta")).toBeInTheDocument();
+        expect(await screen.findByRole("heading", { name: "Evidence" })).toBeInTheDocument();
+        expect(screen.getByTestId("current").textContent).toBe("");
+        expect(screen.queryByText(/In Progress:/)).not.toBeInTheDocument();
+        expect(screen.queryByRole("button", { name: "Refresh suggestions" })).not.toBeInTheDocument();
 
-        await user.click(screen.getByRole("button", { name: "manual edit" }));
-        expect(screen.getByTestId("current")).toHaveTextContent("Handwritten");
-        await user.click(screen.getByRole("button", { name: "clear current" }));
         await user.click(screen.getByRole("button", { name: "rerender" }));
-        expect(screen.getByTestId("current")).toHaveTextContent("");
-
-        await user.click(screen.getByRole("button", { name: "Refresh suggestions" }));
-        await waitFor(() => expect(screen.getByTestId("current")).toHaveTextContent("Alpha, Beta"));
+        expect(screen.getByTestId("current").textContent).toBe("");
     });
 
-    it("never overwrites a current value present when the panel mounts", async () => {
+    it("keeps a current value present when the panel mounts", async () => {
         const goal = buildGoalFixture({ projectLink: { mode: "project", projectId: "project-1" } });
         const checkIn = buildGoalCheckInFixture({ goalId: goal.id, periodStart: PERIOD.periodStart, current: "Already typed" });
         await mount({
@@ -253,26 +252,32 @@ describe("GoalEvidencePanel", () => {
             backendTasks: [],
         });
 
-        expect(await screen.findByText("In Progress: Alpha")).toBeInTheDocument();
+        expect(await screen.findByRole("heading", { name: "Evidence" })).toBeInTheDocument();
         expect(screen.getByTestId("current")).toHaveTextContent("Already typed");
+        expect(screen.queryByText(/In Progress:/)).not.toBeInTheDocument();
     });
 
-    it.each([
-        ["a past period", { periodStart: "2026-08-02", periodEnd: "2026-08-16" } as PeriodBounds],
-        ["a future period", { periodStart: "2026-10-18", periodEnd: "2026-11-01" } as PeriodBounds],
-    ])("never prefills %s from today's In Progress tasks", async (_label, period) => {
-        const goal = buildGoalFixture({ projectLink: { mode: "project", projectId: "project-1" } });
-        const checkIn = buildGoalCheckInFixture({ goalId: goal.id, periodStart: period.periodStart, current: "" });
-        await mount({
+    it("never writes current when the resolved project changes", async () => {
+        const goal = buildGoalFixture({ projectLink: { mode: "inherit" } });
+        const checkIn = buildGoalCheckInFixture({ goalId: goal.id, periodStart: PERIOD.periodStart, current: "" });
+        const { user } = await mount({
             goal,
+            tracker: buildGoalTrackerFixture({ projectId: "project-1" }),
+            nextTracker: buildGoalTrackerFixture({ projectId: "project-2" }),
             checkIn,
-            period,
-            pmTasks: [pmTask({ id: "pm-a", title: "Alpha", status: "In Progress", appTaskId: undefined })],
+            projects: [project(), project({ id: "project-2", name: "Other" })],
+            pmTasks: [
+                pmTask({ id: "pm-a", title: "Alpha", projectId: "project-1", status: "In Progress", appTaskId: undefined }),
+                pmTask({ id: "pm-b", title: "Beta", projectId: "project-2", status: "In Progress", appTaskId: undefined }),
+            ],
             backendTasks: [],
         });
 
-        expect(await screen.findByText("In Progress: Alpha")).toBeInTheDocument();
-        expect(screen.getByTestId("current").textContent).toBe("");
+        expect(screen.getByTestId("current")).toHaveTextContent("");
+        await user.click(screen.getByRole("button", { name: "switch tracker" }));
+
+        expect(screen.getByTestId("current")).toHaveTextContent("");
+        expect(screen.queryByText(/In Progress:/)).not.toBeInTheDocument();
     });
 
     it("renders evidence for a goal that inherits the tracker project", async () => {
@@ -305,55 +310,6 @@ describe("GoalEvidencePanel", () => {
         await mount({ goal, tracker: buildGoalTrackerFixture({ projectId: "project-2" }) });
 
         expect(await screen.findByRole("checkbox", { name: /Ship the release/ })).toBeInTheDocument();
-    });
-
-    it("re-baselines the prefill when the resolved project changes mid-period", async () => {
-        const goal = buildGoalFixture({ projectLink: { mode: "inherit" } });
-        const checkIn = buildGoalCheckInFixture({ goalId: goal.id, periodStart: PERIOD.periodStart, current: "" });
-        const { user } = await mount({
-            goal,
-            tracker: buildGoalTrackerFixture({ projectId: "project-1" }),
-            nextTracker: buildGoalTrackerFixture({ projectId: "project-2" }),
-            checkIn,
-            projects: [project(), project({ id: "project-2", name: "Other" })],
-            pmTasks: [
-                pmTask({ id: "pm-a", title: "Alpha", projectId: "project-1", status: "In Progress", appTaskId: undefined }),
-                pmTask({ id: "pm-b", title: "Beta", projectId: "project-2", status: "In Progress", appTaskId: undefined }),
-            ],
-            backendTasks: [],
-        });
-
-        await waitFor(() => expect(screen.getByTestId("current")).toHaveTextContent("Alpha"));
-        expect(screen.getByText("In Progress: Alpha")).toBeInTheDocument();
-
-        await user.click(screen.getByRole("button", { name: "switch tracker" }));
-
-        await waitFor(() => expect(screen.getByTestId("current")).toHaveTextContent("Beta"));
-        expect(screen.getByText("In Progress: Beta")).toBeInTheDocument();
-    });
-
-    it("keeps a manual Current edit when the resolved project changes", async () => {
-        const goal = buildGoalFixture({ projectLink: { mode: "inherit" } });
-        const checkIn = buildGoalCheckInFixture({ goalId: goal.id, periodStart: PERIOD.periodStart, current: "" });
-        const { user } = await mount({
-            goal,
-            tracker: buildGoalTrackerFixture({ projectId: "project-1" }),
-            nextTracker: buildGoalTrackerFixture({ projectId: "project-2" }),
-            checkIn,
-            projects: [project(), project({ id: "project-2", name: "Other" })],
-            pmTasks: [
-                pmTask({ id: "pm-a", title: "Alpha", projectId: "project-1", status: "In Progress", appTaskId: undefined }),
-                pmTask({ id: "pm-b", title: "Beta", projectId: "project-2", status: "In Progress", appTaskId: undefined }),
-            ],
-            backendTasks: [],
-        });
-
-        await waitFor(() => expect(screen.getByTestId("current")).toHaveTextContent("Alpha"));
-        await user.click(screen.getByRole("button", { name: "manual edit" }));
-        await user.click(screen.getByRole("button", { name: "switch tracker" }));
-
-        expect(screen.getByTestId("current")).toHaveTextContent("Handwritten");
-        expect(screen.getByText("In Progress: Beta")).toBeInTheDocument();
     });
 
     it("renders nothing for an unlinked goal", async () => {

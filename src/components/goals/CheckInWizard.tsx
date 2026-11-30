@@ -14,7 +14,10 @@ import {
 } from "../../lib/goals/periods";
 import { isGoalIncludedInPeriod, normalizeCheckInHistory, slipSummary, unmetPlannedItems } from "../../lib/goals/slips";
 import { resolveGoalProject } from "../../lib/goals/projectLink";
+import { buildGoalEvidence, evidencePrefillText } from "../../lib/goals/evidence";
 import { useGoals } from "../../state/GoalContext";
+import { usePM } from "../../state/ProjectManagerContext";
+import { useAppState } from "../../state/AppStateContext";
 import { CheckInStatusBadge } from "./GoalStatusBadge";
 import { GoalEvidencePanel } from "./GoalEvidencePanel";
 import { GoalSlipBadge } from "./GoalSlipBadge";
@@ -91,6 +94,8 @@ function mergeDrafts(stored: readonly GoalCheckIn[], drafts: readonly GoalCheckI
 export const CheckInWizard: React.FC<CheckInWizardProps> = ({ trackerId, period, onClose }) => {
     const goals = useGoals();
     const { state } = goals;
+    const pm = usePM();
+    const { state: appState } = useAppState();
     const tracker = state.trackers[trackerId];
     const [activePeriod, setActivePeriod] = useState<GoalPeriod>(period);
     // A goal created at/after the period end never appears in that period, even
@@ -108,8 +113,8 @@ export const CheckInWizard: React.FC<CheckInWizardProps> = ({ trackerId, period,
     const [reloadMessage, setReloadMessage] = useState<string | null>(null);
     const [error, setError] = useState<string | null>(null);
     const [saving, setSaving] = useState(false);
-    // Minimized cards keep their body mounted (so drafts and the evidence
-    // prefill refs survive) but hidden, letting a long period stay scannable.
+    // Minimized cards keep their body mounted (so drafts survive) but hidden,
+    // letting a long period stay scannable.
     const [minimizedGoalIds, setMinimizedGoalIds] = useState<ReadonlySet<string>>(() => new Set());
     const loadedPeriodRef = useRef(period.periodStart);
 
@@ -272,6 +277,20 @@ export const CheckInWizard: React.FC<CheckInWizardProps> = ({ trackerId, period,
                     const minimized = minimizedGoalIds.has(goal.id);
                     const bodyId = `check-in-goal-${goal.id}`;
                     const resolvedProjectId = resolveGoalProject(goal, tracker).projectId;
+                    // Only the open period offers today's In Progress titles; past and
+                    // future periods would invent history, so they get no fill action.
+                    const fillText = editingOpenPeriod && resolvedProjectId !== null
+                        ? evidencePrefillText(buildGoalEvidence({
+                            goal,
+                            tracker,
+                            checkIn: draft,
+                            period: activePeriod,
+                            projects: Object.values(pm.state.projects),
+                            pmTasks: Object.values(pm.state.tasks),
+                            backendTasks: appState ? Object.values(appState.tasks) : [],
+                            logs: appState?.logs ?? [],
+                        }).inProgress)
+                        : "";
                     return <article key={goal.id} aria-label={goal.title} className="space-y-2 rounded border border-neutral-800 bg-neutral-900/30 p-3">
                         <div className="flex flex-wrap items-center gap-2">
                             <h3 className="flex-1 font-medium">{goal.title}</h3>
@@ -335,9 +354,20 @@ export const CheckInWizard: React.FC<CheckInWizardProps> = ({ trackerId, period,
                                     <span className="text-xs text-neutral-500">Optional notes explaining the items above.</span>
                                 </label>
                             </section>
-                            <label className="grid gap-1">Currently working on
+                            <div className="grid gap-1">
+                                <div className="flex flex-wrap items-center gap-2">
+                                    <span>Currently working on</span>
+                                    {fillText !== "" && <button
+                                        type="button"
+                                        className={button}
+                                        aria-label={`Fill current from In Progress for ${goal.title}`}
+                                        onClick={() => patchDraft(goal.id, { current: fillText })}
+                                    >
+                                        Fill from In Progress
+                                    </button>}
+                                </div>
                                 <textarea className={control} aria-label={`Current for ${goal.title}`} value={draft.current} onChange={event => patchDraft(goal.id, { current: event.target.value })} />
-                            </label>
+                            </div>
                             <fieldset className="space-y-2">
                                 <legend>Planned next</legend>
                                 {draft.planned.map((item, index) => <div key={index} className="flex flex-wrap items-end gap-2">
