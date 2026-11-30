@@ -253,6 +253,50 @@ function compareCandidates(a: RankedCandidate, b: RankedCandidate): number {
         return a.remainingPomodoros - b.remainingPomodoros;
     }
 
+    return compareStableTiebreak(a, b);
+}
+
+/**
+ * Continuation order: project group (Project.sortOrder ascending, then project
+ * id; "No project" last), then status in canonical PM order, then remaining
+ * pomodoros ascending, then sort order, title, and id.
+ */
+function compareContinuation(
+    a: RankedCandidate,
+    b: RankedCandidate,
+    projects: Readonly<Record<string, Project>>,
+): number {
+    const groupA = projectGroup(a.projectId, projects);
+    const groupB = projectGroup(b.projectId, projects);
+    if (groupA.sortOrder !== groupB.sortOrder) return groupA.sortOrder - groupB.sortOrder;
+    if (groupA.id !== groupB.id) {
+        if (groupA.id === null) return 1;
+        if (groupB.id === null) return -1;
+        return groupA.id < groupB.id ? -1 : 1;
+    }
+
+    const statusDelta = statusRank(a.task) - statusRank(b.task);
+    if (statusDelta !== 0) return statusDelta;
+
+    if (a.remainingPomodoros !== b.remainingPomodoros) {
+        return a.remainingPomodoros - b.remainingPomodoros;
+    }
+
+    return compareStableTiebreak(a, b);
+}
+
+/** Projects without a resolved group sort after every real project group. */
+function projectGroup(
+    projectId: string | null,
+    projects: Readonly<Record<string, Project>>,
+): { sortOrder: number; id: string | null } {
+    if (projectId === null) return { sortOrder: Number.POSITIVE_INFINITY, id: null };
+    const project = projects[projectId];
+    return { sortOrder: project ? project.sortOrder : Number.POSITIVE_INFINITY, id: projectId };
+}
+
+/** Sort order, then title, then id: the deterministic tail both comparators share. */
+function compareStableTiebreak(a: RankedCandidate, b: RankedCandidate): number {
     if (a.task.sortOrder !== b.task.sortOrder) {
         return a.task.sortOrder - b.task.sortOrder;
     }
@@ -326,8 +370,10 @@ export function rankWhatsNext(input: {
     promote(nextUpPool[0] ?? null, "next-up");
 
     const continuation: RankedCandidate[] = [
-        ...estimated.filter((candidate) => !promoted.has(candidate.task.id)),
-        ...unestimated,
+        ...estimated
+            .filter((candidate) => !promoted.has(candidate.task.id))
+            .sort((a, b) => compareContinuation(a, b, input.projects)),
+        ...unestimated.sort((a, b) => compareContinuation(a, b, input.projects)),
     ];
 
     return { top, continuation };
