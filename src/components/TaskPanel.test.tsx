@@ -13,6 +13,11 @@ import { makeAppState } from "../test/mockTauri";
 import type { PMTask, Project, Task } from "../state/types";
 import { resetQuickAddSession, setTimerPageMode } from "../lib/pm/quickAddSession";
 import { resetTaskGroupCollapseSession } from "../lib/pm/taskGroupCollapseSession";
+import {
+    NO_PROJECT_GROUP_KEY,
+    resetTaskPanelProjectOrder,
+    TASK_PANEL_PROJECT_ORDER_STORAGE_KEY,
+} from "../lib/pm/taskPanelProjectOrder";
 
 vi.mock("../hooks/useSounds", () => ({
     useSounds: () => ({ play: () => {} }),
@@ -42,6 +47,7 @@ beforeEach(() => {
     localStorage.clear();
     resetQuickAddSession();
     resetTaskGroupCollapseSession();
+    resetTaskPanelProjectOrder();
 });
 
 describe("TaskPanel waiting", () => {
@@ -215,6 +221,37 @@ function groupToggle(label: string, root: HTMLElement = document.body): HTMLElem
     return button;
 }
 
+function renderedGroupKeys(root: HTMLElement = document.body): string[] {
+    return Array.from(root.querySelectorAll<HTMLElement>("[data-group-key]"))
+        .map((element) => element.dataset.groupKey ?? "");
+}
+
+/** Two project groups with two differently-sortable tasks in Alpha, plus "No project". */
+async function multiTaskGroupedData(): Promise<InMemoryDataAccess> {
+    const data = new InMemoryDataAccess(makeAppState({
+        tasks: {
+            a1: fixtureAppTask("a1", "Alpha low"),
+            a2: fixtureAppTask("a2", "Alpha high"),
+            b1: fixtureAppTask("b1", "Beta task"),
+            n1: fixtureAppTask("n1", "Loose task"),
+        },
+    }));
+    await data.savePMState({
+        projects: {
+            "p-a": fixtureProject("p-a", "Alpha project"),
+            "p-b": fixtureProject("p-b", "Beta project"),
+        },
+        tasks: {
+            pa1: { ...fixturePMTask("pa1", "Alpha low", "p-a", "a1"), priority: "Low", estimatePomos: 3 },
+            pa2: { ...fixturePMTask("pa2", "Alpha high", "p-a", "a2"), priority: "High", estimatePomos: 1 },
+            pb: fixturePMTask("pb", "Beta task", "p-b", "b1"),
+            pn: fixturePMTask("pn", "Loose task", null, "n1"),
+        },
+        meta: { initializedAt: FIXTURE_NOW },
+    });
+    return data;
+}
+
 describe("TaskPanel group collapse session", () => {
     it("keeps collapsed groups collapsed across a remount", async () => {
         const data = await groupedTaskData();
@@ -287,5 +324,107 @@ describe("TaskPanel group collapse session", () => {
         await screen.findByText("Alpha task (0/1)");
         expect(screen.queryByText("Loose task (0/1)")).toBeNull();
         expect(screen.queryByText("Beta task (0/1)")).toBeInTheDocument();
+    });
+});
+
+describe("TaskPanel project group order", () => {
+    it("moves a group down immediately and persists the manual order", async () => {
+        const data = await groupedTaskData();
+        const view = render(wrap(data, <TaskPanel />));
+        await screen.findByText("Alpha task (0/1)");
+        expect(renderedGroupKeys(view.container)).toEqual(["p-a", "p-b", NO_PROJECT_GROUP_KEY]);
+
+        fireEvent.click(screen.getByRole("button", { name: "Move Alpha project down" }));
+
+        expect(renderedGroupKeys(view.container)).toEqual(["p-b", "p-a", NO_PROJECT_GROUP_KEY]);
+        expect(JSON.parse(localStorage.getItem(TASK_PANEL_PROJECT_ORDER_STORAGE_KEY) ?? "null"))
+            .toEqual(["p-b", "p-a"]);
+    });
+
+    it("restores the saved order on remount", async () => {
+        const data = await groupedTaskData();
+        const first = render(wrap(data, <TaskPanel />));
+        await screen.findByText("Alpha task (0/1)");
+        fireEvent.click(screen.getByRole("button", { name: "Move Alpha project down" }));
+        first.unmount();
+
+        const second = render(wrap(data, <TaskPanel />));
+        await screen.findByText("Alpha task (0/1)");
+        expect(renderedGroupKeys(second.container)).toEqual(["p-b", "p-a", NO_PROJECT_GROUP_KEY]);
+    });
+
+    it("reconciles stale ids and appends unseen projects before No project", async () => {
+        localStorage.setItem(TASK_PANEL_PROJECT_ORDER_STORAGE_KEY, JSON.stringify(["p-b", "stale-project"]));
+        const data = await groupedTaskData();
+        const view = render(wrap(data, <TaskPanel />));
+        await screen.findByText("Beta task (0/1)");
+
+        expect(renderedGroupKeys(view.container)).toEqual(["p-b", "p-a", NO_PROJECT_GROUP_KEY]);
+    });
+
+    it.each([
+        ["invalid JSON", "{"],
+        ["a non-array value", JSON.stringify("p-a")],
+        ["duplicates", JSON.stringify(["p-a", "p-a"])],
+        ["an empty value", ""],
+    ])("falls back to the derived order for %s", async (_label, stored) => {
+        localStorage.setItem(TASK_PANEL_PROJECT_ORDER_STORAGE_KEY, stored);
+        const data = await groupedTaskData();
+        const view = render(wrap(data, <TaskPanel />));
+        await screen.findByText("Alpha task (0/1)");
+
+        expect(renderedGroupKeys(view.container)).toEqual(["p-a", "p-b", NO_PROJECT_GROUP_KEY]);
+    });
+
+    it("puts controls on real projects only and disables boundary moves", async () => {
+        const data = await groupedTaskData();
+        const view = render(wrap(data, <TaskPanel />));
+        await screen.findByText("Alpha task (0/1)");
+
+        expect(screen.queryByRole("button", { name: "Move No project up" })).toBeNull();
+        expect(screen.queryByRole("button", { name: "Move No project down" })).toBeNull();
+        expect(screen.getByRole("button", { name: "Move Alpha project up" })).toBeDisabled();
+        expect(screen.getByRole("button", { name: "Move Alpha project down" })).toBeEnabled();
+        expect(screen.getByRole("button", { name: "Move Beta project up" })).toBeEnabled();
+        expect(screen.getByRole("button", { name: "Move Beta project down" })).toBeDisabled();
+
+        fireEvent.click(screen.getByRole("button", { name: "Move Beta project down" }));
+        expect(localStorage.getItem(TASK_PANEL_PROJECT_ORDER_STORAGE_KEY)).toBeNull();
+        expect(renderedGroupKeys(view.container)).toEqual(["p-a", "p-b", NO_PROJECT_GROUP_KEY]);
+    });
+
+    it.each([
+        ["priority", ["Alpha high (0/1)", "Alpha low (0/3)"]],
+        ["dueDate", ["Alpha low (0/3)", "Alpha high (0/1)"]],
+        ["estimateAsc", ["Alpha high (0/1)", "Alpha low (0/3)"]],
+        ["estimateDesc", ["Alpha low (0/3)", "Alpha high (0/1)"]],
+        ["project", ["Alpha low (0/3)", "Alpha high (0/1)"]],
+    ] as const)("keeps the saved group order for %s sort while sorting rows inside each group", async (sort, expectedRows) => {
+        localStorage.setItem(TASK_PANEL_PROJECT_ORDER_STORAGE_KEY, JSON.stringify(["p-b", "p-a"]));
+        const data = await multiTaskGroupedData();
+        const view = render(wrap(data, <TaskPanel />));
+        await screen.findByText("Beta task (0/1)");
+
+        fireEvent.change(sortSelect(), { target: { value: sort } });
+
+        expect(renderedGroupKeys(view.container)).toEqual(["p-b", "p-a", NO_PROJECT_GROUP_KEY]);
+        const alphaGroup = view.container.querySelector<HTMLElement>('[data-group-key="p-a"]');
+        if (!alphaGroup) throw new Error("Alpha group not found");
+        const rows = within(alphaGroup).getAllByRole("listitem").map((row) => row.textContent ?? "");
+        expect(rows).toEqual(expectedRows);
+    });
+
+    it("moves a group without collapsing it or activating a task", async () => {
+        const data = await groupedTaskData();
+        const activate = vi.spyOn(data, "setActiveTask");
+        const view = render(wrap(data, <TaskPanel />));
+        await screen.findByText("Alpha task (0/1)");
+
+        fireEvent.click(screen.getByRole("button", { name: "Move Beta project up" }));
+
+        expect(renderedGroupKeys(view.container)).toEqual(["p-b", "p-a", NO_PROJECT_GROUP_KEY]);
+        expect(screen.getByText("Alpha task (0/1)")).toBeInTheDocument();
+        expect(screen.getByText("Beta task (0/1)")).toBeInTheDocument();
+        expect(activate).not.toHaveBeenCalled();
     });
 });

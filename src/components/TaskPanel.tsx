@@ -3,7 +3,7 @@ import { useAppState } from "../state/AppStateContext";
 import { useSounds } from "../hooks/useSounds";
 import { usePM } from "../state/ProjectManagerContext";
 import { PMTask, TaskPriority } from "../state/types";
-import { ChevronDown, ChevronRight } from "lucide-react";
+import { ChevronDown, ChevronRight, ChevronUp } from "lucide-react";
 import { useOptionalTodos } from "../state/TodoContext";
 import { waitingOf } from "../lib/pm/waiting";
 import { useTaskCompletion } from "../state/TaskCompletionContext";
@@ -14,6 +14,13 @@ import {
     subscribeToTaskGroupCollapseSession,
     toggleTaskGroupCollapsed,
 } from "../lib/pm/taskGroupCollapseSession";
+import {
+    applyTaskPanelProjectOrder,
+    getTaskPanelProjectOrder,
+    NO_PROJECT_GROUP_KEY,
+    saveTaskPanelProjectOrder,
+    subscribeToTaskPanelProjectOrder,
+} from "../lib/pm/taskPanelProjectOrder";
 import { WaitingDot } from "./WaitingIndicator";
 
 export const TASK_SORT_LS_KEY = "task_panel_sort_v1";
@@ -54,6 +61,11 @@ export const TaskPanel: React.FC = () => {
         getCollapsedTaskGroups,
     );
     const timerPageMode = useSyncExternalStore(subscribeToQuickAddSession, getTimerPageMode, getTimerPageMode);
+    const savedProjectOrder = useSyncExternalStore(
+        subscribeToTaskPanelProjectOrder,
+        getTaskPanelProjectOrder,
+        getTaskPanelProjectOrder,
+    );
     const tasks = Object.values(state?.tasks || {}).filter((t) => !t.archived);
     const todoTaskIds = useMemo(() => new Set(Object.values(todoContext?.state.todos ?? {})
         .map((todo) => todo.currentTaskId).filter((id): id is string => Boolean(id))), [todoContext?.state.todos]);
@@ -107,9 +119,9 @@ export const TaskPanel: React.FC = () => {
             const dueTimestamp = pmTask?.dueDate ? (Number.isNaN(Date.parse(pmTask.dueDate)) ? null : new Date(pmTask.dueDate).getTime()) : null;
             const estimate = pmTask?.estimatePomos ?? task.target_pomodoros;
             const priorityRank = pmTask?.priority ? PRIORITY_ORDER[pmTask.priority] : 3;
-            const projectId = pmTask?.projectId ?? "__no_project__";
+            const projectId = pmTask?.projectId ?? NO_PROJECT_GROUP_KEY;
             const projectColor = project?.color ?? "#52525b";
-            const groupLabel = projectId === "__no_project__" ? "No project" : projectName;
+            const groupLabel = projectId === NO_PROJECT_GROUP_KEY ? "No project" : projectName;
 
             return {
                 task,
@@ -210,12 +222,28 @@ export const TaskPanel: React.FC = () => {
             group.items.push(entry);
         });
 
-        return orderedGroups;
-    }, [sortedTasks]);
+        return applyTaskPanelProjectOrder(orderedGroups, savedProjectOrder);
+    }, [sortedTasks, savedProjectOrder]);
+
+    const realGroupKeys = useMemo(
+        () => groupedTasks.filter((group) => group.key !== NO_PROJECT_GROUP_KEY).map((group) => group.key),
+        [groupedTasks],
+    );
 
     const toggleGroup = useCallback((groupKey: string) => {
         toggleTaskGroupCollapsed(groupKey);
     }, []);
+
+    const moveGroup = useCallback((groupKey: string, direction: -1 | 1) => {
+        const keys = groupedTasks
+            .filter((group) => group.key !== NO_PROJECT_GROUP_KEY)
+            .map((group) => group.key);
+        const from = keys.indexOf(groupKey);
+        const to = from + direction;
+        if (from < 0 || to < 0 || to >= keys.length) return;
+        [keys[from], keys[to]] = [keys[to], keys[from]];
+        saveTaskPanelProjectOrder(keys);
+    }, [groupedTasks]);
 
     const sanitizeTarget = (raw: string): number => {
         const parsed = Number(raw);
@@ -302,18 +330,57 @@ export const TaskPanel: React.FC = () => {
             <div className="space-y-2">
                 {groupedTasks.map((group) => {
                     const collapsed = collapsedGroups[group.key] ?? false;
+                    const isRealProject = group.key !== NO_PROJECT_GROUP_KEY;
+                    const position = realGroupKeys.indexOf(group.key);
+                    const canMoveUp = isRealProject && position > 0;
+                    const canMoveDown = isRealProject && position >= 0 && position < realGroupKeys.length - 1;
                     return (
-                        <div key={group.key} className="border border-neutral-700 rounded-md bg-neutral-900/40">
-                            <button
-                                type="button"
-                                onClick={() => toggleGroup(group.key)}
-                                className="flex w-full items-center gap-2 px-2 py-2 text-left text-[11px] font-medium uppercase tracking-wide text-neutral-300 hover:bg-neutral-800/60 transition"
-                            >
-                                {collapsed ? <ChevronRight size={14} /> : <ChevronDown size={14} />}
-                                <span className="h-2 w-2 rounded-full" style={{ backgroundColor: group.color }} aria-hidden />
-                                <span className="flex-1">{group.label}</span>
-                                <span className="text-[10px] text-neutral-500">{group.items.length}</span>
-                            </button>
+                        <div
+                            key={group.key}
+                            data-group-key={group.key}
+                            className="border border-neutral-700 rounded-md bg-neutral-900/40"
+                        >
+                            <div className="flex w-full items-center gap-1 px-2 py-2 transition hover:bg-neutral-800/60">
+                                <button
+                                    type="button"
+                                    onClick={() => toggleGroup(group.key)}
+                                    aria-expanded={!collapsed}
+                                    className="flex min-w-0 flex-1 items-center gap-2 text-left text-[11px] font-medium uppercase tracking-wide text-neutral-300"
+                                >
+                                    {collapsed ? <ChevronRight size={14} /> : <ChevronDown size={14} />}
+                                    <span className="h-2 w-2 rounded-full" style={{ backgroundColor: group.color }} aria-hidden />
+                                    <span className="min-w-0 flex-1 truncate">{group.label}</span>
+                                    <span className="text-[10px] text-neutral-500">{group.items.length}</span>
+                                </button>
+                                {isRealProject && (
+                                    <div className="flex items-center gap-0.5">
+                                        <button
+                                            type="button"
+                                            onClick={(e) => {
+                                                e.stopPropagation();
+                                                moveGroup(group.key, -1);
+                                            }}
+                                            disabled={!canMoveUp}
+                                            aria-label={`Move ${group.label} up`}
+                                            className="flex h-6 w-6 items-center justify-center rounded border border-neutral-700 text-neutral-400 transition hover:border-neutral-600 hover:bg-neutral-700/60 hover:text-neutral-200 disabled:cursor-not-allowed disabled:opacity-30 disabled:hover:border-neutral-700 disabled:hover:bg-transparent disabled:hover:text-neutral-400"
+                                        >
+                                            <ChevronUp size={12} aria-hidden />
+                                        </button>
+                                        <button
+                                            type="button"
+                                            onClick={(e) => {
+                                                e.stopPropagation();
+                                                moveGroup(group.key, 1);
+                                            }}
+                                            disabled={!canMoveDown}
+                                            aria-label={`Move ${group.label} down`}
+                                            className="flex h-6 w-6 items-center justify-center rounded border border-neutral-700 text-neutral-400 transition hover:border-neutral-600 hover:bg-neutral-700/60 hover:text-neutral-200 disabled:cursor-not-allowed disabled:opacity-30 disabled:hover:border-neutral-700 disabled:hover:bg-transparent disabled:hover:text-neutral-400"
+                                        >
+                                            <ChevronDown size={12} aria-hidden />
+                                        </button>
+                                    </div>
+                                )}
+                            </div>
                             {!collapsed && (
                                 <ul className="space-y-1 px-2 pb-2">
                                     {group.items.map(({ task: t, projectName, pmTask, estimate, dueTimestamp }) => {
