@@ -556,6 +556,10 @@ describe("SyncCoordinator", () => {
             updatedAt: C2,
         });
         expect(store.read(OWNER).pendingCompletions).toHaveLength(1);
+        // The finished, unconfirmed Work period counts once; its masked task,
+        // log and timer rows travel through the timer RPC and are not counted
+        // again. The PM row was pushed and is no longer pending.
+        expect(store.pendingCount(OWNER)).toBe(1);
     });
 
     it("keeps a malformed completion timestamp pending instead of resolving it as a loser", async () => {

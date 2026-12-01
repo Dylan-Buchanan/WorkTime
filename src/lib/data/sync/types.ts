@@ -162,13 +162,12 @@ export interface PushPlan {
  * Result of merging a pulled snapshot into the latest staging record. The
  * record has already advanced its baseline to the pulled snapshot
  * (`lastSynced === remoteBaseline`), so `buildPushPlan` on it yields only the
- * delta that still differs from the remote. `pendingCount` is the number of
- * staged entities that remain to be pushed against that baseline.
+ * delta that still differs from the remote; `pendingRecordKeys(record)` is that
+ * delta's record count.
  */
 export interface MergeResult {
     record: StagedOwnerRecord;
     remoteBaseline: SyncSnapshot;
-    pendingCount: number;
     /**
      * Server rows whose **Edit time** could not be parsed. They were left
      * unmerged (local value, local stamp, tombstone and Last-synced copy kept

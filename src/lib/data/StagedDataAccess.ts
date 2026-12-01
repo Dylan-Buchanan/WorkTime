@@ -973,6 +973,10 @@ export class StagedDataAccess implements DataAccess {
         return this.store.pendingCount(this.ownerId);
     }
 
+    hasUnsyncedWork(): boolean {
+        return this.store.hasUnsyncedWork(this.ownerId);
+    }
+
     isInitialized(): boolean {
         return this.store.read(this.ownerId).initialized;
     }

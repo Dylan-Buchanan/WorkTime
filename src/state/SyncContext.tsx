@@ -12,6 +12,8 @@ export interface SyncContextValue {
     errorKind: "auth" | "sync" | null;
     pendingCount: number;
     initialized: boolean;
+    /** Pre-bootstrap-safe unsynced check; drives Delete Changes availability. */
+    hasUnsyncedWork: boolean;
     revision: number;
     /** Named records the last successful sync could not send; empty when clean. */
     unsynced: UnsyncedItem[];
@@ -43,12 +45,15 @@ export const SyncProvider: React.FC<{ ownerId: string; children: React.ReactNode
     const [errorKind, setErrorKind] = useState<SyncContextValue["errorKind"]>(null);
     const [pendingCount, setPendingCount] = useState(() => data.pendingCount());
     const [initialized, setInitialized] = useState(() => data.isInitialized());
+    const [hasUnsyncedWork, setHasUnsyncedWork] = useState(() => data.hasUnsyncedWork());
     const [revision, setRevision] = useState(0);
     const [unsynced, setUnsynced] = useState<UnsyncedItem[]>([]);
     const watchdogRef = useRef<ReturnType<typeof setTimeout> | null>(null);
     // Captured once at mount: pending work from a previous visit is the backstop
     // banner; edits made during the current visit only drive the button badge.
-    const [showUnsyncedBanner, setShowUnsyncedBanner] = useState(() => data.pendingCount() > 0);
+    // The banner uses the pre-bootstrap-safe check, so a Surface that never
+    // synced still warns about staged local edits.
+    const [showUnsyncedBanner, setShowUnsyncedBanner] = useState(() => data.hasUnsyncedWork());
 
     const sync = useCallback(async (options?: Partial<SyncOptions>): Promise<SyncResult> => {
         const opts: SyncOptions = {
@@ -67,10 +72,11 @@ export const SyncProvider: React.FC<{ ownerId: string; children: React.ReactNode
             const result = await data.sync(opts);
             setPendingCount(result.pendingCount);
             setInitialized(result.initialized);
+            setHasUnsyncedWork(data.hasUnsyncedWork());
             // Every successful result replaces the warning; a clean one clears it.
             setUnsynced(data.describeUnsynced(result.unsynced));
             // A successful clean sync retires the previous-visit backstop banner.
-            if (result.pendingCount === 0) setShowUnsyncedBanner(false);
+            if (!data.hasUnsyncedWork()) setShowUnsyncedBanner(false);
             setError(null);
             setErrorKind(null);
             setStatus("success");
@@ -145,6 +151,7 @@ export const SyncProvider: React.FC<{ ownerId: string; children: React.ReactNode
     const tauriClose = useTauriClose();
     useEffect(() => {
         const handler: CloseSyncHandler = {
+            hasUnsyncedWork: () => data.hasUnsyncedWork(),
             pendingCount: () => data.pendingCount(),
             syncForClose: async () => {
                 const result = await sync({ reason: "close" });
@@ -184,6 +191,7 @@ export const SyncProvider: React.FC<{ ownerId: string; children: React.ReactNode
         return data.subscribe(() => {
             setPendingCount(data.pendingCount());
             setInitialized(data.isInitialized());
+            setHasUnsyncedWork(data.hasUnsyncedWork());
             setRevision((value) => value + 1);
             setStatus((prev) => (prev === "success" ? "idle" : prev));
         });
@@ -207,6 +215,7 @@ export const SyncProvider: React.FC<{ ownerId: string; children: React.ReactNode
         errorKind,
         pendingCount,
         initialized,
+        hasUnsyncedWork,
         revision,
         unsynced,
         showUnsyncedBanner,

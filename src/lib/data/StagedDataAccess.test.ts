@@ -1288,9 +1288,10 @@ describe("StagedDataAccess", () => {
         expect(record.initialized).toBe(false);
         expect(record.unbootstrapped).toBe(true);
         expect(Object.keys(record.state.tasks)).toHaveLength(1);
-        // Pre-bootstrap edits are unsynced work: the badge/banner/close dialog
-        // must see them even though no baseline exists yet.
-        expect(data.pendingCount()).toBe(1);
+        // Pre-bootstrap edits are unsynced work: the banner/close dialog must see
+        // them even though no baseline exists, but the badge count stays empty.
+        expect(data.pendingCount()).toBe(0);
+        expect(data.hasUnsyncedWork()).toBe(true);
     });
 
     it("sync delegates to the injected executor and surfaces its result", async () => {

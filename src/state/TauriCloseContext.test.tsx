@@ -58,8 +58,9 @@ function createRejectingAdapter() {
     return { adapter, log };
 }
 
-function makeHandler(pending: number, syncForClose: () => Promise<number>) {
+function makeHandler(pending: number, syncForClose: () => Promise<number>, hasUnsyncedWork = pending > 0) {
     const handler: CloseSyncHandler = {
+        hasUnsyncedWork: vi.fn(() => hasUnsyncedWork),
         pendingCount: vi.fn(() => pending),
         syncForClose: vi.fn(syncForClose),
     };
@@ -123,6 +124,17 @@ describe("TauriCloseContext close decisions", () => {
         await awaitListener(fake);
         act(() => fake.fire());
         expect(screen.getByRole("dialog")).toHaveTextContent("2 changes not synced");
+        expect(fake.log).not.toContain("approve");
+        expect(handler.syncForClose).not.toHaveBeenCalled();
+    });
+
+    it("opens the dialog for edits staged before the first sync, where the count is still zero", async () => {
+        const fake = createFakeAdapter();
+        const { handler } = makeHandler(0, vi.fn().mockResolvedValue(0), true);
+        renderProvider(fake, handler);
+        await awaitListener(fake);
+        act(() => fake.fire());
+        expect(screen.getByRole("dialog")).toHaveTextContent("Your local changes have not been synced");
         expect(fake.log).not.toContain("approve");
         expect(handler.syncForClose).not.toHaveBeenCalled();
     });

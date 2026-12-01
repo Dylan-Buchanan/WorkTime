@@ -267,7 +267,10 @@ describe("LocalStagingStore", () => {
             petActivityUpdatedAt: { localActivity: "2026-01-02T00:00:00.000000Z" },
             petReminderMarks: { reminder: { id: "reminder", itemId: "item", dueAt: "2026-01-02T00:00:00.000000Z", remindedAt: "2026-01-02T00:00:00.000000Z" } },
         }));
-        expect(store.pendingCount(OWNER_A)).toBe(2);
+        // Before the first sync there is no baseline, so the pending rule is
+        // empty; the pre-bootstrap-safe check still reports unsynced work.
+        expect(store.pendingCount(OWNER_A)).toBe(0);
+        expect(store.hasUnsyncedWork(OWNER_A)).toBe(true);
 
         const restored = await store.discardPendingChanges(OWNER_A);
 
@@ -768,10 +771,11 @@ describe("LocalStagingStore", () => {
         expect(store.pendingCount(OWNER_A)).toBe(0);
         expect(store.hasPending(OWNER_A)).toBe(false);
         await store.update(OWNER_A, (r) => ({ ...r, state: { ...r.state, active_task: "t1" } }));
-        // A pre-bootstrap edit is unsynced work: it surfaces as one pending item
-        // even though no baseline exists to diff against.
-        expect(store.pendingCount(OWNER_A)).toBe(1);
-        expect(store.hasPending(OWNER_A)).toBe(true);
+        // A pre-bootstrap edit is unsynced work, but the pending rule needs a
+        // baseline, so it stays out of the badge count.
+        expect(store.pendingCount(OWNER_A)).toBe(0);
+        expect(store.hasPending(OWNER_A)).toBe(false);
+        expect(store.hasUnsyncedWork(OWNER_A)).toBe(true);
 
         await seedInitialized(store, OWNER_A);
         expect(store.pendingCount(OWNER_A)).toBe(0);
@@ -839,6 +843,21 @@ describe("LocalStagingStore", () => {
             logTombstones: { ...r.logTombstones, "log-0": { id: "log-0", deletedAt: "2026-01-07T00:00:00.000000Z" } },
         }));
         expect(store.pendingCount(OWNER_A)).toBe(7);
+    });
+
+    it("does not count a record whose value equals its Last-synced copy but whose stamp differs", async () => {
+        const store = new LocalStagingStore(window.localStorage);
+        await seedInitialized(store, OWNER_A);
+        expect(store.pendingCount(OWNER_A)).toBe(0);
+
+        // The task value is still identical to the Last-synced copy; only its
+        // Edit time moved. That is not a change the next sync would send.
+        await store.update(OWNER_A, (r) => ({
+            ...r,
+            taskUpdatedAt: { ...r.taskUpdatedAt, t1: "2026-01-02T00:00:00.000000Z" },
+        }));
+        expect(store.pendingCount(OWNER_A)).toBe(0);
+        expect(store.hasUnsyncedWork(OWNER_A)).toBe(false);
     });
 
     it("does not count a task whose completed Work period credit only differs at single precision", async () => {

@@ -21,7 +21,7 @@ Pressing Sync data, or any **Auto-sync**, always sends every **Staged change** i
 
 1. **Ordinary day.** Complete several fractional **Work periods** and edit some **Tasks**, then sync. The sync finishes, the bar shows "Synced", and the badge is 0. The next sync sends nothing.
 2. **A record the server refuses.** One record breaks a database rule. The other records sync, and the bar shows "1 item couldn't sync: Task 'Write report'" with **Details** giving the reason. Every later sync retries that record until it goes through or is discarded.
-3. **Two Surfaces, one record.** The desktop app changes a **Task**'s name while the browser app changes its **Estimate**. After both have synced, both changes appear everywhere. The **Surface** that saved last shows no **Pending item**. The other may briefly show one **Pending item** until its next sync, because its **Project Manager** title is re-derived from the **Task** after it adopts the other **Surface**'s newer **Project Manager** document (D2).
+3. **Two Surfaces, one record.** The desktop app changes a **Task**'s name while the browser app changes its **Estimate**. After both have synced, both changes appear everywhere. In the B/A/B order the e2e test uses (D2), both **Surfaces** show exactly one known **Pending item** until each syncs once more, because each re-derives its whole-value **Project Manager** title from the **Task** after adopting the other **Surface**'s newer **Project Manager** document.
 
 ## Acceptance Criteria
 
@@ -45,7 +45,7 @@ Pressing Sync data, or any **Auto-sync**, always sends every **Staged change** i
 
 - Records that can't be sent show amber, non-error text in the sync bar: "1 item couldn't sync: Task 'Write report'", or "3 items couldn't sync" for more than one. A **Details** link opens a short list of each item with a plain reason.
 - Everything else in that sync shows as synced. The badge still counts the records that failed.
-- Verification includes a Playwright e2e test against local Supabase: two browser contexts signed in as the same owner edit different fields of the same **Task**. Both edits must survive. The **Surface** that saved last ends with no **Pending item**; the other may briefly show one until its next sync, because its **Project Manager** title is re-derived after it adopts the newer **Project Manager** document (D2). The test asserts that known item instead of draining it silently.
+- Verification includes a Playwright e2e test against local Supabase: two browser contexts signed in as the same owner edit different fields of the same **Task**. Both edits must survive. In the B/A/B order the test uses, both **Surfaces** end with exactly one known **Pending item** until each syncs once more, because each re-derives its whole-value **Project Manager** title after adopting the other **Surface**'s newer **Project Manager** document (D2). The test asserts that known item on both **Surfaces** instead of draining it silently, then syncs each once more to 0.
 
 ## Out of Scope
 
@@ -61,7 +61,7 @@ Pressing Sync data, or any **Auto-sync**, always sends every **Staged change** i
 - The database's upload function saves each record on its own and reports two lists: rejected as older (no warning; field-merged next sync) and failed (named warning). Only accepted records advance the **Last-synced copy**. Checks on the whole upload still fail the sync.
 - Warning names: the record's own name; derived names for logs, completions and deletions (deletions are named from the **Last-synced copy**); fixed labels for Settings, Timer and Project Manager.
 - User decision (D1): the field-by-field merge covers record rows only. **Settings**, the **Timer** state and the **Project Manager** document stay whole-value last-write-wins, so when another **Surface** saved a newer copy, the newer copy wins. A per-task **Project Manager** merge is a follow-up, not part of F-001.
-- User decision (D2): after two **Surfaces** edit the same **Task**, the first **Surface** may briefly show one **Pending item** until its next sync. Its **Project Manager** title is re-derived from the **Task** after it adopts the other **Surface**'s newer **Project Manager** document. This is accepted known behavior, and the e2e test asserts it openly.
+- User decision (D2): after two **Surfaces** edit the same **Task**, each **Surface** may briefly show one **Pending item** until its next sync. Its **Project Manager** title is re-derived from the **Task** after it adopts the other **Surface**'s newer **Project Manager** document. This is accepted known behavior, and the e2e test asserts it openly. Observed in F-002 #246: with the test's B/A/B order, both **Surfaces** show exactly one **Pending item** after the third sync; one more sync each drains both to 0.
 
 ## Issues
 

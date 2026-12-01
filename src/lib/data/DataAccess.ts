@@ -182,7 +182,14 @@ export interface DataAccess {
      */
     describeUnsynced(records: UnsyncedRecord[]): UnsyncedItem[];
     discardPendingChanges(): Promise<void>;
+    /** Exactly the records the next sync would send. */
     pendingCount(): number;
+    /**
+     * True when a refresh would lose staged local work. Unlike `pendingCount`
+     * this also covers edits staged before the first sync, where no baseline
+     * exists yet. Drives the unsynced-data banner and the desktop close warning.
+     */
+    hasUnsyncedWork(): boolean;
     isInitialized(): boolean;
     reloadFromStorage(): void;
     subscribe(listener: () => void): () => void;
