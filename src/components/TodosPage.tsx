@@ -123,7 +123,8 @@ function bucketFor(todo: Todo, today: LocalDateKey): BucketKey {
 }
 
 function sortTodos(todos: Todo[]): Todo[] {
-    return [...todos].sort((left, right) => left.position - right.position || left.createdAt.localeCompare(right.createdAt));
+    return [...todos].sort((left, right) =>
+        left.position - right.position || left.createdAt.localeCompare(right.createdAt) || left.id.localeCompare(right.id));
 }
 
 function formatDueDate(todo: Todo, bucket: BucketKey): string {

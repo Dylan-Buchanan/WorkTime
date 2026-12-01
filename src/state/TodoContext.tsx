@@ -6,6 +6,8 @@ import { useSync } from "./SyncContext";
 import { workStartOccupation } from "../lib/engine";
 import { ownsWorkWindow } from "../lib/engine/pendingFinalize";
 import { useOptionalAppState } from "./AppStateContext";
+import type { TodoChanges } from "../lib/data/DataAccess";
+import { diffRecords } from "../lib/data/recordChanges";
 
 export interface TodoState {
     todos: Record<string, Todo>;
@@ -87,40 +89,43 @@ function serialize(todos: Record<string, Todo>, completions: Record<string, Todo
     return JSON.stringify({ todos: Object.values(todos), completions: Object.values(completions) });
 }
 
+/** The two id-keyed collections a save compares and sends. */
+interface TodoSnapshot {
+    todos: Record<string, Todo>;
+    completions: Record<string, TodoCompletion>;
+}
+
+function snapshotOf(todos: Record<string, Todo>, completions: Record<string, TodoCompletion>): TodoSnapshot {
+    return { todos: { ...todos }, completions: { ...completions } };
+}
+
+function hasChanges(part: { create?: unknown[]; patch?: unknown[]; delete?: string[] } | undefined): boolean {
+    return !!part && ((part.create?.length ?? 0) > 0 || (part.patch?.length ?? 0) > 0 || (part.delete?.length ?? 0) > 0);
+}
+
+function isEmptyBatch(changes: TodoChanges): boolean {
+    return !hasChanges(changes.todos) && !hasChanges(changes.completions);
+}
+
 const TodoContext = createContext<TodoContextValue | undefined>(undefined);
 
 export const TodoProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
     const data = useData();
     const app = useOptionalAppState();
-    const { initialized, revision, sync } = useSync();
+    const { revision, sync } = useSync();
     const [state, setState] = useState<TodoState>(defaultState);
     const [hydrated, setHydrated] = useState(false);
     const [deferredTodoTasks, setDeferredTodoTasks] = useState<Readonly<Record<string, string>>>({});
     const stateRef = useRef(state);
-    const lastSavedRef = useRef<string | null>(null);
-    const pendingRef = useRef<string | null>(null);
-    const suppressSaveRef = useRef(false);
-    const lastReloadRef = useRef<string | null>(null);
+    // The last snapshot the data layer acknowledged (or the last reloaded data).
+    const lastSavedRef = useRef<TodoSnapshot>({ todos: {}, completions: {} });
+    // Batches apply one at a time so each diff is computed against the data the
+    // previous batch left behind.
+    const saveQueueRef = useRef<Promise<void>>(Promise.resolve());
+    const busyRef = useRef(0);
+    const reloadDeferredRef = useRef(false);
 
     useLayoutEffect(() => { stateRef.current = state; }, [state]);
-
-    const commitTodos = useCallback(async (todos: Record<string, Todo>, completions = stateRef.current.completions, selected = stateRef.current.ui.selected) => {
-        const serialized = serialize(todos, completions);
-        pendingRef.current = serialized;
-        const nextState = { ...stateRef.current, todos, completions, ui: { selected: selected && todos[selected] ? selected : null } };
-        stateRef.current = nextState;
-        setState(nextState);
-        try {
-            await data.saveTodos(Object.values(todos), Object.values(completions));
-            if (pendingRef.current === serialized) {
-                lastSavedRef.current = serialized;
-                pendingRef.current = null;
-            }
-        } catch (error) {
-            if (pendingRef.current === serialized) pendingRef.current = null;
-            throw error;
-        }
-    }, [data]);
 
     const readSelected = useCallback((): string | null => {
         try {
@@ -139,8 +144,8 @@ export const TodoProvider: React.FC<{ children: React.ReactNode }> = ({ children
         void load().then((loaded) => {
             if (cancelled) return;
             const next = applyLoaded(loaded, readSelected());
-            lastSavedRef.current = serialize(next.todos, next.completions);
-            suppressSaveRef.current = true;
+            lastSavedRef.current = snapshotOf(next.todos, next.completions);
+            stateRef.current = next;
             setState(next);
             setHydrated(true);
         });
@@ -148,41 +153,80 @@ export const TodoProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }, [load, readSelected]);
 
     useEffect(() => {
-        if (!hydrated || !initialized) return;
-        const serialized = serialize(state.todos, state.completions);
-        if (suppressSaveRef.current && serialized === lastSavedRef.current) { suppressSaveRef.current = false; return; }
-        if (serialized === lastSavedRef.current || serialized === pendingRef.current) return;
-        pendingRef.current = serialized;
-        void data.saveTodos(Object.values(state.todos), Object.values(state.completions)).then(() => {
-            if (pendingRef.current === serialized) { lastSavedRef.current = serialized; pendingRef.current = null; }
-        }).catch((error) => {
-            if (pendingRef.current === serialized) pendingRef.current = null;
-            console.warn("[Todo] failed to persist to-dos", error);
-        });
-    }, [data, hydrated, initialized, revision, state.completions, state.todos]);
-
-    useEffect(() => {
         if (!hydrated) return;
         try { window.localStorage.setItem(LS_KEY, JSON.stringify({ selected: state.ui.selected })); } catch { /* best effort */ }
     }, [hydrated, state.ui.selected]);
 
-    const reload = useCallback(async () => {
+    /** Replaces the local view with the stored data, discarding unsaved edits. */
+    const readAndApply = useCallback(async (force: boolean) => {
+        if (!force && busyRef.current > 0) { reloadDeferredRef.current = true; return; }
         const loaded = await load();
-        const loadedSerialized = JSON.stringify(loaded);
-        const currentSerialized = serialize(stateRef.current.todos, stateRef.current.completions);
-        if (lastSavedRef.current !== null && currentSerialized !== lastSavedRef.current) return;
-        if (loadedSerialized === currentSerialized || loadedSerialized === lastReloadRef.current) return;
+        // A batch that started while the stored data loaded is newer than it.
+        if (!force && busyRef.current > 0) { reloadDeferredRef.current = true; return; }
         const next = applyLoaded(loaded, stateRef.current.ui.selected);
-        lastReloadRef.current = loadedSerialized;
-        lastSavedRef.current = serialize(next.todos, next.completions);
-        suppressSaveRef.current = true;
+        reloadDeferredRef.current = false;
+        lastSavedRef.current = snapshotOf(next.todos, next.completions);
+        if (serialize(next.todos, next.completions) === serialize(stateRef.current.todos, stateRef.current.completions)) return;
+        stateRef.current = next;
         setState(next);
     }, [load]);
+
+    const reload = useCallback(async () => {
+        if (busyRef.current > 0) { reloadDeferredRef.current = true; return; }
+        await readAndApply(false);
+    }, [readAndApply]);
     useEffect(() => { if (hydrated) void reload(); }, [hydrated, reload, revision]);
+
+    /**
+     * Sends one diff batch from `lastSavedRef` to `target`. `lastSavedRef`
+     * advances only after the batch resolves. A failed batch reloads the stored
+     * data (dropping the edit) before rethrowing, so the failed edit can never be
+     * resent on a later revision bump.
+     */
+    const saveSnapshot = useCallback((target: TodoSnapshot, warn: boolean): Promise<void> => {
+        busyRef.current += 1;
+        const run = async () => {
+            const changes: TodoChanges = {
+                todos: diffRecords(lastSavedRef.current.todos, target.todos),
+                completions: diffRecords(lastSavedRef.current.completions, target.completions),
+            };
+            if (isEmptyBatch(changes)) { lastSavedRef.current = target; return; }
+            try {
+                await data.applyTodoChanges(changes);
+                lastSavedRef.current = target;
+            } catch (error) {
+                if (warn) console.warn("[Todo] failed to persist to-dos", error);
+                await readAndApply(true);
+                throw error;
+            }
+        };
+        const result = saveQueueRef.current.then(run, run);
+        saveQueueRef.current = result.then(() => undefined, () => undefined);
+        return result.finally(() => {
+            busyRef.current -= 1;
+            if (busyRef.current === 0 && reloadDeferredRef.current) void reload();
+        });
+    }, [data, readAndApply, reload]);
+
+    /** Applies a local edit and sends its diff in the background. */
+    const commitLocal = useCallback((todos: Record<string, Todo>, completions = stateRef.current.completions, selected = stateRef.current.ui.selected) => {
+        const nextState = { ...stateRef.current, todos, completions, ui: { selected: selected && todos[selected] ? selected : null } };
+        stateRef.current = nextState;
+        setState(nextState);
+        void saveSnapshot(snapshotOf(todos, completions), true).catch(() => undefined);
+    }, [saveSnapshot]);
+
+    /** Applies a multi-record action and resolves once its one batch settles. */
+    const commitTodos = useCallback(async (todos: Record<string, Todo>, completions = stateRef.current.completions, selected = stateRef.current.ui.selected) => {
+        const nextState = { ...stateRef.current, todos, completions, ui: { selected: selected && todos[selected] ? selected : null } };
+        stateRef.current = nextState;
+        setState(nextState);
+        await saveSnapshot(snapshotOf(todos, completions), false);
+    }, [saveSnapshot]);
 
     const createTodo = (input: NewTodoInput): Todo => {
         const timestamp = isoNow();
-        const position = input.position ?? Object.values(state.todos).reduce((max, todo) => Math.max(max, todo.position), -1) + 1;
+        const position = input.position ?? Object.values(stateRef.current.todos).reduce((max, todo) => Math.max(max, todo.position), -1) + 1;
         const rule = input.rule ? normalizeRule(input.rule) : null;
         const todo: Todo = {
             id: uuid(), title: input.title.trim() || "Untitled to-do", description: input.description?.trim() ?? "", rule,
@@ -190,14 +234,17 @@ export const TodoProvider: React.FC<{ children: React.ReactNode }> = ({ children
             estimate: normalizeTodoEstimate(input.estimate), currentTaskId: null,
             position, isArchived: false, createdAt: timestamp, updatedAt: timestamp,
         };
-        setState((previous) => ({ ...previous, todos: { ...previous.todos, [todo.id]: todo } }));
+        commitLocal({ ...stateRef.current.todos, [todo.id]: todo });
         return todo;
     };
-    const updateTodo = (id: string, patch: Partial<Todo>) => setState((previous) => {
-        const current = previous.todos[id];
-        if (!current) return previous;
-        return { ...previous, todos: { ...previous.todos, [id]: { ...current, ...patch, description: (patch.description ?? current.description)?.trim() ?? "", id, updatedAt: isoNow() } } };
-    });
+    const updateTodo = (id: string, patch: Partial<Todo>) => {
+        const current = stateRef.current.todos[id];
+        if (!current) return;
+        commitLocal({
+            ...stateRef.current.todos,
+            [id]: { ...current, ...patch, description: (patch.description ?? current.description)?.trim() ?? "", id, updatedAt: isoNow() },
+        });
+    };
     const archiveTodo = (id: string, archive = true) => updateTodo(id, { isArchived: archive });
     const archiveLinkedTaskIfExists = useCallback(async (taskId: string) => {
         try { await data.archiveTask(taskId); }
@@ -288,11 +335,17 @@ export const TodoProvider: React.FC<{ children: React.ReactNode }> = ({ children
         await commitTodos(todos, completions, stateRef.current.ui.selected === id ? null : stateRef.current.ui.selected);
         if (todo.currentTaskId) await archiveLinkedTaskIfExists(todo.currentTaskId);
     }, [app?.state?.timer, archiveLinkedTaskIfExists, commitTodos]);
-    const reorderTodos = (ids: string[]) => setState((previous) => {
-        const todos = { ...previous.todos };
-        ids.forEach((id, position) => { if (todos[id]) todos[id] = { ...todos[id], position, updatedAt: isoNow() }; });
-        return { ...previous, todos };
-    });
+    const reorderTodos = (ids: string[]) => {
+        const todos = { ...stateRef.current.todos };
+        let changed = false;
+        ids.forEach((id, position) => {
+            const todo = todos[id];
+            if (!todo || todo.position === position) return;
+            todos[id] = { ...todo, position, updatedAt: isoNow() };
+            changed = true;
+        });
+        if (changed) commitLocal(todos);
+    };
     const setSelectedTodo = (selected: string | null) => setState((previous) => ({ ...previous, ui: { selected } }));
     const refreshTodos = useCallback(async () => { await sync({ reason: "manual" }); await reload(); }, [reload, sync]);
 
@@ -324,7 +377,7 @@ export const TodoProvider: React.FC<{ children: React.ReactNode }> = ({ children
                 }
             }
         }
-        void commitTodos(result.todos, completions);
+        void commitTodos(result.todos, completions).catch(() => undefined);
     }, [app?.state, commitTodos, hydrated]);
 
     return <TodoContext.Provider value={{ state, hydrated, createTodo, updateTodo, archiveTodo, completeTodo, completeTodoFromAgenda, deferredTodoTasks, startPomodoro, deleteTodo, reorderTodos, setSelectedTodo, refreshTodos }}>{children}</TodoContext.Provider>;
