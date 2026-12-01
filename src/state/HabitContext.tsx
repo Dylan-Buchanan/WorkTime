@@ -185,6 +185,10 @@ export const HabitProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     // against the screen's state so a save sends only what the user changed.
     const lastSavedRef = useRef<{ habits: Record<string, Habit>; completions: Record<string, HabitCompletion> } | null>(null);
     const batchInFlightRef = useRef(false);
+    // Blocks new flushes while a failed batch's recovery reload runs. The
+    // failed edit was already dropped from the screen, so nothing may leave it
+    // staged for the next flush, even when that recovery read fails.
+    const recoveringRef = useRef(false);
     const reloadQueuedRef = useRef(false);
     const reloadInFlightRef = useRef(false);
     const hydratedRef = useRef(false);
@@ -248,8 +252,12 @@ export const HabitProvider: React.FC<{ children: React.ReactNode }> = ({ childre
                 const stateBeforeLoad = serializeServerSlice(stateRef.current);
                 const loaded = await loadStagedHabits();
                 if (loaded === null) return;
-                // The snapshot is stale if the local slice changed during the read.
-                if (serializeServerSlice(stateRef.current) !== stateBeforeLoad) return;
+                // The snapshot is stale if the local slice changed during the
+                // read. Queue the reload instead of dropping the merged data.
+                if (serializeServerSlice(stateRef.current) !== stateBeforeLoad) {
+                    reloadQueuedRef.current = true;
+                    continue;
+                }
                 const next = applyLoadedState(loaded, uiRef.current);
                 lastSavedRef.current = { habits: next.habits, completions: next.completions };
                 // Identical data needs no new state object; a stale local slice
@@ -265,13 +273,13 @@ export const HabitProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     /**
      * Sends every difference between `lastSaved` and the screen's state as one
      * batch, then advances `lastSaved` to the slice the batch was computed from.
-     * A rejection discards the failed edit by reloading from the data layer and
-     * keeps the existing warning; `lastSaved` then comes from the reload, so a
-     * later revision bump can never resend it. Edits made while a batch was in
-     * flight are sent next, and only then does the deferred reload run.
+     * A rejection discards the failed edit: the local slice is rolled back to
+     * the last saved copy immediately, and flushes stay blocked until the
+     * recovery reload settles, so an unrelated edit or revision bump can never
+     * resend it even when that reload fails.
      */
     const flushHabitChanges = useCallback(async (): Promise<void> => {
-        if (!hydratedRef.current) return;
+        if (!hydratedRef.current || recoveringRef.current) return;
         if (batchInFlightRef.current) return;
         batchInFlightRef.current = true;
         let savedSomething = false;
@@ -288,8 +296,20 @@ export const HabitProvider: React.FC<{ children: React.ReactNode }> = ({ childre
                     await data.applyHabitChanges({ habits, completions });
                 } catch (err) {
                     console.warn("[Habit] failed to persist habits", err);
+                    // Drop the failed edit from the screen synchronously; the
+                    // recovery read may fail or return nothing.
+                    if (baseline !== null) {
+                        const rolledBack: HabitState = { ...stateRef.current, habits: baseline.habits, completions: baseline.completions };
+                        stateRef.current = rolledBack;
+                        setState(rolledBack);
+                    }
                     batchInFlightRef.current = false;
-                    await reloadStagedHabits();
+                    recoveringRef.current = true;
+                    try {
+                        await reloadStagedHabits();
+                    } finally {
+                        recoveringRef.current = false;
+                    }
                     return;
                 }
                 lastSavedRef.current = snapshot;
@@ -315,9 +335,13 @@ export const HabitProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     }, [hasLocalStorage, hydrated, state.ui]);
 
     useEffect(() => {
-        if (!hydrated) return;
+        // Before bootstrap initialization the staged view is not comparable with
+        // the store, and a reload would discard unsaved local edits. The flush
+        // effect above runs first when initialization lands, so the pending diff
+        // is saved before the first reload replaces the view.
+        if (!hydrated || !initialized) return;
         void reloadStagedHabits();
-    }, [hydrated, reloadStagedHabits, revision]);
+    }, [initialized, hydrated, reloadStagedHabits, revision]);
 
     const persist = useCallback((next: HabitState | ((previous: HabitState) => HabitState)) => {
         setState((previous) => typeof next === "function" ? next(previous) : next);

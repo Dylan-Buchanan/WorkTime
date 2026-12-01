@@ -2,7 +2,7 @@ import { act, fireEvent, render, screen, waitFor, within } from "@testing-librar
 import { useState } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { InMemoryDataAccess } from "../lib/data/InMemoryDataAccess";
-import type { DataAccess, SyncExecutor } from "../lib/data/DataAccess";
+import type { DataAccess, SyncExecutor, SyncOptions, SyncResult } from "../lib/data/DataAccess";
 import { StagedDataAccess } from "../lib/data/StagedDataAccess";
 import { LocalStagingStore } from "../lib/data/staging/LocalStagingStore";
 import type { StagedOwnerRecord, SyncSnapshot } from "../lib/data/staging/types";
@@ -40,6 +40,27 @@ function deferred<T>(): Deferred<T> {
     let resolve!: (value: T) => void;
     const promise = new Promise<T>((res) => { resolve = res; });
     return { promise, resolve };
+}
+
+/** Holds bootstrap initialization open so a test can log before the first sync. */
+class GatedInitActivityData extends InMemoryDataAccess {
+    bootstrapped = false;
+    release!: () => void;
+    readonly released = new Promise<void>((resolve) => { this.release = resolve; });
+
+    override isInitialized(): boolean { return this.bootstrapped; }
+
+    override async sync(options: SyncOptions): Promise<SyncResult> {
+        await this.released;
+        this.bootstrapped = true;
+        return super.sync(options);
+    }
+
+    /** Another Surface's write straight into the store; notifies but never syncs. */
+    mergeRecord(row: PetActivityRecord): void {
+        this.store.petActivityRecords = [...this.store.petActivityRecords.filter((item) => item.id !== row.id), row];
+        this.notify("external");
+    }
 }
 
 function record(id: string, activityType: PetActivityType, timestamp: Date, durationMinutes?: number): PetActivityRecord {
@@ -455,10 +476,32 @@ describe("PetActivityContext", () => {
         expect(store.read(OWNER).petActivityRecords.a1.skillIds).toEqual(["sit"]);
 
         // A later revision bump does not resend the failed edit.
-        await store.update(OWNER, (current) => current);
+        const revision = store.read(OWNER).revision;
+        await store.update(OWNER, (current) => ({ ...current, pmUpdatedAt: STAGED_NOW }));
         await act(async () => undefined);
+        expect(store.read(OWNER).revision).toBe(revision + 1);
         expect(apply).toHaveBeenCalledTimes(1);
         expect(store.read(OWNER).petActivityRecords.a1.skillIds).toEqual(["sit"]);
         warn.mockRestore();
+    });
+
+    it("flushes a log made before bootstrap instead of reloading it away", async () => {
+        const data = new GatedInitActivityData(makeAppState());
+        await renderHydrated(data);
+        expect(data.bootstrapped).toBe(false);
+
+        fireEvent.click(screen.getByText("log-potty"));
+        await waitFor(() => expect(screen.getByTestId("count")).toHaveTextContent("1"));
+        expect(screen.getByTestId("today-potty")).toHaveTextContent("1");
+
+        // Another Surface's store write bumps the revision before initialization.
+        await act(async () => { data.mergeRecord(record("a2", "training", at(10))); });
+        expect(screen.getByTestId("today-potty")).toHaveTextContent("1");
+
+        await act(async () => { data.release(); await data.released; });
+        await waitFor(() => expect(screen.getByTestId("count")).toHaveTextContent("2"));
+        expect(screen.getByTestId("today-potty")).toHaveTextContent("1");
+        expect((await data.loadPetActivityRecords()).map((row) => row.activityType).sort())
+            .toEqual(["potty", "training"]);
     });
 });

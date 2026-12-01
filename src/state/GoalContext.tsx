@@ -125,14 +125,25 @@ function fieldsWithoutId<T extends { id: string }>(row: T): Partial<T> {
  * outdated copy can meet a sync's row for the same key under another id. The
  * batch then patches that stored row (recreating it from `base` when it has
  * vanished) and deletes the replaced id in the same write, so one row survives.
+ * A delete of an id the store no longer holds resolves through `baseline` (the
+ * last accepted copy) to that natural key's stored owner, so unchecking a row a
+ * sync re-identified still deletes the stored id.
  */
-function rekeyCheckIns(
+export function rekeyCheckIns(
     changes: RecordChanges<GoalCheckIn>,
     stored: Record<string, GoalCheckIn>,
+    baseline: Record<string, GoalCheckIn>,
 ): RecordChanges<GoalCheckIn> {
     if (!hasEntries(changes)) return changes;
     const owners = new Map(Object.values(stored).map(row => [pair(row), row]));
-    const remove = new Set(changes.delete ?? []);
+    const remove = new Set<string>();
+    for (const id of changes.delete ?? []) {
+        // An id the store still holds names the stored row as-is. A stale id
+        // resolves through its natural key to the id the store uses now.
+        const local = baseline[id];
+        const owner = stored[id] === undefined && local ? owners.get(pair(local)) : undefined;
+        remove.add(owner?.id ?? id);
+    }
     const create: GoalCheckIn[] = [];
     const patch: RecordPatch<GoalCheckIn>[] = [];
     for (const row of changes.create ?? []) {
@@ -258,7 +269,7 @@ export const GoalProvider: React.FC<{ children: React.ReactNode }> = ({ children
         // Validates the stored rows before any partial write, and supplies the
         // stored natural keys the check-in batch must re-point at.
         const stored = loadedSlice(await data.loadGoals(), true);
-        if (hasEntries(changes.checkIns)) changes.checkIns = rekeyCheckIns(changes.checkIns ?? {}, stored.checkIns);
+        if (hasEntries(changes.checkIns)) changes.checkIns = rekeyCheckIns(changes.checkIns ?? {}, stored.checkIns, lastSavedRef.current.checkIns);
         // A stale screen must not move the build key backwards: the store may
         // already hold a later built period, which the data layer rejects.
         for (const change of changes.trackers?.patch ?? []) {
@@ -275,7 +286,15 @@ export const GoalProvider: React.FC<{ children: React.ReactNode }> = ({ children
         } catch (error) {
             // Discard the failed edit and show what the store holds, so a later
             // revision bump cannot resend it.
-            await readStored(false).catch(loadError => console.warn("[Goals] Failed to reload goals", loadError));
+            try {
+                await readStored(false);
+            } catch (loadError) {
+                console.warn("[Goals] Failed to reload goals", loadError);
+                // The recovery read failed too: `lastSaved` is unchanged, so
+                // drop the failed edit from the screen; a later edit then sends
+                // only itself.
+                publish({ ...clone(lastSavedRef.current), ui: stateRef.current.ui });
+            }
             throw error;
         }
         lastSavedRef.current = next;
