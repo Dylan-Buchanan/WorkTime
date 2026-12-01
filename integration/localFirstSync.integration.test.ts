@@ -7,6 +7,7 @@ import { defaultAppState } from "../src/lib/engine";
 import type { PushPlan } from "../src/lib/data/sync/types";
 import { LocalStagingStore, type StorageLike } from "../src/lib/data/staging/LocalStagingStore";
 import { SyncCoordinator } from "../src/lib/data/sync/SyncCoordinator";
+import { compareTimestamps } from "../src/lib/data/sync/timestamps";
 import { createLocalUser, type LocalUser } from "../tests/supabase/localSupabase";
 
 // The tasks/pomodoro_logs primary keys are the global `id`, so these fixed ids
@@ -610,7 +611,7 @@ describe("local-first staged sync transport", () => {
         const final = await data.pull(owner.userId);
         expect(final.habits[HABIT_A].value.name).toBe("From A");
         expect(final.habits[HABIT_A].value.color).toBe("#000000");
-        expect(new Date(final.habits[HABIT_A].updatedAt).getTime()).toBeGreaterThan(new Date(LATER).getTime());
+        expect(compareTimestamps(final.habits[HABIT_A].updatedAt, LATER)).toBeGreaterThan(0);
 
         // A second sync observes a converged row and pushes nothing further.
         await new SyncCoordinator(owner.userId, storeA, data).sync({ reason: "manual" });
