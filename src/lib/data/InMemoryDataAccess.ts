@@ -125,7 +125,8 @@ export class InMemoryDataAccess implements DataAccess {
     private readonly beforeCompletionCommit?: () => void | Promise<void>;
     private readonly onSync?: (options: SyncOptions) => void | Promise<void>;
     private readonly pendingAfterSync?: number;
-    private readonly listeners = new Set<() => void>();    private pending = 0;
+    private readonly listeners = new Set<() => void>();
+    private pending = 0;
     private baseline: InMemoryDataStore;
 
     constructor(initial?: Partial<AppStateData> | InMemoryDataStore, options: InMemoryDataAccessOptions = {}) {

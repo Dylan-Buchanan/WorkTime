@@ -342,7 +342,7 @@ export class SyncCoordinator implements SyncExecutor {
             pmState: clone(final.pmState),
             pendingCount: this.store.pendingCount(this.ownerId),
             initialized: final.initialized,
-            unsynced: [...dedupeUnsynced(skipped), ...pushFailed],
+            unsynced: dedupeUnsynced([...skipped, ...pushFailed]),
         };
         if (completionError) throw completionError;
         return result;
@@ -373,17 +373,21 @@ export class SyncCoordinator implements SyncExecutor {
 
         // Pull again before applying the winner/loser reconciliation so the
         // reconciliation observes the server state produced by the CAS attempt.
+        // Capture the sanitized snapshot the merge actually used: an unreadable
+        // server Edit time must never be copied into the baseline.
         const now = this.now();
         const freshPull = await this.remote.pull(this.ownerId);
+        let completionBaseline = freshPull;
         await this.store.update(this.ownerId, (current) => {
             const merged = mergePulledSnapshot(current, freshPull, now);
             skipped.push(...merged.skipped);
+            completionBaseline = merged.remoteBaseline;
             return merged.record;
         });
         await this.store.update(this.ownerId, (current) =>
             applied
-                ? applyCompletionWinner(current, entry, freshPull)
-                : applyCompletionLoser(current, entry, freshPull, now),
+                ? applyCompletionWinner(current, entry, completionBaseline)
+                : applyCompletionLoser(current, entry, completionBaseline, now),
         );
     }
 

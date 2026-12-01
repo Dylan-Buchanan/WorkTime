@@ -1,7 +1,8 @@
 import { composeEnergyEntry } from "../../energy";
 import { describe, expect, it } from "vitest";
-import type { ActiveTimer, Habit, HabitCompletion, PetActivityRecord, PetProfile, PomodoroLogEntry, Task } from "../../../state/types";
+import type { ActiveTimer, Goal, Habit, HabitCompletion, PetActivityRecord, PetProfile, PomodoroLogEntry, Task } from "../../../state/types";
 import { defaultAppState } from "../../engine";
+import { createGoal } from "../../goals/factories";
 import { LocalStagingStore } from "../staging/LocalStagingStore";
 import type { StagedOwnerRecord, SyncSnapshot, TimerStateSlice } from "../staging/types";
 import { buildPushPlan, commitAcknowledgedPush, isLiveTimer, mergePulledSnapshot, MergeError, timestampMs, withoutRejected } from "./merge";
@@ -72,6 +73,9 @@ function TD(id: string, overrides: Partial<Todo> = {}): Todo {
 }
 function TC(id: string, todoId: string, overrides: Partial<TodoCompletion> = {}): TodoCompletion {
     return { id, todoId, bucket: "2026-01-05", createdAt: T2, updatedAt: T2, ...overrides };
+}
+function G(id: string, title: string, updatedAt = T1): Goal {
+    return createGoal({ trackerId: "tracker-1", title }, new Date(updatedAt), id);
 }
 
 function PA(id: string, timestamp = T1, overrides: Partial<PetActivityRecord> = {}): PetActivityRecord {
@@ -1836,6 +1840,124 @@ describe("missing or unreadable Edit-time recovery", () => {
         expect(second.habitUpserts).toEqual([]);
         expect(isPlanNonEmpty(second)).toBe(false);
     });
+
+    it("clears an unreadable stored task stamp once its push is acknowledged", () => {
+        const record = fromRecoveryBase({
+            state: { ...recordFromBaseline(recoveryBase).state, tasks: { t1: T("t1", { name: "Local" }) } },
+            taskUpdatedAt: { t1: "not-a-date" },
+        });
+        const plan = buildPushPlan(record, NOW);
+        expect(plan.taskUpserts).toEqual([
+            { value: T("t1", { name: "Local" }), updatedAt: NOW.toISOString() },
+        ]);
+
+        const committed = commitAcknowledgedPush(record, plan, pushedSnapshotFromPlan(record, plan));
+        expect(committed.taskUpdatedAt.t1).toBeUndefined();
+        expect(committed.lastSynced?.tasks.t1?.updatedAt).toBe(NOW.toISOString());
+        expect(isPlanNonEmpty(buildPushPlan(committed, NOW))).toBe(false);
+    });
+
+    it("clears an unreadable stored collection stamp once its push is acknowledged", () => {
+        const withGoal = snapshot({ goals: { g1: { value: G("g1", "Base"), updatedAt: T1 } } });
+        const local = G("g1", "Local", T2);
+        const record = recordFromBaseline(withGoal, {
+            goals: { g1: local },
+            goalUpdatedAt: { g1: "not-a-date" },
+        });
+        const plan = buildPushPlan(record, NOW);
+        expect(plan.goalUpserts).toEqual([{ value: local, updatedAt: NOW.toISOString() }]);
+
+        const committed = commitAcknowledgedPush(record, plan, pushedSnapshotFromPlan(record, plan));
+        expect(committed.goalUpdatedAt.g1).toBeUndefined();
+        expect(committed.lastSynced?.goals.g1?.updatedAt).toBe(NOW.toISOString());
+        expect(isPlanNonEmpty(buildPushPlan(committed, NOW))).toBe(false);
+    });
+});
+
+describe("unstamped versioned collection edits", () => {
+    const base = snapshot({ goals: { g1: { value: G("g1", "Base"), updatedAt: T1 } } });
+
+    it("keeps and pushes a local unstamped edit when the remote row is unchanged", () => {
+        const local = G("g1", "Local", T2);
+        const record = recordFromBaseline(base, { goals: { g1: local } });
+
+        const merged = mergePulledSnapshot(record, base, NOW);
+
+        expect(merged.record.goals.g1).toEqual(local);
+        expect(merged.record.goalUpdatedAt.g1).toBe(NOW.toISOString());
+        expect(buildPushPlan(merged.record, NOW).goalUpserts).toEqual([
+            { value: local, updatedAt: NOW.toISOString() },
+        ]);
+    });
+
+    it("keeps the local unstamped edit when the remote also changed with an older stamp", () => {
+        const local = G("g1", "Local", T2);
+        const remote = snapshot({ goals: { g1: { value: G("g1", "Remote", T2), updatedAt: T2 } } });
+        const record = recordFromBaseline(base, { goals: { g1: local } });
+
+        const merged = mergePulledSnapshot(record, remote, NOW);
+
+        expect(merged.record.goals.g1).toEqual(local);
+        expect(merged.record.goalUpdatedAt.g1).toBe(NOW.toISOString());
+        expect(buildPushPlan(merged.record, NOW).goalUpserts).toEqual([
+            { value: local, updatedAt: NOW.toISOString() },
+        ]);
+    });
+
+    it("keeps a locally edited unstamped row through a remote delete", () => {
+        const local = G("g1", "Local", T2);
+        const record = recordFromBaseline(base, { goals: { g1: local } });
+
+        const merged = mergePulledSnapshot(record, snapshot(), NOW);
+
+        expect(merged.record.goals.g1).toEqual(local);
+        expect(merged.record.goalUpdatedAt.g1).toBe(NOW.toISOString());
+        expect(buildPushPlan(merged.record, NOW).goalUpserts).toEqual([
+            { value: local, updatedAt: NOW.toISOString() },
+        ]);
+    });
+
+    it("keeps the server value for an unstamped row this Surface did not change", () => {
+        const remote = snapshot({ goals: { g1: { value: G("g1", "Remote", T2), updatedAt: T2 } } });
+        const record = recordFromBaseline(base, { goals: { g1: G("g1", "Base") } });
+
+        const merged = mergePulledSnapshot(record, remote, NOW);
+
+        expect(merged.record.goals.g1).toEqual(G("g1", "Remote", T2));
+        expect(buildPushPlan(merged.record, NOW).goalUpserts).toEqual([]);
+    });
+});
+
+describe("unreadable local tombstone stamps", () => {
+    it("orders an unreadable task tombstone by the sync time and still pushes the delete", () => {
+        const base = snapshot({ tasks: { t1: { value: T("t1"), updatedAt: T1 } } });
+        const record = recordFromBaseline(base, {
+            state: { ...recordFromBaseline(base).state, tasks: {} },
+            taskTombstones: { t1: { id: "t1", deletedAt: "garbage" } },
+        });
+
+        const merged = mergePulledSnapshot(record, base, NOW);
+
+        expect(merged.record.taskTombstones.t1).toEqual({ id: "t1", deletedAt: "garbage" });
+        expect(buildPushPlan(merged.record, NOW).taskTombstones).toEqual([
+            { id: "t1", deletedAt: "garbage" },
+        ]);
+    });
+
+    it("orders an unreadable goal tombstone by the sync time and still pushes the delete", () => {
+        const base = snapshot({ goals: { g1: { value: G("g1", "Base"), updatedAt: T1 } } });
+        const record = recordFromBaseline(base, {
+            goals: {},
+            goalTombstones: { g1: { id: "g1", deletedAt: "garbage" } },
+        });
+
+        const merged = mergePulledSnapshot(record, base, NOW);
+
+        expect(merged.record.goalTombstones.g1).toEqual({ id: "g1", deletedAt: "garbage" });
+        expect(buildPushPlan(merged.record, NOW).goalTombstones).toEqual([
+            { id: "g1", deletedAt: "garbage" },
+        ]);
+    });
 });
 
 describe("first-pull bootstrap merge", () => {
@@ -2200,5 +2322,76 @@ describe("unreadable server Edit times", () => {
         const merged = mergePulledSnapshot(record, remote, NOW);
         expect(merged.skipped).toEqual([]);
         expect(merged.remoteBaseline).toBe(remote);
+    });
+
+    it("keeps and pushes a local edit when the skipped row has no Last-synced copy", () => {
+        const local = G("g1", "Local", T2);
+        const record = recordFromBaseline(snapshot(), {
+            goals: { g1: local },
+            goalUpdatedAt: { g1: T2 },
+        });
+        const remote = snapshot({ goals: { g1: { value: G("g1", "Remote"), updatedAt: "garbage" } } });
+
+        const merged = mergePulledSnapshot(record, remote, NOW);
+
+        expect(merged.skipped).toEqual([
+            { entity: "goalUpserts", id: "g1", reason: "unreadable_server_edit_time" },
+        ]);
+        expect(merged.record.goals.g1).toEqual(local);
+        expect(buildPushPlan(merged.record, NOW).goalUpserts).toEqual([{ value: local, updatedAt: T2 }]);
+    });
+
+    it("keeps a locally created unstamped row with no Last-synced copy", () => {
+        const local = G("g1", "Local", T2);
+        const record = recordFromBaseline(snapshot(), { goals: { g1: local } });
+        const remote = snapshot({ goals: { g1: { value: G("g1", "Remote"), updatedAt: "garbage" } } });
+
+        const merged = mergePulledSnapshot(record, remote, NOW);
+
+        expect(merged.record.goals.g1).toEqual(local);
+        expect(merged.record.goalUpdatedAt.g1).toBe(NOW.toISOString());
+        expect(buildPushPlan(merged.record, NOW).goalUpserts).toEqual([
+            { value: local, updatedAt: NOW.toISOString() },
+        ]);
+    });
+
+    it("keeps a local tombstone pending when the skipped row has no Last-synced copy", () => {
+        const record = recordFromBaseline(snapshot(), {
+            goalTombstones: { g1: { id: "g1", deletedAt: T2 } },
+        });
+        const remote = snapshot({ goals: { g1: { value: G("g1", "Remote"), updatedAt: "garbage" } } });
+
+        const merged = mergePulledSnapshot(record, remote, NOW);
+
+        expect(merged.skipped).toEqual([
+            { entity: "goalUpserts", id: "g1", reason: "unreadable_server_edit_time" },
+        ]);
+        expect(merged.record.goalTombstones.g1).toEqual({ id: "g1", deletedAt: T2 });
+        expect(buildPushPlan(merged.record, NOW).goalTombstones).toEqual([
+            { id: "g1", deletedAt: T2 },
+        ]);
+    });
+
+    it("keeps a local singleton value when its skipped row has no Last-synced copy", () => {
+        const base = snapshot();
+        const localSettings = { ...defaultAppState().settings, work_minutes: 50 };
+        const record = recordFromBaseline(base, {
+            state: { ...recordFromBaseline(base).state, settings: localSettings },
+            settingsUpdatedAt: null,
+        });
+        const remote = snapshot({
+            settings: { value: { ...defaultAppState().settings }, updatedAt: "garbage" },
+        });
+
+        const merged = mergePulledSnapshot(record, remote, NOW);
+
+        expect(merged.skipped).toEqual([
+            { entity: "settings", id: "settings", reason: "unreadable_server_edit_time" },
+        ]);
+        expect(merged.record.state.settings).toEqual(localSettings);
+        expect(buildPushPlan(merged.record, NOW).settings).toEqual({
+            value: localSettings,
+            updatedAt: NOW.toISOString(),
+        });
     });
 });

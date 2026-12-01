@@ -509,6 +509,29 @@ describe("SyncCoordinator", () => {
         expect(store.pendingCount(OWNER)).toBe(1);
     });
 
+    it("reports a record that was both skipped and push-failed only once", async () => {
+        const { remote } = makeRemote(snapshot({
+            tasks: { t1: { value: T("t1"), updatedAt: "garbage" } },
+        }));
+        const store = new LocalStagingStore(makeStorage());
+        await store.update(OWNER, (current) => ({
+            ...current,
+            state: { ...current.state, tasks: { t1: T("t1") } },
+            taskUpdatedAt: { t1: T1 },
+        }));
+        remote.push.mockResolvedValue({
+            rejectedOlder: [],
+            failed: [{ entity: "taskUpserts", id: "t1", reason: "rejected_by_database" }],
+        });
+
+        const coordinator = new SyncCoordinator(OWNER, store, remote, { now: () => NOW });
+        const result = await coordinator.sync({ reason: "manual" });
+
+        expect(result.unsynced).toEqual([
+            { entity: "taskUpserts", id: "t1", reason: "unreadable_server_edit_time" },
+        ]);
+    });
+
     it("pushes unrelated staged changes when a completion retry fails", async () => {
         const entry = completionEntry();
         const baseline = snapshot();
@@ -568,6 +591,47 @@ describe("SyncCoordinator", () => {
         expect(record.lastSynced?.tasks.t1).toEqual(server.tasks.t1);
         expect(record.state.tasks.t1.completed_pomodoros).toBe(1);
         expect(result.state.tasks.t1.completed_pomodoros).toBe(1);
+    });
+
+    it("skips a completion pull row with an unreadable stamp without poisoning the baseline", async () => {
+        const entry = completionEntry();
+        const baseline = snapshot({
+            tasks: { t1: { value: entry.taskBefore as Task, updatedAt: T1 } },
+            timerState: { value: entry.expectedTimerState, updatedAt: T1, completed: false },
+        });
+        const { remote, server } = makeRemote(baseline);
+        remote.completeTimer.mockImplementation(async (_ownerId, completedEntry) => {
+            const current = server.timerState.value;
+            if (current === null || current.timer === null) return false;
+            if (JSON.stringify(current.timer) !== JSON.stringify(completedEntry.expectedTimer)) return false;
+            if (completedEntry.taskAfter) {
+                server.tasks[completedEntry.taskAfter.id] = {
+                    value: clone(completedEntry.taskAfter),
+                    updatedAt: "garbage",
+                };
+            }
+            server.logs[completedEntry.log.id] = clone(completedEntry.log);
+            server.timerState = {
+                value: clone(completedEntry.resultTimerState),
+                updatedAt: completedEntry.completedAt,
+                completed: true,
+            };
+            return true;
+        });
+        const store = new LocalStagingStore(makeStorage());
+        await seedCompletion(store, entry, baseline);
+
+        const coordinator = new SyncCoordinator(OWNER, store, remote, { now: () => NOW });
+        const result = await coordinator.sync({ reason: "manual" });
+
+        expect(store.read(OWNER).pendingCompletions).toHaveLength(0);
+        expect(result.unsynced).toEqual([
+            { entity: "taskUpserts", id: "t1", reason: "unreadable_server_edit_time" },
+        ]);
+        // The unreadable pull row never reached the baseline as-is.
+        expect(Date.parse(store.read(OWNER).lastSynced?.tasks.t1?.updatedAt ?? "")).not.toBeNaN();
+
+        await expect(coordinator.sync({ reason: "manual" })).resolves.toBeDefined();
     });
 
     it("completes from a rounded server task with no pending work and pushes nothing next", async () => {
