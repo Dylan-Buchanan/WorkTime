@@ -85,16 +85,6 @@ function equal(a: unknown, b: unknown): boolean {
     return deepValuesEqual(a, b);
 }
 
-/** Timestamp fields for each pet collection written through `savePetCollection`. */
-const PET_COLLECTION_TIMESTAMP_FIELDS = {
-    petScheduleItems: VALUE_TIMESTAMP_FIELDS.petSchedule,
-    petNapRecords: VALUE_TIMESTAMP_FIELDS.petNap,
-    petWeightEntries: VALUE_TIMESTAMP_FIELDS.petWeight,
-    petTrainingSkills: VALUE_TIMESTAMP_FIELDS.petTrainingSkill,
-    petFixations: VALUE_TIMESTAMP_FIELDS.petFixation,
-    petNotableEvents: VALUE_TIMESTAMP_FIELDS.petNotableEvent,
-} as const;
-
 function timerSliceOf(state: AppStateData) {
     return {
         active_task: state.active_task,
@@ -902,75 +892,6 @@ export class StagedDataAccess implements DataAccess {
         return record.pmState ? clone(record.pmState) : null;
     }
 
-    /**
-     * Replaces the locally staged habit and completion collections in one
-     * store write using a single injected timestamp. The input arrays are the
-     * full desired set: new or deep-changed habits receive a fresh LWW stamp,
-     * unchanged habits keep their existing stamp, and omitted rows are removed
-     * and staged as tombstones. Completions carry no separate stamp map; their
-     * id-keyed identity is the transport key, and omitted rows get tombstones.
-     * This is a pure local persistence path and never touches the network.
-     */
-    async saveHabits(habits: Habit[], completions: HabitCompletion[]): Promise<void> {
-        const stamp = nowTimestamp(this.now());
-        const nextHabits: Record<string, Habit> = {};
-        for (const habit of habits) {
-            nextHabits[habit.id] = canonicalizeTimestampFields(clone(habit), VALUE_TIMESTAMP_FIELDS.habit);
-        }
-        const nextCompletions: Record<string, HabitCompletion> = {};
-        for (const completion of completions) {
-            nextCompletions[completion.id] =
-                canonicalizeTimestampFields(clone(completion), VALUE_TIMESTAMP_FIELDS.habitCompletion);
-        }
-        await this.store.update(this.ownerId, (current) => {
-            const habitUpdatedAt = { ...current.habitUpdatedAt };
-            const habitTombstones = { ...current.habitTombstones };
-            const habitCompletionTombstones = { ...current.habitCompletionTombstones };
-
-            for (const id of Object.keys(nextHabits)) {
-                const previous = current.habits[id];
-                if (previous === undefined || !equal(previous, nextHabits[id])) {
-                    habitUpdatedAt[id] = stamp;
-                }
-                delete habitTombstones[id];
-            }
-            for (const id of Object.keys(current.habits)) {
-                if (nextHabits[id]) continue;
-                delete habitUpdatedAt[id];
-                habitTombstones[id] = { id, deletedAt: stamp };
-            }
-
-            for (const id of Object.keys(nextCompletions)) {
-                delete habitCompletionTombstones[id];
-            }
-            for (const id of Object.keys(current.habitCompletions)) {
-                if (nextCompletions[id]) continue;
-                const removed = current.habitCompletions[id];
-                // A completion removed because its habit is absent from the
-                // desired set is part of that habit's hard-delete cascade and
-                // records the parent id as provenance so the merge and RPC can
-                // keep the history when a newer remote habit update revives the
-                // parent. An uncheck of a habit that stays in the set has no
-                // provenance and remains an unconditional identity delete.
-                habitCompletionTombstones[id] = removedHabitCompletionTombstone(
-                    id,
-                    removed,
-                    stamp,
-                    nextHabits,
-                );
-            }
-
-            return {
-                ...current,
-                habits: nextHabits,
-                habitCompletions: nextCompletions,
-                habitUpdatedAt,
-                habitTombstones,
-                habitCompletionTombstones,
-            };
-        });
-    }
-
     async loadHabits(): Promise<{ habits: Habit[]; completions: HabitCompletion[] }> {
         const record = this.store.read(this.ownerId);
         return {
@@ -994,42 +915,6 @@ export class StagedDataAccess implements DataAccess {
         return records.map((item) => describeUnsynced(record, item));
     }
 
-    /** Replaces staged to-dos and immutable occurrence completions atomically. */
-    async saveTodos(todos: Todo[], completions: TodoCompletion[]): Promise<void> {
-        const stamp = nowTimestamp(this.now());
-        const nextTodos = Object.fromEntries(todos.map((todo): [string, Todo] => [
-            todo.id,
-            canonicalizeTimestampFields(clone(todo), VALUE_TIMESTAMP_FIELDS.todo),
-        ]));
-        const nextCompletions = Object.fromEntries(completions.map((completion): [string, TodoCompletion] => [
-            completion.id,
-            canonicalizeTimestampFields(clone(completion), VALUE_TIMESTAMP_FIELDS.todoCompletion),
-        ]));
-        await this.store.update(this.ownerId, (current) => {
-            const todoUpdatedAt = { ...current.todoUpdatedAt };
-            const todoTombstones = { ...current.todoTombstones };
-            const todoCompletionTombstones = { ...current.todoCompletionTombstones };
-            for (const id of Object.keys(nextTodos)) {
-                if (current.todos[id] === undefined || !equal(current.todos[id], nextTodos[id])) {
-                    todoUpdatedAt[id] = stamp;
-                }
-                delete todoTombstones[id];
-            }
-            for (const id of Object.keys(current.todos)) {
-                if (nextTodos[id]) continue;
-                delete todoUpdatedAt[id];
-                todoTombstones[id] = { id, deletedAt: stamp };
-            }
-            for (const id of Object.keys(nextCompletions)) delete todoCompletionTombstones[id];
-            for (const id of Object.keys(current.todoCompletions)) {
-                if (nextCompletions[id]) continue;
-                const removed = current.todoCompletions[id];
-                todoCompletionTombstones[id] = removedTodoCompletionTombstone(id, removed, stamp, nextTodos);
-            }
-            return { ...current, todos: nextTodos, todoUpdatedAt, todoTombstones, todoCompletions: nextCompletions, todoCompletionTombstones };
-        });
-    }
-
     async loadTodos(): Promise<{ todos: Todo[]; completions: TodoCompletion[] }> {
         const record = this.store.read(this.ownerId);
         return {
@@ -1041,45 +926,6 @@ export class StagedDataAccess implements DataAccess {
     /** Applies one to-do/completion batch against the latest stored record. */
     async applyTodoChanges(changes: TodoChanges): Promise<void> {
         await this.applyPlanned((current, stamp) => planTodoChanges(current, changes, stamp));
-    }
-
-    /**
-     * Replaces the locally staged pet activity log in one store write using a
-     * single injected timestamp. The input array is the full desired set: new or
-     * deep-changed records receive a fresh LWW stamp, unchanged records keep
-     * their existing stamp, and omitted rows are removed and staged as
-     * tombstones. Pure local persistence; never touches the network.
-     */
-    async savePetActivityRecords(records: PetActivityRecord[]): Promise<void> {
-        const stamp = nowTimestamp(this.now());
-        const nextRecords: Record<string, PetActivityRecord> = {};
-        for (const record of records) {
-            nextRecords[record.id] = canonicalizeTimestampFields(clone(record), VALUE_TIMESTAMP_FIELDS.petActivity);
-        }
-        await this.store.update(this.ownerId, (current) => {
-            const petActivityUpdatedAt = { ...current.petActivityUpdatedAt };
-            const petActivityTombstones = { ...current.petActivityTombstones };
-
-            for (const id of Object.keys(nextRecords)) {
-                const previous = current.petActivityRecords[id];
-                if (previous === undefined || !equal(previous, nextRecords[id])) {
-                    petActivityUpdatedAt[id] = stamp;
-                }
-                delete petActivityTombstones[id];
-            }
-            for (const id of Object.keys(current.petActivityRecords)) {
-                if (nextRecords[id]) continue;
-                delete petActivityUpdatedAt[id];
-                petActivityTombstones[id] = { id, deletedAt: stamp };
-            }
-
-            return {
-                ...current,
-                petActivityRecords: nextRecords,
-                petActivityUpdatedAt,
-                petActivityTombstones,
-            };
-        });
     }
 
     async loadPetActivityRecords(): Promise<PetActivityRecord[]> {
@@ -1143,107 +989,9 @@ export class StagedDataAccess implements DataAccess {
         return clone({ trackers: Object.values(record.goalTrackers), goals: Object.values(record.goals), checkIns: Object.values(record.goalCheckIns) });
     }
 
-    /** Full desired set only; omissions use the structural sync tombstone path. */
-    async saveGoals(trackers: GoalTracker[], goals: Goal[], checkIns: GoalCheckIn[]): Promise<void> {
-        if (!trackers.every(isGoalTracker) || !goals.every(isGoal) || !checkIns.every(isGoalCheckIn)) throw new RangeError("Invalid goals payload");
-        const stamp = nowTimestamp(this.now());
-        const desired = clone({ trackers, goals, checkIns });
-        desired.trackers = desired.trackers.map((row) => canonicalizeTimestampFields(row, VALUE_TIMESTAMP_FIELDS.goalTracker));
-        desired.goals = desired.goals.map((row) => canonicalizeTimestampFields(row, VALUE_TIMESTAMP_FIELDS.goal));
-        desired.checkIns = desired.checkIns.map((row) => canonicalizeTimestampFields(row, VALUE_TIMESTAMP_FIELDS.goalCheckIn));
-        await this.store.update(this.ownerId, (current) => {
-            for (const tracker of desired.trackers) {
-                const previous = current.goalTrackers[tracker.id]?.lastBuiltPeriodStart;
-                if (previous && (!tracker.lastBuiltPeriodStart || tracker.lastBuiltPeriodStart < previous)) throw new RangeError("lastBuiltPeriodStart cannot move backwards");
-            }
-            const diff = <T extends { id: string }>(rows: T[], old: Record<string, T>, stamps: Record<string, string>, deleted: Record<string, { id: string; deletedAt: string }>, baseline: Record<string, { value: T; updatedAt: string }> = {}) => {
-                const values = Object.fromEntries(rows.map(row => [row.id, row]));
-                const updatedAt = { ...stamps }; const tombstones = { ...deleted };
-                for (const [id, row] of Object.entries(values)) {
-                    if (!equal(old[id], row)) {
-                        // Even a return to the baseline is a new edit: the previous value
-                        // may already be in flight. Identical repeated saves keep their stamp.
-                        // The stamp is strictly after the sync's own time, its previous
-                        // Edit time and the baseline's, by one microsecond (R-4).
-                        updatedAt[id] = goalRowStamp(stamp, updatedAt[id], baseline[id]?.updatedAt);
-                    }
-                    delete tombstones[id];
-                }
-                for (const id of Object.keys(old)) {
-                    if (values[id]) continue;
-                    delete updatedAt[id]; tombstones[id] = { id, deletedAt: stamp };
-                }
-                return { values, updatedAt, tombstones };
-            };
-            const trackers = diff(desired.trackers, current.goalTrackers, current.goalTrackerUpdatedAt, current.goalTrackerTombstones, current.lastSynced?.goalTrackers);
-            const goals = diff(desired.goals, current.goals, current.goalUpdatedAt, current.goalTombstones, current.lastSynced?.goals);
-            const checkIns = diff(desired.checkIns, current.goalCheckIns, current.goalCheckInUpdatedAt, current.goalCheckInTombstones, current.lastSynced?.goalCheckIns);
-            return { ...current,
-                goalTrackers: trackers.values, goalTrackerUpdatedAt: trackers.updatedAt, goalTrackerTombstones: trackers.tombstones,
-                goals: goals.values, goalUpdatedAt: goals.updatedAt, goalTombstones: goals.tombstones,
-                goalCheckIns: checkIns.values, goalCheckInUpdatedAt: checkIns.updatedAt, goalCheckInTombstones: checkIns.tombstones };
-        });
-    }
-
     /** Applies one tracker/goal/check-in batch against the latest stored record. */
     async applyGoalChanges(changes: GoalChanges): Promise<void> {
         await this.applyPlanned((current, stamp) => planGoalChanges(current, changes, stamp));
-    }
-
-    /** Replaces one locally-staged pet record collection (full desired set). */
-    private async savePetCollection(
-        recordsKey:
-            | "petScheduleItems"
-            | "petNapRecords"
-            | "petWeightEntries"
-            | "petTrainingSkills"
-            | "petFixations"
-            | "petNotableEvents",
-        updatedAtKey:
-            | "petScheduleUpdatedAt"
-            | "petNapUpdatedAt"
-            | "petWeightUpdatedAt"
-            | "petTrainingSkillUpdatedAt"
-            | "petFixationUpdatedAt"
-            | "petNotableEventUpdatedAt",
-        tombstonesKey:
-            | "petScheduleTombstones"
-            | "petNapTombstones"
-            | "petWeightTombstones"
-            | "petTrainingSkillTombstones"
-            | "petFixationTombstones"
-            | "petNotableEventTombstones",
-        rows: Array<PetScheduleItem | PetNapRecord | PetWeightEntry | PetTrainingSkill | PetFixation | PetNotableEvent>,
-    ): Promise<void> {
-        const stamp = nowTimestamp(this.now());
-        const fields = PET_COLLECTION_TIMESTAMP_FIELDS[recordsKey];
-        const nextRows: Record<string, PetScheduleItem | PetNapRecord | PetWeightEntry | PetTrainingSkill | PetFixation | PetNotableEvent> = {};
-        for (const row of rows) nextRows[row.id] = canonicalizeTimestampFields(clone(row), fields);
-        await this.store.update(this.ownerId, (current) => {
-            const updatedAt = { ...current[updatedAtKey] };
-            const tombstones = { ...current[tombstonesKey] };
-            const currentRows = current[recordsKey];
-            for (const id of Object.keys(nextRows)) {
-                const previous = currentRows[id as string];
-                if (previous === undefined || !equal(previous, nextRows[id as string])) updatedAt[id as string] = stamp;
-                delete tombstones[id as string];
-            }
-            for (const id of Object.keys(currentRows)) {
-                if (nextRows[id]) continue;
-                delete updatedAt[id];
-                tombstones[id] = { id, deletedAt: stamp };
-            }
-            return {
-                ...current,
-                [recordsKey]: nextRows,
-                [updatedAtKey]: updatedAt,
-                [tombstonesKey]: tombstones,
-            };
-        });
-    }
-
-    async savePetScheduleItems(items: PetScheduleItem[]): Promise<void> {
-        await this.savePetCollection("petScheduleItems", "petScheduleUpdatedAt", "petScheduleTombstones", items);
     }
 
     async loadPetScheduleItems(): Promise<PetScheduleItem[]> {
@@ -1262,10 +1010,6 @@ export class StagedDataAccess implements DataAccess {
     async loadPetReminderMarks(): Promise<PetReminderMark[]> {
         const record = this.store.read(this.ownerId);
         return Object.values(record.petReminderMarks).map((mark) => clone(mark));
-    }
-
-    async savePetNapRecords(naps: PetNapRecord[]): Promise<void> {
-        await this.savePetCollection("petNapRecords", "petNapUpdatedAt", "petNapTombstones", naps);
     }
 
     async loadPetNapRecords(): Promise<PetNapRecord[]> {
@@ -1306,22 +1050,9 @@ export class StagedDataAccess implements DataAccess {
         return written;
     }
 
-    async savePetWeightEntries(entries: PetWeightEntry[]): Promise<void> {
-        await this.savePetCollection("petWeightEntries", "petWeightUpdatedAt", "petWeightTombstones", entries);
-    }
-
     async loadPetWeightEntries(): Promise<PetWeightEntry[]> {
         const record = this.store.read(this.ownerId);
         return Object.values(record.petWeightEntries).map((entry) => clone(entry));
-    }
-
-    async savePetTrainingSkills(skills: PetTrainingSkill[]): Promise<void> {
-        await this.savePetCollection(
-            "petTrainingSkills",
-            "petTrainingSkillUpdatedAt",
-            "petTrainingSkillTombstones",
-            skills,
-        );
     }
 
     async loadPetTrainingSkills(): Promise<PetTrainingSkill[]> {
@@ -1329,22 +1060,9 @@ export class StagedDataAccess implements DataAccess {
         return Object.values(record.petTrainingSkills).map((skill) => clone(skill));
     }
 
-    async savePetFixations(fixations: PetFixation[]): Promise<void> {
-        await this.savePetCollection("petFixations", "petFixationUpdatedAt", "petFixationTombstones", fixations);
-    }
-
     async loadPetFixations(): Promise<PetFixation[]> {
         const record = this.store.read(this.ownerId);
         return Object.values(record.petFixations).map((fixation) => clone(fixation));
-    }
-
-    async savePetNotableEvents(events: PetNotableEvent[]): Promise<void> {
-        await this.savePetCollection(
-            "petNotableEvents",
-            "petNotableEventUpdatedAt",
-            "petNotableEventTombstones",
-            events,
-        );
     }
 
     async loadPetNotableEvents(): Promise<PetNotableEvent[]> {

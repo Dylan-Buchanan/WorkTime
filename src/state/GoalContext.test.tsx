@@ -15,6 +15,7 @@ import { makeAppState } from "../test/mockTauri";
 import { buildGoalTrackerFixture, buildArchivedTrackerFixture, buildGoalFixture, buildGoalCheckInFixture, buildGoalFixtureSet, buildNaturalKeyDuplicatesFixture } from "../lib/goals/testFixtures";
 import type { Goal, GoalCheckIn, GoalTracker } from "./types";
 import type { DataAccess, GoalChanges, SyncExecutor, SyncOptions, SyncResult } from "../lib/data/DataAccess";
+import { seedCollections } from "../test/seedCollections";
 
 let api: GoalContextValue;
 function Probe() { api = useGoals(); return null; }
@@ -28,8 +29,16 @@ async function mount(data: DataAccess = new InMemoryDataAccess(makeAppState())) 
     return { data, ...view };
 }
 async function seeded(data: DataAccess = new InMemoryDataAccess(makeAppState())) {
-    const set = buildGoalFixtureSet();
-    await data.saveGoals([set.tracker], set.goals, set.checkIns);
+    const fixtures = buildGoalFixtureSet();
+    await seedCollections(data, {
+        goalTrackers: [fixtures.tracker],
+        goals: fixtures.goals,
+        goalCheckIns: fixtures.checkIns,
+    });
+    // The rows exactly as the batch write boundary stored them (canonical
+    // timestamps, store-owned Edit times); ids and fields match the fixtures.
+    const stored = await data.loadGoals();
+    const set = { tracker: stored.trackers[0], goals: stored.goals, checkIns: stored.checkIns };
     return { data, set };
 }
 function deferred() {
@@ -49,7 +58,15 @@ class ControlledData extends InMemoryDataAccess {
         this.hold = hold;
         return hold;
     }
-    async stage(payload: Payload) { await super.saveGoals(payload.trackers, payload.goals, payload.checkIns); }
+    async stage(payload: Payload) {
+        // Another Surface's write straight into this store: it notifies the way
+        // a remote merge does but is not one of this screen's batches.
+        this.store.goalTrackers = payload.trackers.map(row => ({ ...row }));
+        this.store.goals = payload.goals.map(row => ({ ...row }));
+        this.store.goalCheckIns = payload.checkIns.map(row => ({ ...row }));
+        this.pending += 1;
+        this.notify();
+    }
     override async applyGoalChanges(changes: GoalChanges) {
         const hold = this.hold;
         this.hold = null;
@@ -219,7 +236,7 @@ describe("GoalContext", () => {
         const { data, set } = await seeded();
         const archived = buildGoalTrackerFixture({ id: "archived", isArchived: true });
         const other = buildGoalFixture({ id: "other", trackerId: archived.id, lifecycle: "dropped" });
-        await data.saveGoals([set.tracker, archived], [...set.goals, other], set.checkIns);
+        await seedCollections(data, { goalTrackers: [set.tracker, archived], goals: [...set.goals, other], goalCheckIns: set.checkIns });
         await mount(data);
         const apply = vi.spyOn(data, "applyGoalChanges");
         const first = set.goals[0];
@@ -255,7 +272,7 @@ describe("GoalContext", () => {
         const first = buildGoalTrackerFixture({ id: "tracker-first", name: "First", sortOrder: 0 });
         const second = buildGoalTrackerFixture({ id: "tracker-second", name: "Second", sortOrder: 1 });
         const third = buildGoalTrackerFixture({ id: "tracker-third", name: "Third", sortOrder: 2 });
-        await data.saveGoals([first, second, third], [], []);
+        await seedCollections(data, { goalTrackers: [first, second, third] });
         await mount(data);
         const apply = vi.spyOn(data, "applyGoalChanges");
         await act(async () => {
@@ -282,7 +299,7 @@ describe("GoalContext", () => {
         const data = new InMemoryDataAccess(makeAppState());
         const first = buildGoalTrackerFixture({ id: "tracker-first", name: "First", sortOrder: 0 });
         const second = buildGoalTrackerFixture({ id: "tracker-second", name: "Second", sortOrder: 1 });
-        await data.saveGoals([first, second], [], []);
+        await seedCollections(data, { goalTrackers: [first, second] });
         await mount(data);
         const apply = vi.spyOn(data, "applyGoalChanges");
         expect(() => api.reorderTrackers([second.id, "missing"])).toThrow(RangeError);
@@ -298,7 +315,7 @@ describe("GoalContext", () => {
         const second = buildGoalTrackerFixture({ id: "tracker-second", name: "Second", sortOrder: 1 });
         const earlierArchive = buildArchivedTrackerFixture({ id: "tracker-archive-earlier", name: "Archived earlier", sortOrder: 3 });
         const laterArchive = buildArchivedTrackerFixture({ id: "tracker-archive-later", name: "Archived later", sortOrder: 5 });
-        await data.saveGoals([laterArchive, second, earlierArchive, first], [], []);
+        await seedCollections(data, { goalTrackers: [laterArchive, second, earlierArchive, first] });
         await mount(data);
         const apply = vi.spyOn(data, "applyGoalChanges");
         await act(async () => {
@@ -325,7 +342,7 @@ describe("GoalContext", () => {
         const stored = await data.loadGoals();
         const rest = stored.checkIns.filter(row => row.goalId !== server.goalId || row.periodStart !== server.periodStart);
         await act(async () => {
-            await data.saveGoals(stored.trackers, stored.goals, [...rest, server]);
+            await seedCollections(data, { goalTrackers: stored.trackers, goals: stored.goals, goalCheckIns: [...rest, server] });
             await api.saveCheckIns([{ ...local, did: "Edited offline" }]);
         });
         const saved = await data.loadGoals();
@@ -396,8 +413,14 @@ describe("GoalContext", () => {
         const staged = await data.loadGoals();
         const remoteTracker = buildGoalTrackerFixture({ id: "remote-tracker" });
         const remoteGoal = buildGoalFixture({ id: "remote-goal", trackerId: remoteTracker.id });
+        let storedRemoteTracker!: GoalTracker;
+        let storedRemoteGoal!: Goal;
         await act(async () => {
             await data.stage({ trackers: [{ ...staged.trackers[0], lastBuiltPeriodStart: "2027-01-03" }, remoteTracker], goals: [...staged.goals.map(row => row.id === set.goals[1].id ? { ...row, title: "Untouched remote edit" } : row), remoteGoal], checkIns: staged.checkIns });
+            // Capture the remote-only rows as the batch write boundary stored them.
+            const stagedNow = await data.loadGoals();
+            storedRemoteTracker = stagedNow.trackers.find(row => row.id === remoteTracker.id)!;
+            storedRemoteGoal = stagedNow.goals.find(row => row.id === remoteGoal.id)!;
             api.updateGoal(set.goals[0].id, { notes: "Pending" });
             api.updateTracker(set.tracker.id, { purpose: "Local purpose" });
         });
@@ -405,8 +428,8 @@ describe("GoalContext", () => {
         act(() => { stamped = api.stampBuiltPeriod(set.tracker.id, "2026-11-01"); });
         await act(async () => { hold.gate.resolve(); await stamped; });
         const saved = await data.loadGoals();
-        expect(saved.trackers).toContainEqual(remoteTracker);
-        expect(saved.goals).toContainEqual(remoteGoal);
+        expect(saved.trackers).toContainEqual(storedRemoteTracker);
+        expect(saved.goals).toContainEqual(storedRemoteGoal);
         expect(saved.goals.find(row => row.id === set.goals[1].id)?.title).toBe("Untouched remote edit");
         expect(saved.trackers.find(row => row.id === set.tracker.id)).toMatchObject({ purpose: "Local purpose", lastBuiltPeriodStart: "2027-01-03" });
         expect(saved.goals.find(row => row.id === set.goals[0].id)?.notes).toBe("Pending");
@@ -448,7 +471,13 @@ describe("GoalContext", () => {
         // A store write from elsewhere bumps the revision; the discarded edit stays gone.
         const stored = await data.loadGoals();
         await act(async () => {
-            await data.saveGoals([{ ...stored.trackers[0], name: "Elsewhere" }], stored.goals, stored.checkIns);
+            await data.applyGoalChanges({
+                trackers: { create: [{ ...stored.trackers[0], name: "Elsewhere" }] },
+                goals: { create: stored.goals },
+                checkIns: { create: stored.checkIns },
+            });
+            // Ignore the elsewhere write itself; only an echo of the reload counts.
+            settled.mockClear();
         });
         await waitFor(() => expect(api.state.trackers[set.tracker.id].name).toBe("Elsewhere"));
         expect(settled).not.toHaveBeenCalled();
@@ -459,7 +488,7 @@ describe("GoalContext", () => {
         const { data, set } = await seeded();
         await mount(data);
         const before = api.revision;
-        await act(async () => { await data.saveGoals([{ ...set.tracker, name: "Remote name" }], set.goals, set.checkIns); });
+        await act(async () => { await seedCollections(data, { goalTrackers: [{ ...set.tracker, name: "Remote name" }], goals: set.goals, goalCheckIns: set.checkIns }); });
         await waitFor(() => expect(api.state.trackers[set.tracker.id].name).toBe("Remote name"));
         expect(api.revision).toBeGreaterThan(before);
         const apply = vi.spyOn(data, "applyGoalChanges");

@@ -14,6 +14,7 @@ import { InMemoryDataAccess } from "../../lib/data/InMemoryDataAccess";
 import { makeAppState } from "../../test/mockTauri";
 import { buildGoalFixture, buildGoalTrackerFixture } from "../../lib/goals/testFixtures";
 import type { Goal, GoalCadence, GoalMetric, GoalTracker, Habit } from "../../state/types";
+import { seedCollections } from "../../test/seedCollections";
 
 const goalWrite = vi.hoisted(() => ({ failNext: false }));
 const habitDelete = vi.hoisted(() => ({ failNext: false }));
@@ -89,8 +90,8 @@ async function mountWizard(data: InMemoryDataAccess, tracker: GoalTracker, goal:
 }
 
 async function saveData(data: InMemoryDataAccess, tracker: GoalTracker, goal: Goal, habits: Habit[] = []) {
-    await data.saveHabits(habits, []);
-    await data.saveGoals([tracker], [goal], []);
+    await seedCollections(data, { habits: habits });
+    await seedCollections(data, { goalTrackers: [tracker], goals: [goal] });
 }
 
 function habit(id: string, overrides: Partial<Habit> = {}): Habit {
@@ -416,7 +417,7 @@ describe("HabitConnectWizard", () => {
         const data = new InMemoryDataAccess(makeAppState());
         const tracker = buildGoalTrackerFixture();
         const goal = buildGoalFixture({ trackerId: tracker.id, metric: habitMetric({ habitId: "habit-gone", label: "Read 20 minutes" }) });
-        await data.saveGoals([tracker], [goal], []);
+        await seedCollections(data, { goalTrackers: [tracker], goals: [goal] });
         vi.spyOn(data, "loadHabits").mockReturnValue(new Promise<never>(() => {}));
         await mountWizard(data, tracker, goal, "habit-gone", vi.fn());
 

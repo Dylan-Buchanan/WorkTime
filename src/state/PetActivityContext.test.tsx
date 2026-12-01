@@ -15,6 +15,7 @@ import { ToastProvider } from "./ToastContext";
 import { PetActivityProvider, usePetActivity } from "./PetActivityContext";
 import { makeAppState } from "../test/mockTauri";
 import type { PetActivityRecord, PetActivityType } from "./types";
+import { seedCollections } from "../test/seedCollections";
 
 const OWNER = "owner-1";
 /** Baseline Edit time the staging record last synced at. */
@@ -171,7 +172,7 @@ afterEach(() => {
 describe("PetActivityContext", () => {
     it("hydrates staged activity records", async () => {
         const data = new InMemoryDataAccess(makeAppState());
-        await data.savePetActivityRecords([record("a1", "potty", at(9))]);
+        await seedCollections(data, { petActivity: [record("a1", "potty", at(9))] });
 
         await renderHydrated(data);
         await waitFor(() => expect(screen.getByTestId("count")).toHaveTextContent("1"));
@@ -179,7 +180,7 @@ describe("PetActivityContext", () => {
 
     it("hydrates unknown skill ids without pruning them", async () => {
         const data = new InMemoryDataAccess(makeAppState());
-        await data.savePetActivityRecords([{ ...record("a1", "training", at(9)), skillIds: ["missing-skill"] }]);
+        await seedCollections(data, { petActivity: [{ ...record("a1", "training", at(9)), skillIds: ["missing-skill"] }] });
 
         await renderHydrated(data);
         await waitFor(() => expect(screen.getByTestId("skill-ids")).toHaveTextContent('["missing-skill"]'));
@@ -275,7 +276,7 @@ describe("PetActivityContext", () => {
 
     it("does not allow correcting a record stamped yesterday", async () => {
         const data = new InMemoryDataAccess(makeAppState());
-        await data.savePetActivityRecords([record("old", "potty", YESTERDAY)]);
+        await seedCollections(data, { petActivity: [record("old", "potty", YESTERDAY)] });
 
         await renderHydrated(data);
         await waitFor(() => expect(screen.getByTestId("count")).toHaveTextContent("1"));
@@ -285,24 +286,25 @@ describe("PetActivityContext", () => {
         await waitFor(() => expect(screen.getByTestId("error")).toHaveTextContent("today"));
 
         const [unchanged] = await data.loadPetActivityRecords();
-        expect(unchanged.timestamp).toBe(YESTERDAY.toISOString());
+        expect(unchanged.timestamp).toBe(canonicalTimestamp(YESTERDAY.toISOString()));
     });
 
     it("reloads staged revisions without sending a batch for the reloaded slice", async () => {
         const data = new InMemoryDataAccess(makeAppState());
-        await data.savePetActivityRecords([record("a1", "potty", at(9))]);
+        await seedCollections(data, { petActivity: [record("a1", "potty", at(9))] });
         await renderHydrated(data);
         await waitFor(() => expect(screen.getByTestId("count")).toHaveTextContent("1"));
 
         const apply = vi.spyOn(data, "applyPetActivityChanges");
-        await data.savePetActivityRecords([
+        await seedCollections(data, { petActivity: [
             record("a1", "potty", at(9)),
             record("a2", "training", at(10), 5),
-        ]);
+        ] });
+        // Only the external write above matters; any later batch is an echo.
+        apply.mockClear();
         await waitFor(() => expect(screen.getByTestId("count")).toHaveTextContent("2"));
         await waitFor(async () => expect(await data.loadPetActivityRecords()).toHaveLength(2));
-        // Only the external write above; the provider reloaded without sending a
-        // batch for what it read back.
+        // The provider reloaded without sending a batch for what it read back.
         expect(apply).not.toHaveBeenCalled();
     });
 
@@ -342,7 +344,7 @@ describe("PetActivityContext", () => {
         const store = new LocalStagingStore(window.localStorage);
         const data = stagedData(store);
         const skillTagged = { ...record("a1", "training", at(9)), skillIds: ["sit"] };
-        await data.savePetActivityRecords([skillTagged, record("a2", "potty", at(10))]);
+        await seedCollections(data, { petActivity: [skillTagged, record("a2", "potty", at(10))] });
         await markSynced(store);
         await renderHydrated(data);
         await waitFor(() => expect(screen.getByTestId("count")).toHaveTextContent("2"));
@@ -391,7 +393,7 @@ describe("PetActivityContext", () => {
         const store = new LocalStagingStore(window.localStorage);
         const data = stagedData(store);
         const skillTagged = { ...record("a1", "training", at(9)), skillIds: ["sit"] };
-        await data.savePetActivityRecords([skillTagged]);
+        await seedCollections(data, { petActivity: [skillTagged] });
         await markSynced(store);
         await renderHydrated(data);
         await waitFor(() => expect(screen.getByTestId("count")).toHaveTextContent("1"));
@@ -433,7 +435,7 @@ describe("PetActivityContext", () => {
         const store = new LocalStagingStore(window.localStorage);
         const data = stagedData(store);
         const skillTagged = { ...record("a1", "training", at(9)), skillIds: ["sit"] };
-        await data.savePetActivityRecords([skillTagged]);
+        await seedCollections(data, { petActivity: [skillTagged] });
         await markSynced(store);
         await renderHydrated(data);
         await waitFor(() => expect(screen.getByTestId("count")).toHaveTextContent("1"));

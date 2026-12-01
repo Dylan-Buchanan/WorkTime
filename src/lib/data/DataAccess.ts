@@ -178,43 +178,33 @@ export interface DataAccess {
     resetAppState(): Promise<EngineResult<AppStateData>>;
     savePMState(state: SyncedPMState): Promise<void>;
     loadPMState(): Promise<SyncedPMState | null>;
-    /** Full desired set, including archived trackers and achieved/dropped goals. */
-    saveGoals(trackers: GoalTracker[], goals: Goal[], checkIns: GoalCheckIn[]): Promise<void>;
     /** Applies only the listed tracker/goal/check-in creates, field patches and deletes in one write. */
     applyGoalChanges(changes: GoalChanges): Promise<void>;
     loadGoals(): Promise<{ trackers: GoalTracker[]; goals: Goal[]; checkIns: GoalCheckIn[] }>;
-    saveHabits(habits: Habit[], completions: HabitCompletion[]): Promise<void>;
     /** Applies only the listed habit/completion creates, field patches and deletes in one write. */
     applyHabitChanges(changes: HabitChanges): Promise<void>;
     loadHabits(): Promise<{ habits: Habit[]; completions: HabitCompletion[] }>;
-    saveTodos(todos: Todo[], completions: TodoCompletion[]): Promise<void>;
     /** Applies only the listed to-do/completion creates, field patches and deletes in one write. */
     applyTodoChanges(changes: TodoChanges): Promise<void>;
     loadTodos(): Promise<{ todos: Todo[]; completions: TodoCompletion[] }>;
-    savePetActivityRecords(records: PetActivityRecord[]): Promise<void>;
     /** Applies only the listed pet activity creates, field patches and deletes in one write. */
     applyPetActivityChanges(changes: RecordChanges<PetActivityRecord>): Promise<void>;
     loadPetActivityRecords(): Promise<PetActivityRecord[]>;
     /** Stages the single pet profile; `null` clears it locally. */
     savePetProfile(profile: PetProfile | null): Promise<void>;
     loadPetProfile(): Promise<PetProfile | null>;
-    savePetScheduleItems(items: PetScheduleItem[]): Promise<void>;
     loadPetScheduleItems(): Promise<PetScheduleItem[]>;
     /** Intentionally owner-local reminder dedup state; remote transport is deferred. */
     savePetReminderMarks(marks: PetReminderMark[]): Promise<void>;
     loadPetReminderMarks(): Promise<PetReminderMark[]>;
-    savePetNapRecords(naps: PetNapRecord[]): Promise<void>;
     loadPetNapRecords(): Promise<PetNapRecord[]>;
-    savePetWeightEntries(entries: PetWeightEntry[]): Promise<void>;
     loadPetWeightEntries(): Promise<PetWeightEntry[]>;
     loadEnergyEntries(): Promise<EnergyEntry[]>;
     createEnergyEntry(entry: EnergyEntry): Promise<boolean>;
     setEnergyRating(workWindowId: string, patch: EnergyRatingPatch, updatedAt: string): Promise<boolean>;
-    savePetTrainingSkills(skills: PetTrainingSkill[]): Promise<void>;
     loadPetTrainingSkills(): Promise<PetTrainingSkill[]>;
-    savePetFixations(fixations: PetFixation[]): Promise<void>;
     loadPetFixations(): Promise<PetFixation[]>;
-    savePetNotableEvents(events: PetNotableEvent[]): Promise<void>;
+
     /**
      * Applies only the listed pet collection creates, field patches and deletes
      * in one write. `kind` selects schedule items, naps, weight entries,

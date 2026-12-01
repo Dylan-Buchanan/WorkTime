@@ -32,6 +32,7 @@ import type {
     PetWeightEntry,
 } from "../../state/types";
 import type { Todo, TodoCompletion } from "../todos";
+import { seedCollections } from "../../test/seedCollections";
 
 const OWNER_A = "owner-a";
 const OWNER_B = "owner-b";
@@ -783,7 +784,7 @@ describe("StagedDataAccess", () => {
             createTaskId: () => "task-1",
         });
         await data.savePMState({ projects: {}, tasks: {}, meta: { initializedAt: "pm-time" } });
-        await data.saveHabits([H("h1", { name: "Survivor habit" })], [HC("c1", "h1", { bucket: "2026-01-02" })]);
+        await seedCollections(data, { habits: [H("h1", { name: "Survivor habit" })], habitCompletions: [HC("c1", "h1", { bucket: "2026-01-02" })] });
         await data.createTask("Doomed", 1);
 
         const result = await data.resetAppState();
@@ -808,12 +809,13 @@ describe("StagedDataAccess", () => {
         expect(record.habits.h1.name).toBe("Survivor habit");
         expect(record.habitCompletions.c1.bucket).toBe("2026-01-02");
         expect(await data.loadHabits()).toEqual({
-            habits: [H("h1", { name: "Survivor habit" })],
-            completions: [HC("c1", "h1", { bucket: "2026-01-02" })],
+            // The batch write boundary owns the value-carried Edit time.
+            habits: [{ ...H("h1", { name: "Survivor habit" }), updatedAt: "2026-01-03T00:00:00.000000Z" }],
+            completions: [{ ...HC("c1", "h1", { bucket: "2026-01-02" }), updatedAt: "2026-01-03T00:00:00.000000Z" }],
         });
     });
 
-    it("stages habit and completion saves with stamps, tombstones, and zero network calls", async () => {
+    it("stages habit and completion batches with stamps, tombstones, and zero network calls", async () => {
         const { executor, sync } = makeSyncExecutor();
         const store = new LocalStagingStore(window.localStorage);
         const data = new StagedDataAccess(OWNER_A, store, executor, {
@@ -832,16 +834,13 @@ describe("StagedDataAccess", () => {
             habitCompletions: { c1: HC("c1", "h1") },
         }));
 
-        await data.saveHabits(
-            [
+        await seedCollections(data, { habits: [
                 H("h1", { name: "Changed" }), // changed -> fresh stamp
                 H("h2", { name: "New" }),     // new -> stamp
-            ],
-            [
+            ], habitCompletions: [
                 HC("c1", "h1"),                          // unchanged -> kept, no tombstone
                 HC("c2", "h1", { bucket: "2026-01-03" }), // new
-            ],
-        );
+            ] });
 
         const record = store.read(OWNER_A);
         expect(sync).not.toHaveBeenCalled();
@@ -853,8 +852,9 @@ describe("StagedDataAccess", () => {
         expect(record.habitTombstones).toEqual({});
         expect(record.habitCompletionTombstones).toEqual({});
 
-        // Removals stage id-keyed tombstones and clear stamps.
-        await data.saveHabits([], []);
+        // Explicit deletes stage id-keyed tombstones and clear stamps; deleting
+        // a habit also removes its completions with the parent as provenance.
+        await data.applyHabitChanges({ habits: { delete: ["h1", "h2"] } });
         const removed = store.read(OWNER_A);
         expect(removed.habits).toEqual({});
         expect(removed.habitCompletions).toEqual({});
@@ -865,7 +865,7 @@ describe("StagedDataAccess", () => {
         expect(removed.habitCompletionTombstones.c2).toEqual({ id: "c2", deletedAt: "2026-01-02T00:00:00.000000Z", habitId: "h1" });
 
         // Reintroducing an id clears its tombstone and re-stamps it.
-        await data.saveHabits([H("h1", { name: "Back" })], [HC("c1", "h1")]);
+        await seedCollections(data, { habits: [H("h1", { name: "Back" })], habitCompletions: [HC("c1", "h1")] });
         const back = store.read(OWNER_A);
         expect(back.habits.h1.name).toBe("Back");
         expect(back.habitTombstones.h1).toBeUndefined();
@@ -888,7 +888,7 @@ describe("StagedDataAccess", () => {
             now: () => new Date("2026-01-02T00:00:00.000000Z"),
         });
 
-        await data.savePetActivityRecords([PA("pa1", "potty"), PA("pa2", "training", { durationMinutes: 10 })]);
+        await seedCollections(data, { petActivity: [PA("pa1", "potty"), PA("pa2", "training", { durationMinutes: 10 })] });
         let record = store.read(OWNER_A);
         expect(sync).not.toHaveBeenCalled();
         expect(record.petActivityRecords.pa1.activityType).toBe("potty");
@@ -897,15 +897,21 @@ describe("StagedDataAccess", () => {
         expect(record.petActivityUpdatedAt.pa2).toBe("2026-01-02T00:00:00.000000Z");
         expect(record.petActivityTombstones).toEqual({});
 
-        // Unchanged rows keep their stamp; removals stage id-keyed tombstones.
-        await data.savePetActivityRecords([PA("pa1", "potty")]);
+        // An identical create writes nothing; an explicit delete stages the
+        // id-keyed tombstone and a re-create clears it.
+        await seedCollections(data, { petActivity: [PA("pa1", "potty")] });
         record = store.read(OWNER_A);
         expect(record.petActivityUpdatedAt.pa1).toBe("2026-01-02T00:00:00.000000Z");
+        expect(record.petActivityUpdatedAt.pa2).toBe("2026-01-02T00:00:00.000000Z");
+        expect(record.petActivityTombstones).toEqual({});
+
+        await data.applyPetActivityChanges({ delete: ["pa2"] });
+        record = store.read(OWNER_A);
         expect(record.petActivityUpdatedAt.pa2).toBeUndefined();
         expect(record.petActivityTombstones.pa2).toEqual({ id: "pa2", deletedAt: "2026-01-02T00:00:00.000000Z" });
 
         // Reintroducing an id clears its tombstone.
-        await data.savePetActivityRecords([PA("pa2", "training")]);
+        await seedCollections(data, { petActivity: [PA("pa2", "training")] });
         record = store.read(OWNER_A);
         expect(record.petActivityTombstones.pa2).toBeUndefined();
 
@@ -962,9 +968,9 @@ describe("StagedDataAccess", () => {
             now: () => new Date("2026-01-02T00:00:00.000000Z"),
         });
 
-        await data.savePetScheduleItems([PSI("s1"), PSI("s2", { activityType: "training" })]);
-        await data.savePetNapRecords([PN("n1", { end: "2026-01-01T13:40:00.000000Z" })]);
-        await data.savePetWeightEntries([PW("w1")]);
+        await seedCollections(data, { petSchedule: [PSI("s1"), PSI("s2", { activityType: "training" })] });
+        await seedCollections(data, { petNaps: [PN("n1", { end: "2026-01-01T13:40:00.000000Z" })] });
+        await seedCollections(data, { petWeights: [PW("w1")] });
 
         let record = store.read(OWNER_A);
         expect(sync).not.toHaveBeenCalled();
@@ -976,21 +982,21 @@ describe("StagedDataAccess", () => {
         expect(record.petWeightEntries.w1.weight).toBe(4.2);
         expect(record.petWeightUpdatedAt.w1).toBe("2026-01-02T00:00:00.000000Z");
 
-        // Removals stage id-keyed tombstones; re-adding clears them.
-        await data.savePetScheduleItems([PSI("s1")]);
+        // Explicit deletes stage id-keyed tombstones; re-adding clears them.
+        await data.applyPetCollectionChanges("schedule", { delete: ["s2"] });
         record = store.read(OWNER_A);
         expect(record.petScheduleUpdatedAt.s2).toBeUndefined();
         expect(record.petScheduleTombstones.s2).toEqual({ id: "s2", deletedAt: "2026-01-02T00:00:00.000000Z" });
-        await data.savePetScheduleItems([PSI("s1"), PSI("s2")]);
+        await seedCollections(data, { petSchedule: [PSI("s1"), PSI("s2")] });
         record = store.read(OWNER_A);
         expect(record.petScheduleTombstones.s2).toBeUndefined();
-        await data.savePetNapRecords([]);
-        await data.savePetWeightEntries([]);
+        await data.applyPetCollectionChanges("nap", { delete: ["n1"] });
+        await data.applyPetCollectionChanges("weight", { delete: ["w1"] });
         record = store.read(OWNER_A);
         expect(record.petNapTombstones.n1).toEqual({ id: "n1", deletedAt: "2026-01-02T00:00:00.000000Z" });
         expect(record.petWeightTombstones.w1).toEqual({ id: "w1", deletedAt: "2026-01-02T00:00:00.000000Z" });
-        await data.savePetNapRecords([PN("n1")]);
-        await data.savePetWeightEntries([PW("w1")]);
+        await seedCollections(data, { petNaps: [PN("n1")] });
+        await seedCollections(data, { petWeights: [PW("w1")] });
         record = store.read(OWNER_A);
         expect(record.petNapTombstones.n1).toBeUndefined();
         expect(record.petWeightTombstones.w1).toBeUndefined();
@@ -1014,14 +1020,14 @@ describe("StagedDataAccess", () => {
         const data = new StagedDataAccess(OWNER_A, store, executor, { now: () => current });
 
         const reference = { scheduleItemId: "training", scheduleOccurrenceStart: "2026-01-01T08:00:00.000000Z" };
-        await data.savePetActivityRecords([PA("pa1", "training", { skillIds: ["sit", "unknown"], ...reference })]);
+        await seedCollections(data, { petActivity: [PA("pa1", "training", { skillIds: ["sit", "unknown"], ...reference })] });
         expect((await data.loadPetActivityRecords())[0].skillIds).toEqual(["sit", "unknown"]);
         const reloaded = new StagedDataAccess(OWNER_A, new LocalStagingStore(window.localStorage), executor);
         expect((await reloaded.loadPetActivityRecords())[0]).toMatchObject(reference);
         expect(store.read(OWNER_A).petActivityUpdatedAt.pa1).toBe(nowTimestamp(current));
 
         current = new Date("2026-01-03T00:00:00.000000Z");
-        await data.savePetActivityRecords([PA("pa1", "training", { skillIds: ["stay"], ...reference })]);
+        await seedCollections(data, { petActivity: [PA("pa1", "training", { skillIds: ["stay"], ...reference })] });
         expect(store.read(OWNER_A).petActivityRecords.pa1.skillIds).toEqual(["stay"]);
         expect(store.read(OWNER_A).petActivityRecords.pa1).toMatchObject(reference);
         expect(store.read(OWNER_A).petActivityUpdatedAt.pa1).toBe(nowTimestamp(current));
@@ -1051,8 +1057,8 @@ describe("StagedDataAccess", () => {
             now: () => new Date("2026-01-02T00:00:00.000000Z"),
         });
 
-        await data.savePetTrainingSkills([PK("k1"), PK("k2", { status: "reliable" })]);
-        await data.savePetFixations([PF("f1"), PF("f2", { resolvedAt: "2026-01-01T00:00:00.000000Z", resolutionNote: "grew out of it" })]);
+        await seedCollections(data, { petTrainingSkills: [PK("k1"), PK("k2", { status: "reliable" })] });
+        await seedCollections(data, { petFixations: [PF("f1"), PF("f2", { resolvedAt: "2026-01-01T00:00:00.000000Z", resolutionNote: "grew out of it" })] });
 
         let record = store.read(OWNER_A);
         expect(sync).not.toHaveBeenCalled();
@@ -1064,14 +1070,14 @@ describe("StagedDataAccess", () => {
         expect(record.petFixationUpdatedAt.f1).toBe("2026-01-02T00:00:00.000000Z");
         expect(record.petFixationTombstones).toEqual({});
 
-        // Removals stage id-keyed tombstones; re-adding clears them.
-        await data.savePetTrainingSkills([PK("k1")]);
-        await data.savePetFixations([PF("f1")]);
+        // Explicit deletes stage id-keyed tombstones; re-adding clears them.
+        await data.applyPetCollectionChanges("trainingSkill", { delete: ["k2"] });
+        await data.applyPetCollectionChanges("fixation", { delete: ["f2"] });
         record = store.read(OWNER_A);
         expect(record.petTrainingSkillTombstones.k2).toEqual({ id: "k2", deletedAt: "2026-01-02T00:00:00.000000Z" });
         expect(record.petFixationTombstones.f2).toEqual({ id: "f2", deletedAt: "2026-01-02T00:00:00.000000Z" });
-        await data.savePetTrainingSkills([PK("k1"), PK("k2")]);
-        await data.savePetFixations([PF("f1"), PF("f2")]);
+        await seedCollections(data, { petTrainingSkills: [PK("k1"), PK("k2")] });
+        await seedCollections(data, { petFixations: [PF("f1"), PF("f2")] });
         record = store.read(OWNER_A);
         expect(record.petTrainingSkillTombstones.k2).toBeUndefined();
         expect(record.petFixationTombstones.f2).toBeUndefined();
@@ -1092,7 +1098,7 @@ describe("StagedDataAccess", () => {
             now: () => new Date("2026-01-02T00:00:00.000000Z"),
         });
 
-        await data.savePetNotableEvents([PE("e1"), PE("e2", { title: "First wag" })]);
+        await seedCollections(data, { petNotableEvents: [PE("e1"), PE("e2", { title: "First wag" })] });
         let record = store.read(OWNER_A);
         expect(sync).not.toHaveBeenCalled();
         expect(record.petNotableEvents.e2.title).toBe("First wag");
@@ -1100,12 +1106,12 @@ describe("StagedDataAccess", () => {
         expect(record.petNotableEventUpdatedAt.e2).toBe("2026-01-02T00:00:00.000000Z");
         expect(record.petNotableEventTombstones).toEqual({});
 
-        // Removals stage id-keyed tombstones; re-adding clears them.
-        await data.savePetNotableEvents([PE("e1")]);
+        // An explicit delete stages the id-keyed tombstone; a re-create clears it.
+        await data.applyPetCollectionChanges("notableEvent", { delete: ["e2"] });
         record = store.read(OWNER_A);
         expect(record.petNotableEventUpdatedAt.e2).toBeUndefined();
         expect(record.petNotableEventTombstones.e2).toEqual({ id: "e2", deletedAt: "2026-01-02T00:00:00.000000Z" });
-        await data.savePetNotableEvents([PE("e1"), PE("e2")]);
+        await seedCollections(data, { petNotableEvents: [PE("e1"), PE("e2")] });
         record = store.read(OWNER_A);
         expect(record.petNotableEventTombstones.e2).toBeUndefined();
 
@@ -1135,9 +1141,9 @@ describe("StagedDataAccess", () => {
             habitCompletions: { c1: HC("c1", "h1") },
         }));
 
-        // Unchecking one completion while the habit stays in the desired set is
-        // an individual delete with no cascade provenance.
-        await data.saveHabits([H("h1", { name: "Original" })], []);
+        // Unchecking one completion while the habit stays in the store is an
+        // individual delete with no cascade provenance.
+        await data.applyHabitChanges({ completions: { delete: ["c1"] } });
         const unchecked = store.read(OWNER_A);
         expect(unchecked.habitCompletionTombstones.c1).toEqual({
             id: "c1",
@@ -1149,7 +1155,7 @@ describe("StagedDataAccess", () => {
         // uncheck: the completion was removed while the habit was still live, so
         // its tombstone must stay an unconditional identity delete even if the
         // habit is revived by another device.
-        await data.saveHabits([], []);
+        await data.applyHabitChanges({ habits: { delete: ["h1"] } });
         const deleted = store.read(OWNER_A);
         expect(deleted.habitTombstones.h1).toEqual({ id: "h1", deletedAt: "2026-01-02T00:00:00.000000Z" });
         expect(deleted.habitCompletionTombstones.c1).toEqual({
@@ -1162,7 +1168,7 @@ describe("StagedDataAccess", () => {
         const { executor, sync } = makeSyncExecutor();
         const store = new LocalStagingStore(window.localStorage);
         const data = new StagedDataAccess(OWNER_A, store, executor, { now: () => new Date("2026-01-02T00:00:00.000000Z") });
-        await data.saveTodos([TD("todo-1", { dueDate: "2026-01-03" })], [TC("completion-1", "todo-1")]);
+        await seedCollections(data, { todos: [TD("todo-1", { dueDate: "2026-01-03" })], todoCompletions: [TC("completion-1", "todo-1")] });
         expect(sync).not.toHaveBeenCalled();
         expect(store.read(OWNER_A).todoUpdatedAt["todo-1"]).toBe("2026-01-02T00:00:00.000000Z");
         const loaded = await data.loadTodos();
@@ -1170,7 +1176,7 @@ describe("StagedDataAccess", () => {
         loaded.todos[0].title = "mutated";
         expect((await data.loadTodos()).todos[0].title).toBe("Todo todo-1");
 
-        await data.saveTodos([], []);
+        await data.applyTodoChanges({ todos: { delete: ["todo-1"] } });
         expect(store.read(OWNER_A).todoTombstones["todo-1"]).toEqual({
             id: "todo-1", deletedAt: "2026-01-02T00:00:00.000000Z",
         });
@@ -1224,22 +1230,23 @@ describe("StagedDataAccess", () => {
             now: () => new Date("2026-01-04T05:06:07.123Z"),
         });
 
-        await data.saveHabits([H("h1", {
+        await seedCollections(data, { habits: [H("h1", {
             createdAt: "2026-01-01T00:00:00+00:00",
             updatedAt: "2026-01-02T03:04:05.12+00:00",
-        })], []);
-        await data.saveTodos([TD("td1", {
+        })] });
+        await seedCollections(data, { todos: [TD("td1", {
             dueDate: "2026-01-07",
             createdAt: "2026-01-01T00:00:00Z",
             updatedAt: "2026-01-02T03:04:05.123+00:00",
-        })], []);
+        })] });
 
         const record = store.read(OWNER_A);
         expect(record.habits.h1.createdAt).toBe("2026-01-01T00:00:00.000000Z");
-        expect(record.habits.h1.updatedAt).toBe("2026-01-02T03:04:05.120000Z");
+        // The batch write owns the value-carried Edit time, so it is the write stamp.
+        expect(record.habits.h1.updatedAt).toBe("2026-01-04T05:06:07.123000Z");
         expect(record.habitUpdatedAt.h1).toBe("2026-01-04T05:06:07.123000Z");
         expect(record.todos.td1.createdAt).toBe("2026-01-01T00:00:00.000000Z");
-        expect(record.todos.td1.updatedAt).toBe("2026-01-02T03:04:05.123000Z");
+        expect(record.todos.td1.updatedAt).toBe("2026-01-04T05:06:07.123000Z");
         // Date-only fields are never treated as timestamps.
         expect(record.todos.td1.dueDate).toBe("2026-01-07");
         expect(record.todoUpdatedAt.td1).toBe("2026-01-04T05:06:07.123000Z");

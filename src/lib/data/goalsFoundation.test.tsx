@@ -12,6 +12,7 @@ import { buildPushPlan, commitAcknowledgedPush, mergePulledSnapshot, pendingReco
 import { isPlanNonEmpty, pushedSnapshotFromPlan } from "./sync/SyncCoordinator";
 import type { SyncExecutor } from "./DataAccess";
 import { canonicalTimestamp, canonicalizeTimestampFields, VALUE_TIMESTAMP_FIELDS } from "./sync/timestamps";
+import { seedCollections } from "../../test/seedCollections";
 
 const OWNER = "goals-owner";
 const T0 = canonicalTimestamp("2026-10-01T12:00:00.000Z");
@@ -72,15 +73,23 @@ describe("goals staged sync foundation", () => {
         await waitFor(() => expect(loaded).toHaveBeenCalledWith({ trackers: [], goals: [], checkIns: [] }));
         const expected = { ...v8, ...emptyGoals, schemaVersion: 13, lastSynced: { ...snapshot, ...emptyGoals } };
         expect(store.read(OWNER)).toEqual(expected);
-        // Persist by the ordinary full-set writer, then load from a new store instance.
-        await data.saveGoals([], [], []);
-        expect(new LocalStagingStore(window.localStorage).read(OWNER)).toEqual({ ...expected, revision: 18 });
+        // Persist one goal row through the ordinary batch writer, then load from
+        // a new store instance to prove the upgraded record is on disk.
+        const created = canonicalizeTimestampFields(
+            createGoalTracker({ name: "First goals row", cadence: { kind: "every-n-weeks", weekday: 0, intervalWeeks: 2 }, cadenceAnchorAt: "2026-10-04" }, new Date(T1), "created"),
+            VALUE_TIMESTAMP_FIELDS.goalTracker,
+        );
+        await seedCollections(data, { goalTrackers: [created] });
+        const reloaded = new LocalStagingStore(window.localStorage).read(OWNER);
+        expect(reloaded.revision).toBe(18);
+        expect(reloaded.goalTrackers).toEqual({ created: { ...created, updatedAt: T1 } });
+        expect(reloaded.goalTrackerUpdatedAt).toEqual({ created: T1 });
         expect(JSON.parse(window.localStorage.getItem(stagingKey(OWNER))!).schemaVersion).toBe(13);
     });
 
     it("stamps changed rows only, clones inputs, isolates owners and rejects backwards built keys atomically", async () => {
         const { store, data } = setup();
-        await data.saveGoals([tracker], [goal], [check]);
+        await seedCollections(data, { goalTrackers: [tracker], goals: [goal], goalCheckIns: [check] });
         // No baseline yet, so the pending rule is empty; the staged goal rows are
         // still unsynced work and stay visible to the recovery banner/close dialog.
         expect(data.pendingCount()).toBe(0);
@@ -92,11 +101,11 @@ describe("goals staged sync foundation", () => {
         await store.update(OWNER, record => commitAcknowledgedPush(record, plan, pushed));
         expect(data.pendingCount()).toBe(0);
         const built = { ...tracker, lastBuiltPeriodStart: "2026-10-04" as const };
-        await data.saveGoals([built], [goal], [check]);
+        await seedCollections(data, { goalTrackers: [built], goals: [goal], goalCheckIns: [check] });
         expect(store.read(OWNER).goalUpdatedAt).toEqual({});
         expect(store.read(OWNER).goalCheckInUpdatedAt).toEqual({});
         const before = store.read(OWNER);
-        await expect(data.saveGoals([tracker], [goal], [check])).rejects.toThrow("cannot move backwards");
+        await expect(seedCollections(data, { goalTrackers: [tracker], goals: [goal], goalCheckIns: [check] })).rejects.toThrow("cannot move backwards");
         expect(store.read(OWNER)).toEqual(before);
         const result = await data.loadGoals(); result.goals[0].metric!.current = 999;
         expect((await data.loadGoals()).goals[0].metric!.current).toBe(1);
@@ -112,12 +121,12 @@ describe("goals staged sync foundation", () => {
         await store.update(OWNER, row => ({ ...row, goals: {}, goalTombstones: { goal: { id: "goal", deletedAt: T1 } } }));
         expect(data.pendingCount()).toBe(1);
         expect(buildPushPlan(store.read(OWNER), now).goalTombstones).toEqual([{ id: "goal", deletedAt: T1 }]);
-        await data.saveGoals([tracker], [goal], [check]);
+        await seedCollections(data, { goalTrackers: [tracker], goals: [goal], goalCheckIns: [check] });
         expect(store.read(OWNER).goalTombstones).toEqual({});
-        await data.saveGoals([{ ...tracker, name: "Changed" }], [goal], [check]);
-        // The re-added goal equals its Last-synced copy, so only the changed
-        // tracker is a record the next sync would send.
-        expect(data.pendingCount()).toBe(1);
+        await seedCollections(data, { goalTrackers: [{ ...tracker, name: "Changed" }], goals: [goal], goalCheckIns: [check] });
+        // The re-added goal carries its batch write stamp, so it must re-push;
+        // the changed tracker is the second record the next sync would send.
+        expect(data.pendingCount()).toBe(2);
         await data.discardPendingChanges();
         expect(await data.loadGoals()).toEqual({ trackers: [tracker], goals: [goal], checkIns: [check] });
         expect(data.pendingCount()).toBe(0);
@@ -135,70 +144,79 @@ describe("goals staged sync foundation", () => {
         remote.goalCheckIns.check = { value: check, updatedAt: T0 };
         await bootstrap(store, remote);
         // Every save supplies the complete domain; only the selected row changes.
-        await data.saveGoals(
-            [{ ...tracker, name: collection === "goalTrackers" ? "Changed" : tracker.name }],
-            [{ ...goal, title: collection === "goals" ? "Changed" : goal.title }],
-            [{ ...check, did: collection === "goalCheckIns" ? "Changed" : check.did }],
-        );
+        await seedCollections(data, { goalTrackers: [{ ...tracker, name: collection === "goalTrackers" ? "Changed" : tracker.name }], goals: [{ ...goal, title: collection === "goals" ? "Changed" : goal.title }], goalCheckIns: [{ ...check, did: collection === "goalCheckIns" ? "Changed" : check.did }] });
         const beforePush = store.read(OWNER);
         const plan = buildPushPlan(beforePush, now);
         expect(plan[upserts]).toHaveLength(1);
-        await data.saveGoals([tracker], [goal], [check]);
+        await seedCollections(data, { goalTrackers: [tracker], goals: [goal], goalCheckIns: [check] });
         // The injected clock never advances, so ordering must come from the writer.
         const pushedB = pushedSnapshotFromPlan(beforePush, plan);
         await store.update(OWNER, row => commitAcknowledgedPush(row, plan, pushedB));
         const reverted = store.read(OWNER);
-        expect(reverted[collection][id]).toEqual(remote[collection][id].value);
+        // The batch writer owns the value-carried Edit time, so the reverted row
+        // carries the reversion's write stamp while its fields match the baseline.
+        expect(reverted[collection][id]).toEqual({
+            ...remote[collection][id].value,
+            updatedAt: reverted[stamps][id],
+        });
         expect(reverted[stamps][id] > beforePush[stamps][id]).toBe(true);
         expect(data.pendingCount()).toBe(1);
         const reversionPlan = buildPushPlan(reverted, now);
-        expect(reversionPlan[upserts]).toEqual([{ value: remote[collection][id].value, updatedAt: reverted[stamps][id] }]);
+        expect(reversionPlan[upserts]).toEqual([{ value: reverted[collection][id], updatedAt: reverted[stamps][id] }]);
         const merged = mergePulledSnapshot(reverted, pushedB, now).record;
-        expect(merged[collection][id]).toEqual(remote[collection][id].value);
+        expect(merged[collection][id]).toEqual(reverted[collection][id]);
         const nextPlan = buildPushPlan(merged, now);
         const pushedA = pushedSnapshotFromPlan(merged, nextPlan);
-        expect(pushedA[collection][id].value).toEqual(remote[collection][id].value);
+        expect(pushedA[collection][id].value).toEqual(reverted[collection][id]);
         await store.update(OWNER, () => commitAcknowledgedPush(merged, nextPlan, pushedA));
         await store.update(OWNER, row => mergePulledSnapshot(row, pushedA, now).record);
-        expect(await data.loadGoals()).toEqual({ trackers: [tracker], goals: [goal], checkIns: [check] });
+        expect(await data.loadGoals()).toEqual({
+            trackers: collection === "goalTrackers" ? [reverted[collection][id]] : [tracker],
+            goals: collection === "goals" ? [reverted[collection][id]] : [goal],
+            checkIns: collection === "goalCheckIns" ? [reverted[collection][id]] : [check],
+        });
         expect(data.pendingCount()).toBe(0);
         expect(isPlanNonEmpty(buildPushPlan(store.read(OWNER), now))).toBe(false);
     });
 
-    it("keeps repeated identical full-set saves as no-ops for synced and pending rows", async () => {
+    it("keeps repeated identical batch creates as no-ops for synced and pending rows", async () => {
         const { store, data } = setup();
         const remote = baseline();
         remote.goalTrackers.tracker = { value: tracker, updatedAt: T0 };
         remote.goals.goal = { value: goal, updatedAt: T0 };
         remote.goalCheckIns.check = { value: check, updatedAt: T0 };
         await bootstrap(store, remote);
-        await data.saveGoals([tracker], [goal], [check]);
+        await seedCollections(data, { goalTrackers: [tracker], goals: [goal], goalCheckIns: [check] });
         expect(data.pendingCount()).toBe(0);
         expect(isPlanNonEmpty(buildPushPlan(store.read(OWNER), now))).toBe(false);
         const changedTracker = { ...tracker, name: "Changed" };
         const changed = { ...goal, title: "Changed" };
         const changedCheck = { ...check, did: "Changed" };
-        await data.saveGoals([changedTracker], [changed], [changedCheck]);
+        await seedCollections(data, { goalTrackers: [changedTracker], goals: [changed], goalCheckIns: [changedCheck] });
         const before = store.read(OWNER);
-        await data.saveGoals([structuredClone(changedTracker)], [structuredClone(changed)], [structuredClone(changedCheck)]);
+        await seedCollections(data, { goalTrackers: [structuredClone(changedTracker)], goals: [structuredClone(changed)], goalCheckIns: [structuredClone(changedCheck)] });
         const after = store.read(OWNER);
         expect(after.goalTrackerUpdatedAt).toEqual(before.goalTrackerUpdatedAt);
         expect(after.goalUpdatedAt).toEqual(before.goalUpdatedAt);
         expect(after.goalCheckInUpdatedAt).toEqual(before.goalCheckInUpdatedAt);
-        // Storage revisions advance on each save; the transport content stays identical.
-        expect(buildPushPlan(after, now)).toEqual({ ...buildPushPlan(before, now), baseRevision: after.revision });
+        // An identical batch writes nothing at all: no revision bump, same plan.
+        expect(after.revision).toBe(before.revision);
+        expect(buildPushPlan(after, now)).toEqual(buildPushPlan(before, now));
     });
 
-    it("writes structural omission tombstones and clears them on a complete-set re-add", async () => {
+    it("stages explicit goal deletes as tombstones and clears them on a re-add", async () => {
         const { store, data } = setup();
         const remote = baseline();
         remote.goalTrackers.tracker = { value: tracker, updatedAt: T0 };
         remote.goals.goal = { value: goal, updatedAt: T0 };
         remote.goalCheckIns.check = { value: check, updatedAt: T0 };
         await bootstrap(store, remote);
-        // Deliberately exercise the structural diff with an empty entire desired set.
-        // Production callers retain all rows and use archive/lifecycle changes.
-        await data.saveGoals([], [], []);
+        // Only the listed ids are deleted; records the batch does not name stay.
+        await data.applyGoalChanges({
+            trackers: { delete: ["tracker"] },
+            goals: { delete: ["goal"] },
+            checkIns: { delete: ["check"] },
+        });
         const omitted = store.read(OWNER);
         expect(omitted.goalTrackerTombstones).toEqual({ tracker: { id: "tracker", deletedAt: T1 } });
         expect(omitted.goalTombstones).toEqual({ goal: { id: "goal", deletedAt: T1 } });
@@ -211,12 +229,16 @@ describe("goals staged sync foundation", () => {
         expect(plan.goalTrackerTombstones).toEqual([{ id: "tracker", deletedAt: T1 }]);
         expect(plan.goalTombstones).toEqual([{ id: "goal", deletedAt: T1 }]);
         expect(plan.goalCheckInTombstones).toEqual([{ id: "check", deletedAt: T1 }]);
-        await data.saveGoals([tracker], [goal], [check]);
+        await seedCollections(data, { goalTrackers: [tracker], goals: [goal], goalCheckIns: [check] });
         const restored = store.read(OWNER);
         expect(restored.goalTrackerTombstones).toEqual({});
         expect(restored.goalTombstones).toEqual({});
         expect(restored.goalCheckInTombstones).toEqual({});
-        expect(await data.loadGoals()).toEqual({ trackers: [tracker], goals: [goal], checkIns: [check] });
+        expect(await data.loadGoals()).toEqual({
+            trackers: [{ ...tracker, updatedAt: T1 }],
+            goals: [{ ...goal, updatedAt: T1 }],
+            checkIns: [{ ...check, updatedAt: T1 }],
+        });
         const other = new StagedDataAccess("other", store, { sync: vi.fn() } as unknown as SyncExecutor);
         expect(await other.loadGoals()).toEqual({ trackers: [], goals: [], checkIns: [] });
         expect(other.pendingCount()).toBe(0);
@@ -224,21 +246,22 @@ describe("goals staged sync foundation", () => {
 
     it.each([T0, T1, T2])("uses whole-row LWW for nested metric and planned values (%s)", async stamp => {
         const { store, data } = setup(); await bootstrap(store);
-        await data.saveGoals([tracker], [goal], [check]);
+        await seedCollections(data, { goalTrackers: [tracker], goals: [goal], goalCheckIns: [check] });
         const remote = baseline();
         const remoteGoal = { ...goal, title: "Remote", metric: { ...goal.metric!, current: 3 } };
         const remoteCheck = { ...check, planned: [{ text: "Remote", dueDate: null }] };
         remote.goals.goal = { value: remoteGoal, updatedAt: stamp }; remote.goalCheckIns.check = { value: remoteCheck, updatedAt: stamp };
         const result = mergePulledSnapshot(store.read(OWNER), remote, now).record;
-        expect(result.goals.goal).toEqual(stamp < T1 ? goal : remoteGoal);
-        expect(result.goalCheckIns.check).toEqual(stamp < T1 ? check : remoteCheck);
+        // A seeded row carries its batch write stamp (T1) inside the value.
+        expect(result.goals.goal).toEqual(stamp < T1 ? { ...goal, updatedAt: T1 } : remoteGoal);
+        expect(result.goalCheckIns.check).toEqual(stamp < T1 ? { ...check, updatedAt: T1 } : remoteCheck);
     });
 
     it("keeps server check-in ids and converges with no ghost rows, stamps or pending work", async () => {
         const { store, data } = setup();
         const remote = baseline(); remote.goalTrackers.tracker = { value: tracker, updatedAt: T0 }; remote.goals.goal = { value: goal, updatedAt: T0 };
         await bootstrap(store, remote);
-        await data.saveGoals([tracker], [goal], [check]);
+        await seedCollections(data, { goalTrackers: [tracker], goals: [goal], goalCheckIns: [check] });
         remote.goalCheckIns.server = { value: { ...check, id: "server", did: "Server content" }, updatedAt: T0 };
         const merged = mergePulledSnapshot(store.read(OWNER), remote, now);
         expect(Object.keys(merged.record.goalCheckIns)).toEqual(["server"]);
@@ -249,7 +272,7 @@ describe("goals staged sync foundation", () => {
 
     it("preserves the later built key when a newer whole-row rename wins, and can acknowledge the repair", async () => {
         const { store, data } = setup();
-        await data.saveGoals([{ ...tracker, lastBuiltPeriodStart: "2026-10-18" }], [goal], [check]);
+        await seedCollections(data, { goalTrackers: [{ ...tracker, lastBuiltPeriodStart: "2026-10-18" }], goals: [goal], goalCheckIns: [check] });
         const remote = baseline(); remote.goalTrackers.tracker = { value: { ...tracker, name: "Remote rename" }, updatedAt: T2 };
         const merged = mergePulledSnapshot(store.read(OWNER), remote, now).record;
         expect(merged.goalTrackers.tracker).toMatchObject({ name: "Remote rename", lastBuiltPeriodStart: "2026-10-18" });
@@ -261,9 +284,9 @@ describe("goals staged sync foundation", () => {
 
     it("retains edits made during push and preserves goals through a full wipe", async () => {
         const { store, data } = setup(); await bootstrap(store);
-        await data.saveGoals([tracker], [goal], [check]);
+        await seedCollections(data, { goalTrackers: [tracker], goals: [goal], goalCheckIns: [check] });
         const before = store.read(OWNER); const plan = buildPushPlan(before, now);
-        await data.saveGoals([tracker], [{ ...goal, title: "Edited during push" }], [check]);
+        await seedCollections(data, { goalTrackers: [tracker], goals: [{ ...goal, title: "Edited during push" }], goalCheckIns: [check] });
         await store.update(OWNER, row => commitAcknowledgedPush(row, plan, pushedSnapshotFromPlan(before, plan)));
         expect(data.pendingCount()).toBe(1);
         await data.resetAppState();
@@ -271,7 +294,8 @@ describe("goals staged sync foundation", () => {
         const wipePlan = buildPushPlan(wipe, now);
         expect(wipePlan.fullWipe).toBe(true); expect(wipePlan.goalUpserts?.[0].value.title).toBe("Edited during push");
         const pushed = pushedSnapshotFromPlan(wipe, wipePlan);
-        expect(pushed.goalTrackers.tracker.value).toEqual(tracker); expect(pushed.goalCheckIns.check.value).toEqual(check);
+        expect(pushed.goalTrackers.tracker.value).toEqual({ ...tracker, updatedAt: T1 });
+        expect(pushed.goalCheckIns.check.value).toEqual({ ...check, updatedAt: T1 });
         const committed = commitAcknowledgedPush(wipe, wipePlan, pushed);
         expect(isPlanNonEmpty(buildPushPlan(committed, now))).toBe(false);
     });
@@ -304,15 +328,15 @@ describe("goals staged sync foundation", () => {
     it("rejects malformed staged rows before touching persistent data", async () => {
         const { store, data } = setup();
         const before = store.read(OWNER);
-        await expect(data.saveGoals([tracker], [{ ...goal, metric: { ...goal.metric!, current: NaN } }], [check])).rejects.toThrow("Invalid goals payload");
+        await expect(seedCollections(data, { goalTrackers: [tracker], goals: [{ ...goal, metric: { ...goal.metric!, current: NaN } }], goalCheckIns: [check] })).rejects.toThrow("Invalid goals payload");
         expect(store.read(OWNER)).toEqual(before);
     });
 
     it("supports the same cloned goals load/save and monotonic guard in memory", async () => {
         const data = new InMemoryDataAccess();
-        await data.saveGoals([{ ...tracker, isArchived: true, lastBuiltPeriodStart: "2026-10-04" }], [{ ...goal, lifecycle: "achieved", achievedAt: T1 }], [check]);
+        await seedCollections(data, { goalTrackers: [{ ...tracker, isArchived: true, lastBuiltPeriodStart: "2026-10-04" }], goals: [{ ...goal, lifecycle: "achieved", achievedAt: T1 }], goalCheckIns: [check] });
         expect((await data.loadGoals()).trackers[0].isArchived).toBe(true);
-        await expect(data.saveGoals([tracker], [goal], [check])).rejects.toThrow("cannot move backwards");
+        await expect(seedCollections(data, { goalTrackers: [tracker], goals: [goal], goalCheckIns: [check] })).rejects.toThrow("cannot move backwards");
         await data.discardPendingChanges(); expect(await data.loadGoals()).toEqual({ trackers: [], goals: [], checkIns: [] });
     });
 });

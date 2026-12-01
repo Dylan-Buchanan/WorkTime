@@ -12,6 +12,7 @@ import { pendingRecordKeys } from "../lib/data/sync/merge";
 import type { Habit, HabitCompletion } from "./types";
 import type { DataAccess, SyncExecutor, SyncOptions, SyncResult } from "../lib/data/DataAccess";
 import { makeAppState } from "../test/mockTauri";
+import { seedCollections } from "../test/seedCollections";
 
 const OWNER = "owner-1";
 const BUCKET = "2026-08-04";
@@ -237,7 +238,8 @@ describe("HabitContext", () => {
 
     it("deleting an unknown habit preserves the state object and does not save", async () => {
         const data = new InMemoryDataAccess(makeAppState());
-        await data.saveHabits([habit("h1")], [completion("c1", "h1")]);
+        await seedCollections(data, { habits: [habit("h1")], habitCompletions: [completion("c1", "h1")] });
+        const [seededHabit] = (await data.loadHabits()).habits;
         const saveSpy = vi.spyOn(data, "applyHabitChanges");
         const capture = vi.fn();
         render(wrap(data, <RollbackProbe capture={capture} />));
@@ -246,12 +248,12 @@ describe("HabitContext", () => {
         await act(async () => screen.getByText("delete unknown").click());
         expect(capture.mock.lastCall![0]).toBe(before);
         expect(saveSpy).not.toHaveBeenCalled();
-        expect((await data.loadHabits()).habits).toEqual([habit("h1")]);
+        expect((await data.loadHabits()).habits).toEqual([seededHabit]);
     });
 
     it("hydrates staged habits and restores only device-local UI", async () => {
         const data = new InMemoryDataAccess(makeAppState());
-        await data.saveHabits([habit("h1", { name: "Morning" })], [completion("c1", "h1")]);
+        await seedCollections(data, { habits: [habit("h1", { name: "Morning" })], habitCompletions: [completion("c1", "h1")] });
         localStorage.setItem("habit_state_v1", JSON.stringify({ ui: { period: "year", selected: "h1", expanded: { h1: true } } }));
 
         render(wrap(data, <HabitProbe />));
@@ -287,7 +289,7 @@ describe("HabitContext", () => {
 
     it("supports habit mutation, reorder, cascade delete, and local UI actions", async () => {
         const data = new InMemoryDataAccess(makeAppState());
-        await data.saveHabits([habit("h1"), habit("h2", { position: 1 })], [completion("c1", "h1")]);
+        await seedCollections(data, { habits: [habit("h1"), habit("h2", { position: 1 })], habitCompletions: [completion("c1", "h1")] });
         render(wrap(data, <HabitProbe />));
         await waitFor(() => expect(screen.getByTestId("habit-count")).toHaveTextContent("2"));
 
@@ -319,7 +321,7 @@ describe("HabitContext", () => {
 
     it("keeps a local habit edit when a stale staged reload finishes", async () => {
         const data = new DelayedReloadDataAccess(makeAppState());
-        await data.saveHabits([habit("h1", { name: "Original" })], []);
+        await seedCollections(data, { habits: [habit("h1", { name: "Original" })] });
         render(wrap(data, <HabitProbe />));
         await waitFor(() => expect(screen.getByTestId("habit-count")).toHaveTextContent("1"));
         await waitFor(() => expect(data.loadCalls).toBe(2));
@@ -337,13 +339,13 @@ describe("HabitContext", () => {
 
     it("reloads staged revisions without restaging the reloaded slice", async () => {
         const data = new InMemoryDataAccess(makeAppState());
-        await data.saveHabits([habit("h1")], []);
+        await seedCollections(data, { habits: [habit("h1")] });
         const saveSpy = vi.spyOn(data, "applyHabitChanges");
         render(wrap(data, <HabitProbe />));
         await waitFor(() => expect(screen.getByTestId("habit-count")).toHaveTextContent("1"));
         saveSpy.mockClear();
 
-        await data.saveHabits([habit("h1"), habit("h2", { position: 1 })], []);
+        await seedCollections(data, { habits: [habit("h1"), habit("h2", { position: 1 })] });
         await waitFor(() => expect(screen.getByTestId("habit-count")).toHaveTextContent("2"));
         saveSpy.mockClear();
         await act(async () => screen.getByText("year").click());
