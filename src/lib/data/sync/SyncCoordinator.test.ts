@@ -1093,6 +1093,32 @@ describe("SyncCoordinator", () => {
         expect(store.read(OWNER).state.tasks.t2).toBeDefined();
     });
 
+    it("refreshes once for an expired login token and pushes successfully on the retry", async () => {
+        const { remote, server } = makeRemote(snapshot());
+        const store = new LocalStagingStore(makeStorage());
+        await store.update(OWNER, (current) => ({
+            ...current,
+            state: { ...current.state, tasks: { t2: T("t2") } },
+            taskUpdatedAt: { t2: T1 },
+        }));
+        remote.push
+            .mockRejectedValueOnce(new DataAccessAuthError("DATA_ACCESS_TOKEN_EXPIRED"))
+            .mockImplementationOnce(async (_expectedOwnerId, plan) => {
+                applyPlanToServer(server, plan);
+                return ACCEPTED_ALL();
+            });
+
+        const coordinator = new SyncCoordinator(OWNER, store, remote, { now: () => NOW });
+        const result = await coordinator.sync({ reason: "manual" });
+
+        expect(remote.refreshSession).toHaveBeenCalledTimes(1);
+        expect(remote.refreshSession).toHaveBeenCalledWith(OWNER);
+        expect(remote.push).toHaveBeenCalledTimes(2);
+        expect(result.pendingCount).toBe(0);
+        expect(server.tasks.t2.value).toEqual(T("t2"));
+        expect(store.read(OWNER).state.tasks.t2).toBeDefined();
+    });
+
     it("surfaces the auth error when the session refresh fails", async () => {
         const { remote } = makeRemote(snapshot());
         remote.pull.mockRejectedValue(new DataAccessAuthError("DATA_ACCESS_NO_SESSION"));
