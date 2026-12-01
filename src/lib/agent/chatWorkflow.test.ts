@@ -89,4 +89,23 @@ describe("Chat workflow", () => {
         const complete = vi.fn().mockResolvedValue(JSON.stringify({ reply: "Remove it.", creates: [], updates: [], removeTaskIds: ["missing"] }));
         await expect(runChatWorkflow(baseInput(complete))).rejects.toThrow("unknown task");
     });
+
+    it("orders same-position habits by creation time before id", async () => {
+        const complete = vi.fn().mockResolvedValue(JSON.stringify({ reply: "Advice only.", creates: [], updates: [], removeTaskIds: [] }));
+        const input = baseInput(complete);
+        input.habits = [
+            {
+                id: "b", name: "Second", description: "", color: "#fff", frequency: "daily", position: 0,
+                isArchived: false, createdAt: "2026-01-01T00:00:00.000Z", updatedAt: "2026-01-01T00:00:00.000Z",
+            },
+            {
+                id: "a", name: "First", description: "", color: "#fff", frequency: "daily", position: 0,
+                isArchived: false, createdAt: "2026-01-02T00:00:00.000Z", updatedAt: "2026-01-02T00:00:00.000Z",
+            },
+        ];
+        input.completions = [];
+        await runChatWorkflow(input);
+        const context = JSON.parse(complete.mock.calls[0][0].messages[1].content.replace("Current context:\n", ""));
+        expect(context.habits.map((habit: { id: string }) => habit.id)).toEqual(["b", "a"]);
+    });
 });

@@ -138,6 +138,7 @@ export function rekeyCheckIns(
     const owners = new Map(Object.values(stored).map(row => [pair(row), row]));
     const remove = new Set<string>();
     for (const id of changes.delete ?? []) {
+        // Defensive: no current UI path deletes a check-in; this protects future uncheck flows.
         // An id the store still holds names the stored row as-is. A stale id
         // resolves through its natural key to the id the store uses now.
         const local = baseline[id];

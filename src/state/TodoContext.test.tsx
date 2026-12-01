@@ -64,6 +64,8 @@ function IntegrationProbe() {
         <span data-testid="action-error">{actionError}</span>
         <button onClick={() => todo && void todos.startPomodoro(todo.id).catch((error) => setActionError(error.message))}>start-todo</button>
         <button onClick={() => todo && void todos.completeTodo(todo.id).catch((error) => setActionError(error.message))}>complete-todo</button>
+        <button onClick={() => todo && todos.updateTodo(todo.id, { title: "Updated" })}>update-todo</button>
+        <button onClick={() => todo && void todos.deleteTodo(todo.id).catch((error) => setActionError(error.message))}>delete-todo</button>
         <button onClick={() => app.state?.active_task && void app.finalizeTask(app.state.active_task)}>finalize-linked</button>
     </div>;
 }
@@ -476,6 +478,36 @@ describe("TodoContext staged batches", () => {
         const stored = store.read(OWNER).todos.td1;
         expect(stored.title).toBe("Original");
         expect(stored.description).toBe("Original notes");
+        warn.mockRestore();
+    });
+
+    it("rejects a delete queued behind a failed batch and leaves its linked task alone", async () => {
+        const { data, store } = stagedData();
+        const task = (await data.createTask("Linked task", 1)).value;
+        await seedCollections(data, { todos: [{ ...todo("td1", "Original"), currentTaskId: task.id }] });
+        const archive = vi.spyOn(data, "archiveTask");
+        const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+        const gate = deferred<boolean>();
+        const apply = vi.spyOn(data, "applyTodoChanges").mockImplementationOnce(async () => {
+            await gate.promise;
+            throw new Error("Unable to save");
+        });
+        render(wrapIntegration(data));
+        await waitFor(() => expect(screen.getByTestId("todo-link")).toHaveTextContent(task.id));
+
+        // A: the title edit whose batch is held open and then fails.
+        await act(async () => screen.getByText("update-todo").click());
+        await waitFor(() => expect(apply).toHaveBeenCalledTimes(1));
+        // B: the awaited delete queued behind A before it settles.
+        await act(async () => screen.getByText("delete-todo").click());
+        expect(apply).toHaveBeenCalledTimes(1);
+
+        await act(async () => { gate.resolve(true); });
+        // The delete rejects with the discarding error instead of archiving.
+        await waitFor(() => expect(screen.getByTestId("action-error")).toHaveTextContent("Save discarded after an earlier failure"));
+        expect(apply).toHaveBeenCalledTimes(1);
+        expect(archive).not.toHaveBeenCalled();
+        expect(store.read(OWNER).todos.td1).toMatchObject({ title: "Original" });
         warn.mockRestore();
     });
 

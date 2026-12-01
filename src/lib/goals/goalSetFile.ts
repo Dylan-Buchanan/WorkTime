@@ -236,6 +236,7 @@ export function serializeGoalSet(tracker: GoalTracker, goals: readonly Goal[], p
         goals: [...goals]
             .sort((left, right) =>
                 left.sortOrder - right.sortOrder
+                || compareText(left.createdAt, right.createdAt)
                 || compareText(left.title, right.title)
                 || compareText(left.id, right.id))
             .map(goal => {

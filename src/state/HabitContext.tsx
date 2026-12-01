@@ -249,8 +249,18 @@ export const HabitProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         try {
             do {
                 reloadQueuedRef.current = false;
+                // A batch that started during an earlier pass owns the data and
+                // will run the queued reload itself when it settles.
+                if (batchInFlightRef.current) {
+                    reloadQueuedRef.current = true;
+                    break;
+                }
                 const stateBeforeLoad = serializeServerSlice(stateRef.current);
                 const loaded = await loadStagedHabits();
+                if (batchInFlightRef.current) {
+                    reloadQueuedRef.current = true;
+                    break;
+                }
                 if (loaded === null) return;
                 // The snapshot is stale if the local slice changed during the
                 // read. Queue the reload instead of dropping the merged data.
