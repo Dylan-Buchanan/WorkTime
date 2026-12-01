@@ -38,18 +38,22 @@ function Probe() {
             <div data-testid="unsynced">{ctx.unsynced.map((item) => item.label).join(" | ") || "none"}</div>
             <div data-testid="unsynced-reasons">{ctx.unsynced.map((item) => item.reason).join(" | ") || "none"}</div>
             <div data-testid="banner">{ctx.showUnsyncedBanner ? "yes" : "no"}</div>
-            <button onClick={() => { void ctx.sync({ reason: "manual" }).catch(() => undefined); }}>sync-manual</button>
+            <button disabled={ctx.status === "syncing"} onClick={() => { void ctx.sync({ reason: "manual" }).catch(() => undefined); }}>sync-manual</button>
             <button onClick={ctx.dismissUnsyncedBanner}>dismiss</button>
         </div>
     );
 }
 
-function wrap(data: InMemoryDataAccess, children: React.ReactNode) {
+function wrapFor(ownerId: string, data: InMemoryDataAccess, children: React.ReactNode) {
     return (
         <TauriCloseProvider>
-            <DataProvider dataAccess={data}><SyncProvider ownerId={OWNER}>{children}</SyncProvider></DataProvider>
+            <DataProvider dataAccess={data}><SyncProvider ownerId={ownerId}>{children}</SyncProvider></DataProvider>
         </TauriCloseProvider>
     );
+}
+
+function wrap(data: InMemoryDataAccess, children: React.ReactNode) {
+    return wrapFor(OWNER, data, children);
 }
 
 beforeEach(() => {
@@ -525,6 +529,75 @@ describe("SyncContext steady pending badge during a sync", () => {
         });
         expect(screen.getByTestId("pending")).toHaveTextContent("3");
 
+        await act(async () => { gate.resolve(undefined); });
+        await waitFor(() => expect(screen.getByTestId("status")).toHaveTextContent("success"));
+        expect(screen.getByTestId("pending")).toHaveTextContent("1");
+    });
+});
+
+/** Throws on the next pending-key read, then reports the keys it switched to. */
+class FlakyKeyDataAccess extends SteadyDataAccess {
+    throwNextKeys = false;
+
+    override pendingKeys(): ReadonlySet<string> {
+        if (this.throwNextKeys) {
+            this.throwNextKeys = false;
+            this.setPendingKeys(["task:after"]);
+            throw new Error("staging key read failed");
+        }
+        return super.pendingKeys();
+    }
+}
+
+describe("SyncContext sync-run review findings", () => {
+    it("settles a failed pre-sync key read as an error and retries normally", async () => {
+        const data = new FlakyKeyDataAccess(makeAppState());
+        render(wrap(data, <Probe />));
+        await waitFor(() => expect(screen.getByTestId("status")).toHaveTextContent("success"));
+
+        data.setPendingKeys(["task:a", "task:b"]);
+        await act(async () => data.emit("local"));
+        expect(screen.getByTestId("pending")).toHaveTextContent("2");
+
+        // The capture read fails once: the run must not strand "syncing".
+        data.throwNextKeys = true;
+        act(() => screen.getByText("sync-manual").click());
+        await waitFor(() => expect(screen.getByTestId("status")).toHaveTextContent("error"));
+        expect(screen.getByTestId("error")).toHaveTextContent("staging key read failed");
+        expect(screen.getByTestId("pending")).toHaveTextContent("1");
+        expect(screen.getByText("sync-manual")).not.toBeDisabled();
+
+        // The next attempt captures and syncs normally.
+        act(() => screen.getByText("sync-manual").click());
+        await waitFor(() => expect(screen.getByTestId("status")).toHaveTextContent("success"));
+        expect(screen.getByTestId("pending")).toHaveTextContent("0");
+    });
+
+    it("keeps the new owner's count when the previous owner's sync finishes", async () => {
+        const gate = deferred();
+        const ownerA = new SteadyDataAccess(makeAppState());
+        const ownerB = new SteadyDataAccess(makeAppState());
+        ownerB.keysAfterSync = ["task:b1"];
+
+        const view = render(wrapFor("owner-a", ownerA, <Probe />));
+        await waitFor(() => expect(screen.getByTestId("status")).toHaveTextContent("success"));
+
+        ownerA.setPendingKeys(["task:a1", "task:a2", "task:a3"]);
+        await act(async () => ownerA.emit("local"));
+        expect(screen.getByTestId("pending")).toHaveTextContent("3");
+
+        // Hold owner A's sync open, then swap the provider onto owner B.
+        ownerA.gate = gate.promise;
+        act(() => screen.getByText("sync-manual").click());
+        await waitFor(() => expect(screen.getByTestId("status")).toHaveTextContent("syncing"));
+        expect(screen.getByTestId("pending")).toHaveTextContent("3");
+
+        ownerB.setPendingKeys(["task:b1"]);
+        view.rerender(wrapFor("owner-b", ownerB, <Probe />));
+        await waitFor(() => expect(ownerB.syncCalls.some((c) => c.reason === "bootstrap")).toBe(true));
+        await waitFor(() => expect(screen.getByTestId("pending")).toHaveTextContent("1"));
+
+        // Owner A's sync ends with an empty count; it must not overwrite B's.
         await act(async () => { gate.resolve(undefined); });
         await waitFor(() => expect(screen.getByTestId("status")).toHaveTextContent("success"));
         expect(screen.getByTestId("pending")).toHaveTextContent("1");

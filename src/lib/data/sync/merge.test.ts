@@ -1518,6 +1518,25 @@ describe("buildPushPlan and commit", () => {
         expect(withoutRejected(plan, { rejectedOlder: [], failed: [] })).toBe(plan);
     });
 
+    it("acknowledges a task upsert and the settings row through independent copies", () => {
+        const base = snapshot();
+        const record = recordFromBaseline(base, {
+            state: {
+                ...recordFromBaseline(base).state,
+                tasks: { t1: T("t1", { name: "Local" }) },
+                settings: { work_minutes: 50, short_break_minutes: 5, long_break_minutes: 20, segment_length: 4, start_of_day: "00:00", end_of_day: "22:00" },
+            },
+            taskUpdatedAt: { t1: T2 },
+            settingsUpdatedAt: T2,
+        });
+
+        const plan = buildPushPlan(record, NOW);
+        expect(plan.acknowledged.taskUpserts.t1).toEqual(plan.taskUpserts[0]);
+        expect(plan.acknowledged.taskUpserts.t1).not.toBe(plan.taskUpserts[0]);
+        expect(plan.acknowledged.settings).toEqual(plan.settings);
+        expect(plan.acknowledged.settings).not.toBe(plan.settings);
+    });
+
     it("leaves an edit made after the plan was built pending against the new baseline", () => {
         const base = snapshot({
             tasks: { t1: { value: T("t1", { name: "Base" }), updatedAt: T1 } },
