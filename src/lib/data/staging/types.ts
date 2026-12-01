@@ -160,9 +160,10 @@ export interface StagedOwnerRecord {
     pendingCompletions: PendingTimerCompletion[];
     /**
      * True when local edits were staged before the first successful bootstrap
-     * pull. `pendingCount` treats these as unsynced work so badges, recovery
-     * banners, and the native close dialog are visible even before a baseline
-     * exists; the bootstrap merge resets it to false.
+     * pull. `hasUnsyncedWork` treats these as unsynced work so the recovery
+     * banner and the native close dialog are visible even before a baseline
+     * exists; `pendingCount` itself is zero until then, and the bootstrap merge
+     * resets this to false.
      */
     unbootstrapped: boolean;
     /** `null` is valid only while the record is uninitialized. */

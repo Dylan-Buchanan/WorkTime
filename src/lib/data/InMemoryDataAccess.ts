@@ -526,6 +526,10 @@ export class InMemoryDataAccess implements DataAccess {
         return this.pending;
     }
 
+    hasUnsyncedWork(): boolean {
+        return this.pending > 0;
+    }
+
     isInitialized(): boolean {
         return true;
     }

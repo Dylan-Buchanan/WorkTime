@@ -19,7 +19,9 @@ export const UNSYNCED_DETAILS_ID = "sync-unsynced-details";
  * still pending; a thrown error always wins over the warning.
  */
 export const SyncControls: React.FC = () => {
-    const { status, error, errorKind, pendingCount, unsynced, sync, discardPendingChanges } = useSync();
+    const {
+        status, error, errorKind, pendingCount, initialized, hasUnsyncedWork, unsynced, sync, discardPendingChanges,
+    } = useSync();
     const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
     const [confirmation, setConfirmation] = useState("");
     const [deleteError, setDeleteError] = useState<string | null>(null);
@@ -54,16 +56,24 @@ export const SyncControls: React.FC = () => {
     let statusText: string;
     if (status === "syncing") {
         statusText = "Syncing…";
-    } else if (status === "success") {
-        statusText = "Synced";
     } else if (status === "error") {
         statusText =
             errorKind === "auth"
                 ? "Sync error: please reauthenticate and retry. Your local changes are safe."
                 : `Sync failed: ${error ?? "unknown error"}. Your local changes are safe.`;
+    } else if (!initialized) {
+        // No baseline yet: there is no record count to show and nothing has been
+        // uploaded, so the bar must not claim to be Ready or Synced.
+        statusText = "Not synced yet";
+    } else if (status === "success") {
+        statusText = "Synced";
     } else {
         statusText = "Ready";
     }
+
+    // Before the first sync the pending rule is empty by design, so the badge
+    // would claim 0; show no number at all instead.
+    const badgeCount = initialized ? pendingCount : 0;
 
     return (
         <div className="flex flex-wrap items-center gap-2">
@@ -71,16 +81,16 @@ export const SyncControls: React.FC = () => {
                 type="button"
                 onClick={handleSync}
                 disabled={status === "syncing"}
-                aria-label={`Sync data${pendingCount > 0 ? ` (${pendingCount} pending changes)` : ""}`}
+                aria-label={`Sync data${badgeCount > 0 ? ` (${badgeCount} pending changes)` : ""}`}
                 className="relative rounded px-2.5 py-1.5 sm:px-2 sm:py-1 text-neutral-400 hover:bg-neutral-800 hover:text-neutral-100 disabled:opacity-50"
             >
                 Sync data
-                {pendingCount > 0 && (
+                {badgeCount > 0 && (
                     <span
                         data-testid="pending-badge"
                         className="ml-1 rounded-full bg-amber-500/90 px-1.5 py-0.5 text-[10px] font-semibold text-black"
                     >
-                        {pendingCount}
+                        {badgeCount}
                     </span>
                 )}
             </button>
@@ -90,7 +100,7 @@ export const SyncControls: React.FC = () => {
                     setDeleteError(null);
                     setShowDeleteConfirm(true);
                 }}
-                disabled={pendingCount === 0 || status === "syncing"}
+                disabled={!hasUnsyncedWork || status === "syncing"}
                 className="rounded px-2.5 py-1.5 sm:px-2 sm:py-1 text-red-400 hover:bg-red-950/50 hover:text-red-300 disabled:cursor-not-allowed disabled:opacity-40"
             >
                 Delete Changes
@@ -147,8 +157,10 @@ export const SyncControls: React.FC = () => {
                     <div className="absolute left-1/2 top-1/3 w-80 max-w-[calc(100vw-2rem)] -translate-x-1/2 -translate-y-1/2 rounded-lg border border-neutral-700 bg-neutral-900 p-4 text-neutral-200 shadow-xl">
                         <h2 id="delete-changes-title" className="text-sm font-semibold">Delete staged changes?</h2>
                         <p className="mt-2 text-xs leading-relaxed text-neutral-400">
-                            This permanently removes all {pendingCount} staged change{pendingCount === 1 ? "" : "s"}
-                            {" "}from this device and restores the last synced data. Type <strong className="text-red-400">confirm</strong> to continue.
+                            {pendingCount > 0
+                                ? `This permanently removes all ${pendingCount} staged change${pendingCount === 1 ? "" : "s"} from this device and restores the last synced data.`
+                                : "This permanently removes your staged changes from this device and restores the last synced data."}
+                            {" "}Type <strong className="text-red-400">confirm</strong> to continue.
                         </p>
                         <label className="mt-3 block text-xs text-neutral-300" htmlFor="delete-changes-confirmation">
                             Confirmation
