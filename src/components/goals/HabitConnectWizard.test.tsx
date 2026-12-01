@@ -257,7 +257,7 @@ describe("HabitConnectWizard", () => {
         const tracker = buildGoalTrackerFixture();
         const goal = buildGoalFixture({ trackerId: tracker.id });
         await saveData(data, tracker, goal);
-        const saveSpy = vi.spyOn(data, "saveHabits");
+        const saveSpy = vi.spyOn(data, "applyHabitChanges");
         const { user } = await mountDismissibleWizard(data, tracker, goal);
         await prepareNewHabitSave(user);
         goalWrite.failNext = true;
@@ -270,15 +270,15 @@ describe("HabitConnectWizard", () => {
         expect(saveSpy).not.toHaveBeenCalled();
     });
 
-    it("never persists a failed Save even when saveHabits is deferred and then released", async () => {
+    it("never persists a failed Save even when the habit batch is deferred and then released", async () => {
         const data = new InMemoryDataAccess(makeAppState());
         const tracker = buildGoalTrackerFixture();
         const goal = buildGoalFixture({ trackerId: tracker.id });
         await saveData(data, tracker, goal);
         let release!: () => void;
         const gate = new Promise<void>(resolve => { release = resolve; });
-        const originalSave = data.saveHabits.bind(data);
-        const saveSpy = vi.spyOn(data, "saveHabits").mockImplementation(async (...args) => {
+        const originalSave = data.applyHabitChanges.bind(data);
+        const saveSpy = vi.spyOn(data, "applyHabitChanges").mockImplementation(async (...args) => {
             await gate;
             return originalSave(...args);
         });
@@ -303,7 +303,7 @@ describe("HabitConnectWizard", () => {
         const tracker = buildGoalTrackerFixture();
         const goal = buildGoalFixture({ trackerId: tracker.id });
         await saveData(data, tracker, goal);
-        const saveSpy = vi.spyOn(data, "saveHabits");
+        const saveSpy = vi.spyOn(data, "applyHabitChanges");
         const onClose = vi.fn();
         const { user } = await mountWizard(data, tracker, goal, null, onClose);
         await prepareNewHabitSave(user);

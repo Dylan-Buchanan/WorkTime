@@ -285,6 +285,20 @@ describe("HabitsPage", () => {
         confirm.mockRestore();
     });
 
+    it("orders habits with equal positions and creation times by id", async () => {
+        const data = new InMemoryDataAccess(makeAppState());
+        // Seeded out of id order: ties from two Surfaces must still be stable.
+        await data.saveHabits([
+            habit("zulu", { name: "Zulu", position: 0 }),
+            habit("alpha", { name: "Alpha", position: 0 }),
+        ], []);
+
+        render(wrap(data));
+        await screen.findByText("Zulu");
+        const headings = screen.getAllByRole("article").map((card) => within(card).getByRole("heading").textContent);
+        expect(headings).toEqual(["Alpha", "Zulu"]);
+    });
+
     it("keeps the existing delete confirmation wording when no goal links the habit", async () => {
         const data = new InMemoryDataAccess(makeAppState());
         await data.saveHabits([habit("morning", { name: "Morning walk" })], []);
