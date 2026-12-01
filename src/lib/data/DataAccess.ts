@@ -109,23 +109,27 @@ export type PetCollectionRecord = PetCollectionRecords[PetCollectionKind];
 
 /**
  * Stable auth-category codes carried by `DataAccessAuthError`. Callers (the
- * sync coordinator, contexts) distinguish "no session at all", "GoTrue refresh
- * failed", and "the session belongs to a different owner" while always matching
- * on the same error `name`. All codes share the `DATA_ACCESS_` auth prefix.
+ * sync coordinator, contexts) distinguish "no session at all", "the login
+ * token expired", "GoTrue refresh failed", and "the session belongs to a
+ * different owner" while always matching on the same error `name`. All codes
+ * share the `DATA_ACCESS_` auth prefix.
  */
 export type DataAccessAuthErrorCode =
     | "DATA_ACCESS_NO_SESSION"
+    | "DATA_ACCESS_TOKEN_EXPIRED"
     | "DATA_ACCESS_REFRESH_FAILED"
     | "DATA_ACCESS_OWNER_MISMATCH";
 
 const DATA_ACCESS_AUTH_ERROR_MESSAGES: Record<DataAccessAuthErrorCode, string> = {
     DATA_ACCESS_NO_SESSION: "An authenticated Supabase session is required",
+    DATA_ACCESS_TOKEN_EXPIRED: "The Supabase login token expired",
     DATA_ACCESS_REFRESH_FAILED: "The Supabase session could not be refreshed",
     DATA_ACCESS_OWNER_MISMATCH: "The authenticated session does not match the local owner",
 };
 
 const DATA_ACCESS_AUTH_ERROR_CODES: readonly string[] = [
     "DATA_ACCESS_NO_SESSION",
+    "DATA_ACCESS_TOKEN_EXPIRED",
     "DATA_ACCESS_REFRESH_FAILED",
     "DATA_ACCESS_OWNER_MISMATCH",
 ];
@@ -151,6 +155,33 @@ export class DataAccessJwtTimingError extends Error {
     constructor(message: string) {
         super(message);
         this.name = "DataAccessJwtTimingError";
+        Object.setPrototypeOf(this, new.target.prototype);
+    }
+}
+
+/**
+ * How a request that never reached the server failed: the browser reported no
+ * connection (`offline`), the 20 s request limit cancelled it (`timeout`), or
+ * the network, a proxy or the runtime dropped it (`network`). Unlike an auth or
+ * server error this is a brief problem the sync layer may retry; #257 reads
+ * `kind` to decide how. A caller-initiated abort stays `network`.
+ */
+export type DataAccessNetworkErrorKind = "offline" | "network" | "timeout";
+
+/**
+ * A Supabase request failed in transport. Callers (the sync coordinator,
+ * contexts) match on this `name` instead of the message text so being offline
+ * is never reported as "please reauthenticate".
+ */
+export class DataAccessNetworkError extends Error {
+    readonly kind: DataAccessNetworkErrorKind;
+    readonly cause?: unknown;
+
+    constructor(kind: DataAccessNetworkErrorKind, message: string, cause?: unknown) {
+        super(message);
+        this.name = "DataAccessNetworkError";
+        this.kind = kind;
+        if (cause !== undefined) this.cause = cause;
         Object.setPrototypeOf(this, new.target.prototype);
     }
 }

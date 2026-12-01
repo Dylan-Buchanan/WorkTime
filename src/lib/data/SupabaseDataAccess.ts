@@ -8,7 +8,9 @@ import type {
     PetNotableEvent, PetProfile, PetScheduleItem, PetTrainingSkill, PetWeightEntry,
     PomodoroLogEntry, Task,
 } from "../../state/types";
-import { DataAccessAuthError, DataAccessJwtTimingError } from "./DataAccess";
+import { DataAccessAuthError, DataAccessJwtTimingError, DataAccessNetworkError } from "./DataAccess";
+import type { DataAccessNetworkErrorKind } from "./DataAccess";
+import { isRequestTimeoutMessage } from "../supabaseFetch";
 import type { PendingTimerCompletion, SyncSnapshot, TimerStateSlice } from "./staging/types";
 import type { AcknowledgedEntity, PushOutcome, PushPlan, SyncRemote } from "./sync/types";
 import { completionRpcPayload } from "./sync/timerCompletions";
@@ -67,6 +69,56 @@ function clone<T>(value: T): T {
 
 function isRecord(value: unknown): value is JsonRecord {
     return !!value && typeof value === "object" && !Array.isArray(value);
+}
+
+/**
+ * HTTP statuses that mean the response never carried a server verdict. 520 is
+ * a Cloudflare-side failure and 502/503/504 are proxy or restarted-service
+ * responses; postgrest-js treats 503 and 520 as worth an internal retry.
+ */
+const TRANSPORT_STATUSES: readonly number[] = [0, 502, 503, 504, 520];
+
+/**
+ * A fetch implementation's own failure, as postgrest-js flattens it into
+ * `{ code: "", message: "<name>: <text>" }` with status 0.
+ */
+const FETCH_FAILURE_MESSAGE = /^(TypeError|FetchError|AbortError)/;
+
+function errorMessage(error: unknown): string {
+    if (error instanceof Error) return error.message;
+    if (isRecord(error) && typeof error.message === "string") return error.message;
+    return String(error);
+}
+
+function errorCode(error: unknown): string | undefined {
+    return isRecord(error) && typeof error.code === "string" ? error.code : undefined;
+}
+
+function errorStatus(error: unknown): number | undefined {
+    return isRecord(error) && typeof error.status === "number" ? error.status : undefined;
+}
+
+function browserIsOffline(): boolean {
+    return typeof navigator !== "undefined" && navigator.onLine === false;
+}
+
+/**
+ * Classifies a failure the network caused, or returns `null` when the error is
+ * a server verdict (a permanent failure). `authRequest` widens the status rule
+ * because supabase-js auth reports every 5xx as a retryable fetch error.
+ */
+function transportFailureKind(error: unknown, status: number | undefined, authRequest = false): DataAccessNetworkErrorKind | null {
+    const message = errorMessage(error);
+    const timedOut = isRequestTimeoutMessage(message);
+    const transport =
+        timedOut ||
+        (status !== undefined && (TRANSPORT_STATUSES.includes(status) || (authRequest && status >= 500))) ||
+        (errorCode(error) === "" && FETCH_FAILURE_MESSAGE.test(message));
+    if (!transport) return null;
+    // The browser's own connection state is the strongest signal: a request
+    // that timed out while offline is still reported as offline.
+    if (browserIsOffline()) return "offline";
+    return timedOut ? "timeout" : "network";
 }
 
 /**
@@ -290,11 +342,14 @@ export class SupabaseDataAccess implements SyncRemote {
         this.client = client;
     }
 
-    private fail(table: string, error: unknown): never {
-        let message = error instanceof Error ? error.message : String(error);
-        if (!(error instanceof Error) && isRecord(error) && typeof error.message === "string") {
-            message = error.message;
-        }
+    /**
+     * Every failing response and every transport-level failure funnels through
+     * here so callers can act on the error class instead of the message text.
+     * `status` is the HTTP status of the response that failed; omit it for
+     * locally raised validation errors, which are permanent by definition.
+     */
+    private fail(table: string, error: unknown, status?: number, authRequest = false): never {
+        const message = errorMessage(error);
         const parts: string[] = [];
         if (isRecord(error)) {
             if (typeof error.code === "string" && error.code) parts.push(`code=${error.code}`);
@@ -303,10 +358,19 @@ export class SupabaseDataAccess implements SyncRemote {
         }
         const suffix = parts.length ? ` (${parts.join(", ")})` : "";
         const formatted = `Supabase ${table} query failed: ${message}${suffix}`;
+        // Nothing reached the server: offline, dropped, or cancelled at the
+        // 20 s limit. The sync layer retries these instead of showing failure.
+        const networkKind = transportFailureKind(error, status, authRequest);
+        if (networkKind) throw new DataAccessNetworkError(networkKind, formatted, error);
+        const code = errorCode(error);
         // PGRST303 also covers other JWT claim failures, so only the issued-in-
         // the-future response is eligible for a short timing retry.
-        if (isRecord(error) && error.code === "PGRST303" && /jwt issued at future/i.test(message)) {
+        if (code === "PGRST303" && /jwt issued at future/i.test(message)) {
             throw new DataAccessJwtTimingError(formatted);
+        }
+        // An expired login token is recoverable by one session refresh.
+        if ((code === "PGRST303" && /jwt expired/i.test(message)) || code === "PGRST301" || status === 401) {
+            throw new DataAccessAuthError("DATA_ACCESS_TOKEN_EXPIRED", formatted);
         }
         throw new Error(formatted);
     }
@@ -315,11 +379,12 @@ export class SupabaseDataAccess implements SyncRemote {
      * The session is the transport's auth source; `expectedOwnerId` is a
      * verification value, never forwarded to an RPC/DML owner input. A missing
      * session (even without an SDK error) and an owner mismatch are both hard
-     * auth failures the coordinator must surface or retry.
+     * auth failures the coordinator must surface or retry. A connection
+     * problem while reading it is a network failure, not a reason to sign in.
      */
     private async requireSessionOwner(expectedOwnerId: string): Promise<string> {
         const { data, error } = await this.client.auth.getSession();
-        if (error) this.fail("auth", error);
+        if (error) this.fail("auth", error, errorStatus(error), true);
         const id = data.session?.user?.id;
         if (!id) throw new DataAccessAuthError("DATA_ACCESS_NO_SESSION");
         if (id !== expectedOwnerId) throw new DataAccessAuthError("DATA_ACCESS_OWNER_MISMATCH");
@@ -332,7 +397,7 @@ export class SupabaseDataAccess implements SyncRemote {
             let query: any = this.client.from(table).select("*").eq("owner_id", ownerId);
             for (const item of order) query = query.order(item.column, { ascending: item.ascending ?? true });
             const response = await query.range(from, from + PAGE_SIZE - 1);
-            if (response.error) this.fail(table, response.error);
+            if (response.error) this.fail(table, response.error, response.status);
             const chunk = response.data ?? [];
             rows.push(...chunk.map((row: JsonRecord) => canonicalizeRow(table, row)));
             if (chunk.length < PAGE_SIZE) return rows;
@@ -597,9 +662,9 @@ export class SupabaseDataAccess implements SyncRemote {
             this.page("goal_check_ins", ownerId, [{ column: "id" }]),
             this.page("energy_sessions", ownerId, [{ column: "work_window_id" }]),
         ]);
-        if (settingsResponse.error) this.fail("settings", settingsResponse.error);
-        if (timerResponse.error) this.fail("timer_state", timerResponse.error);
-        if (pmResponse.error) this.fail("pm_state", pmResponse.error);
+        if (settingsResponse.error) this.fail("settings", settingsResponse.error, settingsResponse.status);
+        if (timerResponse.error) this.fail("timer_state", timerResponse.error, timerResponse.status);
+        if (pmResponse.error) this.fail("pm_state", pmResponse.error, pmResponse.status);
 
         // Canonicalize the singleton rows (settings / timer / PM) exactly like
         // the paged tables, before `updated_at` is read or any JSONB value is
@@ -721,7 +786,7 @@ export class SupabaseDataAccess implements SyncRemote {
             p_timer_new_generation: true,
             p_timer_updated_at: entry.completedAt,
         });
-        if (response.error) this.fail("persist_transition", response.error);
+        if (response.error) this.fail("persist_transition", response.error, response.status);
     }
 
     private async completeTimerRpc(ownerId: string, entry: PendingTimerCompletion): Promise<boolean> {
@@ -738,7 +803,7 @@ export class SupabaseDataAccess implements SyncRemote {
             p_log: payload.p_log,
             p_task: payload.p_task ? taskRow(ownerId, payload.p_task, entry.completedAt) : null,
         });
-        if (response.error) this.fail("complete_timer", response.error);
+        if (response.error) this.fail("complete_timer", response.error, response.status);
         return response.data?.[0]?.applied === true;
     }
 
@@ -840,7 +905,7 @@ export class SupabaseDataAccess implements SyncRemote {
             p_energy_upserts: plan.energyUpserts?.length ? plan.energyUpserts.map(({ value, updatedAt }) => ({ ...value, updated_at: updatedAt })) : null,
             p_full_wipe: plan.fullWipe,
         });
-        if (response.error) this.fail("apply_staged_sync", response.error);
+        if (response.error) this.fail("apply_staged_sync", response.error, response.status);
         return parsePushOutcome(response.data, plan);
     }
 
@@ -848,11 +913,21 @@ export class SupabaseDataAccess implements SyncRemote {
      * Refreshes the GoTrue session explicitly and verifies the refreshed
      * session still belongs to the same owner. A refreshed session belonging to
      * another user must never access or overwrite the original owner's local
-     * record, so a mismatch throws instead of returning.
+     * record, so a mismatch throws instead of returning. A connection problem
+     * while refreshing is a network failure: being offline must not look like a
+     * refused login.
      */
     async refreshSession(expectedOwnerId: string): Promise<void> {
         const { data, error } = await this.client.auth.refreshSession();
         if (error) {
+            const networkKind = transportFailureKind(error, errorStatus(error), true);
+            if (networkKind) {
+                throw new DataAccessNetworkError(
+                    networkKind,
+                    `Supabase auth query failed: ${errorMessage(error)}`,
+                    error,
+                );
+            }
             throw new DataAccessAuthError("DATA_ACCESS_REFRESH_FAILED");
         }
         const id = data.session?.user?.id;
