@@ -18,6 +18,7 @@ import { InMemoryDataAccess } from "../lib/data/InMemoryDataAccess";
 import { toLocalDateKey } from "../lib/timer";
 import { makeActiveTimer, makeAppState } from "../test/mockTauri";
 import type { AppStateData, Habit, PMTask, PomodoroLogEntry, Project, Task, WorkableWeekday } from "../state/types";
+import { seedCollections } from "../test/seedCollections";
 
 vi.mock("../hooks/useSounds", () => ({
     useSounds: () => ({ play: () => {} }),
@@ -132,10 +133,10 @@ async function renderSurface(options: WrapOptions = {}) {
         await data.savePMState({ projects, tasks, meta: { initializedAt: "2026-01-01T00:00:00.000Z" } });
     }
     if (options.habits || options.completions) {
-        await data.saveHabits(options.habits ?? [], options.completions ?? []);
+        await seedCollections(data, { habits: options.habits ?? [], habitCompletions: options.completions ?? [] });
     }
     if (options.todos || options.todoCompletions) {
-        await data.saveTodos(options.todos ?? [], options.todoCompletions ?? []);
+        await seedCollections(data, { todos: options.todos ?? [], todoCompletions: options.todoCompletions ?? [] });
     }
     render(
         <TauriCloseProvider>
@@ -176,7 +177,7 @@ describe("Today to-do group", () => {
         vi.setSystemTime(new Date(2026, 7, 12, 9));
         try {
             const data = new InMemoryDataAccess(makeAppState());
-            await data.saveTodos([surfaceTodo()], []);
+            await seedCollections(data, { todos: [surfaceTodo()] });
             render(<TauriCloseProvider><DataProvider dataAccess={data}><SyncProvider ownerId={OWNER}>
                 <AppStateProvider><ProjectManagerProvider><HabitProvider><TodoProvider><TaskCompletionProvider>
                     <StateSyncBridge />

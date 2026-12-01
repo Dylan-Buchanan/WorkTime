@@ -242,7 +242,7 @@ export function buildTodayHabits(input: BuildTodayHabitsInput): TodayHabitEntry[
     return input.habits
         .filter((habit) => !habit.isArchived)
         .slice()
-        .sort((left, right) => left.position - right.position || left.createdAt.localeCompare(right.createdAt))
+        .sort((left, right) => left.position - right.position || left.createdAt.localeCompare(right.createdAt) || left.id.localeCompare(right.id))
         .map((habit) => {
             const bucket = getBucketKey(input.reference, habit.frequency);
             return {

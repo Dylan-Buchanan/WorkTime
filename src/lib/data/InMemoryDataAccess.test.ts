@@ -6,6 +6,7 @@ import { createGoal, createGoalCheckIn, createGoalTracker } from "../goals/facto
 import type { RecordChanges } from "./recordChanges";
 import { canonicalizeTimestampFields, strictlyAfter, VALUE_TIMESTAMP_FIELDS } from "./sync/timestamps";
 import type { Todo, TodoCompletion } from "../todos";
+import { seedCollections } from "../../test/seedCollections";
 import type {
     Goal,
     GoalCheckIn,
@@ -46,6 +47,17 @@ function HC(id: string, habitId: string, overrides: Partial<HabitCompletion> = {
         updatedAt: "2026-01-01T00:00:00.000Z",
         ...overrides,
     };
+}
+
+/**
+ * The batch write boundary canonicalizes a row's timestamp fields and owns its
+ * value-carried `updatedAt`, so a stored row compares in that canonical form
+ * with the batch's write stamp.
+ */
+function stored<T>(row: T, fields: readonly string[], stamp?: string): T {
+    const canonical = canonicalizeTimestampFields(row, fields);
+    if (stamp === undefined || typeof (canonical as { updatedAt?: unknown }).updatedAt !== "string") return canonical;
+    return { ...canonical, updatedAt: stamp };
 }
 
 describe("InMemoryDataAccess", () => {
@@ -221,39 +233,40 @@ describe("InMemoryDataAccess", () => {
     });
 
     it("round-trips habits and completions as clones with one pending item and one notification", async () => {
-        const data = new InMemoryDataAccess(makeAppState());
+        const data = new InMemoryDataAccess(makeAppState(), { now: () => new Date("2026-01-02T00:00:00.000Z") });
         const listener = vi.fn();
         const unsubscribe = data.subscribe(listener);
 
-        await data.saveHabits(
-            [H("h1", { name: "Morning" })],
-            [HC("c1", "h1", { bucket: "2026-01-02" })],
-        );
+        await seedCollections(data, { habits: [H("h1", { name: "Morning" })], habitCompletions: [HC("c1", "h1", { bucket: "2026-01-02" })] });
         expect(listener).toHaveBeenCalledTimes(1);
         expect(data.pendingCount()).toBe(1);
 
         const loaded = await data.loadHabits();
-        expect(loaded.habits).toEqual([H("h1", { name: "Morning" })]);
-        expect(loaded.completions).toEqual([HC("c1", "h1", { bucket: "2026-01-02" })]);
+        expect(loaded.habits).toEqual([stored(H("h1", { name: "Morning" }), VALUE_TIMESTAMP_FIELDS.habit, "2026-01-02T00:00:00.000000Z")]);
+        expect(loaded.completions).toEqual([stored(HC("c1", "h1", { bucket: "2026-01-02" }), VALUE_TIMESTAMP_FIELDS.habitCompletion, "2026-01-02T00:00:00.000000Z")]);
         // Fresh clones: mutating the loaded arrays cannot mutate the store.
         loaded.habits[0].name = "mutated";
         loaded.completions[0].bucket = "mutated";
         expect(await data.loadHabits()).toEqual({
-            habits: [H("h1", { name: "Morning" })],
-            completions: [HC("c1", "h1", { bucket: "2026-01-02" })],
+            habits: [stored(H("h1", { name: "Morning" }), VALUE_TIMESTAMP_FIELDS.habit, "2026-01-02T00:00:00.000000Z")],
+            completions: [stored(HC("c1", "h1", { bucket: "2026-01-02" }), VALUE_TIMESTAMP_FIELDS.habitCompletion, "2026-01-02T00:00:00.000000Z")],
         });
 
-        // A second save replaces the arrays and notifies exactly once.
-        await data.saveHabits([], [HC("c2", "h1", { bucket: "2026-01-03" })]);
+        // A second batch deletes the old completion and adds a new one, and
+        // notifies exactly once. A completion cannot outlive its habit, so the
+        // habit stays while its history moves on.
+        await data.applyHabitChanges({
+            completions: { delete: ["c1"], create: [HC("c2", "h1", { bucket: "2026-01-03" })] },
+        });
         expect(listener).toHaveBeenCalledTimes(2);
         expect(data.pendingCount()).toBe(2);
         expect(await data.loadHabits()).toEqual({
-            habits: [],
-            completions: [HC("c2", "h1", { bucket: "2026-01-03" })],
+            habits: [stored(H("h1", { name: "Morning" }), VALUE_TIMESTAMP_FIELDS.habit, "2026-01-02T00:00:00.000000Z")],
+            completions: [stored(HC("c2", "h1", { bucket: "2026-01-03" }), VALUE_TIMESTAMP_FIELDS.habitCompletion, "2026-01-02T00:00:00.000000Z")],
         });
 
         unsubscribe();
-        await data.saveHabits([], []);
+        await data.applyHabitChanges({});
         expect(listener).toHaveBeenCalledTimes(2);
     });
 
@@ -268,16 +281,16 @@ describe("InMemoryDataAccess", () => {
             createdAt: "2026-01-01T10:00:00.000Z",
         };
 
-        await data.savePetActivityRecords([petRecord]);
+        await seedCollections(data, { petActivity: [petRecord] });
         expect(listener).toHaveBeenCalledTimes(1);
         expect(data.pendingCount()).toBe(1);
-        expect(await data.loadPetActivityRecords()).toEqual([petRecord]);
+        expect(await data.loadPetActivityRecords()).toEqual([stored(petRecord, VALUE_TIMESTAMP_FIELDS.petActivity)]);
 
         const loaded = await data.loadPetActivityRecords();
         loaded[0].activityType = "feeding";
         expect((await data.loadPetActivityRecords())[0].activityType).toBe("potty");
 
-        await data.savePetActivityRecords([]);
+        await data.applyPetActivityChanges({ delete: ["pa1"] });
         expect(await data.loadPetActivityRecords()).toEqual([]);
     });
 
@@ -322,9 +335,9 @@ describe("InMemoryDataAccess", () => {
         };
 
         await data.savePetProfile(profile);
-        await data.savePetScheduleItems([item]);
-        await data.savePetNapRecords([nap]);
-        await data.savePetWeightEntries([weight]);
+        await seedCollections(data, { petSchedule: [item] });
+        await seedCollections(data, { petNaps: [nap] });
+        await seedCollections(data, { petWeights: [weight] });
 
         const loadedProfile = await data.loadPetProfile();
         loadedProfile!.name = "Mutated";
@@ -342,10 +355,10 @@ describe("InMemoryDataAccess", () => {
         loadedWeights[0].weight = 99;
         expect((await data.loadPetWeightEntries())[0].weight).toBe(4.2);
 
-        // Full-set saves replace; null clears the profile.
-        await data.savePetScheduleItems([]);
-        await data.savePetNapRecords([]);
-        await data.savePetWeightEntries([]);
+        // Explicit deletes empty the collections; null clears the profile.
+        await data.applyPetCollectionChanges("schedule", { delete: ["s1"] });
+        await data.applyPetCollectionChanges("nap", { delete: ["n1"] });
+        await data.applyPetCollectionChanges("weight", { delete: ["w1"] });
         await data.savePetProfile(null);
         expect(await data.loadPetScheduleItems()).toEqual([]);
         expect(await data.loadPetNapRecords()).toEqual([]);
@@ -377,8 +390,8 @@ describe("InMemoryDataAccess", () => {
             updatedAt: "2026-01-01T10:00:00.000Z",
         };
 
-        await data.savePetTrainingSkills([skill]);
-        await data.savePetFixations([fixation]);
+        await seedCollections(data, { petTrainingSkills: [skill] });
+        await seedCollections(data, { petFixations: [fixation] });
 
         const loadedSkills = await data.loadPetTrainingSkills();
         loadedSkills[0].status = "reliable";
@@ -388,14 +401,14 @@ describe("InMemoryDataAccess", () => {
         loadedFixations[0].label = "Mutated";
         expect((await data.loadPetFixations())[0].label).toBe("Chasing the vacuum");
 
-        await data.savePetTrainingSkills([]);
-        await data.savePetFixations([]);
+        await data.applyPetCollectionChanges("trainingSkill", { delete: ["k1"] });
+        await data.applyPetCollectionChanges("fixation", { delete: ["f1"] });
         expect(await data.loadPetTrainingSkills()).toEqual([]);
         expect(await data.loadPetFixations()).toEqual([]);
     });
 
     it("round-trips pet notable events as clones", async () => {
-        const data = new InMemoryDataAccess(makeAppState());
+        const data = new InMemoryDataAccess(makeAppState(), { now: () => new Date("2026-01-02T00:00:00.000Z") });
         expect(await data.loadPetNotableEvents()).toEqual([]);
 
         const event: PetNotableEvent = {
@@ -406,15 +419,15 @@ describe("InMemoryDataAccess", () => {
             createdAt: "2026-09-17T10:00:00.000Z",
             updatedAt: "2026-09-17T10:00:00.000Z",
         };
-        await data.savePetNotableEvents([event]);
+        await seedCollections(data, { petNotableEvents: [event] });
         expect(data.pendingCount()).toBe(1);
-        expect(await data.loadPetNotableEvents()).toEqual([event]);
+        expect(await data.loadPetNotableEvents()).toEqual([stored(event, VALUE_TIMESTAMP_FIELDS.petNotableEvent, "2026-01-02T00:00:00.000000Z")]);
 
         const loaded = await data.loadPetNotableEvents();
         loaded[0].title = "Mutated";
         expect((await data.loadPetNotableEvents())[0].title).toBe("First reliable sit");
 
-        await data.savePetNotableEvents([]);
+        await data.applyPetCollectionChanges("notableEvent", { delete: ["e1"] });
         expect(await data.loadPetNotableEvents()).toEqual([]);
     });
 });

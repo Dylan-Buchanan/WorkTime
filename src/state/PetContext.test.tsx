@@ -13,6 +13,7 @@ import { DataProvider } from "./DataContext";
 import { PET_UI_STORAGE_KEY, PetProvider, usePets } from "./PetContext";
 import { SyncProvider } from "./SyncContext";
 import { TauriCloseProvider } from "./TauriCloseContext";
+import { seedCollections } from "../test/seedCollections";
 import type {
     PetFixation, PetNapRecord, PetNotableEvent, PetProfile, PetScheduleItem, PetTrainingSkill, PetWeightEntry,
 } from "./types";
@@ -66,9 +67,9 @@ function wrap(data: DataAccess, children: React.ReactNode) {
 
 async function seed(data: DataAccess) {
     await Promise.all([
-        data.savePetProfile(profile), data.savePetScheduleItems([schedule]), data.savePetNapRecords([nap]),
-        data.savePetWeightEntries([weight]), data.savePetTrainingSkills([skill]), data.savePetFixations([fixation]),
-        data.savePetNotableEvents([notableEvent]),
+        data.savePetProfile(profile), seedCollections(data, { petSchedule: [schedule] }), seedCollections(data, { petNaps: [nap] }),
+        seedCollections(data, { petWeights: [weight] }), seedCollections(data, { petTrainingSkills: [skill] }), seedCollections(data, { petFixations: [fixation] }),
+        seedCollections(data, { petNotableEvents: [notableEvent] }),
     ]);
 }
 
@@ -189,7 +190,7 @@ describe("PetContext", () => {
 
     it("patches only the edited field and leaves a newer stored field alone", async () => {
         const store = new LocalStagingStore(window.localStorage);
-        await stagedData(store, SEED_NOW).savePetScheduleItems([schedule, secondSchedule]);
+        await seedCollections(stagedData(store, SEED_NOW), { petSchedule: [schedule, secondSchedule] });
         await markSynced(store);
         expect(store.read(OWNER).petScheduleUpdatedAt.schedule).toBe(SEED_STAMP);
         expect(store.read(OWNER).petScheduleUpdatedAt["schedule-2"]).toBe(SEED_STAMP);
@@ -242,7 +243,7 @@ describe("PetContext", () => {
 
     it("keeps a record merged in while a batch is in flight", async () => {
         const store = new LocalStagingStore(window.localStorage);
-        await stagedData(store, SEED_NOW).savePetScheduleItems([schedule, secondSchedule]);
+        await seedCollections(stagedData(store, SEED_NOW), { petSchedule: [schedule, secondSchedule] });
         await markSynced(store);
 
         const data = stagedData(store);
@@ -290,7 +291,7 @@ describe("PetContext", () => {
 
     it("reloads after a failed batch and never resends the dropped edit", async () => {
         const store = new LocalStagingStore(window.localStorage);
-        await stagedData(store, SEED_NOW).savePetScheduleItems([schedule, secondSchedule]);
+        await seedCollections(stagedData(store, SEED_NOW), { petSchedule: [schedule, secondSchedule] });
         await markSynced(store);
 
         const data = stagedData(store);

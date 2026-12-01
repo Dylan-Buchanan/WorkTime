@@ -14,6 +14,7 @@ import { PetProvider } from "./PetContext";
 import { SyncProvider } from "./SyncContext";
 import { TauriCloseProvider } from "./TauriCloseContext";
 import { ToastProvider } from "./ToastContext";
+import { seedCollections } from "../test/seedCollections";
 
 vi.mock("@tauri-apps/plugin-notification", () => {
     throw new Error("native notifications are unavailable in the browser test");
@@ -116,7 +117,7 @@ function blockedItem(id = "dinner", label = "Dinner", due = evening(21)): PetSch
 async function eveningData(items = [blockedItem()]): Promise<InMemoryDataAccess> {
     const data = new InMemoryDataAccess(makeAppState());
     await data.updateSettings({ ...makeAppState().settings, start_of_day: "07:00", end_of_day: "22:00" });
-    await data.savePetScheduleItems(items);
+    await seedCollections(data, { petSchedule: items });
     return data;
 }
 
@@ -169,7 +170,7 @@ describe("PetReminderProvider", () => {
     it("delivers through the Web fallback at due time and persists no-refire dedup", async () => {
         const data = new InMemoryDataAccess(makeAppState());
         const due = new Date(START.getTime() + 60_000);
-        await data.savePetScheduleItems([fixedItem("dinner", "Dinner", due)]);
+        await seedCollections(data, { petSchedule: [fixedItem("dinner", "Dinner", due)] });
         render(wrap(data));
         await waitFor(() => expect(screen.getByText("ready:true:0")).toBeInTheDocument());
         await advance(1_000);
@@ -189,7 +190,7 @@ describe("PetReminderProvider", () => {
         const data = new InMemoryDataAccess(makeAppState());
         const appState = makeAppState();
         await data.updateSettings({ ...appState.settings, start_of_day: "22:00", end_of_day: "08:00" });
-        await data.savePetScheduleItems([fixedItem("night-care", "Night care", new Date(2026, 8, 17, 22, 0))]);
+        await seedCollections(data, { petSchedule: [fixedItem("night-care", "Night care", new Date(2026, 8, 17, 22, 0))] });
 
         const view = render(wrap(data));
         await waitFor(() => expect(screen.getByText("ready:true:0")).toBeInTheDocument());
@@ -208,8 +209,8 @@ describe("PetReminderProvider", () => {
 
     it("re-arms an interval reminder after a new activity record changes its anchor", async () => {
         const data = new InMemoryDataAccess(makeAppState());
-        await data.savePetScheduleItems([intervalItem()]);
-        await data.savePetActivityRecords([activity("a1", START)]);
+        await seedCollections(data, { petSchedule: [intervalItem()] });
+        await seedCollections(data, { petActivity: [activity("a1", START)] });
         render(wrap(data));
         await waitFor(() => expect(screen.getByText("ready:true:1")).toBeInTheDocument());
 
@@ -218,7 +219,7 @@ describe("PetReminderProvider", () => {
         await waitFor(() => expect(notifications).toHaveLength(1));
 
         const nextAnchor = new Date();
-        await act(async () => { await data.savePetActivityRecords([activity("a1", START), activity("a2", nextAnchor)]); });
+        await act(async () => { await seedCollections(data, { petActivity: [activity("a1", START), activity("a2", nextAnchor)] }); });
         await waitFor(() => expect(screen.getByText("ready:true:2")).toBeInTheDocument());
         await advance(60_000);
         await waitFor(() => expect(notifications).toHaveLength(2));
@@ -228,7 +229,7 @@ describe("PetReminderProvider", () => {
     it("continues reminders using defaults when app state cannot hydrate", async () => {
         const data = new InMemoryDataAccess(makeAppState());
         vi.spyOn(data, "fetchState").mockRejectedValueOnce(new Error("app state unavailable"));
-        await data.savePetScheduleItems([fixedItem("dinner", "Dinner", new Date(START.getTime() + 60_000))]);
+        await seedCollections(data, { petSchedule: [fixedItem("dinner", "Dinner", new Date(START.getTime() + 60_000))] });
         render(wrap(data));
         await waitFor(() => expect(screen.getByText("ready:true:0")).toBeInTheDocument());
         await advance(60_000);
@@ -238,7 +239,7 @@ describe("PetReminderProvider", () => {
     it("does not notify again when settings move an already-due interval", async () => {
         const data = new InMemoryDataAccess(makeAppState());
         await data.updateSettings({ ...makeAppState().settings, start_of_day: "15:00" });
-        await data.savePetScheduleItems([intervalItem()]);
+        await seedCollections(data, { petSchedule: [intervalItem()] });
         render(wrap(data));
         await waitFor(() => expect(screen.getByText("ready:true:0")).toBeInTheDocument());
         await advance(60_000);
@@ -252,7 +253,7 @@ describe("PetReminderProvider", () => {
     it("shows one shared warning toast when an item crosses overdue", async () => {
         const data = new InMemoryDataAccess(makeAppState());
         const due = new Date(START.getTime() + 60_000);
-        await data.savePetScheduleItems([fixedItem("dinner", "Dinner", due, 60)]);
+        await seedCollections(data, { petSchedule: [fixedItem("dinner", "Dinner", due, 60)] });
         render(wrap(data));
         await waitFor(() => expect(screen.getByText("ready:true:0")).toBeInTheDocument());
 
@@ -284,7 +285,7 @@ describe("PetReminderProvider", () => {
         const data = new InMemoryDataAccess(makeAppState());
         const due = new Date(START.getTime() + 60_000);
         const mark = { id: `dinner:${due.toISOString()}`, itemId: "dinner", dueAt: due.toISOString(), remindedAt: START.toISOString() };
-        await data.savePetScheduleItems([fixedItem("dinner", "Dinner", due)]);
+        await seedCollections(data, { petSchedule: [fixedItem("dinner", "Dinner", due)] });
         await data.savePetReminderMarks([mark]);
         render(wrap(data));
         await ready();
@@ -408,7 +409,7 @@ describe("PetReminderProvider", () => {
         render(wrap(data, busyAccess([runUntil(evening(21, 50))])));
         await ready();
         await tickAt(evening(21, 1));
-        await act(async () => { await data.savePetActivityRecords([{ id: "fed", activityType: "feeding", timestamp: evening(21, 1).toISOString(), createdAt: evening(21, 1).toISOString(), scheduleItemId: "dinner", scheduleOccurrenceStart: evening(21).toISOString() }]); });
+        await act(async () => { await seedCollections(data, { petActivity: [{ id: "fed", activityType: "feeding", timestamp: evening(21, 1).toISOString(), createdAt: evening(21, 1).toISOString(), scheduleItemId: "dinner", scheduleOccurrenceStart: evening(21).toISOString() }] }); });
         await waitFor(() => expect(screen.getByText("ready:true:1")).toBeInTheDocument());
         await advance(1_000);
         await tickAt(evening(21, 50));
@@ -438,14 +439,14 @@ describe("PetReminderProvider", () => {
         const item = { ...intervalItem(), createdAt: evening(20, 59).toISOString() };
         const data = await eveningData([item]);
         const activeNap = nap(evening(20, 59, 20), null);
-        await data.savePetNapRecords([activeNap]);
+        await seedCollections(data, { petNaps: [activeNap] });
         render(wrap(data, busyAccess([runUntil(evening(21, 50))])));
         await ready();
         await tickAt(evening(21, 1));
         await tickAt(evening(21, 50));
         expect(notifications).toHaveLength(0);
         expect(await data.loadPetReminderMarks()).toEqual([]);
-        await act(async () => { await data.savePetNapRecords([{ ...activeNap, end: evening(21, 50).toISOString() }]); });
+        await act(async () => { await seedCollections(data, { petNaps: [{ ...activeNap, end: evening(21, 50).toISOString() }] }); });
         await advance(1_000);
         expect(notifications).toEqual([{ title: "Pet care: Potty", options: { body: "Potty is due now" } }]);
         expect((await data.loadPetReminderMarks())[0].dueAt).toBe(evening(21).toISOString());
@@ -475,12 +476,12 @@ describe("PetReminderProvider", () => {
         await ready();
         await tickAt(evening(21));
         const activeNap = nap(evening(21), null);
-        await act(async () => { await data.savePetNapRecords([activeNap]); });
+        await act(async () => { await seedCollections(data, { petNaps: [activeNap] }); });
         await advance(1_000);
         await tickAt(evening(21, 50));
         expect(notifications).toHaveLength(0);
         expect(await data.loadPetReminderMarks()).toEqual([]);
-        await act(async () => { await data.savePetNapRecords([{ ...activeNap, end: evening(21, 50).toISOString() }]); });
+        await act(async () => { await seedCollections(data, { petNaps: [{ ...activeNap, end: evening(21, 50).toISOString() }] }); });
         await advance(1_000);
         expect(notifications).toEqual([{ title: "Pet care: Potty", options: { body: "Potty is due now" } }]);
         expect((await data.loadPetReminderMarks())[0].dueAt).toBe(evening(21).toISOString());
@@ -528,7 +529,10 @@ describe("PetReminderProvider", () => {
         render(wrap(data, busyAccess([runUntil(evening(22, 30))])));
         await ready();
         await tickAt(evening(21));
-        await act(async () => { await data.savePetScheduleItems(change === "removed" ? [] : [{ ...blockedItem(), isActive: false }]); });
+        await act(async () => {
+            if (change === "removed") await data.applyPetCollectionChanges("schedule", { delete: ["dinner"] });
+            else await seedCollections(data, { petSchedule: [{ ...blockedItem(), isActive: false }] });
+        });
         await advance(1_000);
         await tickAt(evening(22));
         expect(notifications).toHaveLength(0);
@@ -595,11 +599,11 @@ describe("PetReminderProvider", () => {
             await ready();
             await tickAt(evening(21, 55));
             await act(async () => {
-                await data.savePetActivityRecords([{
+                await seedCollections(data, { petActivity: [{
                     id: "walk-done", activityType: "feeding", timestamp: evening(21, 55).toISOString(),
                     createdAt: evening(21, 55).toISOString(), scheduleItemId: "walk",
                     scheduleOccurrenceStart: evening(21, 50).toISOString(),
-                }]);
+                }] });
             });
             await waitFor(() => expect(screen.getByText("ready:true:1")).toBeInTheDocument());
             await advance(1_000);
@@ -614,7 +618,10 @@ describe("PetReminderProvider", () => {
             render(wrap(data, boundaryAccess()));
             await ready();
             await tickAt(evening(21, 55));
-            await act(async () => { await data.savePetScheduleItems(change === "removed" ? [] : [{ ...walk(), isActive: false }]); });
+            await act(async () => {
+                if (change === "removed") await data.applyPetCollectionChanges("schedule", { delete: ["walk"] });
+                else await seedCollections(data, { petSchedule: [{ ...walk(), isActive: false }] });
+            });
             await advance(1_000);
             await tickAt(evening(22));
             expect(notifications).toHaveLength(0);
@@ -667,7 +674,7 @@ describe("PetReminderProvider", () => {
             const data = await eveningData([walk()]);
             render(wrap(data, boundaryAccess()));
             await ready();
-            await act(async () => { await data.savePetScheduleItems([{ ...walk(), label: "Evening walk" }]); });
+            await act(async () => { await seedCollections(data, { petSchedule: [{ ...walk(), label: "Evening walk" }] }); });
             await advance(1_000);
             await tickAt(evening(22));
             expect(notifications).toEqual([{ title: "Pet care: Evening walk", options: { body: "Evening walk is due now" } }]);
@@ -692,7 +699,7 @@ describe("PetReminderProvider", () => {
             const data = await eveningData([walk()]);
             render(wrap(data, boundaryAccess()));
             await ready();
-            await act(async () => { await data.savePetScheduleItems([{ ...fixedItem("walk", "Walk", evening(21, 50), 30 * 60), flexibility: "flexible" }]); });
+            await act(async () => { await seedCollections(data, { petSchedule: [{ ...fixedItem("walk", "Walk", evening(21, 50), 30 * 60), flexibility: "flexible" }] }); });
             await advance(1_000);
             await tickAt(evening(21, 50));
             expect(notifications).toHaveLength(0);

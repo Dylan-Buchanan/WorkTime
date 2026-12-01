@@ -13,6 +13,7 @@ import { InMemoryDataAccess } from "../../lib/data/InMemoryDataAccess";
 import { canonicalTimestamp } from "../../lib/data/sync/timestamps";
 import type { GoogleCalendarDataAccess } from "../../lib/data/GoogleCalendarDataAccess";
 import { makeAppState } from "../../test/mockTauri";
+import { seedCollections } from "../../test/seedCollections";
 import type {
     PetActivityRecord,
     PetActivityType,
@@ -161,13 +162,13 @@ function wrapWithCalendar(data: InMemoryDataAccess, access: BusyAccess) {
 
 async function seedNapFlowData(data: InMemoryDataAccess) {
     await data.savePetProfile(profileRow());
-    await data.savePetScheduleItems([
+    await seedCollections(data, { petSchedule: [
         intervalItem("potty", "potty", "Potty", 60, 90),
         fixedItem("play", "playtime", "Playtime", "15:30", { flexibility: "flexible" }),
         fixedItem("dinner", "feeding", "Dinner", "18:00"),
-    ]);
-    await data.savePetActivityRecords([activityRow("a1", "potty", at(13, 20))]);
-    await data.savePetNapRecords([napRow("n1", at(14, 0), null)]);
+    ] });
+    await seedCollections(data, { petActivity: [activityRow("a1", "potty", at(13, 20))] });
+    await seedCollections(data, { petNaps: [napRow("n1", at(14, 0), null)] });
 }
 
 beforeEach(() => {
@@ -184,7 +185,7 @@ describe("PetPage", () => {
     it("fulfills a due-now fixed item from its schedule card", async () => {
         const data = new InMemoryDataAccess(makeAppState());
         await data.savePetProfile(profileRow());
-        await data.savePetScheduleItems([fixedItem("meal", "feeding", "Meal", "15:00")]);
+        await seedCollections(data, { petSchedule: [fixedItem("meal", "feeding", "Meal", "15:00")] });
         render(wrap(data));
         await screen.findByText("due now");
         fireEvent.click(screen.getByRole("button", { name: /Log meal/ }));
@@ -203,10 +204,10 @@ describe("PetPage", () => {
     ] as const)("fulfills a late fixed item from the %s after a later %s item starts", async (surface, laterType) => {
         const data = new InMemoryDataAccess(makeAppState());
         await data.savePetProfile(profileRow());
-        await data.savePetScheduleItems([
+        await seedCollections(data, { petSchedule: [
             fixedItem("breakfast", "feeding", "Breakfast", "08:00"),
             fixedItem("later", laterType, "Later care", "12:00"),
-        ]);
+        ] });
         const view = render(wrap(data));
         await screen.findByText("Today's schedule");
         const logBreakfast = () => {
@@ -252,7 +253,7 @@ describe("PetPage", () => {
         const data = new InMemoryDataAccess(makeAppState());
         await data.updateSettings({ ...makeAppState().settings, start_of_day: "20:00", end_of_day: "08:00" });
         await data.savePetProfile(profileRow());
-        await data.savePetScheduleItems([fixedItem("lunch", "feeding", "Lunch", "12:00")]);
+        await seedCollections(data, { petSchedule: [fixedItem("lunch", "feeding", "Lunch", "12:00")] });
         const fetchState = data.fetchState.bind(data);
         let release!: () => void;
         const pending = new Promise<void>((resolve) => { release = resolve; });
@@ -269,11 +270,11 @@ describe("PetPage", () => {
         const data = new InMemoryDataAccess(makeAppState());
         await data.updateSettings({ ...makeAppState().settings, start_of_day: "20:00", end_of_day: "08:00" });
         await data.savePetProfile(profileRow());
-        await data.savePetScheduleItems([
+        await seedCollections(data, { petSchedule: [
             fixedItem("walk", "playtime", "Night walk", "23:30", { flexibility: "flexible" }),
             fixedItem("lunch", "feeding", "Lunch", "12:00"),
-        ]);
-        await data.savePetNapRecords([napRow("night", at(22), null)]);
+        ] });
+        await seedCollections(data, { petNaps: [napRow("night", at(22), null)] });
         render(wrap(data));
 
         await waitFor(() => expect(screen.getByText("11:30 PM")).toBeInTheDocument());
@@ -287,8 +288,8 @@ describe("PetPage", () => {
         vi.setSystemTime(at(22, 45));
         const data = new InMemoryDataAccess(makeAppState());
         await data.savePetProfile(profileRow());
-        await data.savePetScheduleItems([fixedItem("walk", "playtime", "Evening walk", "21:45", { flexibility: "flexible" })]);
-        await data.savePetNapRecords([napRow("late", at(21, 30), null)]);
+        await seedCollections(data, { petSchedule: [fixedItem("walk", "playtime", "Evening walk", "21:45", { flexibility: "flexible" })] });
+        await seedCollections(data, { petNaps: [napRow("late", at(21, 30), null)] });
         render(wrap(data));
 
         await waitFor(() => expect(screen.getByText(/Schedule ended at 10:00 PM/)).toBeInTheDocument());
@@ -342,8 +343,12 @@ describe("PetPage", () => {
         const remaining = fixedItem("play", "playtime", "Evening play", "19:00");
         const history = [activityRow("a1", "feeding", at(8)), activityRow("a2", "playtime", at(9))];
         await data.savePetProfile(profileRow());
-        await data.savePetScheduleItems([item, remaining]);
-        await data.savePetActivityRecords(history);
+        await seedCollections(data, { petSchedule: [item, remaining] });
+        await seedCollections(data, { petActivity: history });
+        // Compare against the rows as the batch write boundary stored them
+        // (canonical timestamps, store-owned Edit times).
+        const storedRemaining = (await data.loadPetScheduleItems()).find(row => row.id === remaining.id)!;
+        const storedHistory = await data.loadPetActivityRecords();
         const saveHistory = vi.spyOn(data, "applyPetActivityChanges");
         const view = render(wrap(data));
 
@@ -352,8 +357,8 @@ describe("PetPage", () => {
         expect(screen.queryByText("Evening meal")).toBeNull();
         expect(screen.getByText("Evening play")).toBeInTheDocument();
         expect(screen.getByText("Done today: 1 playtime, 1 feeding")).toBeInTheDocument();
-        await waitFor(async () => expect(await data.loadPetScheduleItems()).toEqual([remaining]));
-        expect(await data.loadPetActivityRecords()).toEqual(history);
+        await waitFor(async () => expect(await data.loadPetScheduleItems()).toEqual([storedRemaining]));
+        expect(await data.loadPetActivityRecords()).toEqual(storedHistory);
         expect(saveHistory).not.toHaveBeenCalled();
 
         view.unmount();
@@ -364,16 +369,17 @@ describe("PetPage", () => {
         fireEvent.click(screen.getByRole("button", { name: "Show full day" }));
         expect(screen.queryByText("Evening meal")).toBeNull();
         expect(screen.getByText("Evening play")).toBeInTheDocument();
-        expect(await data.loadPetScheduleItems()).toEqual([remaining]);
-        expect(await data.loadPetActivityRecords()).toEqual(history);
+        expect(await data.loadPetScheduleItems()).toEqual([storedRemaining]);
+        expect(await data.loadPetActivityRecords()).toEqual(storedHistory);
     });
 
     it("removes the last completed item from the full day without deleting its history", async () => {
         const data = new InMemoryDataAccess(makeAppState());
         const history = [activityRow("a1", "feeding", at(8, 5))];
         await data.savePetProfile(profileRow());
-        await data.savePetScheduleItems([fixedItem("breakfast", "feeding", "Breakfast", "08:00", { windowMinutes: 30 })]);
-        await data.savePetActivityRecords(history);
+        await seedCollections(data, { petSchedule: [fixedItem("breakfast", "feeding", "Breakfast", "08:00", { windowMinutes: 30 })] });
+        await seedCollections(data, { petActivity: history });
+        const storedHistory = await data.loadPetActivityRecords();
         const view = render(wrap(data));
 
         await screen.findByText("Today's schedule");
@@ -382,13 +388,13 @@ describe("PetPage", () => {
         fireEvent.click(screen.getByRole("button", { name: "Remove Breakfast from schedule" }));
         expect(screen.getByText("Add your first schedule items")).toBeInTheDocument();
         await waitFor(async () => expect(await data.loadPetScheduleItems()).toEqual([]));
-        expect(await data.loadPetActivityRecords()).toEqual(history);
+        expect(await data.loadPetActivityRecords()).toEqual(storedHistory);
 
         view.unmount();
         render(wrap(data));
         await screen.findByText("Add your first schedule items");
         expect(screen.queryByText("Breakfast")).toBeNull();
-        expect(await data.loadPetActivityRecords()).toEqual(history);
+        expect(await data.loadPetActivityRecords()).toEqual(storedHistory);
     });
 
     it.each([at(15), at(23)])("can manage items with no visible occurrences at %s", async (time) => {
@@ -397,7 +403,8 @@ describe("PetPage", () => {
         await data.updateSettings({ ...makeAppState().settings, start_of_day: "08:00", end_of_day: "22:00" });
         const remaining = fixedItem("dinner", "feeding", "Dinner", "18:00");
         await data.savePetProfile(profileRow());
-        await data.savePetScheduleItems([fixedItem("early", "playtime", "Early walk", "04:00"), remaining]);
+        await seedCollections(data, { petSchedule: [fixedItem("early", "playtime", "Early walk", "04:00"), remaining] });
+        const storedRemaining = (await data.loadPetScheduleItems()).find(row => row.id === remaining.id)!;
         render(wrap(data));
 
         await screen.findByText("Today's schedule");
@@ -407,7 +414,7 @@ describe("PetPage", () => {
         fireEvent.click(within(manager).getByRole("button", { name: "Remove Early walk from schedule" }));
         expect(within(manager).queryByText("Early walk")).toBeNull();
         expect(within(manager).getByText("Dinner")).toBeInTheDocument();
-        await waitFor(async () => expect(await data.loadPetScheduleItems()).toEqual([remaining]));
+        await waitFor(async () => expect(await data.loadPetScheduleItems()).toEqual([storedRemaining]));
     });
 
     it("does not mark a newly added interval item overdue", async () => {
@@ -429,14 +436,14 @@ describe("PetPage", () => {
     it("collapses completed items into the summary strip and expands the full day", async () => {
         const data = new InMemoryDataAccess(makeAppState());
         await data.savePetProfile(profileRow());
-        await data.savePetScheduleItems([
+        await seedCollections(data, { petSchedule: [
             fixedItem("feed1", "feeding", "Breakfast", "08:00", { windowMinutes: 30 }),
             fixedItem("train1", "training", "Clicker practice", "13:00"),
-        ]);
-        await data.savePetActivityRecords([
+        ] });
+        await seedCollections(data, { petActivity: [
             activityRow("a1", "feeding", at(8, 5)),
             activityRow("a2", "training", at(13, 5)),
-        ]);
+        ] });
         render(wrap(data));
 
         await waitFor(() => expect(screen.getByText("Today's schedule")).toBeInTheDocument());
@@ -455,8 +462,8 @@ describe("PetPage", () => {
     it("logs an unscheduled potty from the persistent bar through the single write path", async () => {
         const data = new InMemoryDataAccess(makeAppState());
         await data.savePetProfile(profileRow());
-        await data.savePetScheduleItems([intervalItem("potty", "potty", "Potty", 60, 90)]);
-        await data.savePetActivityRecords([activityRow("a1", "potty", at(13, 30))]);
+        await seedCollections(data, { petSchedule: [intervalItem("potty", "potty", "Potty", 60, 90)] });
+        await seedCollections(data, { petActivity: [activityRow("a1", "potty", at(13, 30))] });
         render(wrap(data));
 
         await waitFor(() => expect(screen.getByText("Today's schedule")).toBeInTheDocument());
@@ -477,8 +484,8 @@ describe("PetPage", () => {
     it("logs quick training from the persistent bar and restores its interval when undone", async () => {
         const data = new InMemoryDataAccess(makeAppState());
         await data.savePetProfile(profileRow());
-        await data.savePetScheduleItems([intervalItem("training", "training", "Training", 60, 90)]);
-        await data.savePetActivityRecords([activityRow("a1", "training", at(13, 0))]);
+        await seedCollections(data, { petSchedule: [intervalItem("training", "training", "Training", 60, 90)] });
+        await seedCollections(data, { petActivity: [activityRow("a1", "training", at(13, 0))] });
         render(wrap(data));
 
         await waitFor(() => expect(screen.getByText("Today's schedule")).toBeInTheDocument());
@@ -503,8 +510,8 @@ describe("PetPage", () => {
     it("offers optional skill tagging after a one-tap training log while keeping Undo", async () => {
         const data = new InMemoryDataAccess(makeAppState());
         await data.savePetProfile(profileRow());
-        await data.savePetScheduleItems([fixedItem("train", "training", "Training", "15:00")]);
-        await data.savePetTrainingSkills([skillRow("sit", "Sit"), skillRow("stay", "Stay", true)]);
+        await seedCollections(data, { petSchedule: [fixedItem("train", "training", "Training", "15:00")] });
+        await seedCollections(data, { petTrainingSkills: [skillRow("sit", "Sit"), skillRow("stay", "Stay", true)] });
         render(wrap(data));
 
         await waitFor(() => expect(screen.getByText("Today's schedule")).toBeInTheDocument());
@@ -540,8 +547,8 @@ describe("PetPage", () => {
     it("shows the overdue banner with its inline fix action", async () => {
         const data = new InMemoryDataAccess(makeAppState());
         await data.savePetProfile(profileRow());
-        await data.savePetScheduleItems([intervalItem("potty", "potty", "Potty", 60, 90)]);
-        await data.savePetActivityRecords([activityRow("a1", "potty", at(12, 0))]);
+        await seedCollections(data, { petSchedule: [intervalItem("potty", "potty", "Potty", 60, 90)] });
+        await seedCollections(data, { petActivity: [activityRow("a1", "potty", at(12, 0))] });
         render(wrap(data));
 
         await waitFor(() => expect(screen.getByRole("alert")).toBeInTheDocument());
@@ -640,7 +647,7 @@ describe("PetPage", () => {
     it("corrects a notable event in place and offers no delete", async () => {
         const data = new InMemoryDataAccess(makeAppState());
         await data.savePetProfile(profileRow());
-        await data.savePetNotableEvents([notableEventRow("e1", "First reliable sit", new Date(2026, 7, 21, 12, 0))]);
+        await seedCollections(data, { petNotableEvents: [notableEventRow("e1", "First reliable sit", new Date(2026, 7, 21, 12, 0))] });
         render(wrap(data));
 
         await waitFor(() => expect(screen.getByText("No weight logged yet")).toBeInTheDocument());
@@ -668,12 +675,12 @@ describe("PetPage", () => {
     it("keeps mechanical records out of the notable timeline", async () => {
         const data = new InMemoryDataAccess(makeAppState());
         await data.savePetProfile(profileRow());
-        await data.savePetActivityRecords([activityRow("a1", "potty", at(13, 0))]);
-        await data.savePetNapRecords([napRow("n1", at(14, 0), at(15, 0))]);
-        await data.savePetWeightEntries([
+        await seedCollections(data, { petActivity: [activityRow("a1", "potty", at(13, 0))] });
+        await seedCollections(data, { petNaps: [napRow("n1", at(14, 0), at(15, 0))] });
+        await seedCollections(data, { petWeights: [
             { id: "w1", timestamp: at(9, 0).toISOString(), weight: 4.2, createdAt: T0, updatedAt: T0 },
-        ]);
-        await data.savePetNotableEvents([notableEventRow("e1", "First reliable sit", new Date(2026, 7, 21, 12, 0))]);
+        ] });
+        await seedCollections(data, { petNotableEvents: [notableEventRow("e1", "First reliable sit", new Date(2026, 7, 21, 12, 0))] });
         render(wrap(data));
 
         fireEvent.click(screen.getByRole("tab", { name: "Timeline" }));
@@ -741,11 +748,11 @@ describe("PetPage", () => {
 
     it("logs and edits tagged training sessions, including resolved and unknown skills", async () => {
         const data = new InMemoryDataAccess(makeAppState());
-        await data.savePetTrainingSkills([skillRow("sit", "Sit"), skillRow("stay", "Stay", true)]);
-        await data.savePetActivityRecords([{
+        await seedCollections(data, { petTrainingSkills: [skillRow("sit", "Sit"), skillRow("stay", "Stay", true)] });
+        await seedCollections(data, { petActivity: [{
             ...activityRow("session-1", "training", at(14)),
             skillIds: ["missing-skill", "other-missing"],
-        }]);
+        }] });
         render(wrap(data));
 
         fireEvent.click(screen.getByRole("tab", { name: "Training" }));
@@ -788,18 +795,18 @@ describe("PetPage", () => {
 
     it("shows how many training sessions have included each skill", async () => {
         const data = new InMemoryDataAccess(makeAppState());
-        await data.savePetTrainingSkills([
+        await seedCollections(data, { petTrainingSkills: [
             skillRow("sit", "Sit"),
             skillRow("stay", "Stay"),
             skillRow("settle", "Settle", true),
-        ]);
-        await data.savePetActivityRecords([
+        ] });
+        await seedCollections(data, { petActivity: [
             { ...activityRow("s1", "training", at(10)), skillIds: ["sit", "stay"] },
             { ...activityRow("s2", "training", at(11)), skillIds: ["sit"] },
             { ...activityRow("s3", "training", at(12)), skillIds: ["settle"] },
             { ...activityRow("s4", "training", at(13)) },
             { ...activityRow("p1", "potty", at(9)), skillIds: ["sit"] },
-        ]);
+        ] });
         render(wrap(data));
 
         fireEvent.click(screen.getByRole("tab", { name: "Training" }));
@@ -820,10 +827,10 @@ describe("PetPage", () => {
         const data = new InMemoryDataAccess(makeAppState());
         const started = new Date(2026, 8, 10, 9, 0);
         const finished = new Date(2026, 8, 14, 9, 0);
-        await data.savePetTrainingSkills([
+        await seedCollections(data, { petTrainingSkills: [
             { id: "sit", label: "Sit", notes: "", status: "progressing", resolvedAt: null, createdAt: started.toISOString(), updatedAt: started.toISOString() },
             { id: "stay", label: "Stay", notes: "", status: "reliable", resolvedAt: finished.toISOString(), createdAt: started.toISOString(), updatedAt: finished.toISOString() },
-        ]);
+        ] });
         render(wrap(data));
 
         fireEvent.click(screen.getByRole("tab", { name: "Training" }));
@@ -996,7 +1003,7 @@ describe("PetPage", () => {
     it("appends weight entries and shows the latest as the current weight", async () => {
         const data = new InMemoryDataAccess(makeAppState());
         await data.savePetProfile(profileRow());
-        await data.savePetScheduleItems([fixedItem("dinner", "feeding", "Dinner", "18:00")]);
+        await seedCollections(data, { petSchedule: [fixedItem("dinner", "feeding", "Dinner", "18:00")] });
         render(wrap(data));
 
         await waitFor(() => expect(screen.getByText("No weight logged yet")).toBeInTheDocument());
@@ -1013,7 +1020,7 @@ describe("PetPage", () => {
         async function seedMovedWalk(): Promise<InMemoryDataAccess> {
             const data = new InMemoryDataAccess(makeAppState());
             await data.savePetProfile(profileRow());
-            await data.savePetScheduleItems([fixedItem("walk", "playtime", "Walk", "14:00", { flexibility: "flexible" })]);
+            await seedCollections(data, { petSchedule: [fixedItem("walk", "playtime", "Walk", "14:00", { flexibility: "flexible" })] });
             return data;
         }
 

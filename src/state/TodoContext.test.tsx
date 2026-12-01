@@ -14,6 +14,7 @@ import { SyncProvider } from "./SyncContext";
 import { TauriCloseProvider } from "./TauriCloseContext";
 import { TodoProvider, useTodos } from "./TodoContext";
 import { AppStateProvider, useAppState } from "./AppStateContext";
+import { seedCollections } from "../test/seedCollections";
 
 const OWNER = "owner-1";
 function todo(id: string, title = id, overrides: Partial<Todo> = {}): Todo {
@@ -143,7 +144,7 @@ describe("TodoContext agenda completion", () => {
             if (kind === "Work") await data.startWorkTimer();
             else await data.startBreakTimer();
             const original = structuredClone(data.store.state.timer!);
-            await data.saveTodos([{ ...todo("td1"), currentTaskId: task.id }], []);
+            await seedCollections(data, { todos: [{ ...todo("td1"), currentTaskId: task.id }] });
             const context = await agendaContext(data);
             const archive = vi.spyOn(data, "archiveTask");
             const deferredArchive = vi.spyOn(data, "archiveDeferredTask");
@@ -179,8 +180,8 @@ describe("TodoContext agenda completion", () => {
             await data.setActiveTask(task.id);
             await data.startWorkTimer();
             const original = structuredClone(data.store.state.timer!);
-            await data.saveTodos([{ ...todo("td1"), currentTaskId: task.id,
-                ...(recurring ? { rule: { type: "weekly" as const, weekdays: [3, 5] } } : {}) }], []);
+            await seedCollections(data, { todos: [{ ...todo("td1"), currentTaskId: task.id,
+                ...(recurring ? { rule: { type: "weekly" as const, weekdays: [3, 5] } } : {}) }] });
             const context = await agendaContext(data);
             await act(async () => expect(await context.todos().completeTodoFromAgenda("td1")).toBe("deferred"));
             const stored = await data.loadTodos();
@@ -205,7 +206,7 @@ describe("TodoContext agenda completion", () => {
 
     it("completes immediately with one completion when no currentTaskId exists", async () => {
         const data = new InMemoryDataAccess(makeAppState());
-        await data.saveTodos([todo("td1")], []);
+        await seedCollections(data, { todos: [todo("td1")] });
         const context = await agendaContext(data);
         await act(async () => expect(await context.todos().completeTodoFromAgenda("td1")).toBe("completed"));
         expect((await data.loadTodos()).completions).toHaveLength(1);
@@ -220,7 +221,7 @@ describe("TodoContext agenda completion", () => {
         await data.setActiveTask(task.id);
         await data.startBreakTimer();
         const original = structuredClone(data.store.state.timer);
-        await data.saveTodos([{ ...todo("td1"), currentTaskId: task.id }], []);
+        await seedCollections(data, { todos: [{ ...todo("td1"), currentTaskId: task.id }] });
         const context = await agendaContext(data);
         await act(async () => expect(await context.todos().completeTodoFromAgenda("td1")).toBe("completed"));
         expect(data.store.state.timer).toEqual(original);
@@ -234,7 +235,7 @@ describe("TodoContext agenda completion", () => {
         const task = (await data.createTask("Running", 2)).value;
         await data.setActiveTask(task.id);
         await data.startWorkTimer();
-        await data.saveTodos([{ ...todo("td1"), currentTaskId: task.id }], []);
+        await seedCollections(data, { todos: [{ ...todo("td1"), currentTaskId: task.id }] });
         const context = await agendaContext(data);
         await act(async () => {
             await expect(context.todos().completeTodo("td1")).rejects.toThrow("Stop or skip the active timer before completing this to-do");
@@ -264,7 +265,7 @@ describe("TodoContext", () => {
 
     it("hydrates staged to-dos and restores only local selection", async () => {
         const data = new InMemoryDataAccess(makeAppState());
-        await data.saveTodos([todo("td1", "Hydrated")], []);
+        await seedCollections(data, { todos: [todo("td1", "Hydrated")] });
         localStorage.setItem("todo_state_v1", JSON.stringify({ selected: "td1" }));
         render(wrap(data));
         await waitFor(() => expect(screen.getByTestId("title")).toHaveTextContent("Hydrated"));
@@ -293,7 +294,7 @@ describe("TodoContext", () => {
 
     it("creates, links, starts, and reverse-completes a to-do pomodoro", async () => {
         const data = new InMemoryDataAccess(makeAppState());
-        await data.saveTodos([todo("td1", "Integrated")], []);
+        await seedCollections(data, { todos: [todo("td1", "Integrated")] });
         render(wrapIntegration(data));
         await waitFor(() => expect(screen.getByTestId("todo-archived")).toHaveTextContent("false"));
 
@@ -317,9 +318,9 @@ describe("TodoContext", () => {
         const data = new InMemoryDataAccess(makeAppState());
         const created = await data.createTask("Interrupted", 1);
         await data.archiveTask(created.value.id);
-        await data.saveTodos([todo("td1", "Interrupted")], []);
+        await seedCollections(data, { todos: [todo("td1", "Interrupted")] });
         const saved = await data.loadTodos();
-        await data.saveTodos([{ ...saved.todos[0], currentTaskId: created.value.id }], []);
+        await seedCollections(data, { todos: [{ ...saved.todos[0], currentTaskId: created.value.id }] });
 
         render(wrapIntegration(data));
         await waitFor(() => expect(screen.getByTestId("todo-archived")).toHaveTextContent("true"));
@@ -332,7 +333,7 @@ describe("TodoContext", () => {
 describe("TodoContext staged batches", () => {
     it("does not delete a record another surface merged into the store", async () => {
         const { data, store } = stagedData();
-        await data.saveTodos([todo("td1", "Mine")], []);
+        await seedCollections(data, { todos: [todo("td1", "Mine")] });
         render(wrap(data));
         await waitFor(() => expect(screen.getByTestId("title")).toHaveTextContent("Mine"));
 
@@ -351,7 +352,7 @@ describe("TodoContext staged batches", () => {
 
     it("patches only the edited field and keeps a newer stored field", async () => {
         const { data, store } = stagedData();
-        await data.saveTodos([todo("td1", "Original")], []);
+        await seedCollections(data, { todos: [todo("td1", "Original")] });
         render(wrap(data));
         await waitFor(() => expect(screen.getByTestId("title")).toHaveTextContent("Original"));
 
@@ -368,7 +369,7 @@ describe("TodoContext staged batches", () => {
 
     it("leaves only the edited record pending", async () => {
         const { data, store } = stagedData();
-        await data.saveTodos([todo("td1", "One"), todo("td2", "Two")], []);
+        await seedCollections(data, { todos: [todo("td1", "One"), todo("td2", "Two")] });
         await seedBaseline(store, ["td1", "td2"]);
         expect(pendingRecordKeys(store.read(OWNER)).size).toBe(0);
 
@@ -381,7 +382,7 @@ describe("TodoContext staged batches", () => {
 
     it("reloads after a failed batch and never resends the discarded edit", async () => {
         const { data, store } = stagedData();
-        await data.saveTodos([todo("td1", "Original")], []);
+        await seedCollections(data, { todos: [todo("td1", "Original")] });
         render(wrap(data));
         await waitFor(() => expect(screen.getByTestId("title")).toHaveTextContent("Original"));
 
@@ -401,11 +402,11 @@ describe("TodoContext staged batches", () => {
 
     it("re-stamps only the to-dos whose position changed", async () => {
         const { data, store, advance } = stagedData();
-        await data.saveTodos([
+        await seedCollections(data, { todos: [
             todo("td1", "One", { position: 0 }),
             todo("td2", "Two", { position: 1 }),
             todo("td3", "Three", { position: 5 }),
-        ], []);
+        ] });
         await seedBaseline(store, ["td1", "td2", "td3"]);
         const before = { ...store.read(OWNER).todoUpdatedAt };
 
@@ -432,7 +433,7 @@ describe("to-do start occupation", () => {
         if (kind === "Work") await data.startWorkTimer();
         else await data.startBreakTimer();
         const original = data.store.state.timer!;
-        await data.saveTodos([todo("td1", "Second path")], []);
+        await seedCollections(data, { todos: [todo("td1", "Second path")] });
         render(wrapIntegration(data));
         await waitFor(() => expect(screen.getByTestId("timer-task")).toHaveTextContent(running.id));
         await act(async () => screen.getByText("start-todo").click());

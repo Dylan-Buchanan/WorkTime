@@ -352,13 +352,6 @@ export class InMemoryDataAccess implements DataAccess {
         return this.store.pmState ? clone(this.store.pmState) : null;
     }
 
-    async saveHabits(habits: Habit[], completions: HabitCompletion[]): Promise<void> {
-        this.store.habits = habits.map((habit) => clone(habit));
-        this.store.habitCompletions = completions.map((completion) => clone(completion));
-        this.pending += 1;
-        this.notify();
-    }
-
     async loadHabits(): Promise<{ habits: Habit[]; completions: HabitCompletion[] }> {
         return {
             habits: this.store.habits.map((habit) => clone(habit)),
@@ -427,13 +420,6 @@ export class InMemoryDataAccess implements DataAccess {
         }));
     }
 
-    async saveTodos(todos: Todo[], completions: TodoCompletion[]): Promise<void> {
-        this.store.todos = todos.map((todo) => clone(todo));
-        this.store.todoCompletions = completions.map((completion) => clone(completion));
-        this.pending += 1;
-        this.notify();
-    }
-
     async loadTodos(): Promise<{ todos: Todo[]; completions: TodoCompletion[] }> {
         return { todos: this.store.todos.map((todo) => clone(todo)), completions: this.store.todoCompletions.map((completion) => clone(completion)) };
     }
@@ -466,12 +452,6 @@ export class InMemoryDataAccess implements DataAccess {
         this.notify();
     }
 
-    async savePetActivityRecords(records: PetActivityRecord[]): Promise<void> {
-        this.store.petActivityRecords = records.map((record) => clone(record));
-        this.pending += 1;
-        this.notify();
-    }
-
     async loadPetActivityRecords(): Promise<PetActivityRecord[]> {
         return this.store.petActivityRecords.map((record) => clone(record));
     }
@@ -496,12 +476,6 @@ export class InMemoryDataAccess implements DataAccess {
         return this.store.petProfile ? clone(this.store.petProfile) : null;
     }
 
-    async savePetScheduleItems(items: PetScheduleItem[]): Promise<void> {
-        this.store.petScheduleItems = items.map((item) => clone(item));
-        this.pending += 1;
-        this.notify();
-    }
-
     async loadPetScheduleItems(): Promise<PetScheduleItem[]> {
         return this.store.petScheduleItems.map((item) => clone(item));
     }
@@ -515,12 +489,6 @@ export class InMemoryDataAccess implements DataAccess {
 
     async loadPetReminderMarks(): Promise<PetReminderMark[]> {
         return this.store.petReminderMarks.map((mark) => clone(mark));
-    }
-
-    async savePetNapRecords(naps: PetNapRecord[]): Promise<void> {
-        this.store.petNapRecords = naps.map((nap) => clone(nap));
-        this.pending += 1;
-        this.notify();
     }
 
     async loadPetNapRecords(): Promise<PetNapRecord[]> {
@@ -546,40 +514,16 @@ export class InMemoryDataAccess implements DataAccess {
         return true;
     }
 
-    async savePetWeightEntries(entries: PetWeightEntry[]): Promise<void> {
-        this.store.petWeightEntries = entries.map((entry) => clone(entry));
-        this.pending += 1;
-        this.notify();
-    }
-
     async loadPetWeightEntries(): Promise<PetWeightEntry[]> {
         return this.store.petWeightEntries.map((entry) => clone(entry));
-    }
-
-    async savePetTrainingSkills(skills: PetTrainingSkill[]): Promise<void> {
-        this.store.petTrainingSkills = skills.map((skill) => clone(skill));
-        this.pending += 1;
-        this.notify();
     }
 
     async loadPetTrainingSkills(): Promise<PetTrainingSkill[]> {
         return this.store.petTrainingSkills.map((skill) => clone(skill));
     }
 
-    async savePetFixations(fixations: PetFixation[]): Promise<void> {
-        this.store.petFixations = fixations.map((fixation) => clone(fixation));
-        this.pending += 1;
-        this.notify();
-    }
-
     async loadPetFixations(): Promise<PetFixation[]> {
         return this.store.petFixations.map((fixation) => clone(fixation));
-    }
-
-    async savePetNotableEvents(events: PetNotableEvent[]): Promise<void> {
-        this.store.petNotableEvents = events.map((event) => clone(event));
-        this.pending += 1;
-        this.notify();
     }
 
     async loadPetNotableEvents(): Promise<PetNotableEvent[]> {
@@ -647,7 +591,7 @@ export class InMemoryDataAccess implements DataAccess {
         return clone({ trackers: this.store.goalTrackers, goals: this.store.goals, checkIns: this.store.goalCheckIns });
     }
 
-    /** Applies one tracker/goal/check-in batch with the same guards as `saveGoals`. */
+    /** Applies one tracker/goal/check-in batch with the same guards as the staged batch. */
     async applyGoalChanges(changes: GoalChanges): Promise<void> {
         const stamp = nowTimestamp(this.now());
         const currentTrackers = Object.fromEntries(
@@ -710,21 +654,6 @@ export class InMemoryDataAccess implements DataAccess {
         this.store.goalTrackers = Object.values(trackers.values);
         this.store.goals = Object.values(goals.values);
         this.store.goalCheckIns = Object.values(checkIns.values);
-        this.pending += 1;
-        this.notify();
-    }
-
-    async saveGoals(trackers: GoalTracker[], goals: Goal[], checkIns: GoalCheckIn[]): Promise<void> {
-        if (!trackers.every(isGoalTracker) || !goals.every(isGoal) || !checkIns.every(isGoalCheckIn)) throw new RangeError("Invalid goals payload");
-        for (const tracker of trackers) {
-            const previous = this.store.goalTrackers.find(row => row.id === tracker.id)?.lastBuiltPeriodStart;
-            if (previous && (!tracker.lastBuiltPeriodStart || tracker.lastBuiltPeriodStart < previous)) throw new RangeError("lastBuiltPeriodStart cannot move backwards");
-        }
-        const next = clone({ trackers, goals, checkIns });
-        if (equal(next, await this.loadGoals())) return;
-        this.store.goalTrackers = next.trackers;
-        this.store.goals = next.goals;
-        this.store.goalCheckIns = next.checkIns;
         this.pending += 1;
         this.notify();
     }

@@ -579,6 +579,20 @@ describe("buildTodayHabits", () => {
 
         expect(result.map((entry) => entry.id)).toEqual(["first", "second"]);
     });
+
+    it("breaks equal positions by creation time and then by id", () => {
+        const result = buildTodayHabits({
+            reference: REFERENCE,
+            habits: [
+                habit({ id: "b-later", position: 0, createdAt: "2026-02-01T00:00:00.000Z" }),
+                habit({ id: "z-earlier", position: 0, createdAt: "2026-01-01T00:00:00.000Z" }),
+                habit({ id: "a-earlier", position: 0, createdAt: "2026-01-01T00:00:00.000Z" }),
+            ],
+            completions: [],
+        });
+
+        expect(result.map((entry) => entry.id)).toEqual(["a-earlier", "z-earlier", "b-later"]);
+    });
 });
 
 describe("buildTodayPomodoros", () => {

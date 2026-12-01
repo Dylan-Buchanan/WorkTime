@@ -9,6 +9,7 @@ import { LocalStagingStore, type StorageLike } from "../src/lib/data/staging/Loc
 import { SyncCoordinator } from "../src/lib/data/sync/SyncCoordinator";
 import { compareTimestamps } from "../src/lib/data/sync/timestamps";
 import { createLocalUser, type LocalUser } from "../tests/supabase/localSupabase";
+import { seedCollections } from "../src/test/seedCollections";
 
 // The tasks/pomodoro_logs primary keys are the global `id`, so these fixed ids
 // must not overlap with the other integration files (1xxx/2xxx bases).
@@ -903,7 +904,7 @@ describe("goals local-first sync", () => {
         const coordinatorA = new SyncCoordinator(owner.userId, storeA, remote(owner)); const coordinatorB = new SyncCoordinator(owner.userId, storeB, remote(owner));
         const a = new StagedDataAccess(owner.userId, storeA, coordinatorA, { now: () => new Date(T0) });
         const b = new StagedDataAccess(owner.userId, storeB, coordinatorB, { now: () => new Date(LATER) });
-        await a.saveGoals([tracker], [goal], [first]); await b.saveGoals([tracker], [goal], [second]);
+        await seedCollections(a, { goalTrackers: [tracker], goals: [goal], goalCheckIns: [first] }); await seedCollections(b, { goalTrackers: [tracker], goals: [goal], goalCheckIns: [second] });
         await a.sync({ reason: "manual" }); await b.sync({ reason: "manual" }); await a.sync({ reason: "manual" });
         for (const data of [a, b]) {
             expect(data.pendingCount()).toBe(0);
