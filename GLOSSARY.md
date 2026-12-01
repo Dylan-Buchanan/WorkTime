@@ -317,3 +317,25 @@ _Avoid_: Week view, weekly plan
 **Surface**:
 One installed way of using the app, either the browser app or the desktop app. Some preferences and notes stay on the surface where they were made.
 _Avoid_: Client, device, platform
+
+### Sync
+
+**Staged change**:
+An edit saved on one **Surface** that has not yet reached the account's shared data.
+_Avoid_: Local change, unsynced change, dirty row
+
+**Pending item**:
+One record that holds at least one **Staged change**. The sync bar counts pending items, so several edits to one **Task** count once.
+_Avoid_: Pending change, unsynced item
+
+**Auto-sync**:
+A sync the app starts on its own, as opposed to one started with the Sync data button.
+_Avoid_: Background sync, scheduled sync
+
+**Last-synced copy**:
+The copy of each record as it stood after the last successful sync on this **Surface**. A record that differs from its last-synced copy holds a **Staged change**.
+_Avoid_: Baseline, snapshot
+
+**Edit time**:
+When a record was last edited on any **Surface**. When two **Surfaces** edit the same record, the later edit time wins.
+_Avoid_: Stamp, updated_at, timestamp
