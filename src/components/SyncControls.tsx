@@ -17,13 +17,15 @@ export const DELETE_CHANGES_ITEM_LIMIT = 10;
  * A sync that left records behind shows a non-blocking amber warning sentence
  * inside the same live region, with a Details button visually beside it
  * (outside the live region, so the control is not re-announced) and a list of
- * each named record and its plain reason. The warning survives a later local
- * edit that moves the status from success to idle, because those records are
- * still pending; a thrown error always wins over the warning.
+ * each named record and its plain reason. A sync whose upload succeeded but
+ * whose timer-completion step failed shows a separate amber partial-success
+ * notice after that warning while the status text stays "Synced". The warning
+ * survives a later local edit that moves the status from success to idle,
+ * because those records are still pending; a thrown error always wins.
  */
 export const SyncControls: React.FC = () => {
     const {
-        status, error, errorKind, pendingCount, initialized, hasUnsyncedWork, unsynced, pendingItems, sync,
+        status, error, errorKind, notice, pendingCount, initialized, hasUnsyncedWork, unsynced, pendingItems, sync,
         discardPendingChanges,
     } = useSync();
     const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
@@ -40,6 +42,9 @@ export const SyncControls: React.FC = () => {
     // A local edit flips status from "success" to "idle" while the named
     // records stay pending, so keep the warning for every settled state.
     const showUnsyncedWarning = status !== "error" && status !== "syncing" && unsynced.length > 0;
+    // The partial-success notice describes the last result, so it stays for the
+    // same settled states as the warning. A new sync or a thrown error hides it.
+    const showPartialNotice = status !== "error" && status !== "syncing" && notice !== null;
 
     // The warning only exists for one sync result; close its list when it goes
     // away (a clean result or an error), and let Escape return focus.
@@ -130,6 +135,11 @@ export const SyncControls: React.FC = () => {
                             {unsynced.length === 1
                                 ? `1 item couldn't sync: ${unsynced[0].label}`
                                 : `${unsynced.length} items couldn't sync`}
+                        </span>
+                    )}
+                    {showPartialNotice && (
+                        <span data-testid="sync-partial-notice" className="ml-2 text-amber-400">
+                            {notice}
                         </span>
                     )}
                 </span>

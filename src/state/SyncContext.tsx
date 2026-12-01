@@ -11,6 +11,12 @@ export interface SyncContextValue {
     status: "idle" | "syncing" | "success" | "error";
     error: string | null;
     errorKind: "auth" | "sync" | null;
+    /**
+     * Amber partial-success sentence: the upload succeeded but a finished Work
+     * period could not be confirmed. Null when the last result had no
+     * completionPending flag.
+     */
+    notice: string | null;
     pendingCount: number;
     initialized: boolean;
     /** Pre-bootstrap-safe unsynced check; drives Delete Changes availability. */
@@ -31,6 +37,10 @@ export interface SyncContextValue {
 
 const SyncContext = createContext<SyncContextValue | undefined>(undefined);
 const SYNC_WATCHDOG_MS = 60_000;
+
+/** Shown when the upload succeeded but the timer-completion step still failed. */
+export const PARTIAL_SUCCESS_NOTICE =
+    "Synced. A finished Work period couldn't be confirmed yet and will retry.";
 
 /**
  * The in-flight sync's steady-badge bookkeeping. `baseKeys` is K0, the pending
@@ -63,6 +73,7 @@ export const SyncProvider: React.FC<{ ownerId: string; children: React.ReactNode
     const [status, setStatus] = useState<SyncContextValue["status"]>("idle");
     const [error, setError] = useState<string | null>(null);
     const [errorKind, setErrorKind] = useState<SyncContextValue["errorKind"]>(null);
+    const [notice, setNotice] = useState<string | null>(null);
     const [pendingCount, setPendingCount] = useState(() => data.pendingCount());
     const [initialized, setInitialized] = useState(() => data.isInitialized());
     const [hasUnsyncedWork, setHasUnsyncedWork] = useState(() => data.hasUnsyncedWork());
@@ -126,6 +137,7 @@ export const SyncProvider: React.FC<{ ownerId: string; children: React.ReactNode
         const watchdog = setTimeout(() => {
             setError("Sync timed out. You can retry; your local changes are safe.");
             setErrorKind("sync");
+            setNotice(null);
             setStatus("error");
         }, SYNC_WATCHDOG_MS);
         watchdogRef.current = watchdog;
@@ -145,12 +157,17 @@ export const SyncProvider: React.FC<{ ownerId: string; children: React.ReactNode
             const result = await data.sync(opts);
             endSyncRun();
             setInitialized(result.initialized);
+            // The result's count includes the unresolved completion, so the
+            // badge shows the same Pending items the notice leaves behind. A
+            // sync that started on a previous owner's data layer stays silent.
+            if (dataRef.current === data) setPendingCount(result.pendingCount);
             // Every successful result replaces the warning; a clean one clears it.
             setUnsynced(data.describeUnsynced(result.unsynced));
             // A successful clean sync retires the previous-visit backstop banner.
             if (!data.hasUnsyncedWork()) setShowUnsyncedBanner(false);
             setError(null);
             setErrorKind(null);
+            setNotice(dataRef.current === data && result.completionPending ? PARTIAL_SUCCESS_NOTICE : null);
             setStatus("success");
             return result;
         } catch (err) {
@@ -165,6 +182,7 @@ export const SyncProvider: React.FC<{ ownerId: string; children: React.ReactNode
             // A thrown sync produces no result, so the previous warning no
             // longer describes it; the next successful sync reports again.
             setUnsynced([]);
+            setNotice(null);
             setStatus("error");
             throw err;
         } finally {
@@ -185,6 +203,7 @@ export const SyncProvider: React.FC<{ ownerId: string; children: React.ReactNode
     useEffect(() => {
         dataRef.current = data;
         syncRunRef.current = null;
+        setNotice(null);
         recountPending(data);
     }, [data, recountPending]);
 
@@ -326,6 +345,7 @@ export const SyncProvider: React.FC<{ ownerId: string; children: React.ReactNode
         setUnsynced([]);
         setError(null);
         setErrorKind(null);
+        setNotice(null);
         setStatus("idle");
     }, [data]);
 
@@ -333,6 +353,7 @@ export const SyncProvider: React.FC<{ ownerId: string; children: React.ReactNode
         status,
         error,
         errorKind,
+        notice,
         pendingCount,
         initialized,
         hasUnsyncedWork,

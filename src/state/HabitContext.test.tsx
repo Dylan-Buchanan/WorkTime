@@ -158,6 +158,7 @@ function stagedData(): { store: LocalStagingStore; data: StagedDataAccess } {
             pendingCount: 0,
             initialized: true,
             unsynced: [],
+            completionPending: false,
         })),
     };
     return { store, data: new StagedDataAccess(OWNER, store, executor, { now: () => new Date(NOW) }) };

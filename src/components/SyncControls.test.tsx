@@ -33,6 +33,15 @@ class ListedDataAccess extends InMemoryDataAccess {
     }
 }
 
+/** A fake whose upload succeeds but whose timer-completion step still failed. */
+class CompletionPendingDataAccess extends InMemoryDataAccess {
+    override async sync(options: SyncOptions): Promise<SyncResult> {
+        return { ...(await super.sync(options)), completionPending: true };
+    }
+}
+
+const PARTIAL_NOTICE = "Synced. A finished Work period couldn't be confirmed yet and will retry.";
+
 function deferred<T = void>() {
     let resolve!: (value: T) => void;
     const promise = new Promise<T>((res) => {
@@ -279,6 +288,43 @@ describe("SyncControls Delete Changes list", () => {
         expect(dialog).not.toHaveTextContent("1 staged change");
         expect(screen.queryByTestId("delete-changes-items")).not.toBeInTheDocument();
         expect(screen.queryByTestId("delete-changes-more")).not.toBeInTheDocument();
+    });
+});
+
+describe("SyncControls partial success", () => {
+    it("shows the amber notice with the updated badge instead of a failure", async () => {
+        const data = new CompletionPendingDataAccess(makeAppState(), { pendingAfterSync: 1 });
+        render(wrap(data, <SyncControls />));
+
+        await waitFor(() => expect(screen.getByTestId("sync-partial-notice")).toBeInTheDocument());
+        const notice = screen.getByTestId("sync-partial-notice");
+        expect(notice).toHaveTextContent(PARTIAL_NOTICE);
+        expect(notice.className).toContain("text-amber-400");
+        expect(screen.getByTestId("sync-status")).toHaveTextContent("Synced");
+        expect(screen.getByTestId("sync-status")).not.toHaveTextContent(/Sync failed/i);
+        expect(screen.getByTestId("pending-badge")).toHaveTextContent("1");
+    });
+
+    it("shows the couldn't-sync warning before the partial-success notice", async () => {
+        const data = new CompletionPendingDataAccess(makeAppState(), {
+            pendingAfterSync: 1,
+            unsyncedAfterSync: [{ entity: "taskUpserts", id: "t1", reason: "check_violation" }],
+        });
+        data.describeUnsynced = (records) =>
+            records.length === 0
+                ? []
+                : [{ label: "Task 'Write report'", reason: "A value is out of range" }];
+        render(wrap(data, <SyncControls />));
+
+        await waitFor(() => expect(screen.getByTestId("sync-warning")).toBeInTheDocument());
+        const warning = screen.getByTestId("sync-warning");
+        const notice = screen.getByTestId("sync-partial-notice");
+        expect(warning).toHaveTextContent("1 item couldn't sync: Task 'Write report'");
+        expect(notice).toHaveTextContent(PARTIAL_NOTICE);
+        // The warning comes first, then the partial-success sentence.
+        expect(warning.compareDocumentPosition(notice) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+        expect(screen.getByTestId("sync-status")).toHaveTextContent("Synced");
+        expect(screen.getByTestId("sync-status")).not.toHaveTextContent(/Sync failed/i);
     });
 });
 

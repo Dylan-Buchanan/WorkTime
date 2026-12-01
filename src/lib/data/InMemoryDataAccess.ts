@@ -406,6 +406,8 @@ export class InMemoryDataAccess implements DataAccess {
             pendingCount: this.pending,
             initialized: true,
             unsynced: this.unsyncedAfterSync.map((item) => ({ ...item })),
+            // The fake has no completion journal to leave unresolved.
+            completionPending: false,
         };
     }
 

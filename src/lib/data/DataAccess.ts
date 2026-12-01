@@ -50,6 +50,13 @@ export interface SyncResult {
      * field. Empty when nothing failed (or nothing was pushed).
      */
     unsynced: UnsyncedRecord[];
+    /**
+     * True when at least one journaled timer completion could not be resolved
+     * in this sync because of a non-auth error. The upload itself may have
+     * succeeded; the unresolved Work period stays a Pending item and is retried
+     * next sync.
+     */
+    completionPending: boolean;
 }
 
 /**

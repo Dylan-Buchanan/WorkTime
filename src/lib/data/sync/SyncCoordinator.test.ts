@@ -550,7 +550,8 @@ describe("SyncCoordinator", () => {
         }));
 
         const coordinator = new SyncCoordinator(OWNER, store, remote, { now: () => NOW });
-        await expect(coordinator.sync({ reason: "manual" })).rejects.toThrow("completion unavailable");
+        const result = await coordinator.sync({ reason: "manual" });
+        expect(result.completionPending).toBe(true);
         expect(remote.push).toHaveBeenCalledTimes(1);
         expect(remote.push.mock.calls[0][1].pmState).toEqual({
             value: { projects: {}, tasks: {}, meta: { initializedAt: T2 } },
@@ -561,6 +562,66 @@ describe("SyncCoordinator", () => {
         // log and timer rows travel through the timer RPC and are not counted
         // again. The PM row was pushed and is no longer pending.
         expect(store.pendingCount(OWNER)).toBe(1);
+        expect(result.pendingCount).toBe(1);
+    });
+
+    it("still rejects a completion failure that is an auth error and refreshes once", async () => {
+        const entry = completionEntry();
+        const baseline = snapshot();
+        const { remote } = makeRemote(baseline);
+        remote.completeTimer.mockRejectedValue(new DataAccessAuthError("DATA_ACCESS_TOKEN_EXPIRED"));
+        const store = new LocalStagingStore(makeStorage());
+        await seedCompletion(store, entry, baseline);
+
+        const coordinator = new SyncCoordinator(OWNER, store, remote, { now: () => NOW });
+        await expect(coordinator.sync({ reason: "manual" })).rejects.toMatchObject({
+            name: "DataAccessAuthError",
+            code: "DATA_ACCESS_TOKEN_EXPIRED",
+        });
+        // The auth failure keeps the coordinator's one refresh/retry path.
+        expect(remote.refreshSession).toHaveBeenCalledTimes(1);
+        expect(remote.completeTimer).toHaveBeenCalledTimes(2);
+        expect(remote.push).not.toHaveBeenCalled();
+    });
+
+    it("throws the push error when a completion failure is followed by a failed push", async () => {
+        const entry = completionEntry();
+        const baseline = snapshot();
+        const { remote } = makeRemote(baseline);
+        remote.completeTimer.mockRejectedValue(new Error("completion unavailable"));
+        remote.push.mockRejectedValue(new Error("db down"));
+        const store = new LocalStagingStore(makeStorage());
+        await seedCompletion(store, entry, baseline);
+        await store.update(OWNER, (current) => ({
+            ...current,
+            pmState: { projects: {}, tasks: {}, meta: { initializedAt: T2 } },
+            pmUpdatedAt: T2,
+        }));
+
+        const coordinator = new SyncCoordinator(OWNER, store, remote, { now: () => NOW });
+        await expect(coordinator.sync({ reason: "manual" })).rejects.toThrow("db down");
+        expect(store.read(OWNER).pendingCompletions).toHaveLength(1);
+    });
+
+    it("reports completionPending false when no completion is journaled", async () => {
+        const { remote } = makeRemote(snapshot());
+        const coordinator = new SyncCoordinator(OWNER, new LocalStagingStore(makeStorage()), remote, { now: () => NOW });
+        const result = await coordinator.sync({ reason: "manual" });
+        expect(result.completionPending).toBe(false);
+    });
+
+    it("reports completionPending from the journal when a best-effort attempt fails", async () => {
+        const entry = completionEntry();
+        const baseline = snapshot();
+        const { remote } = makeRemote(baseline);
+        remote.pull.mockRejectedValue(new Error("network down"));
+        const store = new LocalStagingStore(makeStorage());
+        await seedCompletion(store, entry, baseline);
+
+        const coordinator = new SyncCoordinator(OWNER, store, remote, { now: () => NOW });
+        const result = await coordinator.sync({ reason: "pagehide", bestEffort: true });
+        expect(result.completionPending).toBe(true);
+        expect(store.read(OWNER).pendingCompletions).toHaveLength(1);
     });
 
     it("keeps a malformed completion timestamp pending instead of resolving it as a loser", async () => {
@@ -571,7 +632,8 @@ describe("SyncCoordinator", () => {
         await seedCompletion(store, entry, baseline);
 
         const coordinator = new SyncCoordinator(OWNER, store, remote, { now: () => NOW });
-        await expect(coordinator.sync({ reason: "manual" })).rejects.toThrow(/Invalid timestamp/);
+        const result = await coordinator.sync({ reason: "manual" });
+        expect(result.completionPending).toBe(true);
         expect(store.read(OWNER).pendingCompletions).toHaveLength(1);
     });
 
