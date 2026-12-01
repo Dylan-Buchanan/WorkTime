@@ -249,10 +249,13 @@ export const PetActivityProvider: React.FC<{ children: React.ReactNode }> = ({ c
     useEffect(() => { settle(); }, [settle, state]);
 
     useEffect(() => {
-        if (!hydrated) return;
+        // Before bootstrap the staged view is not comparable with the store, so
+        // a reload could discard unsaved local edits. On initialization `settle`
+        // flushes the pending diff before the reload that follows it.
+        if (!hydrated || !initialized) return;
         reloadRequested.current = true;
         settle();
-    }, [hydrated, reloadStagedRecords, revision, settle]);
+    }, [hydrated, initialized, revision, settle]);
 
     const updateRecords = (change: (records: Record<string, PetActivityRecord>) => Record<string, PetActivityRecord>) => {
         epoch.current += 1;

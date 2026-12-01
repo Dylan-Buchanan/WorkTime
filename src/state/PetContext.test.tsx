@@ -2,7 +2,7 @@ import React from "react";
 import { act, render, screen, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { InMemoryDataAccess } from "../lib/data/InMemoryDataAccess";
-import type { DataAccess, SyncExecutor } from "../lib/data/DataAccess";
+import type { DataAccess, SyncExecutor, SyncOptions, SyncResult } from "../lib/data/DataAccess";
 import { StagedDataAccess } from "../lib/data/StagedDataAccess";
 import { LocalStagingStore } from "../lib/data/staging/LocalStagingStore";
 import type { StagedOwnerRecord, SyncSnapshot } from "../lib/data/staging/types";
@@ -130,6 +130,27 @@ function deferred<T>(): Deferred<T> {
     let resolve!: (value: T) => void;
     const promise = new Promise<T>((res) => { resolve = res; });
     return { promise, resolve };
+}
+
+/** Holds bootstrap initialization open so a test can edit before the first sync. */
+class GatedInitPetData extends InMemoryDataAccess {
+    bootstrapped = false;
+    release!: () => void;
+    readonly released = new Promise<void>((resolve) => { this.release = resolve; });
+
+    override isInitialized(): boolean { return this.bootstrapped; }
+
+    override async sync(options: SyncOptions): Promise<SyncResult> {
+        await this.released;
+        this.bootstrapped = true;
+        return super.sync(options);
+    }
+
+    /** Another Surface's write straight into the store; notifies but never syncs. */
+    mergeSchedule(row: PetScheduleItem): void {
+        this.store.petScheduleItems = [...this.store.petScheduleItems.filter((item) => item.id !== row.id), row];
+        this.notify("external");
+    }
 }
 
 beforeEach(() => localStorage.clear());
@@ -310,10 +331,36 @@ describe("PetContext", () => {
         expect(store.read(OWNER).petScheduleItems.schedule.label).toBe("Potty");
 
         // A later revision bump does not resend the failed edit.
-        await act(async () => { await store.update(OWNER, (current) => current); });
+        const revision = store.read(OWNER).revision;
+        await act(async () => { await store.update(OWNER, (current) => ({ ...current, pmUpdatedAt: STAGED_NOW })); });
         await act(async () => undefined);
+        expect(store.read(OWNER).revision).toBe(revision + 1);
         expect(apply).toHaveBeenCalledTimes(1);
         expect(store.read(OWNER).petScheduleItems.schedule.label).toBe("Potty");
         warn.mockRestore();
+    });
+
+    it("flushes a profile edit made before bootstrap instead of reloading it away", async () => {
+        const data = new GatedInitPetData(makeAppState());
+        await seed(data);
+        const profileSave = vi.spyOn(data, "savePetProfile");
+        render(wrap(data, <Probe />));
+        await waitFor(() => expect(screen.getByTestId("profile")).toHaveTextContent("Mochi"));
+        expect(data.bootstrapped).toBe(false);
+
+        await act(async () => screen.getByText("rename").click());
+        expect(screen.getByTestId("profile")).toHaveTextContent("Nori");
+        expect(profileSave).not.toHaveBeenCalled();
+
+        // Another Surface's store write bumps the revision before initialization.
+        await act(async () => { data.mergeSchedule(secondSchedule); });
+        expect(screen.getByTestId("profile")).toHaveTextContent("Nori");
+        expect(profileSave).not.toHaveBeenCalled();
+
+        await act(async () => { data.release(); await data.released; });
+        await waitFor(() => expect(screen.getByTestId("counts")).toHaveTextContent("2,1,1,1,1,1"));
+        expect(screen.getByTestId("profile")).toHaveTextContent("Nori");
+        expect(profileSave).toHaveBeenCalledTimes(1);
+        expect((await data.loadPetProfile())?.name).toBe("Nori");
     });
 });

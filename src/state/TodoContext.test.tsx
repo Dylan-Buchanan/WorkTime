@@ -114,6 +114,29 @@ async function seedBaseline(store: LocalStagingStore, ids: string[]) {
     }));
 }
 
+interface Deferred<T> {
+    promise: Promise<T>;
+    resolve(value: T): void;
+}
+
+function deferred<T>(): Deferred<T> {
+    let resolve!: (value: T) => void;
+    const promise = new Promise<T>((res) => { resolve = res; });
+    return { promise, resolve };
+}
+
+/** The read after a failed batch rejects; later reads succeed. */
+class BrokenTodoRecoveryData extends InMemoryDataAccess {
+    failNextLoads = 0;
+    override async loadTodos() {
+        if (this.failNextLoads > 0) {
+            this.failNextLoads -= 1;
+            throw new Error("offline");
+        }
+        return super.loadTodos();
+    }
+}
+
 async function agendaContext(data: InMemoryDataAccess) {
     let currentTodos: ReturnType<typeof useTodos> | undefined;
     let currentApp: ReturnType<typeof useAppState> | undefined;
@@ -422,6 +445,86 @@ describe("TodoContext staged batches", () => {
         expect(after.td1).toBe(before.td1);
         expect(after.td2).toBe(before.td2);
         expect(store.read(OWNER).todos.td3.position).toBe(2);
+    });
+
+    it("drops a batch queued behind a failed one instead of resending the failed edit", async () => {
+        const { data, store } = stagedData();
+        await seedCollections(data, { todos: [todo("td1", "Original", { description: "Original notes" })] });
+        render(wrap(data));
+        await waitFor(() => expect(screen.getByTestId("title")).toHaveTextContent("Original"));
+
+        const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+        const gate = deferred<boolean>();
+        const apply = vi.spyOn(data, "applyTodoChanges").mockImplementationOnce(async () => {
+            await gate.promise;
+            throw new Error("Unable to save");
+        });
+
+        // A: the title edit whose batch is held open and then fails.
+        await act(async () => screen.getByText("update").click());
+        await waitFor(() => expect(apply).toHaveBeenCalledTimes(1));
+        // B: a second edit queued behind A before it settles.
+        await act(async () => screen.getByText("edit-notes").click());
+        expect(apply).toHaveBeenCalledTimes(1);
+
+        await act(async () => { gate.resolve(true); });
+        await waitFor(() => expect(screen.getByTestId("title")).toHaveTextContent("Original"));
+
+        // The queued batch was dropped: A's title never travelled again.
+        expect(apply).toHaveBeenCalledTimes(1);
+        expect(screen.getByTestId("description")).toHaveTextContent("Original notes");
+        const stored = store.read(OWNER).todos.td1;
+        expect(stored.title).toBe("Original");
+        expect(stored.description).toBe("Original notes");
+        warn.mockRestore();
+    });
+
+    it("keeps the current list when a reload read fails", async () => {
+        const { data, store } = stagedData();
+        await seedCollections(data, { todos: [todo("td1", "Mine")] });
+        render(wrap(data));
+        await waitFor(() => expect(screen.getByTestId("title")).toHaveTextContent("Mine"));
+
+        const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+        const load = vi.spyOn(data, "loadTodos").mockRejectedValueOnce(new Error("offline"));
+        // A store write bumps the revision; the reload's read fails.
+        await act(async () => {
+            await store.update(OWNER, (current) => ({ ...current, todos: { ...current.todos, td2: todo("td2", "Synced") } }));
+        });
+        await waitFor(() => expect(load).toHaveBeenCalled());
+        expect(screen.getByTestId("count")).toHaveTextContent("1");
+        expect(screen.getByTestId("title")).toHaveTextContent("Mine");
+        expect(warn).toHaveBeenCalledWith("[Todo] failed to load to-dos", expect.any(Error));
+        warn.mockRestore();
+    });
+
+    it("drops the failed edit when the recovery read also fails", async () => {
+        const data = new BrokenTodoRecoveryData(makeAppState());
+        await seedCollections(data, { todos: [todo("td1", "Original", { description: "Original notes" })] });
+        const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+        const apply = vi.spyOn(data, "applyTodoChanges").mockImplementationOnce(async () => {
+            // Only the recovery read that follows this failure fails.
+            data.failNextLoads = 1;
+            throw new Error("Unable to save");
+        });
+        render(wrap(data));
+        await waitFor(() => expect(screen.getByTestId("title")).toHaveTextContent("Original"));
+
+        await act(async () => screen.getByText("update").click());
+        await waitFor(() => expect(data.failNextLoads).toBe(0));
+        // The failed title edit left the screen even though no stored copy arrived.
+        expect(screen.getByTestId("title")).toHaveTextContent("Original");
+        expect(apply).toHaveBeenCalledTimes(1);
+
+        // A later unrelated edit sends only itself.
+        await act(async () => screen.getByText("edit-notes").click());
+        await waitFor(() => expect(screen.getByTestId("description")).toHaveTextContent("Updated"));
+        expect(apply).toHaveBeenCalledTimes(2);
+        const [later] = apply.mock.calls[1];
+        expect(later.todos?.patch?.map((change) => change.id)).toEqual(["td1"]);
+        expect(later.todos?.patch?.[0]?.fields).not.toHaveProperty("title");
+        expect(data.store.todos.find((row) => row.id === "td1")?.title).toBe("Original");
+        warn.mockRestore();
     });
 });
 

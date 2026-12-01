@@ -124,6 +124,9 @@ export const TodoProvider: React.FC<{ children: React.ReactNode }> = ({ children
     const saveQueueRef = useRef<Promise<void>>(Promise.resolve());
     const busyRef = useRef(0);
     const reloadDeferredRef = useRef(false);
+    // Bumped by every failed batch. A batch queued before that failure holds an
+    // older value and is dropped instead of resending the discarded edit.
+    const failureGenerationRef = useRef(0);
 
     useLayoutEffect(() => { stateRef.current = state; }, [state]);
 
@@ -157,18 +160,25 @@ export const TodoProvider: React.FC<{ children: React.ReactNode }> = ({ children
         try { window.localStorage.setItem(LS_KEY, JSON.stringify({ selected: state.ui.selected })); } catch { /* best effort */ }
     }, [hydrated, state.ui.selected]);
 
-    /** Replaces the local view with the stored data, discarding unsaved edits. */
-    const readAndApply = useCallback(async (force: boolean) => {
-        if (!force && busyRef.current > 0) { reloadDeferredRef.current = true; return; }
+    /**
+     * Replaces the local view with the stored data, discarding unsaved edits.
+     * A failed read changes nothing, so the screen keeps its list and baseline.
+     * Returns whether stored data became the view.
+     */
+    const readAndApply = useCallback(async (force: boolean): Promise<boolean> => {
+        if (!force && busyRef.current > 0) { reloadDeferredRef.current = true; return false; }
         const loaded = await load();
+        // A failed read keeps the current data and the last saved baseline.
+        if (loaded === null) return false;
         // A batch that started while the stored data loaded is newer than it.
-        if (!force && busyRef.current > 0) { reloadDeferredRef.current = true; return; }
+        if (!force && busyRef.current > 0) { reloadDeferredRef.current = true; return false; }
         const next = applyLoaded(loaded, stateRef.current.ui.selected);
         reloadDeferredRef.current = false;
         lastSavedRef.current = snapshotOf(next.todos, next.completions);
-        if (serialize(next.todos, next.completions) === serialize(stateRef.current.todos, stateRef.current.completions)) return;
+        if (serialize(next.todos, next.completions) === serialize(stateRef.current.todos, stateRef.current.completions)) return true;
         stateRef.current = next;
         setState(next);
+        return true;
     }, [load]);
 
     const reload = useCallback(async () => {
@@ -180,12 +190,16 @@ export const TodoProvider: React.FC<{ children: React.ReactNode }> = ({ children
     /**
      * Sends one diff batch from `lastSavedRef` to `target`. `lastSavedRef`
      * advances only after the batch resolves. A failed batch reloads the stored
-     * data (dropping the edit) before rethrowing, so the failed edit can never be
-     * resent on a later revision bump.
+     * data (dropping the edit) before rethrowing, and bumps the failure
+     * generation so a batch queued behind it is dropped rather than sending the
+     * failed edit again on a later revision bump.
      */
     const saveSnapshot = useCallback((target: TodoSnapshot, warn: boolean): Promise<void> => {
         busyRef.current += 1;
+        const generation = failureGenerationRef.current;
         const run = async () => {
+            // A batch queued before a failure carries the discarded edit.
+            if (generation !== failureGenerationRef.current) return;
             const changes: TodoChanges = {
                 todos: diffRecords(lastSavedRef.current.todos, target.todos),
                 completions: diffRecords(lastSavedRef.current.completions, target.completions),
@@ -196,7 +210,22 @@ export const TodoProvider: React.FC<{ children: React.ReactNode }> = ({ children
                 lastSavedRef.current = target;
             } catch (error) {
                 if (warn) console.warn("[Todo] failed to persist to-dos", error);
-                await readAndApply(true);
+                failureGenerationRef.current += 1;
+                const reloaded = await readAndApply(true);
+                if (!reloaded) {
+                    // The recovery read failed too: drop the failed edit from the
+                    // screen so a later unrelated edit sends only itself.
+                    const baseline = lastSavedRef.current;
+                    const selected = stateRef.current.ui.selected;
+                    const rolledBack: TodoState = {
+                        ...stateRef.current,
+                        todos: baseline.todos,
+                        completions: baseline.completions,
+                        ui: { selected: selected && baseline.todos[selected] ? selected : null },
+                    };
+                    stateRef.current = rolledBack;
+                    setState(rolledBack);
+                }
                 throw error;
             }
         };

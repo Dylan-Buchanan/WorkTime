@@ -209,6 +209,79 @@ class DelayedReloadDataAccess extends InMemoryDataAccess {
     }
 }
 
+/** A failed batch's recovery read returns null or rejects, depending on the run. */
+class BrokenRecoveryDataAccess extends InMemoryDataAccess {
+    recovery: "null" | "reject" | null = null;
+
+    override async loadHabits(): Promise<{ habits: Habit[]; completions: HabitCompletion[] }> {
+        if (this.recovery === "null") return null as unknown as { habits: Habit[]; completions: HabitCompletion[] };
+        if (this.recovery === "reject") throw new Error("offline");
+        return super.loadHabits();
+    }
+
+    /** Another Surface's write straight into the store; notifies but never syncs. */
+    mergeHabit(row: Habit): void {
+        this.store.habits = [...this.store.habits.filter((candidate) => candidate.id !== row.id), row];
+        this.notify("external");
+    }
+}
+
+/** Holds bootstrap initialization open so a test can edit before the first sync. */
+class GatedInitDataAccess extends InMemoryDataAccess {
+    bootstrapped = false;
+    release!: () => void;
+    readonly released = new Promise<void>((resolve) => { this.release = resolve; });
+
+    override isInitialized(): boolean { return this.bootstrapped; }
+
+    override async sync(options: SyncOptions): Promise<SyncResult> {
+        await this.released;
+        this.bootstrapped = true;
+        return super.sync(options);
+    }
+
+    /** Another Surface's write straight into the store; notifies but never syncs. */
+    mergeHabit(row: Habit): void {
+        this.store.habits = [...this.store.habits.filter((candidate) => candidate.id !== row.id), row];
+        this.notify("external");
+    }
+}
+
+/** Holds the next staged read open so a local edit can overtake its snapshot. */
+class HeldReadDataAccess extends InMemoryDataAccess {
+    private held: { wait: Promise<void>; began: Promise<void>; start: () => void; release: () => void } | null = null;
+
+    holdNextLoad(): { began: Promise<void>; release: () => void } {
+        let release!: () => void;
+        let start!: () => void;
+        const held = {
+            wait: new Promise<void>((resolve) => { release = resolve; }),
+            began: new Promise<void>((resolve) => { start = resolve; }),
+            start: () => start(),
+            release: () => release(),
+        };
+        this.held = held;
+        return { began: held.began, release: held.release };
+    }
+
+    override async loadHabits(): Promise<{ habits: Habit[]; completions: HabitCompletion[] }> {
+        const held = this.held;
+        if (!held) return super.loadHabits();
+        this.held = null;
+        const snapshot = await super.loadHabits();
+        held.start();
+        await held.wait;
+        return snapshot;
+    }
+
+    /** Another Surface's write straight into the store; notifies but never syncs. */
+    mergeHabit(row: Habit): void {
+        this.store.habits = [...this.store.habits.filter((candidate) => candidate.id !== row.id), row];
+        this.notify("external");
+    }
+}
+
+
 beforeEach(() => localStorage.clear());
 
 function RollbackProbe({ capture }: { capture: (state: ReturnType<typeof useHabits>["state"]) => void }) {
@@ -470,5 +543,77 @@ describe("HabitContext batch saves", () => {
         expect(changes.habits?.delete).toEqual(["h1"]);
         expect(changes.completions?.delete).toEqual(["c1"]);
         expect(store.read(OWNER).habitCompletions.c1).toBeUndefined();
+    });
+
+    it.each(["null", "reject"] as const)("drops a failed edit when the recovery read returns %s", async recovery => {
+        const data = new BrokenRecoveryDataAccess(makeAppState());
+        await seedCollections(data, { habits: [habit("h1", { name: "Original" })] });
+        const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+        const apply = vi.spyOn(data, "applyHabitChanges").mockRejectedValueOnce(new Error("offline"));
+        render(wrap(data, <HabitProbe />));
+        await waitFor(() => expect(screen.getByTestId("habit-count")).toHaveTextContent("1"));
+
+        data.recovery = recovery;
+        await act(async () => screen.getByText("update").click());
+        // The failed edit is rolled back even though the recovery read fails.
+        await waitFor(() => expect(screen.getByTestId("first-name")).toHaveTextContent("Original"));
+        expect(apply).toHaveBeenCalledTimes(1);
+        expect(warn).toHaveBeenCalledWith("[Habit] failed to persist habits", expect.any(Error));
+
+        // A revision bump after the failed read must not resend it.
+        await act(async () => { data.mergeHabit(habit("h2", { name: "Synced", position: 1 })); });
+        await act(async () => { await Promise.resolve(); });
+        expect(apply).toHaveBeenCalledTimes(1);
+
+        // A later unrelated edit carries only itself.
+        await act(async () => screen.getByText("check").click());
+        await waitFor(() => expect(apply).toHaveBeenCalledTimes(2));
+        expect(apply.mock.calls[1][0].habits?.patch ?? []).toEqual([]);
+        data.recovery = null;
+        expect((await data.loadHabits()).habits.find((row) => row.id === "h1")?.name).toBe("Original");
+        warn.mockRestore();
+    });
+
+    it("flushes an edit made before bootstrap initialization instead of reloading it away", async () => {
+        const data = new GatedInitDataAccess(makeAppState());
+        await seedCollections(data, { habits: [habit("h1", { name: "Original" })] });
+        const apply = vi.spyOn(data, "applyHabitChanges");
+        render(wrap(data, <HabitProbe />));
+        await waitFor(() => expect(screen.getByTestId("habit-count")).toHaveTextContent("1"));
+        expect(data.bootstrapped).toBe(false);
+
+        await act(async () => screen.getByText("update").click());
+        expect(screen.getByTestId("first-name")).toHaveTextContent("Updated");
+        expect(apply).not.toHaveBeenCalled();
+
+        // Another Surface's store write bumps the revision before initialization.
+        await act(async () => { data.mergeHabit(habit("h2", { name: "Synced", position: 1 })); });
+        expect(screen.getByTestId("first-name")).toHaveTextContent("Updated");
+        expect(apply).not.toHaveBeenCalled();
+
+        await act(async () => { data.release(); await data.released; });
+        await waitFor(() => expect(screen.getByTestId("habit-count")).toHaveTextContent("2"));
+        expect(screen.getByTestId("first-name")).toHaveTextContent("Updated");
+        expect((await data.loadHabits()).habits.map((row) => [row.id, row.name]))
+            .toEqual([["h1", "Updated"], ["h2", "Synced"]]);
+    });
+
+    it("re-queues a reload a local edit overtook so the merged data is shown", async () => {
+        const data = new HeldReadDataAccess(makeAppState());
+        await seedCollections(data, { habits: [habit("h1", { name: "Original" })] });
+        render(wrap(data, <HabitProbe />));
+        await waitFor(() => expect(screen.getByTestId("habit-count")).toHaveTextContent("1"));
+
+        const hold = data.holdNextLoad();
+        // The revision bump starts a read whose snapshot predates both changes.
+        await act(async () => { data.mergeHabit(habit("h2", { name: "Synced", position: 1 })); });
+        await act(async () => { await hold.began; });
+        // The user's edit lands while that read is open.
+        await act(async () => screen.getByText("update").click());
+        await waitFor(async () => expect((await data.loadHabits()).habits.find((row) => row.id === "h1")?.name).toBe("Updated"));
+
+        await act(async () => { hold.release(); });
+        await waitFor(() => expect(screen.getByTestId("habit-count")).toHaveTextContent("2"));
+        expect(screen.getByTestId("first-name")).toHaveTextContent("Updated");
     });
 });

@@ -99,6 +99,7 @@ function compareText(left: string, right: string): number {
 function sortGoals(goals: readonly Goal[]): Goal[] {
     return [...goals].sort((left, right) =>
         left.sortOrder - right.sortOrder ||
+        compareText(left.createdAt, right.createdAt) ||
         compareText(left.title, right.title) ||
         compareText(left.id, right.id));
 }

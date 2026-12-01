@@ -339,12 +339,17 @@ export const PetProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     useEffect(() => { settle(); }, [settle, state]);
 
     useEffect(() => {
-        if (!hydrated) return;
-        if (revision === reloadedRevision.current) return;
-        reloadedRevision.current = revision;
-        reloadRequested.current = true;
+        if (!hydrated || !initialized) return;
+        if (revision !== reloadedRevision.current) {
+            reloadedRevision.current = revision;
+            reloadRequested.current = true;
+        }
+        // Before bootstrap the store is not comparable with the screen, so a
+        // reload could discard unsaved local edits. On initialization `settle`
+        // flushes the pending diff before it runs the reload that would replace
+        // the view with the stored copy.
         settle();
-    }, [hydrated, revision, settle]);
+    }, [hydrated, initialized, revision, settle]);
 
     useEffect(() => {
         if (!hydrated) return;

@@ -1353,6 +1353,20 @@ describe("GoalsPage", () => {
         expect(railOrder()).toEqual(["Earlier A", "Earlier Z", "Later"]);
     });
 
+    it("orders equal goal positions by creation time and then by id", async () => {
+        const data = new InMemoryDataAccess(makeAppState());
+        const tracker = buildGoalTrackerFixture();
+        const later = buildGoalFixture({ id: "goal-a-later", trackerId: tracker.id, title: "Alpha", sortOrder: 0, createdAt: "2026-11-02T00:00:00.000Z" });
+        const earlierZ = buildGoalFixture({ id: "goal-z-earlier", trackerId: tracker.id, title: "Zulu", sortOrder: 0, createdAt: "2026-11-01T00:00:00.000Z" });
+        const earlierA = buildGoalFixture({ id: "goal-b-earlier", trackerId: tracker.id, title: "Bravo", sortOrder: 0, createdAt: "2026-11-01T00:00:00.000Z" });
+        await seedCollections(data, { goalTrackers: [tracker], goals: [later, earlierZ, earlierA] });
+        await mount(data);
+
+        const list = screen.getByLabelText("Goals list");
+        expect(within(list).getAllByRole("heading", { level: 3 }).map(heading => heading.textContent))
+            .toEqual(["Bravo", "Zulu", "Alpha"]);
+    });
+
     it("keeps archived trackers in a trailing non-sortable group that accepts no drop", async () => {
         const data = new InMemoryDataAccess(makeAppState());
         const work = buildGoalTrackerFixture({ id: "tracker-work", name: "Work", sortOrder: 1 });

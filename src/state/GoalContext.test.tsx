@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, render, waitFor } from "@testing-library/react";
-import { GOAL_UI_STORAGE_KEY, GoalProvider, useGoals, type GoalContextValue } from "./GoalContext";
+import { GOAL_UI_STORAGE_KEY, GoalProvider, rekeyCheckIns, useGoals, type GoalContextValue } from "./GoalContext";
 import { DataProvider } from "./DataContext";
 import { SyncProvider } from "./SyncContext";
 import { TauriCloseProvider } from "./TauriCloseContext";
@@ -149,6 +149,18 @@ class FlakyStagedDataAccess extends StagedDataAccess {
         }
         this.applied += 1;
         return super.applyGoalChanges(changes);
+    }
+}
+
+/** The read after a failed batch rejects; later reads succeed. */
+class BrokenRecoveryGoalData extends InMemoryDataAccess {
+    failNextLoads = 0;
+    override async loadGoals() {
+        if (this.failNextLoads > 0) {
+            this.failNextLoads -= 1;
+            throw new Error("offline");
+        }
+        return super.loadGoals();
     }
 }
 
@@ -689,5 +701,78 @@ describe("GoalContext staged batches", () => {
         expect(pendingRecordKeys(store.read(STAGING_OWNER))).toEqual(new Set([`goal:${first.id}`]));
         expect(store.read(STAGING_OWNER).goals[first.id].notes).toBe("Only this one");
         expect(store.read(STAGING_OWNER).goals[second.id]).toEqual(second);
+    });
+});
+
+describe("GoalContext failed recovery", () => {
+    it("rolls back to the last saved copy when the recovery read also fails", async () => {
+        const data = new BrokenRecoveryGoalData(makeAppState());
+        const { set } = await seeded(data);
+        await mount(data);
+        const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+        const first = set.goals[0];
+        const second = set.goals[1];
+        vi.spyOn(data, "applyGoalChanges").mockImplementationOnce(async () => {
+            // Only the recovery read that follows this failure fails.
+            data.failNextLoads = 1;
+            throw new Error("Unavailable");
+        });
+
+        await act(async () => { api.updateGoal(first.id, { notes: "Doomed" }); });
+        // The failed edit leaves the screen even though no stored copy arrived.
+        await waitFor(() => expect(api.state.goals[first.id].notes).toBe(""));
+        expect(data.failNextLoads).toBe(0);
+        expect(warn).toHaveBeenCalled();
+
+        // A later edit sends only itself, never the failed note.
+        const later = vi.mocked(data.applyGoalChanges);
+        later.mockClear();
+        await act(async () => {
+            api.updateGoal(second.id, { notes: "Later" });
+            await api.persist();
+        });
+        for (const [batch] of later.mock.calls) {
+            expect((batch.goals?.patch ?? []).filter(change => change.id === first.id)).toEqual([]);
+        }
+        const saved = await data.loadGoals();
+        expect(saved.goals.find(row => row.id === first.id)?.notes).toBe("");
+        expect(saved.goals.find(row => row.id === second.id)?.notes).toBe("Later");
+    });
+});
+
+describe("GoalContext check-in re-keying", () => {
+    const local = buildGoalCheckInFixture({ id: "check-local", goalId: "goal-first", periodStart: "2026-10-18" });
+    const stored = buildGoalCheckInFixture({ id: "check-stored", goalId: "goal-first", periodStart: "2026-10-18" });
+
+    it("deletes the stored id when a delete names the screen's stale natural-key copy", () => {
+        const changes = rekeyCheckIns(
+            { create: [], patch: [], delete: ["check-local"] },
+            { "check-stored": stored },
+            { "check-local": local },
+        );
+        expect(changes.delete).toEqual(["check-stored"]);
+        expect(changes.create).toEqual([]);
+        expect(changes.patch).toEqual([]);
+    });
+
+    it("keeps a delete of an id the store still holds", () => {
+        const changes = rekeyCheckIns(
+            { create: [], patch: [], delete: ["check-local"] },
+            { "check-local": local },
+            { "check-local": local },
+        );
+        expect(changes.delete).toEqual(["check-local"]);
+    });
+
+    it("re-points a replaced draft create at the stored natural-key id", () => {
+        const draft = buildGoalCheckInFixture({ id: "check-draft", goalId: "goal-first", periodStart: "2026-10-18", did: "Mine" });
+        const changes = rekeyCheckIns(
+            { create: [draft], patch: [], delete: [] },
+            { "check-stored": stored },
+            {},
+        );
+        expect(changes.create).toEqual([]);
+        expect(changes.patch?.map(change => change.id)).toEqual(["check-stored"]);
+        expect(changes.delete).toEqual(["check-draft"]);
     });
 });
