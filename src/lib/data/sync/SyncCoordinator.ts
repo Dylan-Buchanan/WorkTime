@@ -344,8 +344,11 @@ export class SyncCoordinator implements SyncExecutor {
             pendingCount: this.store.pendingCount(this.ownerId),
             initialized: final.initialized,
             unsynced: dedupeUnsynced([...skipped, ...pushFailed]),
+            // A non-auth completion failure leaves the journal entry pending,
+            // but the rest of the sync (including the push) still succeeded.
+            // Only an auth failure propagates to the refresh/retry path.
+            completionPending: completionError !== null,
         };
-        if (completionError) throw completionError;
         return result;
     }
 
@@ -415,6 +418,8 @@ export class SyncCoordinator implements SyncExecutor {
             initialized: record.initialized,
             // A failed attempt reports no per-record outcome.
             unsynced: [],
+            // Whatever is still journaled could not be resolved by this attempt.
+            completionPending: record.pendingCompletions.length > 0,
         };
     }
 }

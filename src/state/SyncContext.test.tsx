@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { useState } from "react";
 import { act, render, screen, waitFor } from "@testing-library/react";
-import { SyncProvider, useSync } from "./SyncContext";
+import { SyncProvider, useSync, PARTIAL_SUCCESS_NOTICE } from "./SyncContext";
 import { DataProvider } from "./DataContext";
 import { TauriCloseProvider } from "./TauriCloseContext";
 import { InMemoryDataAccess } from "../lib/data/InMemoryDataAccess";
@@ -34,6 +34,7 @@ function Probe() {
             <div data-testid="status">{ctx.status}</div>
             <div data-testid="error-kind">{ctx.errorKind ?? "none"}</div>
             <div data-testid="error">{ctx.error ?? "none"}</div>
+            <div data-testid="notice">{ctx.notice ?? "none"}</div>
             <div data-testid="pending">{ctx.pendingCount}</div>
             <div data-testid="revision">{ctx.revision}</div>
             <div data-testid="unsynced">{ctx.unsynced.map((item) => item.label).join(" | ") || "none"}</div>
@@ -55,6 +56,18 @@ function wrapFor(ownerId: string, data: InMemoryDataAccess, children: React.Reac
 
 function wrap(data: InMemoryDataAccess, children: React.ReactNode) {
     return wrapFor(OWNER, data, children);
+}
+
+/** A fake whose successful sync still has one unconfirmed Work period. */
+class CompletionPendingDataAccess extends InMemoryDataAccess {
+    completionPending = true;
+    pendingAfterEachSync = 1;
+
+    override async sync(options: SyncOptions): Promise<SyncResult> {
+        const result = await super.sync(options);
+        this.pending = this.pendingAfterEachSync;
+        return { ...result, pendingCount: this.pending, completionPending: this.completionPending };
+    }
 }
 
 beforeEach(() => {
@@ -315,6 +328,42 @@ describe("SyncContext unsynced warning", () => {
     });
 });
 
+describe("SyncContext partial-success notice", () => {
+    it("treats a completionPending result as success with the badge and notice, then clears it on a clean result", async () => {
+        const data = new CompletionPendingDataAccess(makeAppState());
+        render(wrap(data, <Probe />));
+
+        await waitFor(() => expect(screen.getByTestId("status")).toHaveTextContent("success"));
+        expect(screen.getByTestId("notice")).toHaveTextContent(PARTIAL_SUCCESS_NOTICE);
+        expect(screen.getByTestId("pending")).toHaveTextContent("1");
+        expect(screen.getByTestId("error-kind")).toHaveTextContent("none");
+        expect(screen.getByTestId("error")).toHaveTextContent("none");
+
+        data.completionPending = false;
+        data.pendingAfterEachSync = 0;
+        act(() => screen.getByText("sync-manual").click());
+
+        await waitFor(() => expect(screen.getByTestId("notice")).toHaveTextContent("none"));
+        expect(screen.getByTestId("status")).toHaveTextContent("success");
+        expect(screen.getByTestId("pending")).toHaveTextContent("0");
+    });
+
+    it("clears the notice when a later sync throws", async () => {
+        const data = new CompletionPendingDataAccess(makeAppState(), {
+            onSync: () => {
+                if (data.syncCalls.length > 1) throw new Error("network down");
+            },
+        });
+        render(wrap(data, <Probe />));
+        await waitFor(() => expect(screen.getByTestId("notice")).toHaveTextContent(PARTIAL_SUCCESS_NOTICE));
+
+        act(() => screen.getByText("sync-manual").click());
+
+        await waitFor(() => expect(screen.getByTestId("status")).toHaveTextContent("error"));
+        expect(screen.getByTestId("notice")).toHaveTextContent("none");
+    });
+});
+
 /**
  * A DataAccess fake that drives origin-tagged notifications and the exact
  * pending-key set. The plain in-memory fake derives keys from a count, which
@@ -358,6 +407,7 @@ class SteadyDataAccess extends InMemoryDataAccess {
             pendingCount: this.pending,
             initialized: true,
             unsynced: [],
+            completionPending: false,
         };
     }
 }
