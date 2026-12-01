@@ -616,6 +616,64 @@ describe("SyncCoordinator", () => {
         expect(remote.push).not.toHaveBeenCalled();
     });
 
+    it("completes from a single-precision rounded server task with nothing pending and nothing pushed next", async () => {
+        // The #231 report: a fractional credit written at double precision comes
+        // back from the server rounded at single precision. The completion must
+        // still finish with 0 Pending items and the next sync must send nothing.
+        const rawCredit = 0.1 + 0.2;
+        const singlePrecisionCredit = Math.fround(rawCredit);
+        expect(singlePrecisionCredit).not.toBe(rawCredit);
+        const entry = completionEntry({
+            taskBefore: T("t1", { completed_pomodoros: 0.1 }),
+            taskAfter: T("t1", { completed_pomodoros: rawCredit }),
+        });
+        const baseline = snapshot({
+            tasks: { t1: { value: entry.taskBefore as Task, updatedAt: T1 } },
+            timerState: { value: entry.expectedTimerState, updatedAt: T1, completed: false },
+        });
+        const { remote, server } = makeRemote(baseline);
+        remote.completeTimer.mockImplementation(async (_ownerId, completedEntry) => {
+            const current = server.timerState.value;
+            if (current === null || current.timer === null) return false;
+            if (JSON.stringify(current.timer) !== JSON.stringify(completedEntry.expectedTimer)) return false;
+            if (completedEntry.taskAfter) {
+                server.tasks[completedEntry.taskAfter.id] = {
+                    value: { ...completedEntry.taskAfter, completed_pomodoros: singlePrecisionCredit },
+                    updatedAt: completedEntry.completedAt,
+                };
+            }
+            server.logs[completedEntry.log.id] = clone(completedEntry.log);
+            server.timerState = {
+                value: clone(completedEntry.resultTimerState),
+                updatedAt: completedEntry.completedAt,
+                completed: true,
+            };
+            return true;
+        });
+        const store = new LocalStagingStore(makeStorage());
+        await seedCompletion(store, entry, baseline);
+
+        const coordinator = new SyncCoordinator(OWNER, store, remote, { now: () => NOW });
+        const result = await coordinator.sync({ reason: "manual" });
+
+        expect(remote.completeTimer).toHaveBeenCalledTimes(1);
+        expect(store.read(OWNER).pendingCompletions).toHaveLength(0);
+        // The completion reads the server's stored row, not the local prediction.
+        expect(store.read(OWNER).lastSynced?.tasks.t1?.value.completed_pomodoros).toBe(singlePrecisionCredit);
+        expect(result.state.tasks.t1.completed_pomodoros).toBe(singlePrecisionCredit);
+        expect(result.pendingCount).toBe(0);
+        expect(store.pendingCount(OWNER)).toBe(0);
+        // A single-precision difference is not a change, so the completion run
+        // pushes nothing and leaves no phantom Pending item behind.
+        expect(remote.push).not.toHaveBeenCalled();
+
+        const pushesAfterCompletion = remote.push.mock.calls.length;
+        const next = await coordinator.sync({ reason: "manual" });
+        expect(next.pendingCount).toBe(0);
+        expect(remote.push.mock.calls.length).toBe(pushesAfterCompletion);
+        expect(pushesAfterCompletion).toBe(0);
+    });
+
     it("installs a local-only generation before its CAS when the local timer wins LWW", async () => {
         const entry = completionEntry({ localOnlyGeneration: true });
         const empty = snapshot();
