@@ -58,7 +58,8 @@ import {
 } from "./sync/timestamps";
 import { describeUnsynced } from "./sync/unsyncedLabels";
 import type { UnsyncedItem } from "./sync/unsyncedLabels";
-import type { UnsyncedRecord } from "./sync/types";
+import { pendingRecordKeys } from "./sync/merge";
+import type { AcknowledgedEntity, UnsyncedRecord } from "./sync/types";
 import type {
     CompleteTimerResult,
     DataAccess,
@@ -550,6 +551,74 @@ export interface StagedDataAccessOptions {
     now?: () => Date;
     createTaskId?: () => string;
     createLogId?: () => string;
+}
+
+/**
+ * The `AcknowledgedEntity` and display type each `pendingRecordKeys` prefix
+ * names. Upsert and tombstone keys of one record kind share a type so their
+ * labels sort together. A `completion` key is a journaled, unconfirmed
+ * finished Work period; its log row travels through the timer completion.
+ */
+const PENDING_KEY_TYPES: Record<string, { entity: AcknowledgedEntity; type: string }> = {
+    task: { entity: "taskUpserts", type: "task" },
+    taskTombstone: { entity: "taskTombstones", type: "task" },
+    log: { entity: "logUpserts", type: "log" },
+    logTombstone: { entity: "logTombstones", type: "log" },
+    completion: { entity: "logUpserts", type: "completion" },
+    settings: { entity: "settings", type: "settings" },
+    timer: { entity: "timerState", type: "timer" },
+    pm: { entity: "pmState", type: "pm" },
+    habit: { entity: "habitUpserts", type: "habit" },
+    habitTombstone: { entity: "habitTombstones", type: "habit" },
+    habitCompletion: { entity: "habitCompletionUpserts", type: "habitCompletion" },
+    habitCompletionTombstone: { entity: "habitCompletionTombstones", type: "habitCompletion" },
+    todo: { entity: "todoUpserts", type: "todo" },
+    todoTombstone: { entity: "todoTombstones", type: "todo" },
+    todoCompletion: { entity: "todoCompletionUpserts", type: "todoCompletion" },
+    todoCompletionTombstone: { entity: "todoCompletionTombstones", type: "todoCompletion" },
+    goalTracker: { entity: "goalTrackerUpserts", type: "goalTracker" },
+    goalTrackerTombstone: { entity: "goalTrackerTombstones", type: "goalTracker" },
+    goal: { entity: "goalUpserts", type: "goal" },
+    goalTombstone: { entity: "goalTombstones", type: "goal" },
+    goalCheckIn: { entity: "goalCheckInUpserts", type: "goalCheckIn" },
+    goalCheckInTombstone: { entity: "goalCheckInTombstones", type: "goalCheckIn" },
+    petActivity: { entity: "petActivityUpserts", type: "petActivity" },
+    petActivityTombstone: { entity: "petActivityTombstones", type: "petActivity" },
+    petProfile: { entity: "petProfile", type: "petProfile" },
+    petProfileTombstone: { entity: "petProfileTombstone", type: "petProfile" },
+    petSchedule: { entity: "petScheduleUpserts", type: "petSchedule" },
+    petScheduleTombstone: { entity: "petScheduleTombstones", type: "petSchedule" },
+    petNap: { entity: "petNapUpserts", type: "petNap" },
+    petNapTombstone: { entity: "petNapTombstones", type: "petNap" },
+    energy: { entity: "energyUpserts", type: "energy" },
+    petWeight: { entity: "petWeightUpserts", type: "petWeight" },
+    petWeightTombstone: { entity: "petWeightTombstones", type: "petWeight" },
+    petTrainingSkill: { entity: "petTrainingSkillUpserts", type: "petTrainingSkill" },
+    petTrainingSkillTombstone: { entity: "petTrainingSkillTombstones", type: "petTrainingSkill" },
+    petFixation: { entity: "petFixationUpserts", type: "petFixation" },
+    petFixationTombstone: { entity: "petFixationTombstones", type: "petFixation" },
+    petNotableEvent: { entity: "petNotableEventUpserts", type: "petNotableEvent" },
+    petNotableEventTombstone: { entity: "petNotableEventTombstones", type: "petNotableEvent" },
+    fullWipe: { entity: "fullWipe", type: "fullWipe" },
+};
+
+/**
+ * The Delete Changes grouping order: one rank per record type, following the
+ * push plan's record order with the singleton rows last.
+ */
+const PENDING_TYPE_ORDER: readonly string[] = [
+    "task", "log", "completion",
+    "habit", "habitCompletion", "todo", "todoCompletion",
+    "goalTracker", "goal", "goalCheckIn",
+    "petActivity", "petProfile", "petSchedule", "petNap", "energy",
+    "petWeight", "petTrainingSkill", "petFixation", "petNotableEvent",
+    "settings", "timer", "pm", "fullWipe",
+];
+
+/** One record type's place in the Delete Changes list. Unknown types sort last. */
+function pendingTypeRank(type: string): number {
+    const index = PENDING_TYPE_ORDER.indexOf(type);
+    return index === -1 ? PENDING_TYPE_ORDER.length : index;
 }
 
 /**
@@ -1080,6 +1149,45 @@ export class StagedDataAccess implements DataAccess {
 
     pendingKeys(): ReadonlySet<string> {
         return this.store.pendingKeys(this.ownerId);
+    }
+
+    /**
+     * One #243 display label per key `pendingRecordKeys` reports, grouped by
+     * record type then sorted by label so the Delete Changes dialog's first ten
+     * are stable. Empty before the first sync, when the pending rule has no
+     * baseline.
+     */
+    pendingItems(): string[] {
+        const record = this.store.read(this.ownerId);
+        const completions = new Map(
+            record.pendingCompletions.map((entry) => [
+                `completion:${entry.generationKey}:${entry.sequence}`,
+                entry,
+            ]),
+        );
+        const items = [...pendingRecordKeys(record)].map((key) => {
+            const separator = key.indexOf(":");
+            const prefix = separator === -1 ? key : key.slice(0, separator);
+            const id = separator === -1 ? "" : key.slice(separator + 1);
+            const kind = PENDING_KEY_TYPES[prefix];
+            if (kind === undefined) {
+                // Every plan key has a type; a future key still keeps its slot
+                // in the count instead of disappearing from the list.
+                return { rank: pendingTypeRank(prefix), label: "Pending change" };
+            }
+            const completion = prefix === "completion" ? completions.get(key) : undefined;
+            return {
+                rank: pendingTypeRank(kind.type),
+                label: describeUnsynced(
+                    record,
+                    { entity: kind.entity, id: completion?.log.id ?? id, reason: "" },
+                    { unconfirmedCompletion: completion !== undefined },
+                ).label,
+            };
+        });
+        return items
+            .sort((a, b) => a.rank - b.rank || a.label.localeCompare(b.label))
+            .map((item) => item.label);
     }
 
     hasUnsyncedWork(): boolean {

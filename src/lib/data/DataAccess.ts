@@ -233,6 +233,12 @@ export interface DataAccess {
      */
     pendingKeys(): ReadonlySet<string>;
     /**
+     * The Delete Changes list: one display label per Pending item (the same
+     * records as `pendingKeys`), grouped by record type then by label. Empty
+     * before the first sync, when there is no baseline to diff against.
+     */
+    pendingItems(): string[];
+    /**
      * True when a refresh would lose staged local work. Unlike `pendingCount`
      * this also covers edits staged before the first sync, where no baseline
      * exists yet. Drives the unsynced-data banner and the desktop close warning.

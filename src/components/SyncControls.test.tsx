@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { SyncControls, UnsyncedBanner, UNSYNCED_DETAILS_ID } from "./SyncControls";
 import { SyncProvider } from "../state/SyncContext";
 import { DataProvider } from "../state/DataContext";
@@ -21,6 +21,15 @@ class UninitializedDataAccess extends InMemoryDataAccess {
 
     override async sync(options: SyncOptions): Promise<SyncResult> {
         return { ...(await super.sync(options)), initialized: false };
+    }
+}
+
+/** A fake whose Delete Changes list is fixed by the test. */
+class ListedDataAccess extends InMemoryDataAccess {
+    labels: string[] = [];
+
+    override pendingItems(): string[] {
+        return [...this.labels];
     }
 }
 
@@ -179,6 +188,97 @@ describe("SyncControls", () => {
 
         expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
         expect(data.pendingCount()).toBe(1);
+    });
+});
+
+describe("SyncControls Delete Changes list", () => {
+    const THREE = ["Task 'Alpha'", "Habit 'Stretch' on 2026-11-30", "Settings"];
+
+    /** Mounts the controls, stages one local edit, and opens Delete Changes. */
+    async function openDeleteChanges(data: InMemoryDataAccess) {
+        render(wrap(data, <SyncControls />));
+        await waitFor(() => expect(screen.getByTestId("sync-status")).toHaveTextContent("Synced"));
+        await act(async () => {
+            await data.createTask("Pending", 1);
+        });
+        act(() => screen.getByRole("button", { name: "Delete Changes" }).click());
+        return screen.getByRole("dialog", { name: "Delete staged changes?" });
+    }
+
+    function renderedLabels(): string[] {
+        return within(screen.getByTestId("delete-changes-items"))
+            .getAllByRole("listitem")
+            .map((item) => item.textContent ?? "");
+    }
+
+    it("lists three pending items by name with no more line", async () => {
+        const data = new ListedDataAccess(makeAppState());
+        data.labels = THREE;
+
+        await openDeleteChanges(data);
+
+        expect(renderedLabels()).toEqual(THREE);
+        expect(screen.queryByTestId("delete-changes-more")).not.toBeInTheDocument();
+    });
+
+    it("lists ten of fourteen pending items and says and 4 more", async () => {
+        const data = new ListedDataAccess(makeAppState());
+        data.labels = Array.from({ length: 14 }, (_, index) => `Task 'Number ${index + 1}'`);
+
+        await openDeleteChanges(data);
+
+        expect(renderedLabels()).toEqual(data.labels.slice(0, 10));
+        expect(screen.getByTestId("delete-changes-more")).toHaveTextContent("and 4 more");
+    });
+
+    it("keeps the data layer's record-type-then-label order", async () => {
+        const data = new ListedDataAccess(makeAppState());
+        // The data layer groups by record type (tasks, then the finished Work
+        // period, then habits) and sorts labels within each type.
+        data.labels = [
+            "Task 'Alpha'",
+            "Task 'Zebra'",
+            "Finished Work period on 'Write report'",
+            "Habit 'Stretch' on 2026-11-30",
+        ];
+
+        await openDeleteChanges(data);
+
+        expect(renderedLabels()).toEqual(data.labels);
+    });
+
+    it("reads the list when the dialog opens, not before", async () => {
+        const data = new ListedDataAccess(makeAppState());
+        data.labels = THREE;
+        render(wrap(data, <SyncControls />));
+        await waitFor(() => expect(screen.getByTestId("sync-status")).toHaveTextContent("Synced"));
+        await act(async () => {
+            await data.createTask("Pending", 1);
+        });
+
+        data.labels = ["Task 'Newer'"];
+        act(() => screen.getByRole("button", { name: "Delete Changes" }).click());
+
+        expect(renderedLabels()).toEqual(["Task 'Newer'"]);
+    });
+
+    it("shows no list before bootstrap and keeps the count-free wording", async () => {
+        const data = new UninitializedDataAccess(makeAppState());
+        render(wrap(data, <SyncControls />));
+        await waitFor(() => expect(screen.getByTestId("sync-status")).toHaveTextContent("Not synced yet"));
+        await act(async () => {
+            await data.createTask("Pending", 1);
+        });
+
+        act(() => screen.getByRole("button", { name: "Delete Changes" }).click());
+
+        const dialog = screen.getByRole("dialog", { name: "Delete staged changes?" });
+        expect(dialog).toHaveTextContent(
+            "This permanently removes your staged changes from this device and restores the last synced data.",
+        );
+        expect(dialog).not.toHaveTextContent("1 staged change");
+        expect(screen.queryByTestId("delete-changes-items")).not.toBeInTheDocument();
+        expect(screen.queryByTestId("delete-changes-more")).not.toBeInTheDocument();
     });
 });
 
