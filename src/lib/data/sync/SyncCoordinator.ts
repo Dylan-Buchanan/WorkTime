@@ -3,7 +3,8 @@ import type { SyncExecutor, SyncOptions, SyncResult } from "../DataAccess";
 import type { LocalStagingStore } from "../staging/LocalStagingStore";
 import type { PendingTimerCompletion, StagedOwnerRecord, SyncSnapshot } from "../staging/types";
 import type { PushPlan, SyncRemote, UnsyncedRecord } from "./types";
-import { buildPushPlan, commitAcknowledgedPush, mergePulledSnapshot, timestampMs, withoutRejected } from "./merge";
+import { buildPushPlan, commitAcknowledgedPush, mergePulledSnapshot, withoutRejected } from "./merge";
+import { compareTimestamps } from "./timestamps";
 import { applyCompletionLoser, applyCompletionWinner } from "./timerCompletions";
 
 function clone<T>(value: T): T {
@@ -400,7 +401,7 @@ export class SyncCoordinator implements SyncExecutor {
     private localTimerLwwWins(entry: PendingTimerCompletion): boolean {
         const remoteUpdatedAt = this.store.read(this.ownerId).lastSynced?.timerState.updatedAt ?? null;
         if (remoteUpdatedAt === null) return true;
-        return timestampMs(entry.completedAt) > timestampMs(remoteUpdatedAt);
+        return compareTimestamps(entry.completedAt, remoteUpdatedAt) > 0;
     }
 
     /** Reads the persisted record so a best-effort failure never rejects. */

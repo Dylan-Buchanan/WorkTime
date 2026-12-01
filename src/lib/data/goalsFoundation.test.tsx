@@ -11,15 +11,16 @@ import { InMemoryDataAccess } from "./InMemoryDataAccess";
 import { buildPushPlan, commitAcknowledgedPush, mergePulledSnapshot } from "./sync/merge";
 import { isPlanNonEmpty, pushedSnapshotFromPlan } from "./sync/SyncCoordinator";
 import type { SyncExecutor } from "./DataAccess";
+import { canonicalTimestamp, canonicalizeTimestampFields, VALUE_TIMESTAMP_FIELDS } from "./sync/timestamps";
 
 const OWNER = "goals-owner";
-const T0 = "2026-10-01T12:00:00.000Z";
-const T1 = "2026-10-02T12:00:00.000Z";
-const T2 = "2026-10-03T12:00:00.000Z";
+const T0 = canonicalTimestamp("2026-10-01T12:00:00.000Z");
+const T1 = canonicalTimestamp("2026-10-02T12:00:00.000Z");
+const T2 = canonicalTimestamp("2026-10-03T12:00:00.000Z");
 const now = new Date(T1);
-const tracker = createGoalTracker({ name: "Work", cadence: { kind: "every-n-weeks", weekday: 0, intervalWeeks: 2 }, cadenceAnchorAt: "2026-10-04" }, new Date(T0), "tracker");
-const goal = createGoal({ trackerId: tracker.id, title: "Ship", metric: { label: "Steps", current: 1, target: 5, unit: "", source: "manual", overridePinned: false } }, new Date(T0), "goal");
-const check = createGoalCheckIn({ goalId: goal.id, periodStart: "2026-10-04", planned: [{ text: "Review", dueDate: "2026-10-05" }] }, new Date(T0), "check");
+const tracker = canonicalizeTimestampFields(createGoalTracker({ name: "Work", cadence: { kind: "every-n-weeks", weekday: 0, intervalWeeks: 2 }, cadenceAnchorAt: "2026-10-04" }, new Date(T0), "tracker"), VALUE_TIMESTAMP_FIELDS.goalTracker);
+const goal = canonicalizeTimestampFields(createGoal({ trackerId: tracker.id, title: "Ship", metric: { label: "Steps", current: 1, target: 5, unit: "", source: "manual", overridePinned: false } }, new Date(T0), "goal"), VALUE_TIMESTAMP_FIELDS.goal);
+const check = canonicalizeTimestampFields(createGoalCheckIn({ goalId: goal.id, periodStart: "2026-10-04", planned: [{ text: "Review", dueDate: "2026-10-05" }] }, new Date(T0), "check"), VALUE_TIMESTAMP_FIELDS.goalCheckIn);
 const emptyGoals = { goalTrackers: {}, goalTrackerUpdatedAt: {}, goalTrackerTombstones: {}, goals: {}, goalUpdatedAt: {}, goalTombstones: {}, goalCheckIns: {}, goalCheckInUpdatedAt: {}, goalCheckInTombstones: {} };
 const legacySnapshot = {
     tasks: {}, logs: {}, habits: {}, habitCompletions: {}, todos: {}, todoCompletions: {},
@@ -69,12 +70,12 @@ describe("goals staged sync foundation", () => {
         }
         render(<DataProvider dataAccess={data}><Consumer /></DataProvider>);
         await waitFor(() => expect(loaded).toHaveBeenCalledWith({ trackers: [], goals: [], checkIns: [] }));
-        const expected = { ...v8, ...emptyGoals, schemaVersion: 12, lastSynced: { ...snapshot, ...emptyGoals } };
+        const expected = { ...v8, ...emptyGoals, schemaVersion: 13, lastSynced: { ...snapshot, ...emptyGoals } };
         expect(store.read(OWNER)).toEqual(expected);
         // Persist by the ordinary full-set writer, then load from a new store instance.
         await data.saveGoals([], [], []);
         expect(new LocalStagingStore(window.localStorage).read(OWNER)).toEqual({ ...expected, revision: 18 });
-        expect(JSON.parse(window.localStorage.getItem(stagingKey(OWNER))!).schemaVersion).toBe(12);
+        expect(JSON.parse(window.localStorage.getItem(stagingKey(OWNER))!).schemaVersion).toBe(13);
     });
 
     it("stamps changed rows only, clones inputs, isolates owners and rejects backwards built keys atomically", async () => {

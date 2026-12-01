@@ -1,5 +1,6 @@
 import { defaultAppState } from "../../engine";
 import type { AppStateData } from "../../../state/types";
+import { canonicalTimestamp } from "../sync/timestamps";
 import { deepValuesEqual } from "./serialization";
 import {
     STAGING_SCHEMA_VERSION,
@@ -121,8 +122,18 @@ function versionedChanged(
     localValue: unknown,
     baselineValue: unknown,
 ): boolean {
-    if (localStamp !== null) return localStamp !== baselineStamp;
+    if (localStamp !== null) return !sameStamp(localStamp, baselineStamp);
     return baselineValue !== null && !deepValuesEqual(localValue, baselineValue);
+}
+
+/** True when two Edit times name the same moment; unreadable ones compare by text. */
+function sameStamp(a: string | null | undefined, b: string | null | undefined): boolean {
+    if (a === null || a === undefined || b === null || b === undefined) return a === b;
+    try {
+        return canonicalTimestamp(a) === canonicalTimestamp(b);
+    } catch {
+        return a === b;
+    }
 }
 
 function pmDiffers(record: StagedOwnerRecord, base: SyncSnapshot): boolean {
@@ -146,7 +157,7 @@ function countHabitDeltas(record: StagedOwnerRecord, base: SyncSnapshot): number
         const baselineStamp = baseline?.updatedAt;
         const valueUnchanged = baseline !== undefined && deepValuesEqual(current, baseline.value);
         const neverTouchedLocally = baseline !== undefined && localStamp === undefined;
-        const stampUnchanged = baseline !== undefined && localStamp === baselineStamp;
+        const stampUnchanged = baseline !== undefined && sameStamp(localStamp, baselineStamp);
         if (valueUnchanged && (neverTouchedLocally || stampUnchanged)) continue;
         count += 1;
     }
@@ -189,7 +200,7 @@ function countTodoDeltas(record: StagedOwnerRecord, base: SyncSnapshot): number 
         const baseline = base.todos[id];
         const localStamp = record.todoUpdatedAt[id];
         const valueUnchanged = baseline !== undefined && deepValuesEqual(current, baseline.value);
-        if (valueUnchanged && (localStamp === undefined || localStamp === baseline.updatedAt)) continue;
+        if (valueUnchanged && (localStamp === undefined || sameStamp(localStamp, baseline.updatedAt))) continue;
         count += 1;
     }
     for (const id of Object.keys(record.todoTombstones)) {
@@ -221,7 +232,7 @@ function countVersionedDeltas<T>(
     let count = 0;
     for (const [id, value] of Object.entries(current)) {
         const row = baseline[id];
-        if (!row || !deepValuesEqual(value, row.value) || (stamps[id] !== undefined && stamps[id] !== row.updatedAt)) count += 1;
+        if (!row || !deepValuesEqual(value, row.value) || (stamps[id] !== undefined && !sameStamp(stamps[id], row.updatedAt))) count += 1;
     }
     for (const id of Object.keys(tombstones)) if (baseline[id]) count += 1;
     return count;
@@ -310,7 +321,7 @@ function countPending(record: StagedOwnerRecord): number {
         const baselineStamp = baseline?.updatedAt;
         const valueUnchanged = baseline !== undefined && deepValuesEqual(current, baseline.value);
         const neverTouchedLocally = baseline !== undefined && localStamp === undefined;
-        const stampUnchanged = baseline !== undefined && localStamp === baselineStamp;
+        const stampUnchanged = baseline !== undefined && sameStamp(localStamp, baselineStamp);
         if (valueUnchanged && (neverTouchedLocally || stampUnchanged)) continue;
         count += 1;
     }

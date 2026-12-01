@@ -12,12 +12,54 @@ import { DataAccessAuthError, DataAccessJwtTimingError } from "./DataAccess";
 import type { PendingTimerCompletion, SyncSnapshot, TimerStateSlice } from "./staging/types";
 import type { AcknowledgedEntity, PushOutcome, PushPlan, SyncRemote } from "./sync/types";
 import { completionRpcPayload } from "./sync/timerCompletions";
+import { canonicalizeTimestampFields } from "./sync/timestamps";
 import { isValidRule } from "../todos";
 import type { Todo, TodoCompletion, TodoRule } from "../todos";
 import { parsePersistedSettings } from "../settings";
 
 const PAGE_SIZE = 500;
 type JsonRecord = Record<string, unknown>;
+
+/**
+ * Every `timestamptz` column the pull reads, per table (R-2). `date` columns
+ * (`due_date`, `birth_date`, `cadence_anchor_at`,
+ * `last_built_period_start`, `period_start`) and text ids are deliberately
+ * absent. JSONB values (`settings.data`, `timer_state.data`, `pm_state.data`,
+ * goal `metric`/`planned`) are canonicalized nowhere: they come back verbatim.
+ */
+const TIMESTAMP_COLUMNS: Record<string, readonly string[]> = {
+    tasks: ["created_at", "completed_at", "updated_at"],
+    pomodoro_logs: ["finished_at"],
+    habits: ["created_at", "updated_at"],
+    habit_completions: ["created_at", "updated_at"],
+    todos: ["created_at", "updated_at"],
+    todo_completions: ["created_at", "updated_at"],
+    pet_activity_records: ["created_at", "updated_at", "occurred_at", "schedule_occurrence_start"],
+    pet_profiles: ["created_at", "updated_at"],
+    pet_schedule_items: ["created_at", "updated_at"],
+    pet_nap_records: ["created_at", "updated_at", "started_at", "ended_at"],
+    pet_weight_entries: ["created_at", "updated_at", "measured_at"],
+    pet_training_skills: ["created_at", "updated_at", "resolved_at"],
+    pet_fixations: ["created_at", "updated_at", "resolved_at"],
+    pet_notable_events: ["created_at", "updated_at", "occurred_at"],
+    goal_trackers: ["created_at", "updated_at"],
+    goals: ["created_at", "updated_at", "achieved_at", "dropped_at"],
+    goal_check_ins: ["created_at", "updated_at"],
+    energy_sessions: ["created_at", "updated_at"],
+    settings: ["updated_at"],
+    timer_state: ["updated_at"],
+    pm_state: ["updated_at"],
+};
+
+/**
+ * Converts one raw row's timestamp columns to the canonical form before any
+ * `validate*` runs or `updated_at` is read. An unparseable column is left as-is
+ * so F-001's skip/recovery handling sees it unchanged.
+ */
+function canonicalizeRow(table: string, row: JsonRecord): JsonRecord {
+    const columns = TIMESTAMP_COLUMNS[table];
+    return columns && row ? canonicalizeTimestampFields(row, columns) : row;
+}
 
 function clone<T>(value: T): T {
     return value === undefined ? value : (JSON.parse(JSON.stringify(value)) as T);
@@ -292,7 +334,7 @@ export class SupabaseDataAccess implements SyncRemote {
             const response = await query.range(from, from + PAGE_SIZE - 1);
             if (response.error) this.fail(table, response.error);
             const chunk = response.data ?? [];
-            rows.push(...chunk);
+            rows.push(...chunk.map((row: JsonRecord) => canonicalizeRow(table, row)));
             if (chunk.length < PAGE_SIZE) return rows;
         }
     }
@@ -558,6 +600,13 @@ export class SupabaseDataAccess implements SyncRemote {
         if (settingsResponse.error) this.fail("settings", settingsResponse.error);
         if (timerResponse.error) this.fail("timer_state", timerResponse.error);
         if (pmResponse.error) this.fail("pm_state", pmResponse.error);
+
+        // Canonicalize the singleton rows (settings / timer / PM) exactly like
+        // the paged tables, before `updated_at` is read or any JSONB value is
+        // parsed. JSONB contents themselves are untouched.
+        if (isRecord(settingsResponse.data)) settingsResponse.data = canonicalizeRow("settings", settingsResponse.data) as typeof settingsResponse.data;
+        if (isRecord(timerResponse.data)) timerResponse.data = canonicalizeRow("timer_state", timerResponse.data) as typeof timerResponse.data;
+        if (isRecord(pmResponse.data)) pmResponse.data = canonicalizeRow("pm_state", pmResponse.data) as typeof pmResponse.data;
 
         const tasks: SyncSnapshot["tasks"] = {};
         for (const row of taskRows) {

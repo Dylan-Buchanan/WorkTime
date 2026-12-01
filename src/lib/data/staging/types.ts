@@ -24,6 +24,11 @@ import type { SyncedPMState } from "../DataAccess";
 import { isValidRule } from "../../todos";
 import type { Todo, TodoCompletion, TodoRule } from "../../todos";
 import { isCompleteSettings, parsePersistedSettings } from "../../settings";
+import {
+    canonicalizeTimestampFields,
+    tryCanonicalTimestamp,
+    VALUE_TIMESTAMP_FIELDS,
+} from "../sync/timestamps";
 
 /**
  * The versioned, serializable schema persisted for each owner under
@@ -214,7 +219,7 @@ export interface StagedOwnerRecord {
     petNotableEventTombstones: Record<string, { id: string; deletedAt: string }>;
 }
 
-export const STAGING_SCHEMA_VERSION = 12 as const;
+export const STAGING_SCHEMA_VERSION = 13 as const;
 /** Maximum journal size before persistence fails closed instead of exhausting localStorage. */
 export const MAX_PENDING_COMPLETIONS = 1000;
 
@@ -712,9 +717,205 @@ function upgradeVersionedGoalRows(rows: unknown, upgrade: (row: unknown) => unkn
     return mapStoredRows(rows, row => isObject(row) ? { ...row, value: upgrade(row.value) } : row);
 }
 
+/** Stamp maps converted by the v12 -> v13 timestamp upgrade. */
+const STAMP_MAP_KEYS = [
+    "taskUpdatedAt",
+    "habitUpdatedAt",
+    "todoUpdatedAt",
+    "goalTrackerUpdatedAt",
+    "goalUpdatedAt",
+    "goalCheckInUpdatedAt",
+    "petActivityUpdatedAt",
+    "petScheduleUpdatedAt",
+    "petNapUpdatedAt",
+    "energyUpdatedAt",
+    "petWeightUpdatedAt",
+    "petTrainingSkillUpdatedAt",
+    "petFixationUpdatedAt",
+    "petNotableEventUpdatedAt",
+] as const;
+
+/** Tombstone maps converted by the v12 -> v13 timestamp upgrade. */
+const TOMBSTONE_MAP_KEYS = [
+    "taskTombstones",
+    "logTombstones",
+    "habitTombstones",
+    "habitCompletionTombstones",
+    "todoTombstones",
+    "todoCompletionTombstones",
+    "goalTrackerTombstones",
+    "goalTombstones",
+    "goalCheckInTombstones",
+    "petActivityTombstones",
+    "petScheduleTombstones",
+    "petNapTombstones",
+    "petWeightTombstones",
+    "petTrainingSkillTombstones",
+    "petFixationTombstones",
+    "petNotableEventTombstones",
+] as const;
+
+/** Canonicalizes every string stamp in a `Record<string, string>` map. */
+function upgradeStampMap(rows: unknown): unknown {
+    if (!isObject(rows)) return rows;
+    return Object.fromEntries(Object.entries(rows).map(
+        ([id, stamp]) => [id, typeof stamp === "string" ? tryCanonicalTimestamp(stamp) : stamp],
+    ));
+}
+
+/** Canonicalizes one nullable Edit-time string. */
+function upgradeStamp(value: unknown): unknown {
+    return typeof value === "string" ? tryCanonicalTimestamp(value) : value;
+}
+
+/** Canonicalizes one tombstone row's `deletedAt`. */
+function upgradeTombstoneRow(row: unknown): unknown {
+    if (!isObject(row) || typeof row.deletedAt !== "string") return row;
+    return { ...row, deletedAt: tryCanonicalTimestamp(row.deletedAt) };
+}
+
+/** Canonicalizes every tombstone `deletedAt` in a map. */
+function upgradeTombstoneMap(rows: unknown): unknown {
+    if (!isObject(rows)) return rows;
+    return Object.fromEntries(Object.entries(rows).map(([id, row]) => [id, upgradeTombstoneRow(row)]));
+}
+
+/** Canonicalizes the timestamp fields of every value in a keyed map. */
+function upgradeValueMap(rows: unknown, fields: readonly string[]): unknown {
+    if (!isObject(rows)) return rows;
+    return Object.fromEntries(Object.entries(rows).map(
+        ([id, value]) => [id, canonicalizeTimestampFields(value, fields)],
+    ));
+}
+
+/** Canonicalizes a `{ value, updatedAt }` row map (task/habit/todo style). */
+function upgradeVersionedRowMap(rows: unknown, fields: readonly string[]): unknown {
+    if (!isObject(rows)) return rows;
+    return Object.fromEntries(Object.entries(rows).map(([id, row]) => {
+        if (!isObject(row)) return [id, row];
+        return [id, {
+            ...row,
+            value: canonicalizeTimestampFields(row.value, fields),
+            updatedAt: upgradeStamp(row.updatedAt),
+        }];
+    }));
+}
+
+/** Canonicalizes one singleton row's `updatedAt` and optional value fields. */
+function upgradeSingletonRow(row: unknown, fields?: readonly string[]): unknown {
+    if (!isObject(row)) return row;
+    return {
+        ...row,
+        updatedAt: upgradeStamp(row.updatedAt),
+        ...(fields ? { value: canonicalizeTimestampFields(row.value, fields) } : {}),
+    };
+}
+
+/**
+ * The v12 -> v13 timestamp upgrade. Converts every stored **Edit time** and
+ * every timestamp field inside a synced value to the canonical form once, while
+ * both the working copy and the Last-synced copy are converted with the same
+ * field lists, so pending work does not appear or disappear. An unparseable
+ * stamp is left as-is: F-001's skip/recovery handling owns it, and the upgrade
+ * must never throw on one bad value.
+ */
+function upgradeTimestamps(record: Record<string, unknown>): Record<string, unknown> {
+    const next: Record<string, unknown> = { ...record, schemaVersion: 13 };
+    for (const key of STAMP_MAP_KEYS) next[key] = upgradeStampMap(next[key]);
+    for (const key of TOMBSTONE_MAP_KEYS) next[key] = upgradeTombstoneMap(next[key]);
+
+    next.settingsUpdatedAt = upgradeStamp(next.settingsUpdatedAt);
+    next.timerUpdatedAt = upgradeStamp(next.timerUpdatedAt);
+    next.pmUpdatedAt = upgradeStamp(next.pmUpdatedAt);
+    next.petProfileUpdatedAt = upgradeStamp(next.petProfileUpdatedAt);
+    next.petProfileTombstone = next.petProfileTombstone === null
+        ? null
+        : upgradeTombstoneRow(next.petProfileTombstone);
+    next.fullWipe = isObject(next.fullWipe)
+        ? { ...next.fullWipe, createdAt: upgradeStamp(next.fullWipe.createdAt) }
+        : next.fullWipe;
+
+    if (Array.isArray(next.pendingCompletions)) {
+        next.pendingCompletions = next.pendingCompletions.map((entry) => {
+            if (!isObject(entry)) return entry;
+            return {
+                ...entry,
+                completedAt: upgradeStamp(entry.completedAt),
+                log: canonicalizeTimestampFields(entry.log, VALUE_TIMESTAMP_FIELDS.log),
+                taskBefore: canonicalizeTimestampFields(entry.taskBefore, VALUE_TIMESTAMP_FIELDS.task),
+                taskAfter: canonicalizeTimestampFields(entry.taskAfter, VALUE_TIMESTAMP_FIELDS.task),
+            };
+        });
+    }
+
+    next.habits = upgradeValueMap(next.habits, VALUE_TIMESTAMP_FIELDS.habit);
+    next.habitCompletions = upgradeValueMap(next.habitCompletions, VALUE_TIMESTAMP_FIELDS.habitCompletion);
+    next.todos = upgradeValueMap(next.todos, VALUE_TIMESTAMP_FIELDS.todo);
+    next.todoCompletions = upgradeValueMap(next.todoCompletions, VALUE_TIMESTAMP_FIELDS.todoCompletion);
+    next.goalTrackers = upgradeValueMap(next.goalTrackers, VALUE_TIMESTAMP_FIELDS.goalTracker);
+    next.goals = upgradeValueMap(next.goals, VALUE_TIMESTAMP_FIELDS.goal);
+    next.goalCheckIns = upgradeValueMap(next.goalCheckIns, VALUE_TIMESTAMP_FIELDS.goalCheckIn);
+    next.petActivityRecords = upgradeValueMap(next.petActivityRecords, VALUE_TIMESTAMP_FIELDS.petActivity);
+    next.petScheduleItems = upgradeValueMap(next.petScheduleItems, VALUE_TIMESTAMP_FIELDS.petSchedule);
+    next.petNapRecords = upgradeValueMap(next.petNapRecords, VALUE_TIMESTAMP_FIELDS.petNap);
+    next.energyEntries = upgradeValueMap(next.energyEntries, VALUE_TIMESTAMP_FIELDS.energyEntry);
+    next.petWeightEntries = upgradeValueMap(next.petWeightEntries, VALUE_TIMESTAMP_FIELDS.petWeight);
+    next.petTrainingSkills = upgradeValueMap(next.petTrainingSkills, VALUE_TIMESTAMP_FIELDS.petTrainingSkill);
+    next.petFixations = upgradeValueMap(next.petFixations, VALUE_TIMESTAMP_FIELDS.petFixation);
+    next.petNotableEvents = upgradeValueMap(next.petNotableEvents, VALUE_TIMESTAMP_FIELDS.petNotableEvent);
+    next.petProfile = canonicalizeTimestampFields(next.petProfile, VALUE_TIMESTAMP_FIELDS.petProfile);
+
+    if (isObject(next.state)) {
+        const state = next.state;
+        next.state = {
+            ...state,
+            tasks: upgradeValueMap(state.tasks, VALUE_TIMESTAMP_FIELDS.task),
+            logs: Array.isArray(state.logs)
+                ? state.logs.map((log) => canonicalizeTimestampFields(log, VALUE_TIMESTAMP_FIELDS.log))
+                : state.logs,
+        };
+    }
+
+    if (isObject(next.lastSynced)) {
+        const snapshot = next.lastSynced;
+        next.lastSynced = {
+            ...snapshot,
+            tasks: upgradeVersionedRowMap(snapshot.tasks, VALUE_TIMESTAMP_FIELDS.task),
+            logs: upgradeValueMap(snapshot.logs, VALUE_TIMESTAMP_FIELDS.log),
+            habits: upgradeVersionedRowMap(snapshot.habits, VALUE_TIMESTAMP_FIELDS.habit),
+            habitCompletions: upgradeValueMap(snapshot.habitCompletions, VALUE_TIMESTAMP_FIELDS.habitCompletion),
+            todos: upgradeVersionedRowMap(snapshot.todos, VALUE_TIMESTAMP_FIELDS.todo),
+            todoCompletions: upgradeValueMap(snapshot.todoCompletions, VALUE_TIMESTAMP_FIELDS.todoCompletion),
+            goalTrackers: upgradeVersionedRowMap(snapshot.goalTrackers, VALUE_TIMESTAMP_FIELDS.goalTracker),
+            goals: upgradeVersionedRowMap(snapshot.goals, VALUE_TIMESTAMP_FIELDS.goal),
+            goalCheckIns: upgradeVersionedRowMap(snapshot.goalCheckIns, VALUE_TIMESTAMP_FIELDS.goalCheckIn),
+            petActivityRecords: upgradeVersionedRowMap(snapshot.petActivityRecords, VALUE_TIMESTAMP_FIELDS.petActivity),
+            petScheduleItems: upgradeVersionedRowMap(snapshot.petScheduleItems, VALUE_TIMESTAMP_FIELDS.petSchedule),
+            petNapRecords: upgradeVersionedRowMap(snapshot.petNapRecords, VALUE_TIMESTAMP_FIELDS.petNap),
+            energyEntries: upgradeVersionedRowMap(snapshot.energyEntries, VALUE_TIMESTAMP_FIELDS.energyEntry),
+            petWeightEntries: upgradeVersionedRowMap(snapshot.petWeightEntries, VALUE_TIMESTAMP_FIELDS.petWeight),
+            petTrainingSkills: upgradeVersionedRowMap(snapshot.petTrainingSkills, VALUE_TIMESTAMP_FIELDS.petTrainingSkill),
+            petFixations: upgradeVersionedRowMap(snapshot.petFixations, VALUE_TIMESTAMP_FIELDS.petFixation),
+            petNotableEvents: upgradeVersionedRowMap(snapshot.petNotableEvents, VALUE_TIMESTAMP_FIELDS.petNotableEvent),
+            settings: upgradeSingletonRow(snapshot.settings),
+            timerState: upgradeSingletonRow(snapshot.timerState),
+            pmState: upgradeSingletonRow(snapshot.pmState),
+            petProfile: upgradeSingletonRow(snapshot.petProfile, VALUE_TIMESTAMP_FIELDS.petProfile),
+            goalTrackerUpdatedAt: upgradeStampMap(snapshot.goalTrackerUpdatedAt),
+            goalUpdatedAt: upgradeStampMap(snapshot.goalUpdatedAt),
+            goalCheckInUpdatedAt: upgradeStampMap(snapshot.goalCheckInUpdatedAt),
+            goalTrackerTombstones: upgradeTombstoneMap(snapshot.goalTrackerTombstones),
+            goalTombstones: upgradeTombstoneMap(snapshot.goalTombstones),
+            goalCheckInTombstones: upgradeTombstoneMap(snapshot.goalCheckInTombstones),
+        };
+    }
+
+    return next;
+}
+
 /**
  * Validate and parse a stored record. Only numeric literal schema versions `1`
- * through `12` are accepted; records at the unchanged v1 key migrate in memory
+ * through `13` are accepted; records at the unchanged v1 key migrate in memory
  * by adding the five habit/completion fields and injecting empty snapshot maps
  * before any v2 validation runs. Unknown/newer `schemaVersion` values and
  * records whose embedded `ownerId` differs from the storage key are rejected so
@@ -726,6 +927,8 @@ function upgradeVersionedGoalRows(rows: unknown, upgrade: (row: unknown) => unkn
  * The v8 -> v9 migration installs all nine goal fields in both shapes.
  * The v9 -> v10 migration retires the partial-progress map and identifies the live Work window.
  * The v10 -> v11 migration updates project links in goal rows and their sync baseline.
+ * The v12 -> v13 migration converts every stored timestamp to the canonical
+ * UTC `Z` microsecond form (see `upgradeTimestamps`).
  */
 export function parseStagedOwnerRecord(raw: string, ownerId: string): StagedOwnerRecord {
     let parsed: unknown;
@@ -749,6 +952,7 @@ export function parseStagedOwnerRecord(raw: string, ownerId: string): StagedOwne
         parsed.schemaVersion !== 9 &&
         parsed.schemaVersion !== 10 &&
         parsed.schemaVersion !== 11 &&
+        parsed.schemaVersion !== 12 &&
         parsed.schemaVersion !== STAGING_SCHEMA_VERSION
     ) {
         throw new StagingStorageError(
@@ -935,6 +1139,9 @@ export function parseStagedOwnerRecord(raw: string, ownerId: string): StagedOwne
     if (record.schemaVersion === 11) {
         record = { ...record, schemaVersion: 12, energyEntries: {}, energyUpdatedAt: {},
             lastSynced: isObject(record.lastSynced) ? { ...record.lastSynced, energyEntries: {} } : record.lastSynced };
+    }
+    if (record.schemaVersion === 12) {
+        record = upgradeTimestamps(record);
     }
     // Energy is row tolerant: discard malformed siblings, preserving the record.
     record.energyEntries = normalizeEnergyMap(record.energyEntries, false);

@@ -9,6 +9,7 @@ import { makeActiveTimer, makeAppState, defaultSettings } from "../../test/mockT
 import { applyCompletionWinner, completionRpcPayload } from "./sync/timerCompletions";
 import { buildPushPlan } from "./sync/merge";
 import { timerGenerationKey } from "./sync/timerCompletions";
+import { nowTimestamp } from "./sync/timestamps";
 import type {
     ActiveTimer,
     Habit,
@@ -34,7 +35,7 @@ const TASK_T1 = {
     name: "Task",
     target_pomodoros: 2,
     completed_pomodoros: 0,
-    created_at: "2026-01-01T00:00:00.000Z",
+    created_at: "2026-01-01T00:00:00.000000Z",
     completed_at: null,
     break_skips: 0,
     archived: false,
@@ -49,8 +50,8 @@ function H(id: string, overrides: Partial<Habit> = {}): Habit {
         frequency: "daily",
         position: 0,
         isArchived: false,
-        createdAt: "2026-01-01T00:00:00.000Z",
-        updatedAt: "2026-01-01T00:00:00.000Z",
+        createdAt: "2026-01-01T00:00:00.000000Z",
+        updatedAt: "2026-01-01T00:00:00.000000Z",
         ...overrides,
     };
 }
@@ -60,33 +61,33 @@ function HC(id: string, habitId: string, overrides: Partial<HabitCompletion> = {
         id,
         habitId,
         bucket: "2026-01-01",
-        createdAt: "2026-01-01T00:00:00.000Z",
-        updatedAt: "2026-01-01T00:00:00.000Z",
+        createdAt: "2026-01-01T00:00:00.000000Z",
+        updatedAt: "2026-01-01T00:00:00.000000Z",
         ...overrides,
     };
 }
 
 function TD(id: string, overrides: Partial<Todo> = {}): Todo {
     return { id, title: `Todo ${id}`, rule: null, dueDate: null, estimate: 1, currentTaskId: null, position: 0, isArchived: false,
-        createdAt: "2026-01-01T00:00:00.000Z", updatedAt: "2026-01-01T00:00:00.000Z", ...overrides };
+        createdAt: "2026-01-01T00:00:00.000000Z", updatedAt: "2026-01-01T00:00:00.000000Z", ...overrides };
 }
 
 function TC(id: string, todoId: string): TodoCompletion {
-    return { id, todoId, bucket: "2026-01-03", createdAt: "2026-01-02T00:00:00.000Z", updatedAt: "2026-01-02T00:00:00.000Z" };
+    return { id, todoId, bucket: "2026-01-03", createdAt: "2026-01-02T00:00:00.000000Z", updatedAt: "2026-01-02T00:00:00.000000Z" };
 }
 
 function PA(id: string, activityType: PetActivityType, overrides: Partial<PetActivityRecord> = {}): PetActivityRecord {
     return {
         id,
         activityType,
-        timestamp: "2026-01-01T10:00:00.000Z",
-        createdAt: "2026-01-01T10:00:00.000Z",
+        timestamp: "2026-01-01T10:00:00.000000Z",
+        createdAt: "2026-01-01T10:00:00.000000Z",
         ...overrides,
     };
 }
 
 function PP(id: string, overrides: Partial<PetProfile> = {}): PetProfile {
-    return { id, name: "Buddy", birthDate: "2026-07-10", createdAt: "2026-01-01T10:00:00.000Z", updatedAt: "2026-01-01T10:00:00.000Z", ...overrides };
+    return { id, name: "Buddy", birthDate: "2026-07-10", createdAt: "2026-01-01T10:00:00.000000Z", updatedAt: "2026-01-01T10:00:00.000000Z", ...overrides };
 }
 
 function PSI(id: string, overrides: Partial<PetScheduleItem> = {}): PetScheduleItem {
@@ -98,8 +99,8 @@ function PSI(id: string, overrides: Partial<PetScheduleItem> = {}): PetScheduleI
         priority: 0,
         recurrence: { mode: "interval", minMinutes: 60, maxMinutes: 90 },
         isActive: true,
-        createdAt: "2026-01-01T10:00:00.000Z",
-        updatedAt: "2026-01-01T10:00:00.000Z",
+        createdAt: "2026-01-01T10:00:00.000000Z",
+        updatedAt: "2026-01-01T10:00:00.000000Z",
         ...overrides,
     };
 }
@@ -108,18 +109,18 @@ function PRM(id: string, overrides: Partial<PetReminderMark> = {}): PetReminderM
     return {
         id,
         itemId: "s1",
-        dueAt: "2026-01-01T11:00:00.000Z",
-        remindedAt: "2026-01-01T11:00:00.000Z",
+        dueAt: "2026-01-01T11:00:00.000000Z",
+        remindedAt: "2026-01-01T11:00:00.000000Z",
         ...overrides,
     };
 }
 
 function PN(id: string, overrides: Partial<PetNapRecord> = {}): PetNapRecord {
-    return { id, start: "2026-01-01T13:00:00.000Z", end: null, createdAt: "2026-01-01T13:00:00.000Z", updatedAt: "2026-01-01T13:00:00.000Z", ...overrides };
+    return { id, start: "2026-01-01T13:00:00.000000Z", end: null, createdAt: "2026-01-01T13:00:00.000000Z", updatedAt: "2026-01-01T13:00:00.000000Z", ...overrides };
 }
 
 function PW(id: string, overrides: Partial<PetWeightEntry> = {}): PetWeightEntry {
-    return { id, timestamp: "2026-01-01T10:00:00.000Z", weight: 4.2, createdAt: "2026-01-01T10:00:00.000Z", updatedAt: "2026-01-01T10:00:00.000Z", ...overrides };
+    return { id, timestamp: "2026-01-01T10:00:00.000000Z", weight: 4.2, createdAt: "2026-01-01T10:00:00.000000Z", updatedAt: "2026-01-01T10:00:00.000000Z", ...overrides };
 }
 
 function PK(id: string, overrides: Partial<PetTrainingSkill> = {}): PetTrainingSkill {
@@ -129,8 +130,8 @@ function PK(id: string, overrides: Partial<PetTrainingSkill> = {}): PetTrainingS
         notes: "",
         status: "introduced",
         resolvedAt: null,
-        createdAt: "2026-01-01T10:00:00.000Z",
-        updatedAt: "2026-01-01T10:00:00.000Z",
+        createdAt: "2026-01-01T10:00:00.000000Z",
+        updatedAt: "2026-01-01T10:00:00.000000Z",
         ...overrides,
     };
 }
@@ -142,8 +143,8 @@ function PF(id: string, overrides: Partial<PetFixation> = {}): PetFixation {
         notes: "",
         resolvedAt: null,
         resolutionNote: "",
-        createdAt: "2026-01-01T10:00:00.000Z",
-        updatedAt: "2026-01-01T10:00:00.000Z",
+        createdAt: "2026-01-01T10:00:00.000000Z",
+        updatedAt: "2026-01-01T10:00:00.000000Z",
         ...overrides,
     };
 }
@@ -153,9 +154,9 @@ function PE(id: string, overrides: Partial<PetNotableEvent> = {}): PetNotableEve
         id,
         title: `Event ${id}`,
         notes: "",
-        timestamp: "2026-01-01T12:00:00.000Z",
-        createdAt: "2026-01-01T10:00:00.000Z",
-        updatedAt: "2026-01-01T10:00:00.000Z",
+        timestamp: "2026-01-01T12:00:00.000000Z",
+        createdAt: "2026-01-01T10:00:00.000000Z",
+        updatedAt: "2026-01-01T10:00:00.000000Z",
         ...overrides,
     };
 }
@@ -179,8 +180,8 @@ function makeSyncExecutor(): { executor: SyncExecutor; sync: ReturnType<typeof v
 async function seedExpiredTimer(store: LocalStagingStore, ownerId: string, timerOverrides: Record<string, unknown> = {}) {
     const timer = makeActiveTimer({
         task_id: "t1",
-        started_at: "2026-01-01T00:00:00.000Z",
-        ends_at: "2026-01-01T00:24:59.000Z",
+        started_at: "2026-01-01T00:00:00.000000Z",
+        ends_at: "2026-01-01T00:24:59.000000Z",
         planned_secs: 25 * 60,
         ...timerOverrides,
     });
@@ -198,16 +199,16 @@ async function seedExpiredTimer(store: LocalStagingStore, ownerId: string, timer
 /** An initialized baseline carrying the given timer row. */
 function makeBaseline(timer: ActiveTimer | null, overrides: Partial<SyncSnapshot> = {}): SyncSnapshot {
     return {
-        tasks: { t1: { value: { ...TASK_T1 }, updatedAt: "2026-01-01T00:00:00.000Z" } },
+        tasks: { t1: { value: { ...TASK_T1 }, updatedAt: "2026-01-01T00:00:00.000000Z" } },
         logs: {},
         habits: {},
         habitCompletions: {},
         todos: {},
         todoCompletions: {},
-        settings: { value: { ...defaultSettings }, updatedAt: "2026-01-01T00:00:00.000Z" },
+        settings: { value: { ...defaultSettings }, updatedAt: "2026-01-01T00:00:00.000000Z" },
         timerState: {
             value: { active_task: "t1", current_cycle_pomodoros: 0, timer },
-            updatedAt: "2026-01-01T00:00:00.000Z",
+            updatedAt: "2026-01-01T00:00:00.000000Z",
             completed: false,
         },
         pmState: { value: null, updatedAt: null },
@@ -233,7 +234,7 @@ describe("StagedDataAccess", () => {
         const { executor, sync } = makeSyncExecutor();
         const store = new LocalStagingStore(window.localStorage);
         const data = new StagedDataAccess(OWNER_A, store, executor, {
-            now: () => new Date("2026-01-01T00:03:00.000Z"), createTaskId: () => "t1",
+            now: () => new Date("2026-01-01T00:03:00.000000Z"), createTaskId: () => "t1",
         });
         await data.createTask("Owner", 2);
         await data.setActiveTask("t1");
@@ -294,7 +295,7 @@ describe("StagedDataAccess", () => {
         const { executor, sync } = makeSyncExecutor();
         const store = new LocalStagingStore(window.localStorage);
         const data = new StagedDataAccess(OWNER_A, store, executor, {
-            now: () => new Date("2026-01-01T00:03:00.000Z"), createTaskId: () => "t1",
+            now: () => new Date("2026-01-01T00:03:00.000000Z"), createTaskId: () => "t1",
         });
         await data.createTask("Owner", 2);
         await data.setActiveTask("t1");
@@ -309,7 +310,7 @@ describe("StagedDataAccess", () => {
     it("deferred finalize finalizes a non-owner and preserves the stored Work timer", async () => {
         const { executor } = makeSyncExecutor();
         const store = new LocalStagingStore(window.localStorage);
-        const now = new Date("2026-01-01T00:03:00.000Z");
+        const now = new Date("2026-01-01T00:03:00.000000Z");
         await store.update(OWNER_A, current => ({ ...current, state: makeAppState({
             tasks: { t1: { ...TASK_T1 }, t2: { ...TASK_T1, id: "t2" } }, active_task: "t2",
             timer: makeActiveTimer({ task_id: "t2" }),
@@ -318,7 +319,7 @@ describe("StagedDataAccess", () => {
         const timer = store.read(OWNER_A).state.timer;
         const result = await data.finalizeDeferredTask("t1");
         expect(result.value).toBe("finalized");
-        expect(store.read(OWNER_A).state.tasks.t1).toMatchObject({ completed_at: now.toISOString(), archived: true });
+        expect(store.read(OWNER_A).state.tasks.t1).toMatchObject({ completed_at: nowTimestamp(now), archived: true });
         expect(result.state).toEqual(store.read(OWNER_A).state);
         expect(store.read(OWNER_A).state.timer).toEqual(timer);
     });
@@ -331,7 +332,7 @@ describe("StagedDataAccess", () => {
             timer: makeActiveTimer({ task_id: "t2" }),
         }) }));
         const data = new StagedDataAccess(OWNER_A, store, executor, {
-            now: () => new Date("2026-01-01T00:03:00.000Z"),
+            now: () => new Date("2026-01-01T00:03:00.000000Z"),
         });
         // The caller decides t1 is safe to finalize from this earlier snapshot.
         expect(store.read(OWNER_A).state.timer?.task_id).toBe("t2");
@@ -361,13 +362,13 @@ describe("StagedDataAccess", () => {
     it("completes the Work owner through completeTaskKeepingWindow and keeps the staged window", async () => {
         const { executor, sync } = makeSyncExecutor();
         const store = new LocalStagingStore(window.localStorage);
-        const now = new Date("2026-01-01T00:03:00.000Z");
+        const now = new Date("2026-01-01T00:03:00.000000Z");
         const timer = makeActiveTimer({
             task_id: "t1",
-            started_at: "2026-01-01T00:00:00.000Z",
-            ends_at: "2026-01-01T00:25:00.000Z",
+            started_at: "2026-01-01T00:00:00.000000Z",
+            ends_at: "2026-01-01T00:25:00.000000Z",
             planned_secs: 1500,
-            window_started_at: "2026-01-01T00:00:00.000Z",
+            window_started_at: "2026-01-01T00:00:00.000000Z",
         });
         await store.update(OWNER_A, current => ({ ...current, state: makeAppState({
             tasks: { t1: { ...TASK_T1 } }, active_task: "t1", timer,
@@ -376,9 +377,9 @@ describe("StagedDataAccess", () => {
 
         const result = await data.completeTaskKeepingWindow("t1");
 
-        expect(result.value).toMatchObject({ id: "t1", completed_at: now.toISOString(), archived: true });
+        expect(result.value).toMatchObject({ id: "t1", completed_at: nowTimestamp(now), archived: true });
         const staged = store.read(OWNER_A).state;
-        expect(staged.tasks.t1).toMatchObject({ completed_at: now.toISOString(), archived: true });
+        expect(staged.tasks.t1).toMatchObject({ completed_at: nowTimestamp(now), archived: true });
         expect(staged.active_task).toBeNull();
         expect(staged.timer).toEqual(timer);
         expect(result.state).toEqual(staged);
@@ -388,7 +389,7 @@ describe("StagedDataAccess", () => {
         const reloaded = new StagedDataAccess(OWNER_A, store, executor, { now: () => now });
         const fetched = await reloaded.fetchState();
         expect(fetched.state.timer).toEqual(timer);
-        expect(fetched.state.tasks.t1).toMatchObject({ completed_at: now.toISOString(), archived: true });
+        expect(fetched.state.tasks.t1).toMatchObject({ completed_at: nowTimestamp(now), archived: true });
         expect(fetched.state.active_task).toBeNull();
     });
 
@@ -409,7 +410,7 @@ describe("StagedDataAccess", () => {
         const { executor, sync } = makeSyncExecutor();
         const store = new LocalStagingStore(window.localStorage);
         const data = new StagedDataAccess(OWNER_A, store, executor, {
-            now: () => new Date("2026-01-01T00:00:00.000Z"),
+            now: () => new Date("2026-01-01T00:00:00.000000Z"),
             createTaskId: () => "task-1",
             createLogId: () => "log-1",
         });
@@ -424,15 +425,15 @@ describe("StagedDataAccess", () => {
         await data.updateSettings({ work_minutes: 50, short_break_minutes: 5, long_break_minutes: 20, segment_length: 4, start_of_day: "00:00", end_of_day: "22:00" });
         await data.setTaskTarget(created.value.id, 3);
         await data.finalizeTask(created.value.id);
-        await data.savePMState({ projects: {}, tasks: {}, meta: { initializedAt: "2026-01-01T00:00:00.000Z" } });
+        await data.savePMState({ projects: {}, tasks: {}, meta: { initializedAt: "2026-01-01T00:00:00.000000Z" } });
 
         // Every command staged locally; the injected executor was never invoked.
         expect(sync).not.toHaveBeenCalled();
         const record = store.read(OWNER_A);
         expect(record.state.tasks[created.value.id]).toBeDefined();
-        expect(record.taskUpdatedAt[created.value.id]).toBe("2026-01-01T00:00:00.000Z");
-        expect(record.pmState).toEqual({ projects: {}, tasks: {}, meta: { initializedAt: "2026-01-01T00:00:00.000Z" } });
-        expect(await data.loadPMState()).toEqual({ projects: {}, tasks: {}, meta: { initializedAt: "2026-01-01T00:00:00.000Z" } });
+        expect(record.taskUpdatedAt[created.value.id]).toBe("2026-01-01T00:00:00.000000Z");
+        expect(record.pmState).toEqual({ projects: {}, tasks: {}, meta: { initializedAt: "2026-01-01T00:00:00.000000Z" } });
+        expect(await data.loadPMState()).toEqual({ projects: {}, tasks: {}, meta: { initializedAt: "2026-01-01T00:00:00.000000Z" } });
     });
 
     it("persists the window remainder and identity through a new access instance", async () => {
@@ -446,31 +447,31 @@ describe("StagedDataAccess", () => {
                 active_task: "t1",
                 timer: makeActiveTimer({
                     task_id: "t1",
-                    started_at: "2026-01-01T00:00:00.000Z",
-                    ends_at: "2026-01-01T00:25:00.000Z",
+                    started_at: "2026-01-01T00:00:00.000000Z",
+                    ends_at: "2026-01-01T00:25:00.000000Z",
                     planned_secs: 1500,
                 }),
             }),
         }));
         const first = new StagedDataAccess(OWNER_A, store, executor, {
-            now: () => new Date("2026-01-01T00:10:00.000Z"),
+            now: () => new Date("2026-01-01T00:10:00.000000Z"),
             createLogId: () => "log-switch",
         });
 
         await first.setActiveTask("t2");
-        expect(store.read(OWNER_A).state.timer).toMatchObject({ task_id: "t2", planned_secs: 900, ends_at: "2026-01-01T00:25:00.000Z", window_started_at: "2026-01-01T00:00:00.000Z" });
+        expect(store.read(OWNER_A).state.timer).toMatchObject({ task_id: "t2", planned_secs: 900, ends_at: "2026-01-01T00:25:00.000000Z", window_started_at: "2026-01-01T00:00:00.000Z" });
 
         const reloaded = new StagedDataAccess(OWNER_A, store, executor, {
-            now: () => new Date("2026-01-01T00:10:00.000Z"),
+            now: () => new Date("2026-01-01T00:10:00.000000Z"),
         });
         await reloaded.setActiveTask("t1");
-        expect(store.read(OWNER_A).state.timer).toMatchObject({ task_id: "t1", planned_secs: 900, ends_at: "2026-01-01T00:25:00.000Z", window_started_at: "2026-01-01T00:00:00.000Z" });
+        expect(store.read(OWNER_A).state.timer).toMatchObject({ task_id: "t1", planned_secs: 900, ends_at: "2026-01-01T00:25:00.000000Z", window_started_at: "2026-01-01T00:00:00.000Z" });
     });
 
     it("completes a fresh window while keeping the completion journal shape unchanged", async () => {
         const { executor } = makeSyncExecutor();
         const store = new LocalStagingStore(window.localStorage);
-        let now = new Date("2026-01-01T00:00:00.000Z");
+        let now = new Date("2026-01-01T00:00:00.000000Z");
         await store.update(OWNER_A, (current) => ({
             ...current,
             state: makeAppState({
@@ -484,7 +485,7 @@ describe("StagedDataAccess", () => {
         });
         const started = await data.startWorkTimer();
         expect(started.value.planned_secs).toBe(1500);
-        now = new Date("2026-01-01T00:25:00.000Z");
+        now = new Date("2026-01-01T00:25:00.000000Z");
 
         expect((await data.completeTimer(started.value)).applied).toBe(true);
         const record = store.read(OWNER_A);
@@ -509,7 +510,7 @@ describe("StagedDataAccess", () => {
         const { executor, sync } = makeSyncExecutor();
         const store = new LocalStagingStore(window.localStorage);
         const data = new StagedDataAccess(OWNER_A, store, executor, {
-            now: () => new Date("2026-01-01T01:00:00.000Z"),
+            now: () => new Date("2026-01-01T01:00:00.000000Z"),
             createLogId: () => "log-reconciled",
         });
         await seedExpiredTimer(store, OWNER_A);
@@ -535,7 +536,7 @@ describe("StagedDataAccess", () => {
             state: { ...current.state, tasks: { t1: { ...TASK_T1, target_pomodoros: 1 } } },
         }));
         const data = new StagedDataAccess(OWNER_A, store, executor, {
-            now: () => new Date("2026-01-01T01:00:00.000Z"),
+            now: () => new Date("2026-01-01T01:00:00.000000Z"),
             createLogId: () => "log-final-estimate",
         });
 
@@ -553,7 +554,7 @@ describe("StagedDataAccess", () => {
         const store = new LocalStagingStore(window.localStorage);
         const timer = await seedExpiredTimer(store, OWNER_A);
         const data = new StagedDataAccess(OWNER_A, store, executor, {
-            now: () => new Date("2026-01-01T01:00:00.000Z"),
+            now: () => new Date("2026-01-01T01:00:00.000000Z"),
             createLogId: () => "log-once",
         });
         await data.completeTimer(timer);
@@ -576,7 +577,7 @@ describe("StagedDataAccess", () => {
         const store = new LocalStagingStore(window.localStorage);
         const timer = await seedExpiredTimer(store, OWNER_A);
         const data = new StagedDataAccess(OWNER_A, store, executor, {
-            now: () => new Date("2026-01-01T01:00:00.000Z"),
+            now: () => new Date("2026-01-01T01:00:00.000000Z"),
             createLogId: () => "log-once",
         });
         await data.completeTimer(timer);
@@ -598,7 +599,7 @@ describe("StagedDataAccess", () => {
         const { executor } = makeSyncExecutor();
         const store = new LocalStagingStore(window.localStorage);
         const data = new StagedDataAccess(OWNER_A, store, executor, {
-            now: () => new Date("2026-01-01T01:00:00.000Z"),
+            now: () => new Date("2026-01-01T01:00:00.000000Z"),
             createLogId: () => "log-winner",
         });
         const timer = await seedExpiredTimer(store, OWNER_A);
@@ -609,7 +610,7 @@ describe("StagedDataAccess", () => {
         const loser = await data.completeTimer(timer);
         expect(loser.applied).toBe(false);
 
-        const mismatched = makeActiveTimer({ task_id: "t1", ends_at: "2026-01-01T01:30:00.000Z" });
+        const mismatched = makeActiveTimer({ task_id: "t1", ends_at: "2026-01-01T01:30:00.000000Z" });
         expect((await data.completeTimer(mismatched)).applied).toBe(false);
 
         expect(store.read(OWNER_A).state.logs).toHaveLength(1);
@@ -619,7 +620,7 @@ describe("StagedDataAccess", () => {
         const { executor } = makeSyncExecutor();
         const store = new LocalStagingStore(window.localStorage);
         const data = new StagedDataAccess(OWNER_A, store, executor, {
-            now: () => new Date("2026-01-01T01:00:00.000Z"),
+            now: () => new Date("2026-01-01T01:00:00.000000Z"),
             createLogId: () => "log-journal",
         });
         const timer = await seedExpiredTimer(store, OWNER_A);
@@ -638,7 +639,7 @@ describe("StagedDataAccess", () => {
         expect(entry.taskAfter?.completed_pomodoros).toBe(1);
         expect(entry.log.id).toBe("log-journal");
         expect(entry.localOnlyGeneration).toBe(true); // no baseline observed yet
-        expect(entry.completedAt).toBe("2026-01-01T01:00:00.000Z");
+        expect(entry.completedAt).toBe("2026-01-01T01:00:00.000000Z");
 
         // A same-generation replay is rejected and creates no second log or entry.
         const replay = await data.completeTimer(timer);
@@ -652,11 +653,11 @@ describe("StagedDataAccess", () => {
         const { executor } = makeSyncExecutor();
         const store = new LocalStagingStore(window.localStorage);
         const first = new StagedDataAccess(OWNER_A, store, executor, {
-            now: () => new Date("2026-01-01T01:00:00.000Z"),
+            now: () => new Date("2026-01-01T01:00:00.000000Z"),
             createLogId: () => "log-winner",
         });
         const second = new StagedDataAccess(OWNER_A, store, executor, {
-            now: () => new Date("2026-01-01T01:00:00.000Z"),
+            now: () => new Date("2026-01-01T01:00:00.000000Z"),
             createLogId: () => "log-loser",
         });
         const timer = await seedExpiredTimer(store, OWNER_A);
@@ -674,8 +675,8 @@ describe("StagedDataAccess", () => {
         const store = new LocalStagingStore(window.localStorage);
         const timer = makeActiveTimer({
             task_id: "t1",
-            started_at: "2026-01-01T00:00:00.000Z",
-            ends_at: "2026-01-01T00:24:59.000Z",
+            started_at: "2026-01-01T00:00:00.000000Z",
+            ends_at: "2026-01-01T00:24:59.000000Z",
             planned_secs: 25 * 60,
         });
         await store.update(OWNER_A, (current) => ({
@@ -685,7 +686,7 @@ describe("StagedDataAccess", () => {
             state: makeAppState({ tasks: { t1: { ...TASK_T1 } }, active_task: "t1", timer }),
         }));
         const data = new StagedDataAccess(OWNER_A, store, executor, {
-            now: () => new Date("2026-01-01T01:00:00.000Z"),
+            now: () => new Date("2026-01-01T01:00:00.000000Z"),
         });
 
         await data.completeTimer(timer);
@@ -694,8 +695,8 @@ describe("StagedDataAccess", () => {
         // A different local generation that is absent from the baseline is local-only.
         const other = makeActiveTimer({
             task_id: "t1",
-            started_at: "2026-01-01T00:50:00.000Z",
-            ends_at: "2026-01-01T00:59:00.000Z",
+            started_at: "2026-01-01T00:50:00.000000Z",
+            ends_at: "2026-01-01T00:59:00.000000Z",
             planned_secs: 25 * 60,
         });
         await store.update(OWNER_A, (current) => ({
@@ -714,7 +715,7 @@ describe("StagedDataAccess", () => {
         const store = new LocalStagingStore(window.localStorage);
         let logCounter = 0;
         const data = new StagedDataAccess(OWNER_A, store, executor, {
-            now: () => new Date("2026-01-01T01:00:00.000Z"),
+            now: () => new Date("2026-01-01T01:00:00.000000Z"),
             createLogId: () => `log-${++logCounter}`,
         });
         const work = await seedExpiredTimer(store, OWNER_A);
@@ -727,7 +728,7 @@ describe("StagedDataAccess", () => {
 
         // Let the break timer expire and complete it as a second journal entry.
         const breakTimer = store.read(OWNER_A).state.timer!;
-        const expired = { ...breakTimer, ends_at: "2026-01-01T00:59:00.000Z" };
+        const expired = { ...breakTimer, ends_at: "2026-01-01T00:59:00.000000Z" };
         await store.update(OWNER_A, (current) => ({ ...current, state: { ...current.state, timer: expired } }));
         const result = await data.completeTimer(expired);
         expect(result.applied).toBe(true);
@@ -749,30 +750,30 @@ describe("StagedDataAccess", () => {
             ...current,
             state: makeAppState({
                 tasks: { t1: { ...TASK_T1 } },
-                logs: [{ id: "log-1", task_id: "t1", duration_minutes: 25, finished_at: "2026-01-01T00:25:00.000Z", was_break: false, break_skipped: false }],
+                logs: [{ id: "log-1", task_id: "t1", duration_minutes: 25, finished_at: "2026-01-01T00:25:00.000000Z", was_break: false, break_skipped: false }],
             }),
         }));
         const data = new StagedDataAccess(OWNER_A, store, executor, {
-            now: () => new Date("2026-01-02T00:00:00.000Z"),
+            now: () => new Date("2026-01-02T00:00:00.000000Z"),
         });
 
         await data.deleteTask("t1");
         let record = store.read(OWNER_A);
         expect(record.state.tasks.t1).toBeUndefined();
-        expect(record.taskTombstones.t1).toEqual({ id: "t1", deletedAt: "2026-01-02T00:00:00.000Z" });
+        expect(record.taskTombstones.t1).toEqual({ id: "t1", deletedAt: "2026-01-02T00:00:00.000000Z" });
         expect(record.taskUpdatedAt.t1).toBeUndefined();
 
         await data.deletePomodoroLog("log-1");
         record = store.read(OWNER_A);
         expect(record.state.logs).toHaveLength(0);
-        expect(record.logTombstones["log-1"]).toEqual({ id: "log-1", deletedAt: "2026-01-02T00:00:00.000Z" });
+        expect(record.logTombstones["log-1"]).toEqual({ id: "log-1", deletedAt: "2026-01-02T00:00:00.000000Z" });
     });
 
     it("reset stages a full wipe, clears task/log staging, and preserves PM and habits", async () => {
         const { executor } = makeSyncExecutor();
         const store = new LocalStagingStore(window.localStorage);
         const data = new StagedDataAccess(OWNER_A, store, executor, {
-            now: () => new Date("2026-01-03T00:00:00.000Z"),
+            now: () => new Date("2026-01-03T00:00:00.000000Z"),
             createTaskId: () => "task-1",
         });
         await data.savePMState({ projects: {}, tasks: {}, meta: { initializedAt: "pm-time" } });
@@ -784,7 +785,7 @@ describe("StagedDataAccess", () => {
 
         expect(result.state).toEqual(makeAppState());
         expect(record.state).toEqual(makeAppState());
-        expect(record.fullWipe).toEqual({ createdAt: "2026-01-03T00:00:00.000Z" });
+        expect(record.fullWipe).toEqual({ createdAt: "2026-01-03T00:00:00.000000Z" });
         expect(record.timerCompleted).toBe(false);
         expect(record.taskUpdatedAt).toEqual({});
         expect(record.settingsUpdatedAt).toBeNull();
@@ -795,7 +796,7 @@ describe("StagedDataAccess", () => {
 
         // PM state and its timestamp survive the wipe untouched.
         expect(await data.loadPMState()).toEqual({ projects: {}, tasks: {}, meta: { initializedAt: "pm-time" } });
-        expect(record.pmUpdatedAt).toBe("2026-01-03T00:00:00.000Z");
+        expect(record.pmUpdatedAt).toBe("2026-01-03T00:00:00.000000Z");
 
         // Habits and completions are outside the wipe scope and survive too.
         expect(record.habits.h1.name).toBe("Survivor habit");
@@ -810,7 +811,7 @@ describe("StagedDataAccess", () => {
         const { executor, sync } = makeSyncExecutor();
         const store = new LocalStagingStore(window.localStorage);
         const data = new StagedDataAccess(OWNER_A, store, executor, {
-            now: () => new Date("2026-01-02T00:00:00.000Z"),
+            now: () => new Date("2026-01-02T00:00:00.000000Z"),
         });
 
         // Baseline already carries h1/c1 so unchanged rows never re-stamp.
@@ -818,7 +819,7 @@ describe("StagedDataAccess", () => {
             ...current,
             initialized: true,
             lastSynced: makeBaseline(null, {
-                habits: { h1: { value: H("h1", { name: "Original" }), updatedAt: "2026-01-01T00:00:00.000Z" } },
+                habits: { h1: { value: H("h1", { name: "Original" }), updatedAt: "2026-01-01T00:00:00.000000Z" } },
                 habitCompletions: { c1: HC("c1", "h1") },
             }),
             habits: { h1: H("h1", { name: "Original" }) },
@@ -840,8 +841,8 @@ describe("StagedDataAccess", () => {
         expect(sync).not.toHaveBeenCalled();
         expect(record.habits.h1.name).toBe("Changed");
         expect(record.habits.h2.name).toBe("New");
-        expect(record.habitUpdatedAt.h1).toBe("2026-01-02T00:00:00.000Z");
-        expect(record.habitUpdatedAt.h2).toBe("2026-01-02T00:00:00.000Z");
+        expect(record.habitUpdatedAt.h1).toBe("2026-01-02T00:00:00.000000Z");
+        expect(record.habitUpdatedAt.h2).toBe("2026-01-02T00:00:00.000000Z");
         expect(record.habitCompletions.c2.bucket).toBe("2026-01-03");
         expect(record.habitTombstones).toEqual({});
         expect(record.habitCompletionTombstones).toEqual({});
@@ -852,17 +853,17 @@ describe("StagedDataAccess", () => {
         expect(removed.habits).toEqual({});
         expect(removed.habitCompletions).toEqual({});
         expect(removed.habitUpdatedAt).toEqual({});
-        expect(removed.habitTombstones.h1).toEqual({ id: "h1", deletedAt: "2026-01-02T00:00:00.000Z" });
-        expect(removed.habitTombstones.h2).toEqual({ id: "h2", deletedAt: "2026-01-02T00:00:00.000Z" });
-        expect(removed.habitCompletionTombstones.c1).toEqual({ id: "c1", deletedAt: "2026-01-02T00:00:00.000Z", habitId: "h1" });
-        expect(removed.habitCompletionTombstones.c2).toEqual({ id: "c2", deletedAt: "2026-01-02T00:00:00.000Z", habitId: "h1" });
+        expect(removed.habitTombstones.h1).toEqual({ id: "h1", deletedAt: "2026-01-02T00:00:00.000000Z" });
+        expect(removed.habitTombstones.h2).toEqual({ id: "h2", deletedAt: "2026-01-02T00:00:00.000000Z" });
+        expect(removed.habitCompletionTombstones.c1).toEqual({ id: "c1", deletedAt: "2026-01-02T00:00:00.000000Z", habitId: "h1" });
+        expect(removed.habitCompletionTombstones.c2).toEqual({ id: "c2", deletedAt: "2026-01-02T00:00:00.000000Z", habitId: "h1" });
 
         // Reintroducing an id clears its tombstone and re-stamps it.
         await data.saveHabits([H("h1", { name: "Back" })], [HC("c1", "h1")]);
         const back = store.read(OWNER_A);
         expect(back.habits.h1.name).toBe("Back");
         expect(back.habitTombstones.h1).toBeUndefined();
-        expect(back.habitUpdatedAt.h1).toBe("2026-01-02T00:00:00.000Z");
+        expect(back.habitUpdatedAt.h1).toBe("2026-01-02T00:00:00.000000Z");
         expect(back.habitCompletions.c1).toBeDefined();
         expect(back.habitCompletionTombstones.c1).toBeUndefined();
 
@@ -878,7 +879,7 @@ describe("StagedDataAccess", () => {
         const { executor, sync } = makeSyncExecutor();
         const store = new LocalStagingStore(window.localStorage);
         const data = new StagedDataAccess(OWNER_A, store, executor, {
-            now: () => new Date("2026-01-02T00:00:00.000Z"),
+            now: () => new Date("2026-01-02T00:00:00.000000Z"),
         });
 
         await data.savePetActivityRecords([PA("pa1", "potty"), PA("pa2", "training", { durationMinutes: 10 })]);
@@ -886,16 +887,16 @@ describe("StagedDataAccess", () => {
         expect(sync).not.toHaveBeenCalled();
         expect(record.petActivityRecords.pa1.activityType).toBe("potty");
         expect(record.petActivityRecords.pa2.durationMinutes).toBe(10);
-        expect(record.petActivityUpdatedAt.pa1).toBe("2026-01-02T00:00:00.000Z");
-        expect(record.petActivityUpdatedAt.pa2).toBe("2026-01-02T00:00:00.000Z");
+        expect(record.petActivityUpdatedAt.pa1).toBe("2026-01-02T00:00:00.000000Z");
+        expect(record.petActivityUpdatedAt.pa2).toBe("2026-01-02T00:00:00.000000Z");
         expect(record.petActivityTombstones).toEqual({});
 
         // Unchanged rows keep their stamp; removals stage id-keyed tombstones.
         await data.savePetActivityRecords([PA("pa1", "potty")]);
         record = store.read(OWNER_A);
-        expect(record.petActivityUpdatedAt.pa1).toBe("2026-01-02T00:00:00.000Z");
+        expect(record.petActivityUpdatedAt.pa1).toBe("2026-01-02T00:00:00.000000Z");
         expect(record.petActivityUpdatedAt.pa2).toBeUndefined();
-        expect(record.petActivityTombstones.pa2).toEqual({ id: "pa2", deletedAt: "2026-01-02T00:00:00.000Z" });
+        expect(record.petActivityTombstones.pa2).toEqual({ id: "pa2", deletedAt: "2026-01-02T00:00:00.000000Z" });
 
         // Reintroducing an id clears its tombstone.
         await data.savePetActivityRecords([PA("pa2", "training")]);
@@ -912,7 +913,7 @@ describe("StagedDataAccess", () => {
     it("stages pet profile saves with stamps and never syncs", async () => {
         const { executor, sync } = makeSyncExecutor();
         const store = new LocalStagingStore(window.localStorage);
-        let current = new Date("2026-01-02T00:00:00.000Z");
+        let current = new Date("2026-01-02T00:00:00.000000Z");
         const data = new StagedDataAccess(OWNER_A, store, executor, { now: () => current });
 
         expect(await data.loadPetProfile()).toBeNull();
@@ -921,67 +922,67 @@ describe("StagedDataAccess", () => {
         let record = store.read(OWNER_A);
         expect(sync).not.toHaveBeenCalled();
         expect(record.petProfile?.name).toBe("Buddy");
-        expect(record.petProfileUpdatedAt).toBe("2026-01-02T00:00:00.000Z");
+        expect(record.petProfileUpdatedAt).toBe("2026-01-02T00:00:00.000000Z");
 
         // An unchanged profile keeps its stamp; a changed one is re-stamped.
         await data.savePetProfile(PP("p1"));
         record = store.read(OWNER_A);
-        expect(record.petProfileUpdatedAt).toBe("2026-01-02T00:00:00.000Z");
-        current = new Date("2026-01-02T01:00:00.000Z");
+        expect(record.petProfileUpdatedAt).toBe("2026-01-02T00:00:00.000000Z");
+        current = new Date("2026-01-02T01:00:00.000000Z");
         await data.savePetProfile(PP("p1", { name: "Buddy II" }));
         record = store.read(OWNER_A);
         expect(record.petProfile?.name).toBe("Buddy II");
-        expect(record.petProfileUpdatedAt).toBe("2026-01-02T01:00:00.000Z");
+        expect(record.petProfileUpdatedAt).toBe("2026-01-02T01:00:00.000000Z");
 
         // Clearing the profile records an LWW tombstone; re-adding clears it.
-        current = new Date("2026-01-02T02:00:00.000Z");
+        current = new Date("2026-01-02T02:00:00.000000Z");
         await data.savePetProfile(null);
         record = store.read(OWNER_A);
         expect(record.petProfile).toBeNull();
         expect(record.petProfileUpdatedAt).toBeNull();
-        expect(record.petProfileTombstone).toEqual({ id: "p1", deletedAt: "2026-01-02T02:00:00.000Z" });
+        expect(record.petProfileTombstone).toEqual({ id: "p1", deletedAt: "2026-01-02T02:00:00.000000Z" });
         expect(await data.loadPetProfile()).toBeNull();
-        current = new Date("2026-01-02T03:00:00.000Z");
+        current = new Date("2026-01-02T03:00:00.000000Z");
         await data.savePetProfile(PP("p1", { name: "Buddy III" }));
         record = store.read(OWNER_A);
         expect(record.petProfileTombstone).toBeNull();
-        expect(record.petProfileUpdatedAt).toBe("2026-01-02T03:00:00.000Z");
+        expect(record.petProfileUpdatedAt).toBe("2026-01-02T03:00:00.000000Z");
     });
 
     it("stages pet schedule/nap/weight collections with stamps and tombstones", async () => {
         const { executor, sync } = makeSyncExecutor();
         const store = new LocalStagingStore(window.localStorage);
         const data = new StagedDataAccess(OWNER_A, store, executor, {
-            now: () => new Date("2026-01-02T00:00:00.000Z"),
+            now: () => new Date("2026-01-02T00:00:00.000000Z"),
         });
 
         await data.savePetScheduleItems([PSI("s1"), PSI("s2", { activityType: "training" })]);
-        await data.savePetNapRecords([PN("n1", { end: "2026-01-01T13:40:00.000Z" })]);
+        await data.savePetNapRecords([PN("n1", { end: "2026-01-01T13:40:00.000000Z" })]);
         await data.savePetWeightEntries([PW("w1")]);
 
         let record = store.read(OWNER_A);
         expect(sync).not.toHaveBeenCalled();
         expect(record.petScheduleItems.s1.label).toBe("Item s1");
-        expect(record.petScheduleUpdatedAt.s1).toBe("2026-01-02T00:00:00.000Z");
+        expect(record.petScheduleUpdatedAt.s1).toBe("2026-01-02T00:00:00.000000Z");
         expect(record.petScheduleTombstones).toEqual({});
-        expect(record.petNapRecords.n1.end).toBe("2026-01-01T13:40:00.000Z");
-        expect(record.petNapUpdatedAt.n1).toBe("2026-01-02T00:00:00.000Z");
+        expect(record.petNapRecords.n1.end).toBe("2026-01-01T13:40:00.000000Z");
+        expect(record.petNapUpdatedAt.n1).toBe("2026-01-02T00:00:00.000000Z");
         expect(record.petWeightEntries.w1.weight).toBe(4.2);
-        expect(record.petWeightUpdatedAt.w1).toBe("2026-01-02T00:00:00.000Z");
+        expect(record.petWeightUpdatedAt.w1).toBe("2026-01-02T00:00:00.000000Z");
 
         // Removals stage id-keyed tombstones; re-adding clears them.
         await data.savePetScheduleItems([PSI("s1")]);
         record = store.read(OWNER_A);
         expect(record.petScheduleUpdatedAt.s2).toBeUndefined();
-        expect(record.petScheduleTombstones.s2).toEqual({ id: "s2", deletedAt: "2026-01-02T00:00:00.000Z" });
+        expect(record.petScheduleTombstones.s2).toEqual({ id: "s2", deletedAt: "2026-01-02T00:00:00.000000Z" });
         await data.savePetScheduleItems([PSI("s1"), PSI("s2")]);
         record = store.read(OWNER_A);
         expect(record.petScheduleTombstones.s2).toBeUndefined();
         await data.savePetNapRecords([]);
         await data.savePetWeightEntries([]);
         record = store.read(OWNER_A);
-        expect(record.petNapTombstones.n1).toEqual({ id: "n1", deletedAt: "2026-01-02T00:00:00.000Z" });
-        expect(record.petWeightTombstones.w1).toEqual({ id: "w1", deletedAt: "2026-01-02T00:00:00.000Z" });
+        expect(record.petNapTombstones.n1).toEqual({ id: "n1", deletedAt: "2026-01-02T00:00:00.000000Z" });
+        expect(record.petWeightTombstones.w1).toEqual({ id: "w1", deletedAt: "2026-01-02T00:00:00.000000Z" });
         await data.savePetNapRecords([PN("n1")]);
         await data.savePetWeightEntries([PW("w1")]);
         record = store.read(OWNER_A);
@@ -993,8 +994,8 @@ describe("StagedDataAccess", () => {
         items[0].label = "Mutated";
         expect((await data.loadPetScheduleItems()).find((entry) => entry.id === items[0].id)?.label).not.toBe("Mutated");
         const naps = await data.loadPetNapRecords();
-        naps[0].end = "2026-01-01T23:59:00.000Z";
-        expect((await data.loadPetNapRecords())[0].end).not.toBe("2026-01-01T23:59:00.000Z");
+        naps[0].end = "2026-01-01T23:59:00.000000Z";
+        expect((await data.loadPetNapRecords())[0].end).not.toBe("2026-01-01T23:59:00.000000Z");
         const weights = await data.loadPetWeightEntries();
         weights[0].weight = 99;
         expect((await data.loadPetWeightEntries())[0].weight).not.toBe(99);
@@ -1003,21 +1004,21 @@ describe("StagedDataAccess", () => {
     it("round-trips skill tags and occurrence attribution and restages a tag-only change", async () => {
         const { executor } = makeSyncExecutor();
         const store = new LocalStagingStore(window.localStorage);
-        let current = new Date("2026-01-02T00:00:00.000Z");
+        let current = new Date("2026-01-02T00:00:00.000000Z");
         const data = new StagedDataAccess(OWNER_A, store, executor, { now: () => current });
 
-        const reference = { scheduleItemId: "training", scheduleOccurrenceStart: "2026-01-01T08:00:00.000Z" };
+        const reference = { scheduleItemId: "training", scheduleOccurrenceStart: "2026-01-01T08:00:00.000000Z" };
         await data.savePetActivityRecords([PA("pa1", "training", { skillIds: ["sit", "unknown"], ...reference })]);
         expect((await data.loadPetActivityRecords())[0].skillIds).toEqual(["sit", "unknown"]);
         const reloaded = new StagedDataAccess(OWNER_A, new LocalStagingStore(window.localStorage), executor);
         expect((await reloaded.loadPetActivityRecords())[0]).toMatchObject(reference);
-        expect(store.read(OWNER_A).petActivityUpdatedAt.pa1).toBe(current.toISOString());
+        expect(store.read(OWNER_A).petActivityUpdatedAt.pa1).toBe(nowTimestamp(current));
 
-        current = new Date("2026-01-03T00:00:00.000Z");
+        current = new Date("2026-01-03T00:00:00.000000Z");
         await data.savePetActivityRecords([PA("pa1", "training", { skillIds: ["stay"], ...reference })]);
         expect(store.read(OWNER_A).petActivityRecords.pa1.skillIds).toEqual(["stay"]);
         expect(store.read(OWNER_A).petActivityRecords.pa1).toMatchObject(reference);
-        expect(store.read(OWNER_A).petActivityUpdatedAt.pa1).toBe(current.toISOString());
+        expect(store.read(OWNER_A).petActivityUpdatedAt.pa1).toBe(nowTimestamp(current));
     });
 
     it("persists owner-local pet reminder marks without syncing", async () => {
@@ -1025,11 +1026,11 @@ describe("StagedDataAccess", () => {
         const store = new LocalStagingStore(window.localStorage);
         const data = new StagedDataAccess(OWNER_A, store, executor);
 
-        await data.savePetReminderMarks([PRM("s1:2026-01-01T11:00:00.000Z")]);
+        await data.savePetReminderMarks([PRM("s1:2026-01-01T11:00:00.000000Z")]);
         expect(sync).not.toHaveBeenCalled();
-        expect(store.read(OWNER_A).petReminderMarks["s1:2026-01-01T11:00:00.000Z"]?.itemId).toBe("s1");
+        expect(store.read(OWNER_A).petReminderMarks["s1:2026-01-01T11:00:00.000000Z"]?.itemId).toBe("s1");
 
-        await data.savePetReminderMarks([PRM("s1:2026-01-02T11:00:00.000Z", { dueAt: "2026-01-02T11:00:00.000Z" })]);
+        await data.savePetReminderMarks([PRM("s1:2026-01-02T11:00:00.000000Z", { dueAt: "2026-01-02T11:00:00.000000Z" })]);
         expect(Object.keys(store.read(OWNER_A).petReminderMarks)).toHaveLength(2);
 
         const loaded = await data.loadPetReminderMarks();
@@ -1041,28 +1042,28 @@ describe("StagedDataAccess", () => {
         const { executor, sync } = makeSyncExecutor();
         const store = new LocalStagingStore(window.localStorage);
         const data = new StagedDataAccess(OWNER_A, store, executor, {
-            now: () => new Date("2026-01-02T00:00:00.000Z"),
+            now: () => new Date("2026-01-02T00:00:00.000000Z"),
         });
 
         await data.savePetTrainingSkills([PK("k1"), PK("k2", { status: "reliable" })]);
-        await data.savePetFixations([PF("f1"), PF("f2", { resolvedAt: "2026-01-01T00:00:00.000Z", resolutionNote: "grew out of it" })]);
+        await data.savePetFixations([PF("f1"), PF("f2", { resolvedAt: "2026-01-01T00:00:00.000000Z", resolutionNote: "grew out of it" })]);
 
         let record = store.read(OWNER_A);
         expect(sync).not.toHaveBeenCalled();
         expect(record.petTrainingSkills.k1.status).toBe("introduced");
         expect(record.petTrainingSkills.k2.status).toBe("reliable");
-        expect(record.petTrainingSkillUpdatedAt.k1).toBe("2026-01-02T00:00:00.000Z");
+        expect(record.petTrainingSkillUpdatedAt.k1).toBe("2026-01-02T00:00:00.000000Z");
         expect(record.petTrainingSkillTombstones).toEqual({});
         expect(record.petFixations.f2.resolutionNote).toBe("grew out of it");
-        expect(record.petFixationUpdatedAt.f1).toBe("2026-01-02T00:00:00.000Z");
+        expect(record.petFixationUpdatedAt.f1).toBe("2026-01-02T00:00:00.000000Z");
         expect(record.petFixationTombstones).toEqual({});
 
         // Removals stage id-keyed tombstones; re-adding clears them.
         await data.savePetTrainingSkills([PK("k1")]);
         await data.savePetFixations([PF("f1")]);
         record = store.read(OWNER_A);
-        expect(record.petTrainingSkillTombstones.k2).toEqual({ id: "k2", deletedAt: "2026-01-02T00:00:00.000Z" });
-        expect(record.petFixationTombstones.f2).toEqual({ id: "f2", deletedAt: "2026-01-02T00:00:00.000Z" });
+        expect(record.petTrainingSkillTombstones.k2).toEqual({ id: "k2", deletedAt: "2026-01-02T00:00:00.000000Z" });
+        expect(record.petFixationTombstones.f2).toEqual({ id: "f2", deletedAt: "2026-01-02T00:00:00.000000Z" });
         await data.savePetTrainingSkills([PK("k1"), PK("k2")]);
         await data.savePetFixations([PF("f1"), PF("f2")]);
         record = store.read(OWNER_A);
@@ -1082,22 +1083,22 @@ describe("StagedDataAccess", () => {
         const { executor, sync } = makeSyncExecutor();
         const store = new LocalStagingStore(window.localStorage);
         const data = new StagedDataAccess(OWNER_A, store, executor, {
-            now: () => new Date("2026-01-02T00:00:00.000Z"),
+            now: () => new Date("2026-01-02T00:00:00.000000Z"),
         });
 
         await data.savePetNotableEvents([PE("e1"), PE("e2", { title: "First wag" })]);
         let record = store.read(OWNER_A);
         expect(sync).not.toHaveBeenCalled();
         expect(record.petNotableEvents.e2.title).toBe("First wag");
-        expect(record.petNotableEventUpdatedAt.e1).toBe("2026-01-02T00:00:00.000Z");
-        expect(record.petNotableEventUpdatedAt.e2).toBe("2026-01-02T00:00:00.000Z");
+        expect(record.petNotableEventUpdatedAt.e1).toBe("2026-01-02T00:00:00.000000Z");
+        expect(record.petNotableEventUpdatedAt.e2).toBe("2026-01-02T00:00:00.000000Z");
         expect(record.petNotableEventTombstones).toEqual({});
 
         // Removals stage id-keyed tombstones; re-adding clears them.
         await data.savePetNotableEvents([PE("e1")]);
         record = store.read(OWNER_A);
         expect(record.petNotableEventUpdatedAt.e2).toBeUndefined();
-        expect(record.petNotableEventTombstones.e2).toEqual({ id: "e2", deletedAt: "2026-01-02T00:00:00.000Z" });
+        expect(record.petNotableEventTombstones.e2).toEqual({ id: "e2", deletedAt: "2026-01-02T00:00:00.000000Z" });
         await data.savePetNotableEvents([PE("e1"), PE("e2")]);
         record = store.read(OWNER_A);
         expect(record.petNotableEventTombstones.e2).toBeUndefined();
@@ -1114,14 +1115,14 @@ describe("StagedDataAccess", () => {
         const { executor } = makeSyncExecutor();
         const store = new LocalStagingStore(window.localStorage);
         const data = new StagedDataAccess(OWNER_A, store, executor, {
-            now: () => new Date("2026-01-02T00:00:00.000Z"),
+            now: () => new Date("2026-01-02T00:00:00.000000Z"),
         });
 
         await store.update(OWNER_A, (current) => ({
             ...current,
             initialized: true,
             lastSynced: makeBaseline(null, {
-                habits: { h1: { value: H("h1", { name: "Original" }), updatedAt: "2026-01-01T00:00:00.000Z" } },
+                habits: { h1: { value: H("h1", { name: "Original" }), updatedAt: "2026-01-01T00:00:00.000000Z" } },
                 habitCompletions: { c1: HC("c1", "h1") },
             }),
             habits: { h1: H("h1", { name: "Original" }) },
@@ -1134,7 +1135,7 @@ describe("StagedDataAccess", () => {
         const unchecked = store.read(OWNER_A);
         expect(unchecked.habitCompletionTombstones.c1).toEqual({
             id: "c1",
-            deletedAt: "2026-01-02T00:00:00.000Z",
+            deletedAt: "2026-01-02T00:00:00.000000Z",
         });
         expect(unchecked.habitTombstones.h1).toBeUndefined();
 
@@ -1144,20 +1145,20 @@ describe("StagedDataAccess", () => {
         // habit is revived by another device.
         await data.saveHabits([], []);
         const deleted = store.read(OWNER_A);
-        expect(deleted.habitTombstones.h1).toEqual({ id: "h1", deletedAt: "2026-01-02T00:00:00.000Z" });
+        expect(deleted.habitTombstones.h1).toEqual({ id: "h1", deletedAt: "2026-01-02T00:00:00.000000Z" });
         expect(deleted.habitCompletionTombstones.c1).toEqual({
             id: "c1",
-            deletedAt: "2026-01-02T00:00:00.000Z",
+            deletedAt: "2026-01-02T00:00:00.000000Z",
         });
     });
 
     it("stages to-do upserts and tombstones without network access", async () => {
         const { executor, sync } = makeSyncExecutor();
         const store = new LocalStagingStore(window.localStorage);
-        const data = new StagedDataAccess(OWNER_A, store, executor, { now: () => new Date("2026-01-02T00:00:00.000Z") });
+        const data = new StagedDataAccess(OWNER_A, store, executor, { now: () => new Date("2026-01-02T00:00:00.000000Z") });
         await data.saveTodos([TD("todo-1", { dueDate: "2026-01-03" })], [TC("completion-1", "todo-1")]);
         expect(sync).not.toHaveBeenCalled();
-        expect(store.read(OWNER_A).todoUpdatedAt["todo-1"]).toBe("2026-01-02T00:00:00.000Z");
+        expect(store.read(OWNER_A).todoUpdatedAt["todo-1"]).toBe("2026-01-02T00:00:00.000000Z");
         const loaded = await data.loadTodos();
         expect(loaded.completions).toEqual([TC("completion-1", "todo-1")]);
         loaded.todos[0].title = "mutated";
@@ -1165,7 +1166,7 @@ describe("StagedDataAccess", () => {
 
         await data.saveTodos([], []);
         expect(store.read(OWNER_A).todoTombstones["todo-1"]).toEqual({
-            id: "todo-1", deletedAt: "2026-01-02T00:00:00.000Z",
+            id: "todo-1", deletedAt: "2026-01-02T00:00:00.000000Z",
         });
     });
 
@@ -1190,7 +1191,7 @@ describe("StagedDataAccess", () => {
         const { executor } = makeSyncExecutor();
         const store = new LocalStagingStore(window.localStorage);
         const data = new StagedDataAccess(OWNER_A, store, executor, {
-            now: () => new Date("2026-01-04T05:06:07.000Z"),
+            now: () => new Date("2026-01-04T05:06:07.000000Z"),
             createTaskId: () => "task-fixed",
             createLogId: () => "log-fixed",
         });
@@ -1198,16 +1199,45 @@ describe("StagedDataAccess", () => {
         const created = await data.createTask("Stamped", 2);
         const record = store.read(OWNER_A);
         expect(created.value.id).toBe("task-fixed");
-        expect(record.state.tasks["task-fixed"].created_at).toBe("2026-01-04T05:06:07.000Z");
-        expect(record.taskUpdatedAt["task-fixed"]).toBe("2026-01-04T05:06:07.000Z");
+        expect(record.state.tasks["task-fixed"].created_at).toBe("2026-01-04T05:06:07.000000Z");
+        expect(record.taskUpdatedAt["task-fixed"]).toBe("2026-01-04T05:06:07.000000Z");
 
-        const timer = await seedExpiredTimer(store, OWNER_A, { ends_at: "2026-01-04T05:06:06.000Z" });
+        const timer = await seedExpiredTimer(store, OWNER_A, { ends_at: "2026-01-04T05:06:06.000000Z" });
         await data.completeTimer(timer);
         const after = store.read(OWNER_A);
         expect(after.state.logs[0].id).toBe("log-fixed");
         expect(after.timerCompleted).toBe(true);
-        expect(after.timerUpdatedAt).toBe("2026-01-04T05:06:07.000Z");
-        expect(after.taskUpdatedAt.t1).toBe("2026-01-04T05:06:07.000Z");
+        expect(after.timerUpdatedAt).toBe("2026-01-04T05:06:07.000000Z");
+        expect(after.taskUpdatedAt.t1).toBe("2026-01-04T05:06:07.000000Z");
+    });
+
+    it("canonicalizes value timestamps and write stamps at the staging boundary", async () => {
+        const { executor, sync } = makeSyncExecutor();
+        const store = new LocalStagingStore(window.localStorage);
+        const data = new StagedDataAccess(OWNER_A, store, executor, {
+            now: () => new Date("2026-01-04T05:06:07.123Z"),
+        });
+
+        await data.saveHabits([H("h1", {
+            createdAt: "2026-01-01T00:00:00+00:00",
+            updatedAt: "2026-01-02T03:04:05.12+00:00",
+        })], []);
+        await data.saveTodos([TD("td1", {
+            dueDate: "2026-01-07",
+            createdAt: "2026-01-01T00:00:00Z",
+            updatedAt: "2026-01-02T03:04:05.123+00:00",
+        })], []);
+
+        const record = store.read(OWNER_A);
+        expect(record.habits.h1.createdAt).toBe("2026-01-01T00:00:00.000000Z");
+        expect(record.habits.h1.updatedAt).toBe("2026-01-02T03:04:05.120000Z");
+        expect(record.habitUpdatedAt.h1).toBe("2026-01-04T05:06:07.123000Z");
+        expect(record.todos.td1.createdAt).toBe("2026-01-01T00:00:00.000000Z");
+        expect(record.todos.td1.updatedAt).toBe("2026-01-02T03:04:05.123000Z");
+        // Date-only fields are never treated as timestamps.
+        expect(record.todos.td1.dueDate).toBe("2026-01-07");
+        expect(record.todoUpdatedAt.td1).toBe("2026-01-04T05:06:07.123000Z");
+        expect(sync).not.toHaveBeenCalled();
     });
 
     it("notifies subscribers after local commands", async () => {
@@ -1287,9 +1317,9 @@ describe("window completion races and upgrade", () => {
     it("rejects a captured completion after an expired switch already closed the window", async () => {
         const { executor } = makeSyncExecutor();
         const store = new LocalStagingStore(window.localStorage);
-        const timer = makeActiveTimer({ task_id: "t1", started_at: "2026-01-01T00:00:00.000Z", ends_at: "2026-01-01T00:25:00.000Z", planned_secs: 1500, window_started_at: "2026-01-01T00:00:00.000Z" });
+        const timer = makeActiveTimer({ task_id: "t1", started_at: "2026-01-01T00:00:00.000000Z", ends_at: "2026-01-01T00:25:00.000000Z", planned_secs: 1500, window_started_at: "2026-01-01T00:00:00.000000Z" });
         await store.update(OWNER_A, current => ({ ...current, state: makeAppState({ tasks: { t1: TASK_T1, t2: { ...TASK_T1, id: "t2" } }, active_task: "t1", timer }) }));
-        const data = new StagedDataAccess(OWNER_A, store, executor, { now: () => new Date("2026-01-01T00:25:00.000Z") });
+        const data = new StagedDataAccess(OWNER_A, store, executor, { now: () => new Date("2026-01-01T00:25:00.000000Z") });
         await data.setActiveTask("t2");
         expect((await data.completeTimer(timer)).applied).toBe(false);
         const state = store.read(OWNER_A).state;
@@ -1301,14 +1331,14 @@ describe("window completion races and upgrade", () => {
     it("completes an upgraded live window as a local-only generation without changing its baseline", async () => {
         const { executor } = makeSyncExecutor();
         const store = new LocalStagingStore(window.localStorage);
-        const timer = makeActiveTimer({ task_id: "t1", started_at: "2026-01-01T00:10:00.000Z", accumulated_secs: 600, ends_at: "2026-01-01T00:25:00.000Z", planned_secs: 1500 });
+        const timer = makeActiveTimer({ task_id: "t1", started_at: "2026-01-01T00:10:00.000000Z", accumulated_secs: 600, ends_at: "2026-01-01T00:25:00.000000Z", planned_secs: 1500 });
         await store.update(OWNER_A, current => ({ ...current, state: makeAppState({ tasks: { t1: TASK_T1 }, active_task: "t1", timer }) }));
         const key = "worktime:staging:v1:" + OWNER_A;
         const legacy = JSON.parse(window.localStorage.getItem(key)!);
         legacy.schemaVersion = 9;
         legacy["inProgress" + "Pomodoros"] = {};
         window.localStorage.setItem(key, JSON.stringify(legacy));
-        const data = new StagedDataAccess(OWNER_A, store, executor, { now: () => new Date("2026-01-01T00:25:00.000Z") });
+        const data = new StagedDataAccess(OWNER_A, store, executor, { now: () => new Date("2026-01-01T00:25:00.000000Z") });
         const upgraded = store.read(OWNER_A).state.timer!;
         expect(upgraded.window_started_at).toBe("2026-01-01T00:00:00.000Z");
         expect((await data.completeTimer(upgraded)).applied).toBe(true);
@@ -1346,7 +1376,7 @@ it.each(["switch", "finalize"])("journals an engine-internal expired %s so a sta
     const { executor } = makeSyncExecutor();
     const store = new LocalStagingStore(window.localStorage);
     const timer = await seedExpiredTimer(store, OWNER_A);
-    await store.update(OWNER_A, r => ({ ...r, initialized: true, lastSynced: makeBaseline(timer), taskUpdatedAt: { t2: "2026-01-01T00:00:00.000Z" }, state: { ...r.state, tasks: { ...r.state.tasks, t2: { ...TASK_T1, id: "t2" } } } }));
+    await store.update(OWNER_A, r => ({ ...r, initialized: true, lastSynced: makeBaseline(timer), taskUpdatedAt: { t2: "2026-01-01T00:00:00.000000Z" }, state: { ...r.state, tasks: { ...r.state.tasks, t2: { ...TASK_T1, id: "t2" } } } }));
     const data = new StagedDataAccess(OWNER_A, store, executor, { now: () => new Date("2026-01-01T00:26:00Z") });
     if (command === "switch") await data.setActiveTask("t2"); else await data.finalizeTask("t1");
     const completed = store.read(OWNER_A);
@@ -1393,8 +1423,8 @@ describe("energy data access", () => {
             const owner = `energy-no-op-${operation}`;
             const store = new LocalStagingStore(storage);
             const data = new StagedDataAccess(owner, store, { sync: vi.fn() });
-            const row = composeEnergyEntry({ workWindowId: "2026-11-15T10:00:00.000Z",
-                prefill: { energy: 4, clarity: 3 }, explicit: {}, now: "2026-11-15T10:00:00.000Z" });
+            const row = composeEnergyEntry({ workWindowId: "2026-11-15T10:00:00.000000Z",
+                prefill: { energy: 4, clarity: 3 }, explicit: {}, now: "2026-11-15T10:00:00.000000Z" });
             await data.createEnergyEntry(row);
             const before = store.read(owner);
             const update = vi.spyOn(store, "update");
@@ -1405,7 +1435,7 @@ describe("energy data access", () => {
             const result = operation === "duplicate create"
                 ? data.createEnergyEntry({ ...row, energy: 1 })
                 : data.setEnergyRating(operation === "missing rating" ? "missing" : row.work_window_id,
-                    operation === "empty patch" ? {} : { energy: 2 }, "2026-11-15T11:00:00.000Z");
+                    operation === "empty patch" ? {} : { energy: 2 }, "2026-11-15T11:00:00.000000Z");
 
             await expect(result).resolves.toBe(false);
             expect(update).not.toHaveBeenCalled();
@@ -1423,8 +1453,8 @@ describe("energy data access", () => {
         };
         const store = new LocalStagingStore(storage);
         const data = new StagedDataAccess("energy-no-op-write-failure", store, { sync: vi.fn() });
-        const row = composeEnergyEntry({ workWindowId: "2026-11-15T10:00:00.000Z",
-            prefill: { energy: 4, clarity: 3 }, explicit: {}, now: "2026-11-15T10:00:00.000Z" });
+        const row = composeEnergyEntry({ workWindowId: "2026-11-15T10:00:00.000000Z",
+            prefill: { energy: 4, clarity: 3 }, explicit: {}, now: "2026-11-15T10:00:00.000000Z" });
         await data.createEnergyEntry(row);
         vi.mocked(storage.setItem).mockImplementation(() => { throw new Error("QuotaExceededError"); });
         vi.mocked(storage.setItem).mockClear();
@@ -1436,8 +1466,8 @@ describe("energy data access", () => {
     it("inserts once, patches existing fields only, and preserves energy on reset", async () => {
         const store = new LocalStagingStore(window.localStorage);
         const data = new StagedDataAccess("energy-data-owner", store, { sync: vi.fn() });
-        const row = composeEnergyEntry({ workWindowId: "2026-11-15T10:00:00.000Z",
-            prefill: { energy: 4, clarity: 3 }, explicit: {}, now: "2026-11-15T10:00:00.000Z" });
+        const row = composeEnergyEntry({ workWindowId: "2026-11-15T10:00:00.000000Z",
+            prefill: { energy: 4, clarity: 3 }, explicit: {}, now: "2026-11-15T10:00:00.000000Z" });
         expect(await data.setEnergyRating("missing", { energy: 2 }, "later")).toBe(false);
         expect(await data.loadEnergyEntries()).toEqual([]);
         expect(await data.createEnergyEntry(row)).toBe(true);
@@ -1447,14 +1477,14 @@ describe("energy data access", () => {
         expect(await data.setEnergyRating(row.work_window_id, {}, "ignored")).toBe(false);
         expect(data.pendingCount()).toBe(pending);
         expect(await data.loadEnergyEntries()).toEqual([row]);
-        expect(await data.setEnergyRating(row.work_window_id, { clarity: 5 }, "2026-11-15T11:00:00.000Z")).toBe(true);
-        expect(await data.loadEnergyEntries()).toEqual([{ ...row, clarity: 5, clarity_carried: false, updated_at: "2026-11-15T11:00:00.000Z" }]);
-        expect(await data.setEnergyRating(row.work_window_id, { energy: null, caffeine: true }, "2026-11-15T12:00:00.000Z")).toBe(true);
+        expect(await data.setEnergyRating(row.work_window_id, { clarity: 5 }, "2026-11-15T11:00:00.000000Z")).toBe(true);
+        expect(await data.loadEnergyEntries()).toEqual([{ ...row, clarity: 5, clarity_carried: false, updated_at: "2026-11-15T11:00:00.000000Z" }]);
+        expect(await data.setEnergyRating(row.work_window_id, { energy: null, caffeine: true }, "2026-11-15T12:00:00.000000Z")).toBe(true);
         const final = [{ ...row, energy: null, energy_carried: false, clarity: 5, clarity_carried: false,
-            caffeine: true, updated_at: "2026-11-15T12:00:00.000Z" }];
+            caffeine: true, updated_at: "2026-11-15T12:00:00.000000Z" }];
         expect(await data.loadEnergyEntries()).toEqual(final);
         await data.resetAppState();
         expect(await data.loadEnergyEntries()).toEqual(final);
-        expect(store.read("energy-data-owner").energyUpdatedAt[row.work_window_id]).toBe("2026-11-15T12:00:00.000Z");
+        expect(store.read("energy-data-owner").energyUpdatedAt[row.work_window_id]).toBe("2026-11-15T12:00:00.000000Z");
     });
 });
