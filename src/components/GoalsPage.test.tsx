@@ -1833,7 +1833,7 @@ describe("GoalsPage", () => {
         const { data } = await oneTracker();
         const { user, container } = await mount(data, "2026-10-20");
         await user.click(screen.getByRole("button", { name: "Build deck" }));
-        const save = vi.spyOn(data, "saveGoals").mockRejectedValueOnce(new Error("Stamp storage failed"));
+        const save = vi.spyOn(data, "applyGoalChanges").mockRejectedValueOnce(new Error("Stamp storage failed"));
         const preview = container.querySelector('[data-goals-slot="deck-preview"]') as HTMLElement;
         await user.click(within(preview).getByRole("button", { name: "Export deck" }));
         await waitFor(() => expect(screen.getAllByRole("alert")).toHaveLength(2));

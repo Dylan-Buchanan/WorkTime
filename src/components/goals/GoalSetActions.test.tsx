@@ -254,9 +254,18 @@ describe("GoalSetActions", () => {
 
         const review = await screen.findByRole("region", { name: "Import review" });
         expect(within(review).queryByText(/no unique local match/)).not.toBeInTheDocument();
+        const apply = vi.spyOn(data, "applyGoalChanges");
         await user.click(within(review).getByRole("button", { name: "Create tracker" }));
 
         await waitFor(() => expect(onImported).toHaveBeenCalledTimes(1));
+        // The whole import is one batch of creates; nothing stored is patched or deleted.
+        expect(apply).toHaveBeenCalledTimes(1);
+        const [batch] = apply.mock.calls[0];
+        expect(batch.trackers?.create).toHaveLength(1);
+        expect(batch.goals?.create).toHaveLength(3);
+        expect(batch.trackers?.patch ?? []).toEqual([]);
+        expect(batch.goals?.patch ?? []).toEqual([]);
+        expect(batch.checkIns).toEqual({ create: [], patch: [], delete: [] });
         const newTrackerId = onImported.mock.calls[0][0] as string;
         expect(newTrackerId).not.toBe(tracker.id);
 

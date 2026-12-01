@@ -11,6 +11,7 @@ import { DataProvider } from "../../state/DataContext";
 import { SyncProvider } from "../../state/SyncContext";
 import { TauriCloseProvider } from "../../state/TauriCloseContext";
 import { InMemoryDataAccess } from "../../lib/data/InMemoryDataAccess";
+import { canonicalTimestamp } from "../../lib/data/sync/timestamps";
 import { makeAppState } from "../../test/mockTauri";
 import { goalGrid, periodAt, type GoalPeriod } from "../../lib/goals/periods";
 import {
@@ -203,8 +204,17 @@ describe("CheckInWizard", () => {
         expect(screen.getByLabelText(`Focus for ${goal.title}`)).not.toBeChecked();
         await user.click(screen.getByLabelText(`Focus for ${goal.title}`));
 
+        const apply = vi.spyOn(data, "applyGoalChanges");
         await user.click(screen.getByRole("button", { name: "Save check-ins" }));
         await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
+        // The wizard's whole desired set is sent as one batch of only its rows.
+        expect(apply).toHaveBeenCalledTimes(1);
+        const [batch] = apply.mock.calls[0];
+        expect(batch.checkIns?.create?.map(row => row.goalId)).toEqual([goal.id]);
+        expect(batch.checkIns?.patch ?? []).toEqual([]);
+        expect(batch.checkIns?.delete ?? []).toEqual([]);
+        expect(batch.trackers).toEqual({ create: [], patch: [], delete: [] });
+        expect(batch.goals).toEqual({ create: [], patch: [], delete: [] });
 
         const saved = (await data.loadGoals()).checkIns;
         expect(saved).toHaveLength(1);
@@ -398,8 +408,9 @@ describe("CheckInWizard", () => {
             did: "New did",
             isFocus: false,
             evidenceTaskIds: ["task-1"],
-            createdAt: "2026-10-06T12:00:00.000Z",
         });
+        // The staging boundary canonicalizes timestamps; the creation instant is kept.
+        expect(saved[0].createdAt).toBe(canonicalTimestamp(existing.createdAt));
     });
 
     it("shows an explanatory empty state when the tracker has no active goals", async () => {
@@ -1061,7 +1072,7 @@ describe("CheckInWizard", () => {
         const stored = buildGoalCheckInFixture({ goalId: goal.id, periodStart: "2026-10-18", current: authored });
         await data.saveGoals([tracker], [goal], [stored]);
         await data.saveHabits([habit("habit-1")], [habitCompletion("habit-1", "2026-10-18")]);
-        const save = vi.spyOn(data, "saveGoals");
+        const apply = vi.spyOn(data, "applyGoalChanges");
         try {
             const { user } = await mountWizard(data, tracker.id, periodFor(tracker, "2026-10-20"), vi.fn());
             const current = () => screen.getByLabelText(`Current for ${goal.title}`);
@@ -1077,9 +1088,9 @@ describe("CheckInWizard", () => {
             await waitFor(() => expect(strip()).toHaveTextContent("1 of 3 sessions so far · 11 days left"));
             expect(current()).toHaveValue(authored);
             expect((await data.loadGoals()).checkIns).toEqual([stored]);
-            expect(save).not.toHaveBeenCalled();
+            expect(apply).not.toHaveBeenCalled();
         } finally {
-            save.mockRestore();
+            apply.mockRestore();
         }
     });
 

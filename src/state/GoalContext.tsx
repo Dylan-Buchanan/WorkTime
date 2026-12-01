@@ -7,6 +7,9 @@ import { localDateKey } from "../lib/todos/calendar";
 import { normalizeGoalCadence } from "../lib/goals/cadence";
 import { firstPeriodCandidates, isCadenceOccurrence } from "../lib/goals/periods";
 import { createGoal as makeGoal, createGoalTracker, isGoal, isGoalCheckIn, isGoalDateKey, isGoalTracker } from "../lib/goals/factories";
+import { diffRecords } from "../lib/data/recordChanges";
+import type { RecordChanges, RecordPatch } from "../lib/data/recordChanges";
+import type { GoalChanges } from "../lib/data/DataAccess";
 
 export const GOAL_UI_STORAGE_KEY = "goals_state_v1";
 export interface GoalUIState {
@@ -62,10 +65,6 @@ const emptyUI = (): GoalUIState => ({ selectedTrackerId: null, expandedGoalIds: 
 const clone = <T,>(value: T): T => JSON.parse(JSON.stringify(value));
 const pair = (row: GoalCheckIn) => JSON.stringify([row.goalId, row.periodStart]);
 const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
-const sorted = <T extends { id: string },>(rows: Record<string, T>): T[] => Object.values(rows).sort((a, b) => a.id.localeCompare(b.id));
-function serialized(slice: Slice): string {
-    return JSON.stringify({ trackers: sorted(slice.trackers), goals: sorted(slice.goals), checkIns: sorted(slice.checkIns) });
-}
 function maximumKey(...keys: (LocalDateKey | null)[]): LocalDateKey | null {
     return keys.reduce<LocalDateKey | null>((max, key) => key && (!max || key > max) ? key : max, null);
 }
@@ -92,7 +91,8 @@ function readUI(): GoalUIState {
 function loadedSlice(loaded: { trackers: GoalTracker[]; goals: Goal[]; checkIns: GoalCheckIn[] }, strict = false): Slice {
     const valid = loaded.trackers.every(isGoalTracker) && loaded.goals.every(isGoal) && loaded.checkIns.every(isGoalCheckIn);
     if (!valid) {
-        // Never turn display validation into a full-set save that omits stored rows.
+        // A corrupt stored row can never be patched into existence by a partial
+        // write; refuse the batch until the stored rows are repaired.
         const error = new RangeError("Invalid staged goals; saving is blocked until the stored rows are repaired");
         if (strict) throw error;
         console.warn("[Goals] Invalid rows hidden from view", error);
@@ -102,6 +102,60 @@ function loadedSlice(loaded: { trackers: GoalTracker[]; goals: Goal[]; checkIns:
         goals: Object.fromEntries(loaded.goals.filter(isGoal).map(row => [row.id, clone(row)])),
         checkIns: Object.fromEntries(loaded.checkIns.filter(isGoalCheckIn).map(row => [row.id, clone(row)])),
     };
+}
+
+const hasEntries = <T extends { id: string }>(changes: RecordChanges<T> | undefined): boolean =>
+    changes !== undefined &&
+    ((changes.create?.length ?? 0) > 0 || (changes.patch?.length ?? 0) > 0 || (changes.delete?.length ?? 0) > 0);
+
+function hasGoalChanges(changes: GoalChanges): boolean {
+    return hasEntries(changes.trackers) || hasEntries(changes.goals) || hasEntries(changes.checkIns);
+}
+
+/** A create re-pointed at a stored record: every field except its own id. */
+function fieldsWithoutId<T extends { id: string }>(row: T): Partial<T> {
+    const fields: Record<string, unknown> = { ...row };
+    delete fields.id;
+    return fields as Partial<T>;
+}
+
+/**
+ * Re-points a check-in batch at the ids the store already uses for its natural
+ * keys. Check-ins are identified by goal + period, so a screen holding an
+ * outdated copy can meet a sync's row for the same key under another id. The
+ * batch then patches that stored row (recreating it from `base` when it has
+ * vanished) and deletes the replaced id in the same write, so one row survives.
+ */
+function rekeyCheckIns(
+    changes: RecordChanges<GoalCheckIn>,
+    stored: Record<string, GoalCheckIn>,
+): RecordChanges<GoalCheckIn> {
+    if (!hasEntries(changes)) return changes;
+    const owners = new Map(Object.values(stored).map(row => [pair(row), row]));
+    const remove = new Set(changes.delete ?? []);
+    const create: GoalCheckIn[] = [];
+    const patch: RecordPatch<GoalCheckIn>[] = [];
+    for (const row of changes.create ?? []) {
+        const owner = owners.get(pair(row));
+        if (!owner || owner.id === row.id) {
+            create.push(row);
+            continue;
+        }
+        remove.delete(owner.id);
+        remove.add(row.id);
+        patch.push({ id: owner.id, fields: fieldsWithoutId(row), base: { ...row, id: owner.id } });
+    }
+    for (const change of changes.patch ?? []) {
+        const owner = owners.get(pair(change.base));
+        if (!owner || owner.id === change.id) {
+            patch.push(change);
+            continue;
+        }
+        remove.delete(owner.id);
+        remove.add(change.id);
+        patch.push({ id: owner.id, fields: change.fields, base: { ...change.base, id: owner.id } });
+    }
+    return { create, patch, delete: [...remove] };
 }
 
 // Overlay only rows edited relative to the accepted baseline. Untouched remote
@@ -141,16 +195,16 @@ export const GoalProvider: React.FC<{ children: React.ReactNode }> = ({ children
     const [state, setState] = useState<GoalState>(() => ({ ...emptySlice(), ui: emptyUI() }));
     const [hydrated, setHydrated] = useState(false);
     const stateRef = useRef(state);
-    const baselineRef = useRef<Slice>(emptySlice());
-    const lastSavedSerializedRef = useRef<string | null>(null);
-    const pendingSerializedRef = useRef<string | null>(null);
-    const suppressSaveRef = useRef(false);
+    // Exactly the records the last accepted batch (or reload) was computed from.
+    const lastSavedRef = useRef<Slice>(emptySlice());
     const readyRef = useRef(false);
     const mountedRef = useRef(true);
     const queueRef = useRef<Promise<void>>(Promise.resolve());
 
-    // All saves and revision reloads share this ordering boundary. This is not
-    // multi-tab CAS: DataAccess cannot predicate a write on the preceding read.
+    // All saves and revision reloads share this ordering boundary, so a reload
+    // requested while a batch runs is deferred to the moment that batch settles.
+    // This is not multi-tab CAS: DataAccess cannot predicate a write on the
+    // preceding read.
     const enqueue = useCallback((operation: () => Promise<void>): Promise<void> => {
         const result = queueRef.current.then(operation);
         queueRef.current = result.catch(() => {});
@@ -160,13 +214,15 @@ export const GoalProvider: React.FC<{ children: React.ReactNode }> = ({ children
         stateRef.current = next;
         if (mountedRef.current) setState(next);
     }, []);
-    const accept = useCallback((accepted: Slice, localAtRead: Slice) => {
-        const next = reconcile(accepted, stateRef.current, localAtRead);
-        baselineRef.current = accepted;
-        lastSavedSerializedRef.current = serialized(accepted);
-        suppressSaveRef.current = true;
-        publish({ ...next, ui: stateRef.current.ui });
-    }, [publish]);
+    // Reads the store. `keepLocal` overlays rows edited since the last accepted
+    // write; `false` discards them, which is how a failed batch is rolled back.
+    const readStored = useCallback(async (keepLocal: boolean): Promise<void> => {
+        const loaded = loadedSlice(await data.loadGoals());
+        const local = stateRef.current;
+        const next = keepLocal ? reconcile(loaded, local, lastSavedRef.current) : loaded;
+        lastSavedRef.current = loaded;
+        publish({ ...next, ui: local.ui });
+    }, [data, publish]);
 
     useEffect(() => {
         mountedRef.current = true;
@@ -175,9 +231,7 @@ export const GoalProvider: React.FC<{ children: React.ReactNode }> = ({ children
             try {
                 const loaded = loadedSlice(await data.loadGoals());
                 if (cancelled) return;
-                baselineRef.current = loaded;
-                lastSavedSerializedRef.current = serialized(loaded);
-                suppressSaveRef.current = true;
+                lastSavedRef.current = loaded;
                 readyRef.current = true;
                 publish({ ...loaded, ui: readUI() });
                 setHydrated(true);
@@ -186,45 +240,78 @@ export const GoalProvider: React.FC<{ children: React.ReactNode }> = ({ children
         return () => { cancelled = true; mountedRef.current = false; };
     }, [data, publish]);
 
+    /**
+     * Sends one batch of only the records that differ from `lastSaved`, as
+     * field patches over the latest stored record. Nothing is sent for an empty
+     * difference. `lastSaved` advances only once the batch resolves, to the
+     * state the batch was computed from, and the screen then reloads.
+     * `baseline` is the screen state the batch was computed from before any
+     * save-only stamp, so edits made while the batch ran can be replayed.
+     */
+    const write = useCallback(async (next: Slice, baseline: Slice): Promise<void> => {
+        const changes: GoalChanges = {
+            trackers: diffRecords(lastSavedRef.current.trackers, next.trackers),
+            goals: diffRecords(lastSavedRef.current.goals, next.goals),
+            checkIns: diffRecords(lastSavedRef.current.checkIns, next.checkIns),
+        };
+        if (!hasGoalChanges(changes)) return;
+        // Validates the stored rows before any partial write, and supplies the
+        // stored natural keys the check-in batch must re-point at.
+        const stored = loadedSlice(await data.loadGoals(), true);
+        if (hasEntries(changes.checkIns)) changes.checkIns = rekeyCheckIns(changes.checkIns ?? {}, stored.checkIns);
+        // A stale screen must not move the build key backwards: the store may
+        // already hold a later built period, which the data layer rejects.
+        for (const change of changes.trackers?.patch ?? []) {
+            if (!("lastBuiltPeriodStart" in change.fields)) continue;
+            const storedKey = stored.trackers[change.id]?.lastBuiltPeriodStart ?? null;
+            const clamped = maximumKey(storedKey, change.fields.lastBuiltPeriodStart ?? null);
+            if (clamped !== (change.fields.lastBuiltPeriodStart ?? null)) {
+                change.fields = { ...change.fields, lastBuiltPeriodStart: clamped };
+            }
+        }
+        if (!hasGoalChanges(changes)) return;
+        try {
+            await data.applyGoalChanges(changes);
+        } catch (error) {
+            // Discard the failed edit and show what the store holds, so a later
+            // revision bump cannot resend it.
+            await readStored(false).catch(loadError => console.warn("[Goals] Failed to reload goals", loadError));
+            throw error;
+        }
+        lastSavedRef.current = next;
+        // Publish exactly what the batch was computed from, replaying any edit
+        // made while it was in flight, then reload the stored view.
+        publish({ ...reconcile(next, stateRef.current, baseline), ui: stateRef.current.ui });
+        await readStored(true);
+    }, [data, publish, readStored]);
+
     const save = useCallback((stamp?: { trackerId: string; periodStart: LocalDateKey }): Promise<void> => enqueue(async () => {
         if (!readyRef.current || !data.isInitialized()) throw new Error("Goals are not initialized");
-        const staged = loadedSlice(await data.loadGoals(), true);
-        const localAtWrite = clone(stateRef.current);
-        const next = reconcile(staged, localAtWrite, baselineRef.current);
+        const current = stateRef.current;
+        const baseline: Slice = { trackers: clone(current.trackers), goals: clone(current.goals), checkIns: clone(current.checkIns) };
+        let next = baseline;
         if (stamp) {
-            const tracker = next.trackers[stamp.trackerId];
+            const tracker = baseline.trackers[stamp.trackerId];
             if (!tracker) throw new RangeError("Unknown goal tracker");
-            next.trackers[tracker.id] = { ...tracker, lastBuiltPeriodStart: maximumKey(tracker.lastBuiltPeriodStart, stamp.periodStart), updatedAt: new Date().toISOString() };
+            next = {
+                ...baseline,
+                trackers: {
+                    ...baseline.trackers,
+                    [tracker.id]: { ...tracker, lastBuiltPeriodStart: maximumKey(tracker.lastBuiltPeriodStart, stamp.periodStart), updatedAt: new Date().toISOString() },
+                },
+            };
         }
-        await data.saveGoals(sorted(next.trackers), sorted(next.goals), sorted(next.checkIns));
-        // Advance to exactly what was written; replay edits made during the await.
-        // In particular, an unwritten edit must never become the saved baseline.
-        accept(next, localAtWrite);
-    }), [accept, data, enqueue]);
+        await write(next, baseline);
+    }), [data, enqueue, write]);
 
-    const reload = useCallback(() => enqueue(async () => {
-        const loaded = loadedSlice(await data.loadGoals());
-        const local = stateRef.current;
-        const next = reconcile(loaded, local, baselineRef.current);
-        baselineRef.current = loaded;
-        lastSavedSerializedRef.current = serialized(loaded);
-        suppressSaveRef.current = true;
-        publish({ ...next, ui: local.ui });
-    }), [data, enqueue, publish]);
+    const reload = useCallback(() => enqueue(async () => { await readStored(true); }), [enqueue, readStored]);
 
+    // Only local state changes send a batch. A revision bump reloads the view
+    // and never resends an edit a failed batch already discarded.
     useEffect(() => {
         if (!hydrated || !initialized) return;
-        const slice = serialized(state);
-        if (suppressSaveRef.current && slice === lastSavedSerializedRef.current) {
-            suppressSaveRef.current = false;
-            return;
-        }
-        if (slice === lastSavedSerializedRef.current || slice === pendingSerializedRef.current) return;
-        pendingSerializedRef.current = slice;
-        void save().catch(error => console.warn("[Goals] Failed to save goals", error)).finally(() => {
-            if (pendingSerializedRef.current === slice) pendingSerializedRef.current = null;
-        });
-    }, [hydrated, initialized, revision, save, state]);
+        void save().catch(error => console.warn("[Goals] Failed to save goals", error));
+    }, [hydrated, initialized, save, state]);
 
     useEffect(() => {
         if (hydrated) void reload().catch(error => console.warn("[Goals] Failed to reload goals", error));
@@ -305,7 +392,14 @@ export const GoalProvider: React.FC<{ children: React.ReactNode }> = ({ children
             if (unique.some(id => stateRef.current.goals[id]?.trackerId !== trackerId)) throw new RangeError("Invalid goal order");
             mutate(previous => {
                 const goals = { ...previous.goals };
-                unique.forEach((id, index) => { goals[id] = { ...goals[id], sortOrder: index, updatedAt: new Date().toISOString() }; });
+                const updatedAt = new Date().toISOString();
+                unique.forEach((id, index) => {
+                    const row = goals[id];
+                    // Only a moved row is patched, so untouched goals keep their
+                    // Edit time and stay out of the next sync.
+                    if (row.sortOrder === index) return;
+                    goals[id] = { ...row, sortOrder: index, updatedAt };
+                });
                 return { ...previous, goals };
             });
         },
@@ -315,16 +409,18 @@ export const GoalProvider: React.FC<{ children: React.ReactNode }> = ({ children
             mutate(previous => {
                 const updatedAt = new Date().toISOString();
                 const trackers = { ...previous.trackers };
-                unique.forEach((id, index) => { trackers[id] = { ...trackers[id], sortOrder: index, updatedAt }; });
+                const place = (id: string, sortOrder: number) => {
+                    const row = trackers[id];
+                    if (!row || row.sortOrder === sortOrder) return;
+                    trackers[id] = { ...row, sortOrder, updatedAt };
+                };
+                unique.forEach((id, index) => place(id, index));
                 // Omitted rows (archived trackers included) keep their current
                 // relative order, but every sortOrder stays distinct.
                 Object.values(previous.trackers)
                     .filter(row => !unique.includes(row.id))
-                    .sort((left, right) => left.sortOrder - right.sortOrder || left.id.localeCompare(right.id))
-                    .forEach((row, offset) => {
-                        const sortOrder = unique.length + offset;
-                        if (trackers[row.id].sortOrder !== sortOrder) trackers[row.id] = { ...trackers[row.id], sortOrder, updatedAt };
-                    });
+                    .sort((left, right) => left.sortOrder - right.sortOrder || left.createdAt.localeCompare(right.createdAt) || left.id.localeCompare(right.id))
+                    .forEach((row, offset) => place(row.id, unique.length + offset));
                 return { ...previous, trackers };
             });
         },
