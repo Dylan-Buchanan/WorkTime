@@ -397,18 +397,49 @@ describe("applyCompletionWinner", () => {
             timerState: {
                 value: timerSlice(movedOn, 1),
                 updatedAt: "2026-01-10T00:27:00.000Z",
-                completed: true,
+                completed: false,
             },
         });
 
         const resolved = applyCompletionWinner(completed, e, freshPull);
 
+        // The pulled row carries its own guard: another Surface installed this
+        // newer generation, so the completion's guard is not forced onto it.
         expect(resolved.lastSynced?.timerState).toEqual({
             value: timerSlice(movedOn, 1),
             updatedAt: "2026-01-10T00:27:00.000Z",
-            completed: true,
+            completed: false,
         });
         expect(() => buildPushPlan(resolved, NOW)).not.toThrow();
+    });
+
+    it("leaves an unrelated baseline task row alone when the pull carries a newer one", () => {
+        const e = entry();
+        const baselineT2 = { value: T("t2", { name: "Baseline t2" }), updatedAt: "2026-01-05T00:00:00.000Z" };
+        const completed = completedRecord({
+            lastSynced: snapshot({
+                tasks: {
+                    t1: { value: { ...(e.taskBefore as Task) }, updatedAt: T1 },
+                    t2: baselineT2,
+                },
+            }),
+        });
+        const freshPull = snapshot({
+            tasks: {
+                t1: { value: { ...(e.taskAfter as Task) }, updatedAt: e.completedAt },
+                t2: { value: T("t2", { name: "Pull t2" }), updatedAt: "2026-01-10T00:20:00.000Z" },
+            },
+            logs: { [e.log.id]: { ...e.log } },
+            timerState: { value: e.resultTimerState, updatedAt: e.completedAt, completed: true },
+        });
+
+        const resolved = applyCompletionWinner(completed, e, freshPull);
+
+        // The completed task and the completion's log follow the pull...
+        expect(resolved.lastSynced?.tasks.t1).toEqual(freshPull.tasks.t1);
+        expect(resolved.lastSynced?.logs[e.log.id]).toEqual(freshPull.logs[e.log.id]);
+        // ...while an unrelated baseline row is not rewound to this pull's row.
+        expect(resolved.lastSynced?.tasks.t2).toEqual(baselineT2);
     });
 
     it("drops the baseline task row when the pull does not carry it", () => {
@@ -514,6 +545,35 @@ describe("applyCompletionLoser", () => {
         expect(resolved.state.tasks.t1.completed_pomodoros).toBe(1);
         expect(resolved.pendingCompletions).toHaveLength(0);
         expect(resolved.state.logs.find((log) => log.id === e.log.id)).toBeUndefined();
+    });
+
+    it("treats an unreadable local task stamp as missing instead of failing", () => {
+        const e = entry();
+        const remote = snapshot({
+            tasks: {
+                t1: { value: T("t1", { name: "Winner", completed_pomodoros: 1 }), updatedAt: "2026-01-10T00:27:00.000Z" },
+            },
+            timerState: {
+                value: timerSlice(null, 1),
+                updatedAt: "2026-01-10T00:27:00.000Z",
+                completed: true,
+            },
+        });
+        const edited = T("t1", { name: "Local rename", completed_pomodoros: 1 });
+        const completed = completedRecord({
+            state: {
+                ...completedRecord().state,
+                tasks: { t1: edited },
+            },
+            taskUpdatedAt: { t1: "not-a-date" },
+            lastSynced: remote,
+        });
+
+        expect(() => applyCompletionLoser(completed, e, remote, NOW)).not.toThrow();
+        const resolved = applyCompletionLoser(completed, e, remote, NOW);
+        // A missing stamp cannot win a tie, so the readable remote row wins.
+        expect(resolved.state.tasks.t1).toEqual(remote.tasks.t1.value);
+        expect(resolved.pendingCompletions).toHaveLength(0);
     });
 
     it("keeps a later live local timer authoritative while still dropping the losing log", () => {

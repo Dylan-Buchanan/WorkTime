@@ -2,7 +2,7 @@ import type { ActiveTimer, AppStateData, PomodoroLogEntry, Task } from "../../..
 import { cloneAppState } from "../../engine";
 import { creditValuesEqual, deepValuesEqual, isCreditValueKey } from "../staging/serialization";
 import type { PendingTimerCompletion, StagedOwnerRecord, SyncSnapshot, TimerStateSlice } from "../staging/types";
-import { isLiveTimer } from "./merge";
+import { isLiveTimer, readableStamp } from "./merge";
 
 /**
  * Pure timer-completion journal reconciliation. Completions are recorded locally
@@ -136,10 +136,21 @@ export function completionRpcPayload(entry: PendingTimerCompletion): CompletionR
  * work. The journal's prediction (`taskAfter`, `resultTimerState`, `log`) is
  * never copied: a rounded credit value, a timer another **Surface** moved on,
  * or a task write the server rejected must not leave the local record differing
- * from its Last-synced copy with no Edit time. A row the pull lacks drops its
- * baseline entry, so the same pull defines presence as well as value.
- * Re-applying the same pull keeps the transformation idempotent; a later
- * locally running timer or a later user task edit is never touched.
+ * from its Last-synced copy with no Edit time. The timer row is the pull's row
+ * verbatim, including its own `completed` guard: another **Surface** may have
+ * installed a new generation between the CAS and the pull, and forcing the
+ * guard on would later be restored into `timerCompleted` and make the next
+ * legitimate completion of that generation look already applied.
+ *
+ * The task and log rows are refreshed only for the completed task id and the
+ * completion's log id, each taken from the pull or dropped when the pull lacks
+ * it, so the same pull defines presence as well as value while every other
+ * baseline row stays untouched (newer baseline rows written by another context
+ * must not be rewound). `mergePulledSnapshot` already runs on this pull and
+ * makes the whole baseline the pull; this per-row copy only keeps a direct
+ * caller honest. Re-applying the same pull keeps the transformation
+ * idempotent; a later locally running timer or a later user task edit is never
+ * touched.
  */
 export function applyCompletionWinner(
     record: StagedOwnerRecord,
@@ -153,18 +164,31 @@ export function applyCompletionWinner(
     if (record.lastSynced === null) return { ...record, pendingCompletions };
 
     const pulledTimer = freshPull.timerState;
+    const tasks = { ...record.lastSynced.tasks };
+    const taskId = entry.taskAfter?.id;
+    if (taskId !== undefined) {
+        const pulledTask = freshPull.tasks[taskId];
+        if (pulledTask) tasks[taskId] = { value: clone(pulledTask.value), updatedAt: pulledTask.updatedAt };
+        else delete tasks[taskId];
+    }
+    const logs = { ...record.lastSynced.logs };
+    const pulledLog = freshPull.logs[entry.log.id];
+    if (pulledLog) logs[entry.log.id] = clone(pulledLog);
+    else delete logs[entry.log.id];
+
     const baseline = {
         ...record.lastSynced,
-        // The winner means the server applied this completion, so a pulled timer
-        // row is the completed generation and keeps the guard even when the row
-        // still carries the previous slice. An absent timer row follows
-        // `mergePulledSnapshot`'s empty-timer convention: the pulled row itself.
+        // The pulled timer row is the server's stored generation verbatim: its
+        // value, its Edit time and its own completion guard, which is `false`
+        // when another Surface has already installed a newer generation. An
+        // absent timer row follows `mergePulledSnapshot`'s empty-timer
+        // convention: the pulled row itself.
         timerState:
             pulledTimer.value === null
                 ? { value: null, updatedAt: pulledTimer.updatedAt, completed: pulledTimer.completed }
-                : { value: clone(pulledTimer.value), updatedAt: pulledTimer.updatedAt, completed: true },
-        tasks: { ...freshPull.tasks },
-        logs: { ...freshPull.logs },
+                : { value: clone(pulledTimer.value), updatedAt: pulledTimer.updatedAt, completed: pulledTimer.completed },
+        tasks,
+        logs,
     };
     return { ...record, pendingCompletions, lastSynced: baseline };
 }
@@ -211,6 +235,8 @@ function syncTaskStamp(
  * (timestamp-resolved against a remote change, remote winning ties); a field
  * still equal to `taskAfter` reverts to `taskBefore` unless the remote changed
  * it, so the losing completion's own delta is dropped instead of duplicated.
+ * The local stamp is a local **Edit time**, so an unreadable one is treated as
+ * missing (`readableStamp`) rather than failing the resolve.
  */
 function mergeLoserTask(
     current: Task,
@@ -221,7 +247,8 @@ function mergeLoserTask(
     remoteStamp: string,
 ): Task {
     const merged: Record<string, unknown> = { ...current };
-    const localTs = localStamp !== undefined ? timestampMs(localStamp) : Number.NEGATIVE_INFINITY;
+    const readableLocal = readableStamp(localStamp);
+    const localTs = readableLocal !== undefined ? timestampMs(readableLocal) : Number.NEGATIVE_INFINITY;
     const remoteTs = timestampMs(remoteStamp);
     for (const field of LOSER_TASK_FIELDS) {
         const localDerived = !loserFieldEqual(field, taskAfter[field], taskBefore[field]);
