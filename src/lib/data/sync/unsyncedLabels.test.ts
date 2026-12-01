@@ -168,6 +168,28 @@ describe("describeUnsynced labels", () => {
             .toBe("Check-in for 'Run 5k' (2026-11-24)");
     });
 
+    it("labels unchecked habit and to-do completion deletions from the Last-synced copy", () => {
+        const record = baseRecord({
+            state: { ...defaultAppState(), tasks: {} },
+            habits: { h1: H("h1", "Stretch") },
+            todos: { td1: { id: "td1", title: "Inbox", rule: null, dueDate: null, position: 0, isArchived: false, createdAt: T1, updatedAt: T1 } as Todo },
+            lastSynced: snapshot({
+                habitCompletions: {
+                    c1: { id: "c1", habitId: "h1", bucket: "2026-11-30", createdAt: T1, updatedAt: T1 } as HabitCompletion,
+                },
+                todoCompletions: {
+                    tc1: { id: "tc1", todoId: "td1", bucket: "2026-11-30", createdAt: T1, updatedAt: T1 } as TodoCompletion,
+                },
+            }),
+            habitCompletionTombstones: { c1: { id: "c1", deletedAt: T1 } },
+            todoCompletionTombstones: { tc1: { id: "tc1", deletedAt: T1 } },
+        });
+        expect(describeUnsynced(record, { entity: "habitCompletionTombstones", id: "c1", reason: "check_violation" }).label)
+            .toBe("Unchecked habit 'Stretch' on 2026-11-30");
+        expect(describeUnsynced(record, { entity: "todoCompletionTombstones", id: "tc1", reason: "check_violation" }).label)
+            .toBe("Unchecked to-do 'Inbox' on 2026-11-30");
+    });
+
     it("names pet activity, naps, weight and energy by type and date", () => {
         const record = baseRecord({
             petActivityRecords: {

@@ -94,15 +94,6 @@ async function syncOnce(page: Page): Promise<void> {
     await expect(page.getByTestId("sync-status")).toHaveText(/Synced|Ready/);
 }
 
-/** Drain staged changes with explicit presses so a derived write cannot linger. */
-async function drainPending(page: Page, attempts = 4): Promise<void> {
-    const badge = page.getByTestId("pending-badge");
-    for (let attempt = 0; attempt < attempts; attempt += 1) {
-        if ((await badge.count()) === 0) return;
-        await syncOnce(page);
-    }
-}
-
 test.describe("two Surfaces editing one Task", () => {
     test("both field edits survive and neither Surface keeps a Pending item", async ({ browser }) => {
         test.setTimeout(120_000);
@@ -140,14 +131,33 @@ test.describe("two Surfaces editing one Task", () => {
                 return state.tasks[TASK_ID]?.target_pomodoros;
             }, { timeout: 20_000 }).toBe(7);
 
-            // R-2 order: B syncs, then A syncs, then B syncs again. Extra
-            // presses below only drain the PM metadata that A re-stamps after
-            // adopting B's newer Project Manager document.
+            // R-2 order: B syncs, then A syncs, then B syncs again.
             await syncOnce(pageB);
             await syncOnce(pageA);
             await syncOnce(pageB);
-            await drainPending(pageA);
-            await drainPending(pageB);
+
+            // D2 accepted known behavior: the Project Manager document is
+            // whole-value, not merged per Task. A adopts B's newer document and
+            // re-derives its Project Manager title from its own Task (the
+            // rename), so it carries exactly one Pending item until its next
+            // sync. A per-task Project Manager merge is a follow-up.
+            const aBadge = pageA.getByTestId("pending-badge");
+            await expect(aBadge).toHaveCount(1);
+            const aPending = Number((await aBadge.textContent())?.trim());
+            expect(aPending).toBe(1);
+
+            // The same B/A/B order makes B pull A's renamed Task, so B likewise
+            // re-derives its whole-value Project Manager title into one known
+            // Pending item instead of silently dropping the newer Task name.
+            await expect(pageB.getByTestId("pending-badge")).toHaveText("1");
+
+            // One explicit sync drains A's re-derived title.
+            await syncOnce(pageA);
+            await expect(aBadge).toHaveCount(0);
+
+            // B pulls A's last push and drains its own re-derived title.
+            await syncOnce(pageB);
+            await expect(pageB.getByTestId("pending-badge")).toHaveCount(0);
 
             // R-3: both Surfaces show the new name and the new Estimate.
             await expect(pageA.getByText("Renamed task (0/7)")).toBeVisible();

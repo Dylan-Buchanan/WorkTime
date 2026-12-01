@@ -11,11 +11,12 @@ export const UNSYNCED_DETAILS_ID = "sync-unsynced-details";
  * success/error states. Auth failures tell the user to reauthenticate and
  * retry without claiming staged data was lost.
  *
- * A successful sync that left records behind shows a non-blocking amber
- * warning sentence inside the same live region, with a Details button visually
- * beside it (outside the live region, so the control is not re-announced) and a
- * list of each named record and its plain reason. A thrown error always wins
- * over the warning.
+ * A sync that left records behind shows a non-blocking amber warning sentence
+ * inside the same live region, with a Details button visually beside it
+ * (outside the live region, so the control is not re-announced) and a list of
+ * each named record and its plain reason. The warning survives a later local
+ * edit that moves the status from success to idle, because those records are
+ * still pending; a thrown error always wins over the warning.
  */
 export const SyncControls: React.FC = () => {
     const { status, error, errorKind, pendingCount, unsynced, sync, discardPendingChanges } = useSync();
@@ -29,7 +30,9 @@ export const SyncControls: React.FC = () => {
     const handleSync = () => {
         void sync({ reason: "manual" }).catch(() => undefined);
     };
-    const showUnsyncedWarning = status === "success" && unsynced.length > 0;
+    // A local edit flips status from "success" to "idle" while the named
+    // records stay pending, so keep the warning for every settled state.
+    const showUnsyncedWarning = status !== "error" && status !== "syncing" && unsynced.length > 0;
 
     // The warning only exists for one sync result; close its list when it goes
     // away (a clean result or an error), and let Escape return focus.
