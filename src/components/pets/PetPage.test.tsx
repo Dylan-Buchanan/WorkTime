@@ -10,6 +10,7 @@ import { PetProvider } from "../../state/PetContext";
 import { AppStateProvider } from "../../state/AppStateContext";
 import { CalendarBusyProvider } from "../../state/CalendarBusyContext";
 import { InMemoryDataAccess } from "../../lib/data/InMemoryDataAccess";
+import { canonicalTimestamp } from "../../lib/data/sync/timestamps";
 import type { GoogleCalendarDataAccess } from "../../lib/data/GoogleCalendarDataAccess";
 import { makeAppState } from "../../test/mockTauri";
 import type {
@@ -32,6 +33,15 @@ const OWNER = "owner-1";
 const T0 = "2026-01-01T00:00:00.000Z";
 /** Pinned reference time: 2026-09-17 15:00 local. */
 const NOW = new Date(2026, 8, 17, 15, 0, 0, 0);
+
+/**
+ * Stored pet rows travel through the data layer's apply path, which writes
+ * timestamp fields in canonical `…ffffffZ` form (as `StagedDataAccess` always
+ * has). Assertions on stored rows compare that form.
+ */
+function stored(date: Date | string): string {
+    return canonicalTimestamp(typeof date === "string" ? date : date.toISOString());
+}
 
 function at(hour: number, minute = 0): Date {
     return new Date(2026, 8, 17, hour, minute, 0, 0);
@@ -183,7 +193,7 @@ describe("PetPage", () => {
         fireEvent.click(screen.getByRole("button", { name: "Show full day" }));
         expect(screen.getByText("done at 3:00 PM")).toBeInTheDocument();
         await waitFor(async () => expect(await data.loadPetActivityRecords()).toEqual([
-            expect.objectContaining({ activityType: "feeding", timestamp: NOW.toISOString(), scheduleItemId: "meal" }),
+            expect.objectContaining({ activityType: "feeding", timestamp: stored(NOW), scheduleItemId: "meal" }),
         ]));
     });
 
@@ -215,8 +225,8 @@ describe("PetPage", () => {
         expect(within(screen.getByText("Later care").closest("article")!).queryByText(/done at/)).toBeNull();
         await waitFor(async () => expect(await data.loadPetActivityRecords()).toEqual([
             expect.objectContaining({
-                activityType: "feeding", timestamp: NOW.toISOString(),
-                scheduleItemId: "breakfast", scheduleOccurrenceStart: at(8).toISOString(),
+                activityType: "feeding", timestamp: stored(NOW),
+                scheduleItemId: "breakfast", scheduleOccurrenceStart: stored(at(8)),
             }),
         ]));
 
@@ -334,7 +344,7 @@ describe("PetPage", () => {
         await data.savePetProfile(profileRow());
         await data.savePetScheduleItems([item, remaining]);
         await data.savePetActivityRecords(history);
-        const saveHistory = vi.spyOn(data, "savePetActivityRecords");
+        const saveHistory = vi.spyOn(data, "applyPetActivityChanges");
         const view = render(wrap(data));
 
         const removeButtons = await screen.findAllByRole("button", { name: "Remove Evening meal from schedule" });
@@ -461,7 +471,7 @@ describe("PetPage", () => {
 
         const records = await data.loadPetActivityRecords();
         expect(records).toHaveLength(2);
-        expect(records.some((record) => record.timestamp === NOW.toISOString())).toBe(true);
+        expect(records.some((record) => record.timestamp === stored(NOW))).toBe(true);
     });
 
     it("logs quick training from the persistent bar and restores its interval when undone", async () => {
@@ -480,7 +490,7 @@ describe("PetPage", () => {
         fireEvent.click(trainingButton);
         await waitFor(() => expect(screen.getByRole("dialog", { name: "Tag training session" })).toBeInTheDocument());
         expect(screen.getByText(/next training ~4:00 PM/)).toBeInTheDocument();
-        expect((await data.loadPetActivityRecords()).some((record) => record.timestamp === NOW.toISOString())).toBe(true);
+        expect((await data.loadPetActivityRecords()).some((record) => record.timestamp === stored(NOW))).toBe(true);
 
         fireEvent.click(screen.getByRole("button", { name: "Undo" }));
         await waitFor(() => expect(screen.queryByRole("dialog", { name: "Tag training session" })).toBeNull());
@@ -559,7 +569,7 @@ describe("PetPage", () => {
         expect(panel).toHaveTextContent("↺ potty → 3:00 PM (was 2:20 PM)");
         expect(panel).toHaveTextContent("↺ playtime → 4:30 PM (was 3:30 PM)");
         const endedNap = (await data.loadPetNapRecords())[0];
-        expect(endedNap.end).toBe(NOW.toISOString());
+        expect(endedNap.end).toBe(stored(NOW));
 
         fireEvent.click(screen.getByRole("button", { name: "Confirm" }));
         await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
@@ -651,7 +661,7 @@ describe("PetPage", () => {
         expect(screen.queryByRole("button", { name: /delete|remove/i })).toBeNull();
 
         const [saved] = await data.loadPetNotableEvents();
-        expect(saved).toMatchObject({ id: "e1", title: "First reliable sit (hand signal)", createdAt: T0 });
+        expect(saved).toMatchObject({ id: "e1", title: "First reliable sit (hand signal)", createdAt: stored(T0) });
         expect(saved.updatedAt).not.toBe(T0);
     });
 
@@ -1027,9 +1037,9 @@ describe("PetPage", () => {
             await waitFor(async () => expect(await data.loadPetActivityRecords()).toEqual([
                 expect.objectContaining({
                     activityType: "playtime",
-                    timestamp: NOW.toISOString(),
+                    timestamp: stored(NOW),
                     scheduleItemId: "walk",
-                    scheduleOccurrenceStart: at(14).toISOString(),
+                    scheduleOccurrenceStart: stored(at(14)),
                 }),
             ]));
 

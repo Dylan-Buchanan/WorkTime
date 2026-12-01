@@ -3,6 +3,9 @@ import type {
     PetFixation, PetNapRecord, PetNotableEvent, PetProfile, PetScheduleItem,
     PetTrainingSkill, PetWeightEntry,
 } from "./types";
+import { diffRecords } from "../lib/data/recordChanges";
+import type { RecordChanges } from "../lib/data/recordChanges";
+import type { DataAccess, PetCollectionRecord } from "../lib/data/DataAccess";
 import { useData } from "./DataContext";
 import { useSync } from "./SyncContext";
 
@@ -96,22 +99,6 @@ function serverSlice(state: PetState) {
     };
 }
 
-type PetServerSlice = ReturnType<typeof serverSlice>;
-type PetServerKey = keyof PetServerSlice;
-type SerializedPetServerSlice = Record<PetServerKey, string>;
-
-function serializeServerFields(slice: PetServerSlice): SerializedPetServerSlice {
-    return {
-        profile: JSON.stringify(slice.profile),
-        scheduleItems: JSON.stringify(slice.scheduleItems),
-        naps: JSON.stringify(slice.naps),
-        weights: JSON.stringify(slice.weights),
-        trainingSkills: JSON.stringify(slice.trainingSkills),
-        fixations: JSON.stringify(slice.fixations),
-        notableEvents: JSON.stringify(slice.notableEvents),
-    };
-}
-
 function normalizeTab(value: unknown): PetTabId {
     const candidate = isRecord(value) && isRecord(value.ui) ? value.ui.activeTab : isRecord(value) ? value.activeTab : undefined;
     return TABS.includes(candidate as PetTabId) ? candidate as PetTabId : "today";
@@ -134,6 +121,66 @@ function fallbackUuid(): string {
     });
 }
 
+/** The six id-keyed record maps this screen stages. */
+interface PetCollections {
+    scheduleItems: Record<string, PetScheduleItem>;
+    naps: Record<string, PetNapRecord>;
+    weights: Record<string, PetWeightEntry>;
+    trainingSkills: Record<string, PetTrainingSkill>;
+    fixations: Record<string, PetFixation>;
+    notableEvents: Record<string, PetNotableEvent>;
+}
+
+type PetCollectionKey = keyof PetCollections;
+
+const COLLECTION_KEYS: readonly PetCollectionKey[] = [
+    "scheduleItems", "naps", "weights", "trainingSkills", "fixations", "notableEvents",
+];
+
+function collectionsOf(state: PetState): PetCollections {
+    return {
+        scheduleItems: state.scheduleItems,
+        naps: state.naps,
+        weights: state.weights,
+        trainingSkills: state.trainingSkills,
+        fixations: state.fixations,
+        notableEvents: state.notableEvents,
+    };
+}
+
+/** Writes one collection's batch through the data layer's matching apply method. */
+function applyCollection(
+    data: DataAccess,
+    key: PetCollectionKey,
+    changes: RecordChanges<PetCollectionRecord>,
+): Promise<void> {
+    switch (key) {
+        case "scheduleItems": return data.applyPetCollectionChanges("schedule", changes as RecordChanges<PetScheduleItem>);
+        case "naps": return data.applyPetCollectionChanges("nap", changes as RecordChanges<PetNapRecord>);
+        case "weights": return data.applyPetCollectionChanges("weight", changes as RecordChanges<PetWeightEntry>);
+        case "trainingSkills": return data.applyPetCollectionChanges("trainingSkill", changes as RecordChanges<PetTrainingSkill>);
+        case "fixations": return data.applyPetCollectionChanges("fixation", changes as RecordChanges<PetFixation>);
+        case "notableEvents": return data.applyPetCollectionChanges("notableEvent", changes as RecordChanges<PetNotableEvent>);
+    }
+}
+
+function isEmptyChanges(changes: RecordChanges<{ id: string }>): boolean {
+    return (changes.create?.length ?? 0) === 0 &&
+        (changes.patch?.length ?? 0) === 0 &&
+        (changes.delete?.length ?? 0) === 0;
+}
+
+function sameValue(left: unknown, right: unknown): boolean {
+    return JSON.stringify(left) === JSON.stringify(right);
+}
+
+/**
+ * Owner-scoped pet records state. Every save diffs the screen's copy against the
+ * last saved (or reloaded) copy and sends one `apply*Changes` batch per changed
+ * collection, so a stale screen can neither delete records it has not seen nor
+ * overwrite fields it did not change. The profile stays a whole-value save.
+ * Reloads are deferred only while a batch is in flight.
+ */
 export const PetProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
     const data = useData();
     const { initialized, revision, sync } = useSync();
@@ -141,10 +188,17 @@ export const PetProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     const [activeTab, setActiveTabState] = useState<PetTabId>(() => localTab());
     const [hydrated, setHydrated] = useState(false);
     const stateRef = useRef(state);
-    const lastSaved = useRef<SerializedPetServerSlice | null>(null);
-    const pending = useRef<Partial<SerializedPetServerSlice>>({});
-    const suppressSave = useRef(false);
+    /** Collections as last read from or written to the data layer. */
+    const lastSaved = useRef<PetCollections | null>(null);
+    const lastSavedProfile = useRef<PetProfile | null>(null);
+    const profileInFlight = useRef(false);
+    const inFlight = useRef<Set<PetCollectionKey>>(new Set());
+    const reloadRequested = useRef(false);
+    const reloadStarted = useRef(false);
+    /** Bumped by every local edit and every batch start/settle; invalidates an in-flight read. */
+    const epoch = useRef(0);
     const reloadedRevision = useRef(revision);
+    const settleRef = useRef<() => void>(() => undefined);
 
     useLayoutEffect(() => { stateRef.current = state; }, [state]);
 
@@ -166,92 +220,144 @@ export const PetProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         void load().then((loaded) => {
             if (cancelled) return;
             loaded.ui.activeTab = activeTab;
-            lastSaved.current = serializeServerFields(serverSlice(loaded));
-            suppressSave.current = true;
+            lastSaved.current = collectionsOf(loaded);
+            lastSavedProfile.current = loaded.profile;
             setState(loaded);
             setHydrated(true);
         }).catch((error) => {
             console.warn("[Pet] failed to hydrate", error);
             if (cancelled) return;
-            lastSaved.current = serializeServerFields(serverSlice(defaultState(activeTab)));
-            suppressSave.current = true;
+            const empty = defaultState(activeTab);
+            lastSaved.current = collectionsOf(empty);
+            lastSavedProfile.current = empty.profile;
             setHydrated(true);
         });
         return () => { cancelled = true; };
     }, [load]);
 
-    useEffect(() => {
-        if (!hydrated || !initialized) return;
-        const slice = serverSlice(state);
-        const serialized = serializeServerFields(slice);
-        const baseline = lastSaved.current;
-        if (suppressSave.current && baseline && (Object.keys(serialized) as PetServerKey[]).every((key) => serialized[key] === baseline[key])) {
-            suppressSave.current = false;
-            return;
+    /** Reads everything back from the data layer and adopts it as the saved copy. */
+    const reload = useCallback(async () => {
+        if (reloadStarted.current) return;
+        reloadStarted.current = true;
+        try {
+            reloadRequested.current = false;
+            const startedAt = epoch.current;
+            let loaded: PetState;
+            try {
+                loaded = await load();
+            } catch (error) {
+                console.warn("[Pet] failed to reload", error);
+                return;
+            }
+            // A local edit or a batch started or settled while the read was
+            // open: that data is newer than this snapshot, so keep it and
+            // reload again.
+            if (epoch.current !== startedAt) {
+                reloadRequested.current = true;
+                return;
+            }
+            loaded.ui.activeTab = activeTab;
+            lastSaved.current = collectionsOf(loaded);
+            lastSavedProfile.current = loaded.profile;
+            if (sameValue(serverSlice(stateRef.current), serverSlice(loaded))) return;
+            setState(loaded);
+        } finally {
+            reloadStarted.current = false;
+            if (reloadRequested.current) settleRef.current();
         }
+    }, [load]);
 
-        const saves: Record<PetServerKey, () => Promise<void>> = {
-            profile: () => data.savePetProfile(slice.profile),
-            scheduleItems: () => data.savePetScheduleItems(slice.scheduleItems),
-            naps: () => data.savePetNapRecords(slice.naps),
-            weights: () => data.savePetWeightEntries(slice.weights),
-            trainingSkills: () => data.savePetTrainingSkills(slice.trainingSkills),
-            fixations: () => data.savePetFixations(slice.fixations),
-            notableEvents: () => data.savePetNotableEvents(slice.notableEvents),
-        };
-        for (const key of Object.keys(saves) as PetServerKey[]) {
-            if (serialized[key] === baseline?.[key] || serialized[key] === pending.current[key]) continue;
-            const value = serialized[key];
-            pending.current[key] = value;
-            void saves[key]().then(() => {
-                if (pending.current[key] !== value) return;
-                delete pending.current[key];
-                lastSaved.current = { ...(lastSaved.current ?? serialized), [key]: value };
+    /**
+     * Sends one batch per changed collection (and the profile's whole value).
+     * Batches run one at a time so `lastSaved` always advances from the copy the
+     * next diff is computed against.
+     */
+    const saveChanged = useCallback(() => {
+        if (!hydrated || !initialized) return;
+        const current = stateRef.current;
+
+        if (!profileInFlight.current && !sameValue(current.profile, lastSavedProfile.current)) {
+            const sentProfile = current.profile;
+            profileInFlight.current = true;
+            epoch.current += 1;
+            void data.savePetProfile(sentProfile).then(() => {
+                lastSavedProfile.current = sentProfile;
+                reloadRequested.current = true;
             }).catch((error) => {
-                if (pending.current[key] === value) delete pending.current[key];
-                console.warn(`[Pet] failed to persist ${key}`, error);
+                console.warn("[Pet] failed to persist profile", error);
+                // Adopt the attempted copy so this edit is never resent; the reload
+                // below then adopts the stored data instead.
+                lastSavedProfile.current = sentProfile;
+                reloadRequested.current = true;
+            }).finally(() => {
+                profileInFlight.current = false;
+                epoch.current += 1;
+                settleRef.current();
             });
         }
-    }, [data, hydrated, initialized, revision, state]);
+
+        if (profileInFlight.current) return;
+        for (const key of COLLECTION_KEYS) {
+            if (inFlight.current.has(key)) continue;
+            const previous: Record<string, PetCollectionRecord> = lastSaved.current?.[key] ?? {};
+            const next: Record<string, PetCollectionRecord> = current[key];
+            const changes = diffRecords(previous, next);
+            if (isEmptyChanges(changes)) continue;
+            // The copy this batch was computed from; only adopted once it lands.
+            const sent = current[key];
+            inFlight.current.add(key);
+            epoch.current += 1;
+            void applyCollection(data, key, changes).then(() => {
+                lastSaved.current = { ...(lastSaved.current ?? collectionsOf(current)), [key]: sent } as PetCollections;
+                reloadRequested.current = true;
+            }).catch((error) => {
+                console.warn(`[Pet] failed to persist ${key}`, error);
+                // Adopt the attempted copy so this edit is never resent; the reload
+                // below then adopts the stored data, discarding the failed edit.
+                lastSaved.current = { ...(lastSaved.current ?? collectionsOf(current)), [key]: sent } as PetCollections;
+                reloadRequested.current = true;
+            }).finally(() => {
+                inFlight.current.delete(key);
+                epoch.current += 1;
+                settleRef.current();
+            });
+        }
+    }, [data, hydrated, initialized]);
+
+    /**
+     * Settles the context: picks up edits deferred behind an in-flight batch and
+     * runs the reload a revision bump or a finished save asked for.
+     */
+    const settle = useCallback(() => {
+        if (profileInFlight.current || inFlight.current.size > 0) return;
+        saveChanged();
+        if (profileInFlight.current || inFlight.current.size > 0) return;
+        if (reloadRequested.current) void reload();
+    }, [reload, saveChanged]);
+    settleRef.current = settle;
+
+    useEffect(() => { settle(); }, [settle, state]);
+
+    useEffect(() => {
+        if (!hydrated) return;
+        if (revision === reloadedRevision.current) return;
+        reloadedRevision.current = revision;
+        reloadRequested.current = true;
+        settle();
+    }, [hydrated, revision, settle]);
 
     useEffect(() => {
         if (!hydrated) return;
         try { window.localStorage.setItem(PET_UI_STORAGE_KEY, JSON.stringify({ ui: { activeTab } })); } catch { /* best effort UI state */ }
     }, [activeTab, hydrated]);
 
-    const reload = useCallback(async () => {
-        const startedState = stateRef.current;
-        const startedSerialized = JSON.stringify(serverSlice(stateRef.current));
-        let loaded: PetState;
-        try {
-            loaded = await load();
-        } catch (error) {
-            console.warn("[Pet] failed to reload", error);
-            return;
-        }
-        if (stateRef.current !== startedState) return;
-        const currentSerialized = JSON.stringify(serverSlice(stateRef.current));
-        if (currentSerialized !== startedSerialized) return;
-        const currentFields = serializeServerFields(serverSlice(stateRef.current));
-        if (lastSaved.current !== null && (Object.keys(currentFields) as PetServerKey[]).some((key) => currentFields[key] !== lastSaved.current?.[key])) return;
-        const loadedSerialized = JSON.stringify(serverSlice(loaded));
-        if (loadedSerialized === currentSerialized) return;
-        lastSaved.current = serializeServerFields(serverSlice(loaded));
-        suppressSave.current = true;
-        setState(loaded);
-    }, [load]);
-    useEffect(() => {
-        if (!hydrated || revision === reloadedRevision.current) return;
-        reloadedRevision.current = revision;
-        void reload();
-    }, [hydrated, reload, revision]);
-
     const updateState = (change: (current: PetState) => PetState) => {
         const next = change(stateRef.current);
         stateRef.current = next;
+        epoch.current += 1;
         setState(next);
     };
-    const setCollection = <K extends keyof Pick<PetState, "scheduleItems" | "naps" | "weights" | "trainingSkills" | "fixations" | "notableEvents">>(key: K, value: Array<PetState[K][string]>) =>
+    const setCollection = <K extends PetCollectionKey>(key: K, value: Array<PetCollections[K][string]>) =>
         updateState((current) => ({ ...current, [key]: rows(value) }));
 
     const value: PetContextValue = {
@@ -262,7 +368,12 @@ export const PetProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         setTrainingSkills: (items) => setCollection("trainingSkills", items), setFixations: (items) => setCollection("fixations", items),
         setNotableEvents: (items) => setCollection("notableEvents", items),
         setActiveTab: setActiveTabState,
-        refreshPets: async () => { await sync({ reason: "manual" }); await reload(); },
+        refreshPets: async () => {
+            await sync({ reason: "manual" });
+            reloadRequested.current = true;
+            if (profileInFlight.current || inFlight.current.size > 0) { settle(); return; }
+            await reload();
+        },
         now: () => new Date(), uuid: randomUuid,
     };
     return <PetContext.Provider value={value}>{children}</PetContext.Provider>;
