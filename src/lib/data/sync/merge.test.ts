@@ -4,7 +4,7 @@ import type { ActiveTimer, Habit, HabitCompletion, PetActivityRecord, PetProfile
 import { defaultAppState } from "../../engine";
 import { LocalStagingStore } from "../staging/LocalStagingStore";
 import type { StagedOwnerRecord, SyncSnapshot, TimerStateSlice } from "../staging/types";
-import { buildPushPlan, commitAcknowledgedPush, isLiveTimer, mergePulledSnapshot, MergeError, timestampMs } from "./merge";
+import { buildPushPlan, commitAcknowledgedPush, isLiveTimer, mergePulledSnapshot, MergeError, timestampMs, withoutRejected } from "./merge";
 import { isPlanNonEmpty, pushedSnapshotFromPlan } from "./SyncCoordinator";
 import type { Todo, TodoCompletion } from "../../todos";
 
@@ -1430,6 +1430,75 @@ describe("buildPushPlan and commit", () => {
         expect(recommitted).toEqual(committed);
     });
 
+    it("leaves records excluded from a filtered acknowledgement pending with their Edit times and old Last-synced copies", async () => {
+        const base = snapshot({
+            tasks: { t1: { value: T("t1", { name: "Base" }), updatedAt: T1 } },
+            habits: { h1: { value: H("h1", { name: "Base" }), updatedAt: T1 } },
+            todos: { td1: { value: TD("td1"), updatedAt: T1 } },
+        });
+        const record = recordFromBaseline(base, {
+            state: {
+                ...recordFromBaseline(base).state,
+                tasks: { t1: T("t1", { name: "Local" }), t2: T("t2", { name: "New" }) },
+                logs: [LOG("log-1")],
+                settings: { work_minutes: 50, short_break_minutes: 5, long_break_minutes: 20, segment_length: 4, start_of_day: "00:00", end_of_day: "22:00" },
+            },
+            taskUpdatedAt: { t1: T2, t2: T2 },
+            settingsUpdatedAt: T2,
+            habits: { h1: H("h1", { name: "Local" }) },
+            habitUpdatedAt: { h1: T2 },
+            todos: {},
+            todoTombstones: { td1: { id: "td1", deletedAt: T2 } },
+        });
+        const plan = buildPushPlan(record, NOW);
+        expect(Object.keys(plan.acknowledged.taskUpserts).sort()).toEqual(["t1", "t2"]);
+
+        const accepted = withoutRejected(plan, {
+            rejectedOlder: [{ entity: "taskUpserts", id: "t1" }, { entity: "settings", id: "owner-a" }, { entity: "todoTombstones", id: "td1" }],
+            failed: [{ entity: "habitUpserts", id: "h1", reason: "check_violation" }, { entity: "logUpserts", id: "log-1", reason: "foreign_key_violation" }],
+        });
+        // The sent lists are unchanged; only the acknowledgement is filtered.
+        expect(accepted.taskUpserts).toEqual(plan.taskUpserts);
+        expect(Object.keys(accepted.acknowledged.taskUpserts)).toEqual(["t2"]);
+        expect(accepted.acknowledged.settings).toBeNull();
+        expect(plan.acknowledged.settings).not.toBeNull();
+
+        const committed = commitAcknowledgedPush(record, accepted, pushedSnapshotFromPlan(record, accepted));
+        // Accepted: t2 is uploaded and its Edit time cleared.
+        expect(committed.lastSynced!.tasks.t2).toEqual({ value: T("t2", { name: "New" }), updatedAt: T2 });
+        // Excluded: old Last-synced copies and Edit times/tombstones survive.
+        expect(committed.lastSynced!.tasks.t1).toEqual(base.tasks.t1);
+        expect(committed.lastSynced!.habits.h1).toEqual(base.habits.h1);
+        expect(committed.lastSynced!.todos.td1).toEqual(base.todos.td1);
+        expect(committed.lastSynced!.logs["log-1"]).toBeUndefined();
+        expect(committed.lastSynced!.settings).toEqual(base.settings);
+        expect(committed.taskUpdatedAt).toEqual({ t1: T2 });
+        expect(committed.habitUpdatedAt).toEqual({ h1: T2 });
+        expect(committed.todoTombstones).toEqual({ td1: { id: "td1", deletedAt: T2 } });
+        expect(committed.settingsUpdatedAt).toBe(T2);
+
+        // They stay Pending items and are the whole next plan.
+        const store = new LocalStagingStore(window.localStorage);
+        await store.update("owner-a", () => committed);
+        expect(store.pendingCount("owner-a")).toBe(5);
+        const retry = buildPushPlan(committed, NOW);
+        expect(retry.taskUpserts).toEqual([{ value: T("t1", { name: "Local" }), updatedAt: T2 }]);
+        expect(retry.habitUpserts).toEqual([{ value: H("h1", { name: "Local" }), updatedAt: T2 }]);
+        expect(retry.logUpserts).toEqual([LOG("log-1")]);
+        expect(retry.todoTombstones).toEqual([{ id: "td1", deletedAt: T2 }]);
+        expect(retry.settings?.updatedAt).toBe(T2);
+    });
+
+    it("returns the plan unchanged when the server accepted everything", () => {
+        const base = snapshot();
+        const record = recordFromBaseline(base, {
+            state: { ...recordFromBaseline(base).state, tasks: { t2: T("t2") } },
+            taskUpdatedAt: { t2: T2 },
+        });
+        const plan = buildPushPlan(record, NOW);
+        expect(withoutRejected(plan, { rejectedOlder: [], failed: [] })).toBe(plan);
+    });
+
     it("leaves an edit made after the plan was built pending against the new baseline", () => {
         const base = snapshot({
             tasks: { t1: { value: T("t1", { name: "Base" }), updatedAt: T1 } },
@@ -1659,6 +1728,25 @@ describe("missing or unreadable Edit-time recovery", () => {
         expect(plan.habitUpserts).toEqual([
             { value: H("h1", { name: "Renamed" }), updatedAt: NOW.toISOString() },
         ]);
+    });
+
+    it("falls back to the wipe's time for an unreadable local PM stamp on the full-wipe branch", () => {
+        const localPm = { projects: {}, tasks: {}, meta: { initializedAt: T2 } };
+        const record = fromRecoveryBase({
+            fullWipe: { createdAt: T2 },
+            state: defaultAppState(),
+            taskUpdatedAt: {},
+            settingsUpdatedAt: null,
+            timerUpdatedAt: null,
+            taskTombstones: {},
+            logTombstones: {},
+            pmState: localPm,
+            pmUpdatedAt: "not-a-date",
+        });
+        const plan = buildPushPlan(record, NOW);
+        expect(plan.fullWipe).toBe(true);
+        expect(plan.pmState).toEqual({ value: localPm, updatedAt: T2 });
+        expect(plan.acknowledged.pmState).toEqual({ value: localPm, updatedAt: T2 });
     });
 
     it("stamps locally created task, habit, to-do and collection rows with the merge's now", () => {

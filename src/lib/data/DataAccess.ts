@@ -3,6 +3,7 @@ import type { GoalTracker, Goal, GoalCheckIn } from "../../state/types";
 import type { EngineResult } from "../engine";
 import type { DeferredFinalizeOutcome } from "../engine/pendingFinalize";
 import type { Todo, TodoCompletion } from "../todos";
+import type { UnsyncedRecord } from "./sync/types";
 import type {
     ActiveTimer,
     AppStateData,
@@ -39,6 +40,13 @@ export interface SyncResult {
     pmState: SyncedPMState | null;
     pendingCount: number;
     initialized: boolean;
+    /**
+     * Records the last push sent but the server refused with an error. They
+     * stay Pending items and are retried on every sync. Records the server
+     * rejected as older are not listed: the next sync merges them field by
+     * field. Empty when nothing failed (or nothing was pushed).
+     */
+    unsynced: UnsyncedRecord[];
 }
 
 /**

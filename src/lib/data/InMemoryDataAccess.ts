@@ -331,6 +331,7 @@ export class InMemoryDataAccess implements DataAccess {
             pmState: this.store.pmState ? clone(this.store.pmState) : null,
             pendingCount: this.pending,
             initialized: true,
+            unsynced: [],
         };
     }
 
