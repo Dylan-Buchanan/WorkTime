@@ -1347,7 +1347,16 @@ it.each(["switch", "finalize"])("journals an engine-internal expired %s so a sta
     expect(entry.resultTimerState).toMatchObject({ active_task: "t1", timer: null, current_cycle_pomodoros: 1 });
     expect(buildPushPlan(completed, new Date("2026-01-01T00:26:00Z")).logUpserts).toEqual([]);
     expect(buildPushPlan(completed, new Date("2026-01-01T00:26:00Z")).taskUpserts.some(row => row.value.id === "t1")).toBe(false);
-    const resolved = applyCompletionWinner(completed, entry);
+    const freshPull: SyncSnapshot = {
+        ...completed.lastSynced!,
+        tasks: {
+            ...completed.lastSynced!.tasks,
+            [entry.taskAfter!.id]: { value: { ...entry.taskAfter! }, updatedAt: entry.completedAt },
+        },
+        logs: { ...completed.lastSynced!.logs, [entry.log.id]: { ...entry.log } },
+        timerState: { value: entry.resultTimerState, updatedAt: entry.completedAt, completed: true },
+    };
+    const resolved = applyCompletionWinner(completed, entry, freshPull);
     expect(resolved.state).toEqual(completed.state);
     if (command === "finalize") {
         expect(entry.taskAfter!.archived).toBe(false);

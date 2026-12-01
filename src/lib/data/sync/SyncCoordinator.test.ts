@@ -544,7 +544,7 @@ describe("SyncCoordinator", () => {
             tasks: { t1: { value: entry.taskBefore as Task, updatedAt: T1 } },
             timerState: { value: entry.expectedTimerState, updatedAt: T1, completed: false },
         });
-        const { remote } = makeRemote(baseline);
+        const { remote, server } = makeRemote(baseline);
         const store = new LocalStagingStore(makeStorage());
         await seedCompletion(store, entry, baseline);
 
@@ -555,11 +555,59 @@ describe("SyncCoordinator", () => {
         expect(remote.installTimerGeneration).not.toHaveBeenCalled();
         const record = store.read(OWNER);
         expect(record.pendingCompletions).toHaveLength(0);
-        expect(record.lastSynced?.timerState.completed).toBe(true);
-        expect(record.lastSynced?.logs["log-1"]).toEqual(entry.log);
-        expect(record.lastSynced?.tasks.t1).toEqual({ value: entry.taskAfter, updatedAt: entry.completedAt });
+        // The baseline is the server's stored rows from the post-CAS pull, not
+        // the journal's prediction of them.
+        expect(record.lastSynced?.timerState).toEqual(server.timerState);
+        expect(record.lastSynced?.logs["log-1"]).toEqual(server.logs["log-1"]);
+        expect(record.lastSynced?.tasks.t1).toEqual(server.tasks.t1);
         expect(record.state.tasks.t1.completed_pomodoros).toBe(1);
         expect(result.state.tasks.t1.completed_pomodoros).toBe(1);
+    });
+
+    it("completes from a rounded server task with no pending work and pushes nothing next", async () => {
+        const entry = completionEntry({
+            taskBefore: T("t1", { completed_pomodoros: 0.1 }),
+            taskAfter: T("t1", { completed_pomodoros: 0.1 + 0.2 }),
+        });
+        const baseline = snapshot({
+            tasks: { t1: { value: entry.taskBefore as Task, updatedAt: T1 } },
+            timerState: { value: entry.expectedTimerState, updatedAt: T1, completed: false },
+        });
+        const { remote, server } = makeRemote(baseline);
+        // The retired `real` column stored the same credit rounded to 0.3.
+        remote.completeTimer.mockImplementation(async (_ownerId, completedEntry) => {
+            const current = server.timerState.value;
+            if (current === null || current.timer === null) return false;
+            if (JSON.stringify(current.timer) !== JSON.stringify(completedEntry.expectedTimer)) return false;
+            if (completedEntry.taskAfter) {
+                server.tasks[completedEntry.taskAfter.id] = {
+                    value: { ...completedEntry.taskAfter, completed_pomodoros: 0.3 },
+                    updatedAt: completedEntry.completedAt,
+                };
+            }
+            server.logs[completedEntry.log.id] = clone(completedEntry.log);
+            server.timerState = {
+                value: clone(completedEntry.resultTimerState),
+                updatedAt: completedEntry.completedAt,
+                completed: true,
+            };
+            return true;
+        });
+        const store = new LocalStagingStore(makeStorage());
+        await seedCompletion(store, entry, baseline);
+
+        const coordinator = new SyncCoordinator(OWNER, store, remote, { now: () => NOW });
+        const result = await coordinator.sync({ reason: "manual" });
+
+        expect(remote.completeTimer).toHaveBeenCalledTimes(1);
+        expect(store.read(OWNER).pendingCompletions).toHaveLength(0);
+        expect(store.read(OWNER).lastSynced?.tasks.t1?.value.completed_pomodoros).toBe(0.3);
+        expect(result.pendingCount).toBe(0);
+        expect(store.pendingCount(OWNER)).toBe(0);
+        expect(remote.push).not.toHaveBeenCalled();
+
+        await coordinator.sync({ reason: "manual" });
+        expect(remote.push).not.toHaveBeenCalled();
     });
 
     it("installs a local-only generation before its CAS when the local timer wins LWW", async () => {

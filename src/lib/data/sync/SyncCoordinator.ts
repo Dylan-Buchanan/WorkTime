@@ -352,7 +352,7 @@ export class SyncCoordinator implements SyncExecutor {
         );
         await this.store.update(this.ownerId, (current) =>
             applied
-                ? applyCompletionWinner(current, entry)
+                ? applyCompletionWinner(current, entry, freshPull)
                 : applyCompletionLoser(current, entry, freshPull, now),
         );
     }
