@@ -1382,7 +1382,9 @@ function habitEntries(record: StagedOwnerRecord, base: SyncSnapshot, parts: Plan
                     updatedAt: recoveredEditTime(record.habitUpdatedAt[id], baseline?.updatedAt, now),
                 };
                 parts.habitUpserts.push(row);
-                parts.acknowledged.habitUpserts[id] = row;
+                // The acknowledged row is an independent copy so a later
+                // mutation of the sent row cannot rewrite the acknowledgement.
+                parts.acknowledged.habitUpserts[id] = { ...row };
             },
         });
     }
@@ -1416,7 +1418,8 @@ function todoEntries(record: StagedOwnerRecord, base: SyncSnapshot, parts: PlanP
                     updatedAt: recoveredEditTime(record.todoUpdatedAt[id], baseline?.updatedAt, now),
                 };
                 parts.todoUpserts.push(row);
-                parts.acknowledged.todoUpserts[id] = row;
+                // Independent copies: see the habit upsert above.
+                parts.acknowledged.todoUpserts[id] = { ...row };
             },
         });
     }
@@ -1527,7 +1530,9 @@ function versionedCollectionEntries<T extends object>(
                     updatedAt: recoveredEditTime(stamps[id], baseline?.updatedAt, now),
                 };
                 upserts.push(row);
-                upsertAcks[id] = row;
+                // Independent copies: the sent row and the acknowledgement must
+                // never share identity (#246 review).
+                upsertAcks[id] = { ...row };
             },
         });
     }
@@ -1736,7 +1741,8 @@ function planEntries(record: StagedOwnerRecord, parts: PlanParts): PlanEntry[] {
                     updatedAt: recoveredEditTime(record.taskUpdatedAt[id], baseline?.updatedAt, now),
                 };
                 parts.taskUpserts.push(row);
-                parts.acknowledged.taskUpserts[id] = row;
+                // Independent copies: see the habit upsert above.
+                parts.acknowledged.taskUpserts[id] = { ...row };
             },
         });
     }

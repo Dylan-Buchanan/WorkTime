@@ -289,7 +289,7 @@ export class SyncCoordinator implements SyncExecutor {
             const merged = mergePulledSnapshot(current, pulled, this.now());
             skipped.push(...merged.skipped);
             return merged.record;
-        });
+        }, { origin: "sync" });
 
         // 3. Resolve pending completion entries chronologically. Each entry may
         //    install a local-only generation only when the local timer LWW wins,
@@ -332,7 +332,7 @@ export class SyncCoordinator implements SyncExecutor {
                 // the acknowledged owner of this push.
                 if (current.lastSynced === null) return current;
                 return commitAcknowledgedPush(current, accepted, pushedSnapshotFromPlan(current, accepted));
-            });
+            }, { origin: "sync" });
         }
 
         // 5. Return the final local state, PM slice, pending count, and
@@ -363,7 +363,7 @@ export class SyncCoordinator implements SyncExecutor {
                     const merged = mergePulledSnapshot(current, recheck, now);
                     skipped.push(...merged.skipped);
                     return merged.record;
-                });
+                }, { origin: "sync" });
             }
             if (this.localTimerLwwWins(entry)) {
                 await this.remote.installTimerGeneration(this.ownerId, entry);
@@ -384,11 +384,12 @@ export class SyncCoordinator implements SyncExecutor {
             skipped.push(...merged.skipped);
             completionBaseline = merged.remoteBaseline;
             return merged.record;
-        });
+        }, { origin: "sync" });
         await this.store.update(this.ownerId, (current) =>
             applied
                 ? applyCompletionWinner(current, entry, completionBaseline)
                 : applyCompletionLoser(current, entry, completionBaseline, now),
+            { origin: "sync" },
         );
     }
 

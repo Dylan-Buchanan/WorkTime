@@ -6,6 +6,7 @@ import { SyncProvider } from "./SyncContext";
 import { TauriCloseProvider } from "./TauriCloseContext";
 import { InMemoryDataAccess } from "../lib/data/InMemoryDataAccess";
 import { stagingKey } from "../lib/data/staging/LocalStagingStore";
+import type { StoreChangeEvent } from "../lib/data/staging/LocalStagingStore";
 import { makeAppState, makeActiveTimer } from "../test/mockTauri";
 import { useLayoutEffect } from "react";
 import type { TimerTransitionEvent } from "./timerTransitions";
@@ -948,9 +949,9 @@ const OWNER = "owner-1";
  * in production.
  */
 class ContextFakeDataAccess extends InMemoryDataAccess {
-    private readonly revisionListeners = new Set<() => void>();
+    private readonly revisionListeners = new Set<(event: StoreChangeEvent) => void>();
 
-    subscribe(listener: () => void): () => void {
+    subscribe(listener: (event: StoreChangeEvent) => void): () => void {
         this.revisionListeners.add(listener);
         return () => this.revisionListeners.delete(listener);
     }
@@ -964,9 +965,10 @@ class ContextFakeDataAccess extends InMemoryDataAccess {
     }
 
     private notifyRevision(): void {
+        const event: StoreChangeEvent = { origin: "local" };
         for (const listener of [...this.revisionListeners]) {
             try {
-                listener();
+                listener(event);
             } catch {
                 // A subscriber failure must not break the revision reload.
             }

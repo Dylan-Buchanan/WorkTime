@@ -44,6 +44,7 @@ import type {
 } from "../../state/types";
 import type { Todo, TodoCompletion } from "../todos";
 import type { LocalStagingStore } from "./staging/LocalStagingStore";
+import type { StoreChangeEvent } from "./staging/LocalStagingStore";
 import { deepValuesEqual } from "./staging/serialization";
 import type { PendingTimerCompletion, StagedOwnerRecord } from "./staging/types";
 import { timerGenerationKey } from "./sync/timerCompletions";
@@ -973,6 +974,10 @@ export class StagedDataAccess implements DataAccess {
         return this.store.pendingCount(this.ownerId);
     }
 
+    pendingKeys(): ReadonlySet<string> {
+        return this.store.pendingKeys(this.ownerId);
+    }
+
     hasUnsyncedWork(): boolean {
         return this.store.hasUnsyncedWork(this.ownerId);
     }
@@ -985,7 +990,7 @@ export class StagedDataAccess implements DataAccess {
         this.store.replaceFromExternal(this.ownerId);
     }
 
-    subscribe(listener: () => void): () => void {
+    subscribe(listener: (event: StoreChangeEvent) => void): () => void {
         return this.store.subscribe(this.ownerId, listener);
     }
 }

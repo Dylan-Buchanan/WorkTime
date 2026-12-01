@@ -1255,6 +1255,22 @@ describe("StagedDataAccess", () => {
         expect(listener).toHaveBeenCalledTimes(1);
     });
 
+    it("exposes pending keys and notifies cross-tab reloads as external", async () => {
+        const { executor } = makeSyncExecutor();
+        const store = new LocalStagingStore(window.localStorage);
+        const data = new StagedDataAccess(OWNER_A, store, executor);
+        const events: string[] = [];
+        data.subscribe((event) => events.push(event.origin));
+
+        await data.createTask("Notify", 1);
+        expect(events).toEqual(["local"]);
+        expect(data.pendingKeys().size).toBe(data.pendingCount());
+        expect([...data.pendingKeys()]).toEqual([...store.pendingKeys(OWNER_A)]);
+
+        data.reloadFromStorage();
+        expect(events).toEqual(["local", "external"]);
+    });
+
     it("rejects a command when the storage write fails without persisting", async () => {
         const { executor } = makeSyncExecutor();
         const store = new LocalStagingStore(throwingStorage());

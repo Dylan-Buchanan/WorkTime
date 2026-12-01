@@ -55,7 +55,7 @@ describe("SyncControls", () => {
         await waitFor(() => expect(data.syncCalls.some((c) => c.reason === "manual")).toBe(true));
     });
 
-    it("shows a pending badge and disables while syncing", async () => {
+    it("holds the pending badge steady while syncing and adds a local edit (#247)", async () => {
         const gate = deferred();
         const data = new InMemoryDataAccess(makeAppState(), { onSync: () => gate.promise });
         await data.createTask("Pending", 1);
@@ -63,10 +63,19 @@ describe("SyncControls", () => {
         const button = screen.getByRole("button", { name: /sync data/i });
         expect(screen.getByTestId("pending-badge")).toHaveTextContent("1");
         expect(button).toBeDisabled();
+
+        // The badge keeps its pre-sync value and grows only for the new edit.
+        await act(async () => {
+            await data.createTask("During sync", 1);
+        });
+        expect(screen.getByTestId("pending-badge")).toHaveTextContent("2");
+        expect(button).toBeDisabled();
+
         await act(async () => {
             gate.resolve(undefined);
         });
         await waitFor(() => expect(button).not.toBeDisabled());
+        expect(screen.queryByTestId("pending-badge")).not.toBeInTheDocument();
     });
 
     it("shows the success live-region text after a clean sync", async () => {

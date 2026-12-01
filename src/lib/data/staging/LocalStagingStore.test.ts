@@ -9,6 +9,7 @@ import {
     stagingKey,
     stagingOwnerId,
     type StorageLike,
+    type StoreChangeOrigin,
 } from "./LocalStagingStore";
 import { parseStagedOwnerRecord, isSyncSnapshot, MAX_PENDING_COMPLETIONS, STAGING_SCHEMA_VERSION, StagingStorageError, type StagedOwnerRecord, type SyncSnapshot } from "./types";
 import { canonicalizeTimestampFields, VALUE_TIMESTAMP_FIELDS } from "../sync/timestamps";
@@ -714,6 +715,33 @@ describe("LocalStagingStore", () => {
 
         store.replaceFromExternal(OWNER_A);
         expect(listener).toHaveBeenCalledTimes(1);
+    });
+
+    it("reports the origin of each notification and defaults to local", async () => {
+        const store = new LocalStagingStore(window.localStorage);
+        const origins: StoreChangeOrigin[] = [];
+        store.subscribe(OWNER_A, (event) => origins.push(event.origin));
+
+        await store.update(OWNER_A, (r) => r);
+        await store.update(OWNER_A, (r) => r, { origin: "sync" });
+        await store.update(OWNER_A, (r) => r, { origin: "external" });
+        store.replaceFromExternal(OWNER_A);
+        await store.discardPendingChanges(OWNER_A);
+
+        expect(origins).toEqual(["local", "sync", "external", "external", "local"]);
+    });
+
+    it("exposes the pending rule's record keys", async () => {
+        const store = new LocalStagingStore(window.localStorage);
+        await seedInitialized(store, OWNER_A);
+        expect(store.pendingKeys(OWNER_A).size).toBe(0);
+        await store.update(OWNER_A, (r) => ({
+            ...r,
+            state: { ...r.state, tasks: { t1: { ...BASE_TASK, name: "Renamed" } } },
+            taskUpdatedAt: { t1: "2026-01-02T00:00:00.000000Z" },
+        }));
+        expect([...store.pendingKeys(OWNER_A)]).toEqual(["task:t1"]);
+        expect(store.pendingKeys(OWNER_A).size).toBe(store.pendingCount(OWNER_A));
     });
 
     it("does not notify when persistence fails and surfaces a blocking error", async () => {

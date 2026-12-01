@@ -132,7 +132,23 @@ function hasUninitializedStagedEdits(record: StagedOwnerRecord): boolean {
     );
 }
 
-type Listener = () => void;
+/**
+ * Who wrote a staged record: the sync coordinator's own bookkeeping (`"sync"`),
+ * a local command in this tab (`"local"`, the default), or another Surface's
+ * write observed through a storage refresh (`"external"`). The sync bar uses it
+ * to hold its pending badge steady while a sync runs.
+ */
+export type StoreChangeOrigin = "sync" | "local" | "external";
+
+export interface StoreChangeEvent {
+    origin: StoreChangeOrigin;
+}
+
+export interface StoreUpdateOptions {
+    origin?: StoreChangeOrigin;
+}
+
+type Listener = (event: StoreChangeEvent) => void;
 
 /**
  * Per-owner localStorage staging store. The persisted record is the only source
@@ -158,8 +174,9 @@ export class LocalStagingStore {
 
     /**
      * Re-reads the latest record immediately before applying the mutation,
-     * increments `revision`, persists, then notifies same-tab subscribers.
-     * Write failures surface as `StagingStorageError` and never notify.
+     * increments `revision`, persists, then notifies same-tab subscribers with
+     * the write's origin. Write failures surface as `StagingStorageError` and
+     * never notify.
      *
      * The per-owner record is shared by every PWA tab, so the whole
      * read-modify-write runs inside a cross-context lock scoped to the owner.
@@ -167,8 +184,15 @@ export class LocalStagingStore {
      * concurrent tab can never overwrite a newer record with a stale snapshot.
      * When the Web Locks API is unavailable (older webviews, tests) the write
      * falls back to the single-context path.
+     *
+     * `origin` defaults to `"local"`; the sync coordinator passes `"sync"` for
+     * its own merge/commit writes so the pending badge can ignore them.
      */
-    async update(ownerId: string, mutate: (current: StagedOwnerRecord) => StagedOwnerRecord): Promise<StagedOwnerRecord> {
+    async update(
+        ownerId: string,
+        mutate: (current: StagedOwnerRecord) => StagedOwnerRecord,
+        options?: StoreUpdateOptions,
+    ): Promise<StagedOwnerRecord> {
         const persisted = await this.withOwnerLock(ownerId, () => {
             const current = this.read(ownerId);
             const next = mutate(current);
@@ -203,7 +227,7 @@ export class LocalStagingStore {
             }
             return stored;
         });
-        this.notify(ownerId);
+        this.notify(ownerId, options?.origin ?? "local");
         return persisted;
     }
 
@@ -290,7 +314,7 @@ export class LocalStagingStore {
             }
             return stored;
         });
-        this.notify(ownerId);
+        this.notify(ownerId, "local");
         return persisted;
     }
 
@@ -311,12 +335,12 @@ export class LocalStagingStore {
     /** Re-reads after an external change and refreshes same-tab subscribers. */
     replaceFromExternal(ownerId: string): StagedOwnerRecord {
         const record = this.read(ownerId);
-        this.notify(ownerId);
+        this.notify(ownerId, "external");
         return record;
     }
 
     /** Subscribes a same-tab listener; returns an unsubscribe function. */
-    subscribe(ownerId: string, listener: () => void): () => void {
+    subscribe(ownerId: string, listener: Listener): () => void {
         let set = this.listeners.get(ownerId);
         if (!set) {
             set = new Set();
@@ -336,31 +360,39 @@ export class LocalStagingStore {
      * recovery banner and the native close warning there.
      */
     pendingCount(ownerId: string): number {
-        return pendingRecordKeys(this.read(ownerId)).size;
+        return this.pendingKeys(ownerId).size;
+    }
+
+    /** The one pending rule's records, one key each (see `pendingCount`). */
+    pendingKeys(ownerId: string): ReadonlySet<string> {
+        return pendingRecordKeys(this.read(ownerId));
     }
 
     hasPending(ownerId: string): boolean {
-        return this.pendingCount(ownerId) > 0;
+        return this.pendingKeys(ownerId).size > 0;
     }
 
     /**
      * True when a refresh would lose staged local work: there are pending
      * records, or the record has never synced and carries staged edits (the
-     * `unbootstrapped` flag or uninitialized goal/pet rows).
+     * `unbootstrapped` flag or uninitialized goal/pet rows). Before the first
+     * sync the pending rule is empty by construction, so it is never computed.
      */
     hasUnsyncedWork(ownerId: string): boolean {
         const record = this.read(ownerId);
-        if (pendingRecordKeys(record).size > 0) return true;
-        if (record.initialized && record.lastSynced !== null) return false;
-        return record.unbootstrapped || hasUninitializedStagedEdits(record);
+        if (!record.initialized || record.lastSynced === null) {
+            return record.unbootstrapped || hasUninitializedStagedEdits(record);
+        }
+        return pendingRecordKeys(record).size > 0;
     }
 
-    private notify(ownerId: string): void {
+    private notify(ownerId: string, origin: StoreChangeOrigin): void {
         const set = this.listeners.get(ownerId);
         if (!set) return;
+        const event: StoreChangeEvent = { origin };
         for (const listener of [...set]) {
             try {
-                listener();
+                listener(event);
             } catch {
                 // A subscriber failure must not break persistence or other listeners.
             }

@@ -1,8 +1,9 @@
 import { composeEnergyEntry } from "../../energy";
 import { describe, expect, it } from "vitest";
-import type { ActiveTimer, Goal, Habit, HabitCompletion, PetActivityRecord, PetProfile, PomodoroLogEntry, Task } from "../../../state/types";
+import type { ActiveTimer, Goal, Habit, HabitCompletion, PetActivityRecord, PetFixation, PetNapRecord, PetNotableEvent, PetProfile, PetScheduleItem, PetTrainingSkill, PetWeightEntry, PomodoroLogEntry, Task } from "../../../state/types";
 import { defaultAppState } from "../../engine";
 import { createGoal } from "../../goals/factories";
+import { buildGoalCheckInFixture, buildGoalFixture, buildGoalTrackerFixture } from "../../goals/testFixtures";
 import { LocalStagingStore } from "../staging/LocalStagingStore";
 import type { StagedOwnerRecord, SyncSnapshot, TimerStateSlice, PendingTimerCompletion } from "../staging/types";
 import type { PushPlan } from "./types";
@@ -2653,13 +2654,16 @@ function completionFixture(sequence = 1): PendingTimerCompletion {
 
 describe("pendingRecordKeys and the push plan share one rule", () => {
     it("maps plan entries one-to-one onto record keys across existing and new fixtures", () => {
-        const taskBaseline = snapshot({ tasks: { t1: { value: T("t1"), updatedAt: T1 } } });
-
         // Changed task plus a task tombstone.
+        const taskBaseline = snapshot({
+            tasks: { t1: { value: T("t1"), updatedAt: T1 }, t2: { value: T("t2"), updatedAt: T1 } },
+        });
         const changedTask = recordFromBaseline(taskBaseline, {
             state: { ...recordFromBaseline(taskBaseline).state, tasks: { t1: T("t1", { name: "Local" }) } },
             taskUpdatedAt: { t1: T2 },
+            taskTombstones: { t2: { id: "t2", deletedAt: T2 } },
         });
+        expect([...pendingRecordKeys(changedTask)].sort()).toEqual(["task:t1", "taskTombstone:t2"]);
         expectPlanMatchesKeys(changedTask);
 
         // A value equal to the Last-synced copy is not pending, whatever its stamp.
@@ -2744,6 +2748,157 @@ describe("pendingRecordKeys and the push plan share one rule", () => {
             petProfileTombstone: { id: "profile-1", deletedAt: T2 },
         });
         expectPlanMatchesKeys(mixed);
+    });
+
+    it("keeps one fixture per entity family in step with its plan entries", () => {
+        const baseState = recordFromBaseline(snapshot()).state;
+        const timer = makeTimer();
+        const energy = composeEnergyEntry({
+            workWindowId: "2026-01-02T00:00:00.000000Z",
+            prefill: { energy: 4, clarity: 3 },
+            explicit: {},
+            now: "2026-01-02T00:00:00.000000Z",
+        });
+        const scheduleItem: PetScheduleItem = {
+            id: "ps1", activityType: "potty", label: "Morning", flexibility: "fixed", priority: 0,
+            recurrence: { mode: "fixed-time", time: "08:00", startMinutes: 480, endMinutes: 510 },
+            isActive: true, createdAt: T1, updatedAt: T1,
+        };
+        const nap: PetNapRecord = { id: "nap1", start: T1, end: T2, createdAt: T1, updatedAt: T1 };
+        const weight: PetWeightEntry = { id: "w1", timestamp: T1, weight: 12.5, createdAt: T1, updatedAt: T1 };
+        const skill: PetTrainingSkill = {
+            id: "sk1", label: "Sit", notes: "", status: "introduced", resolvedAt: null,
+            createdAt: T1, updatedAt: T1,
+        };
+        const fixation: PetFixation = {
+            id: "fx1", label: "Vacuums", notes: "", resolvedAt: null, resolutionNote: "",
+            createdAt: T1, updatedAt: T1,
+        };
+        const notable: PetNotableEvent = {
+            id: "ne1", title: "First sit", notes: "", timestamp: T1, createdAt: T1, updatedAt: T1,
+        };
+        const tracker = buildGoalTrackerFixture({ id: "tracker-1" });
+        const goal = buildGoalFixture({ id: "goal-1", trackerId: "tracker-1" });
+        const checkIn = buildGoalCheckInFixture({ id: "check-1", goalId: "goal-1" });
+
+        const cases: Array<[string, StagedOwnerRecord]> = [
+            ["taskTombstone", recordFromBaseline(snapshot({ tasks: { t1: { value: T("t1"), updatedAt: T1 } } }), {
+                state: { ...baseState, tasks: {} },
+                taskTombstones: { t1: { id: "t1", deletedAt: T2 } },
+            })],
+            ["log", recordFromBaseline(snapshot(), {
+                state: { ...baseState, logs: [LOG("log-1")] },
+            })],
+            ["logTombstone", recordFromBaseline(snapshot({ logs: { "log-1": LOG("log-1") } }), {
+                state: { ...baseState, logs: [] },
+                logTombstones: { "log-1": { id: "log-1", deletedAt: T2 } },
+            })],
+            ["timer", recordFromBaseline(snapshot(), {
+                state: { ...baseState, active_task: "t1", timer },
+                timerUpdatedAt: T2,
+            })],
+            ["habitTombstone", recordFromBaseline(snapshot({ habits: { h1: { value: H("h1"), updatedAt: T1 } } }), {
+                habits: {},
+                habitTombstones: { h1: { id: "h1", deletedAt: T2 } },
+            })],
+            ["todo", recordFromBaseline(snapshot(), {
+                todos: { td1: TD("td1") },
+                todoUpdatedAt: { td1: T2 },
+            })],
+            ["todoTombstone", recordFromBaseline(snapshot({ todos: { td1: { value: TD("td1"), updatedAt: T1 } } }), {
+                todos: {},
+                todoTombstones: { td1: { id: "td1", deletedAt: T2 } },
+            })],
+            ["todoCompletion", recordFromBaseline(snapshot(), {
+                todoCompletions: { c1: TC("c1", "td1") },
+            })],
+            ["todoCompletionTombstone", recordFromBaseline(snapshot({ todoCompletions: { c1: TC("c1", "td1") } }), {
+                todoCompletions: {},
+                todoCompletionTombstones: { c1: { id: "c1", deletedAt: T2 } },
+            })],
+            ["energy", recordFromBaseline(snapshot(), {
+                energyEntries: { [energy.work_window_id]: energy },
+                energyUpdatedAt: { [energy.work_window_id]: T2 },
+            })],
+            ["petSchedule", recordFromBaseline(snapshot({ petScheduleItems: { ps1: { value: { ...scheduleItem }, updatedAt: T1 } } }), {
+                petScheduleItems: { ps1: { ...scheduleItem, label: "Evening" } },
+                petScheduleUpdatedAt: { ps1: T2 },
+            })],
+            ["petScheduleTombstone", recordFromBaseline(snapshot({ petScheduleItems: { ps1: { value: { ...scheduleItem }, updatedAt: T1 } } }), {
+                petScheduleItems: {},
+                petScheduleTombstones: { ps1: { id: "ps1", deletedAt: T2 } },
+            })],
+            ["petNap", recordFromBaseline(snapshot({ petNapRecords: { nap1: { value: { ...nap }, updatedAt: T1 } } }), {
+                petNapRecords: { nap1: { ...nap, end: null } },
+                petNapUpdatedAt: { nap1: T2 },
+            })],
+            ["petNapTombstone", recordFromBaseline(snapshot({ petNapRecords: { nap1: { value: { ...nap }, updatedAt: T1 } } }), {
+                petNapRecords: {},
+                petNapTombstones: { nap1: { id: "nap1", deletedAt: T2 } },
+            })],
+            ["petWeight", recordFromBaseline(snapshot({ petWeightEntries: { w1: { value: { ...weight }, updatedAt: T1 } } }), {
+                petWeightEntries: { w1: { ...weight, weight: 13 } },
+                petWeightUpdatedAt: { w1: T2 },
+            })],
+            ["petWeightTombstone", recordFromBaseline(snapshot({ petWeightEntries: { w1: { value: { ...weight }, updatedAt: T1 } } }), {
+                petWeightEntries: {},
+                petWeightTombstones: { w1: { id: "w1", deletedAt: T2 } },
+            })],
+            ["petTrainingSkill", recordFromBaseline(snapshot({ petTrainingSkills: { sk1: { value: { ...skill }, updatedAt: T1 } } }), {
+                petTrainingSkills: { sk1: { ...skill, status: "progressing" } },
+                petTrainingSkillUpdatedAt: { sk1: T2 },
+            })],
+            ["petTrainingSkillTombstone", recordFromBaseline(snapshot({ petTrainingSkills: { sk1: { value: { ...skill }, updatedAt: T1 } } }), {
+                petTrainingSkills: {},
+                petTrainingSkillTombstones: { sk1: { id: "sk1", deletedAt: T2 } },
+            })],
+            ["petFixation", recordFromBaseline(snapshot({ petFixations: { fx1: { value: { ...fixation }, updatedAt: T1 } } }), {
+                petFixations: { fx1: { ...fixation, resolvedAt: T2 } },
+                petFixationUpdatedAt: { fx1: T2 },
+            })],
+            ["petFixationTombstone", recordFromBaseline(snapshot({ petFixations: { fx1: { value: { ...fixation }, updatedAt: T1 } } }), {
+                petFixations: {},
+                petFixationTombstones: { fx1: { id: "fx1", deletedAt: T2 } },
+            })],
+            ["petNotableEvent", recordFromBaseline(snapshot({ petNotableEvents: { ne1: { value: { ...notable }, updatedAt: T1 } } }), {
+                petNotableEvents: { ne1: { ...notable, title: "First hike" } },
+                petNotableEventUpdatedAt: { ne1: T2 },
+            })],
+            ["petNotableEventTombstone", recordFromBaseline(snapshot({ petNotableEvents: { ne1: { value: { ...notable }, updatedAt: T1 } } }), {
+                petNotableEvents: {},
+                petNotableEventTombstones: { ne1: { id: "ne1", deletedAt: T2 } },
+            })],
+            ["goalTracker", recordFromBaseline(snapshot({ goalTrackers: { "tracker-1": { value: tracker, updatedAt: T1 } } }), {
+                goalTrackers: { "tracker-1": { ...tracker, name: "Renamed" } },
+                goalTrackerUpdatedAt: { "tracker-1": T2 },
+            })],
+            ["goalTrackerTombstone", recordFromBaseline(snapshot({ goalTrackers: { "tracker-1": { value: tracker, updatedAt: T1 } } }), {
+                goalTrackers: {},
+                goalTrackerTombstones: { "tracker-1": { id: "tracker-1", deletedAt: T2 } },
+            })],
+            ["goal", recordFromBaseline(snapshot({ goals: { "goal-1": { value: goal, updatedAt: T1 } } }), {
+                goals: { "goal-1": { ...goal, title: "Renamed" } },
+                goalUpdatedAt: { "goal-1": T2 },
+            })],
+            ["goalTombstone", recordFromBaseline(snapshot({ goals: { "goal-1": { value: goal, updatedAt: T1 } } }), {
+                goals: {},
+                goalTombstones: { "goal-1": { id: "goal-1", deletedAt: T2 } },
+            })],
+            ["goalCheckIn", recordFromBaseline(snapshot({ goalCheckIns: { "check-1": { value: checkIn, updatedAt: T1 } } }), {
+                goalCheckIns: { "check-1": { ...checkIn, did: "Shipped" } },
+                goalCheckInUpdatedAt: { "check-1": T2 },
+            })],
+            ["goalCheckInTombstone", recordFromBaseline(snapshot({ goalCheckIns: { "check-1": { value: checkIn, updatedAt: T1 } } }), {
+                goalCheckIns: {},
+                goalCheckInTombstones: { "check-1": { id: "check-1", deletedAt: T2 } },
+            })],
+        ];
+
+        for (const [label, record] of cases) {
+            // Each fixture must actually be pending, so no case passes vacuously.
+            expect({ label, pending: pendingRecordKeys(record).size > 0 }).toEqual({ label, pending: true });
+            expectPlanMatchesKeys(record);
+        }
     });
 
     it("counts a record edited during a sync and also sent by that sync once", () => {
