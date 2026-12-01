@@ -44,7 +44,22 @@ import type {
     Task,
 } from "../../state/types";
 import type { Todo, TodoCompletion } from "../todos";
-import type { CompleteTimerResult, DataAccess, FetchStateResult, SyncOptions, SyncResult, SyncedPMState } from "./DataAccess";
+import type {
+    CompleteTimerResult,
+    DataAccess,
+    FetchStateResult,
+    GoalChanges,
+    HabitChanges,
+    PetCollectionKind,
+    PetCollectionRecords,
+    SyncOptions,
+    SyncResult,
+    SyncedPMState,
+    TodoChanges,
+} from "./DataAccess";
+import { applyRecordChanges } from "./recordChanges";
+import type { RecordChanges } from "./recordChanges";
+import { canonicalizeTimestampFields, nowTimestamp, VALUE_TIMESTAMP_FIELDS } from "./sync/timestamps";
 import type { UnsyncedRecord } from "./sync/types";
 import { fallbackUnsyncedLabel, unsyncedReasonText } from "./sync/unsyncedLabels";
 import type { UnsyncedItem } from "./sync/unsyncedLabels";
@@ -213,6 +228,27 @@ export class InMemoryDataAccess implements DataAccess {
         return { state, value: clone(value) };
     }
 
+    /**
+     * Applies one id-keyed batch to a flat collection. An empty batch writes
+     * nothing, adds no Pending item and does not notify.
+     */
+    private commitCollection<Row extends { id: string }>(
+        rows: Row[],
+        changes: RecordChanges<Row>,
+        timestampFields: readonly string[],
+        commit: (rows: Row[]) => void,
+    ): void {
+        const stamp = nowTimestamp(this.now());
+        const current = Object.fromEntries(rows.map((row): [string, Row] => [row.id, row]));
+        const applied = applyRecordChanges(current, changes, stamp, {
+            canonicalize: (row) => canonicalizeTimestampFields(row, timestampFields),
+        });
+        if (applied.changed.size === 0 && applied.deleted.size === 0) return;
+        commit(Object.values(applied.values));
+        this.pending += 1;
+        this.notify();
+    }
+
     async fetchState(): Promise<FetchStateResult> {
         const maintained = getState(this.store.state);
         this.store.state = cloneAppState(maintained.state);
@@ -330,6 +366,38 @@ export class InMemoryDataAccess implements DataAccess {
         };
     }
 
+    /**
+     * Applies one habit/completion batch. Deletes cascade to the habit's
+     * completions and an orphan completion create is dropped; the fake has no
+     * tombstone transport state, so removal is the whole effect.
+     */
+    async applyHabitChanges(changes: HabitChanges): Promise<void> {
+        const stamp = nowTimestamp(this.now());
+        const habits = Object.fromEntries(this.store.habits.map((row): [string, Habit] => [row.id, row]));
+        const completions = Object.fromEntries(
+            this.store.habitCompletions.map((row): [string, HabitCompletion] => [row.id, row]),
+        );
+        const habitPlan = applyRecordChanges(habits, changes.habits ?? {}, stamp, {
+            canonicalize: (habit) => canonicalizeTimestampFields(habit, VALUE_TIMESTAMP_FIELDS.habit),
+        });
+        const completionPlan = applyRecordChanges(completions, changes.completions ?? {}, stamp, {
+            canonicalize: (completion) =>
+                canonicalizeTimestampFields(completion, VALUE_TIMESTAMP_FIELDS.habitCompletion),
+            acceptCreate: (completion) => habitPlan.values[completion.habitId] !== undefined,
+        });
+        if (
+            habitPlan.changed.size === 0 && habitPlan.deleted.size === 0 &&
+            completionPlan.changed.size === 0 && completionPlan.deleted.size === 0
+        ) {
+            return;
+        }
+        this.store.habits = Object.values(habitPlan.values);
+        this.store.habitCompletions = Object.values(completionPlan.values)
+            .filter((completion) => !habitPlan.deleted.has(completion.habitId));
+        this.pending += 1;
+        this.notify();
+    }
+
     async sync(options: SyncOptions): Promise<SyncResult> {
         this.syncCalls.push(options);
         if (this.onSync) await this.onSync(options);
@@ -370,6 +438,34 @@ export class InMemoryDataAccess implements DataAccess {
         return { todos: this.store.todos.map((todo) => clone(todo)), completions: this.store.todoCompletions.map((completion) => clone(completion)) };
     }
 
+    /** Applies one to-do/completion batch; deletes cascade to the to-do's completions. */
+    async applyTodoChanges(changes: TodoChanges): Promise<void> {
+        const stamp = nowTimestamp(this.now());
+        const todos = Object.fromEntries(this.store.todos.map((row): [string, Todo] => [row.id, row]));
+        const completions = Object.fromEntries(
+            this.store.todoCompletions.map((row): [string, TodoCompletion] => [row.id, row]),
+        );
+        const todoPlan = applyRecordChanges(todos, changes.todos ?? {}, stamp, {
+            canonicalize: (todo) => canonicalizeTimestampFields(todo, VALUE_TIMESTAMP_FIELDS.todo),
+        });
+        const completionPlan = applyRecordChanges(completions, changes.completions ?? {}, stamp, {
+            canonicalize: (completion) =>
+                canonicalizeTimestampFields(completion, VALUE_TIMESTAMP_FIELDS.todoCompletion),
+            acceptCreate: (completion) => todoPlan.values[completion.todoId] !== undefined,
+        });
+        if (
+            todoPlan.changed.size === 0 && todoPlan.deleted.size === 0 &&
+            completionPlan.changed.size === 0 && completionPlan.deleted.size === 0
+        ) {
+            return;
+        }
+        this.store.todos = Object.values(todoPlan.values);
+        this.store.todoCompletions = Object.values(completionPlan.values)
+            .filter((completion) => !todoPlan.deleted.has(completion.todoId));
+        this.pending += 1;
+        this.notify();
+    }
+
     async savePetActivityRecords(records: PetActivityRecord[]): Promise<void> {
         this.store.petActivityRecords = records.map((record) => clone(record));
         this.pending += 1;
@@ -378,6 +474,16 @@ export class InMemoryDataAccess implements DataAccess {
 
     async loadPetActivityRecords(): Promise<PetActivityRecord[]> {
         return this.store.petActivityRecords.map((record) => clone(record));
+    }
+
+    /** Applies one pet activity batch. */
+    async applyPetActivityChanges(changes: RecordChanges<PetActivityRecord>): Promise<void> {
+        this.commitCollection(
+            this.store.petActivityRecords,
+            changes,
+            VALUE_TIMESTAMP_FIELDS.petActivity,
+            (records) => { this.store.petActivityRecords = records; },
+        );
     }
 
     async savePetProfile(profile: PetProfile | null): Promise<void> {
@@ -480,8 +586,116 @@ export class InMemoryDataAccess implements DataAccess {
         return this.store.petNotableEvents.map((event) => clone(event));
     }
 
+    /** Applies one pet collection batch for the selected kind. */
+    async applyPetCollectionChanges<K extends PetCollectionKind>(
+        kind: K,
+        changes: RecordChanges<PetCollectionRecords[K]>,
+    ): Promise<void> {
+        switch (kind) {
+            case "schedule":
+                this.commitCollection(
+                    this.store.petScheduleItems,
+                    changes as unknown as RecordChanges<PetScheduleItem>,
+                    VALUE_TIMESTAMP_FIELDS.petSchedule,
+                    (rows) => { this.store.petScheduleItems = rows; },
+                );
+                return;
+            case "nap":
+                this.commitCollection(
+                    this.store.petNapRecords,
+                    changes as unknown as RecordChanges<PetNapRecord>,
+                    VALUE_TIMESTAMP_FIELDS.petNap,
+                    (rows) => { this.store.petNapRecords = rows; },
+                );
+                return;
+            case "weight":
+                this.commitCollection(
+                    this.store.petWeightEntries,
+                    changes as unknown as RecordChanges<PetWeightEntry>,
+                    VALUE_TIMESTAMP_FIELDS.petWeight,
+                    (rows) => { this.store.petWeightEntries = rows; },
+                );
+                return;
+            case "trainingSkill":
+                this.commitCollection(
+                    this.store.petTrainingSkills,
+                    changes as unknown as RecordChanges<PetTrainingSkill>,
+                    VALUE_TIMESTAMP_FIELDS.petTrainingSkill,
+                    (rows) => { this.store.petTrainingSkills = rows; },
+                );
+                return;
+            case "fixation":
+                this.commitCollection(
+                    this.store.petFixations,
+                    changes as unknown as RecordChanges<PetFixation>,
+                    VALUE_TIMESTAMP_FIELDS.petFixation,
+                    (rows) => { this.store.petFixations = rows; },
+                );
+                return;
+            case "notableEvent":
+                this.commitCollection(
+                    this.store.petNotableEvents,
+                    changes as unknown as RecordChanges<PetNotableEvent>,
+                    VALUE_TIMESTAMP_FIELDS.petNotableEvent,
+                    (rows) => { this.store.petNotableEvents = rows; },
+                );
+                return;
+        }
+    }
+
     async loadGoals(): Promise<{ trackers: GoalTracker[]; goals: Goal[]; checkIns: GoalCheckIn[] }> {
         return clone({ trackers: this.store.goalTrackers, goals: this.store.goals, checkIns: this.store.goalCheckIns });
+    }
+
+    /** Applies one tracker/goal/check-in batch with the same guards as `saveGoals`. */
+    async applyGoalChanges(changes: GoalChanges): Promise<void> {
+        const stamp = nowTimestamp(this.now());
+        const trackers = applyRecordChanges(
+            Object.fromEntries(this.store.goalTrackers.map((row): [string, GoalTracker] => [row.id, row])),
+            changes.trackers ?? {},
+            stamp,
+            { canonicalize: (row) => canonicalizeTimestampFields(row, VALUE_TIMESTAMP_FIELDS.goalTracker) },
+        );
+        const goals = applyRecordChanges(
+            Object.fromEntries(this.store.goals.map((row): [string, Goal] => [row.id, row])),
+            changes.goals ?? {},
+            stamp,
+            { canonicalize: (row) => canonicalizeTimestampFields(row, VALUE_TIMESTAMP_FIELDS.goal) },
+        );
+        const checkIns = applyRecordChanges(
+            Object.fromEntries(this.store.goalCheckIns.map((row): [string, GoalCheckIn] => [row.id, row])),
+            changes.checkIns ?? {},
+            stamp,
+            { canonicalize: (row) => canonicalizeTimestampFields(row, VALUE_TIMESTAMP_FIELDS.goalCheckIn) },
+        );
+
+        for (const id of trackers.changed.keys()) {
+            const tracker = trackers.values[id];
+            if (!isGoalTracker(tracker)) throw new RangeError("Invalid goals payload");
+            const previous = this.store.goalTrackers.find((row) => row.id === id)?.lastBuiltPeriodStart;
+            if (previous && (!tracker.lastBuiltPeriodStart || tracker.lastBuiltPeriodStart < previous)) {
+                throw new RangeError("lastBuiltPeriodStart cannot move backwards");
+            }
+        }
+        for (const id of goals.changed.keys()) {
+            if (!isGoal(goals.values[id])) throw new RangeError("Invalid goals payload");
+        }
+        for (const id of checkIns.changed.keys()) {
+            if (!isGoalCheckIn(checkIns.values[id])) throw new RangeError("Invalid goals payload");
+        }
+
+        if (
+            trackers.changed.size === 0 && trackers.deleted.size === 0 &&
+            goals.changed.size === 0 && goals.deleted.size === 0 &&
+            checkIns.changed.size === 0 && checkIns.deleted.size === 0
+        ) {
+            return;
+        }
+        this.store.goalTrackers = Object.values(trackers.values);
+        this.store.goals = Object.values(goals.values);
+        this.store.goalCheckIns = Object.values(checkIns.values);
+        this.pending += 1;
+        this.notify();
     }
 
     async saveGoals(trackers: GoalTracker[], goals: Goal[], checkIns: GoalCheckIn[]): Promise<void> {

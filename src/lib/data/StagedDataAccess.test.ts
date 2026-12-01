@@ -7,11 +7,17 @@ import { StagedDataAccess } from "./StagedDataAccess";
 import type { SyncExecutor, SyncOptions, SyncResult } from "./DataAccess";
 import { makeActiveTimer, makeAppState, defaultSettings } from "../../test/mockTauri";
 import { applyCompletionWinner, completionRpcPayload } from "./sync/timerCompletions";
-import { buildPushPlan } from "./sync/merge";
+import { buildPushPlan, pendingRecordKeys } from "./sync/merge";
 import { timerGenerationKey } from "./sync/timerCompletions";
-import { nowTimestamp } from "./sync/timestamps";
+import { canonicalizeTimestampFields, nowTimestamp, VALUE_TIMESTAMP_FIELDS } from "./sync/timestamps";
+import type { StagedOwnerRecord } from "./staging/types";
+import type { RecordChanges } from "./recordChanges";
+import { createGoal, createGoalCheckIn, createGoalTracker } from "../goals/factories";
 import type {
     ActiveTimer,
+    Goal,
+    GoalCheckIn,
+    GoalTracker,
     Habit,
     HabitCompletion,
     PetActivityRecord,
@@ -1428,6 +1434,673 @@ it.each(["switch", "finalize"])("journals an engine-internal expired %s so a sta
     expect(repaired.state.tasks.t1.completed_pomodoros).toBe(1);
     expect(repaired.state.current_cycle_pomodoros).toBe(1);
 });
+
+type BatchRow = { id: string } & Record<string, unknown>;
+
+type BatchRecordKey =
+    | "habits"
+    | "todos"
+    | "goalTrackers"
+    | "goals"
+    | "goalCheckIns"
+    | "petActivityRecords"
+    | "petScheduleItems"
+    | "petNapRecords"
+    | "petWeightEntries"
+    | "petTrainingSkills"
+    | "petFixations"
+    | "petNotableEvents";
+
+type BatchStampKey =
+    | "habitUpdatedAt"
+    | "todoUpdatedAt"
+    | "goalTrackerUpdatedAt"
+    | "goalUpdatedAt"
+    | "goalCheckInUpdatedAt"
+    | "petActivityUpdatedAt"
+    | "petScheduleUpdatedAt"
+    | "petNapUpdatedAt"
+    | "petWeightUpdatedAt"
+    | "petTrainingSkillUpdatedAt"
+    | "petFixationUpdatedAt"
+    | "petNotableEventUpdatedAt";
+
+type BatchTombstoneKey =
+    | "habitTombstones"
+    | "todoTombstones"
+    | "goalTrackerTombstones"
+    | "goalTombstones"
+    | "goalCheckInTombstones"
+    | "petActivityTombstones"
+    | "petScheduleTombstones"
+    | "petNapTombstones"
+    | "petWeightTombstones"
+    | "petTrainingSkillTombstones"
+    | "petFixationTombstones"
+    | "petNotableEventTombstones";
+
+interface StagedBatchSpec {
+    label: string;
+    recordKey: BatchRecordKey;
+    stampKey: BatchStampKey;
+    tombstoneKey: BatchTombstoneKey;
+    baselineKey: keyof SyncSnapshot;
+    pendingPrefix: string;
+    valueCarriesUpdatedAt: boolean;
+    make: (id: string, overrides?: Record<string, unknown>) => BatchRow;
+    apply: (data: StagedDataAccess, changes: RecordChanges<BatchRow>) => Promise<void>;
+    patchField: string;
+    patchValue: unknown;
+    concurrentField: string;
+    concurrentValue: unknown;
+}
+
+const BATCH_T0 = "2026-01-01T00:00:00.000000Z";
+const BATCH_NOW = "2026-01-02T00:00:00.000000Z";
+const BATCH_T0_DATE = new Date("2026-01-01T00:00:00.000Z");
+
+function asBatchRow(value: unknown): BatchRow {
+    return value as BatchRow;
+}
+
+function batchRows(record: StagedOwnerRecord, spec: StagedBatchSpec): Record<string, BatchRow> {
+    return record[spec.recordKey] as unknown as Record<string, BatchRow>;
+}
+
+function batchStamps(record: StagedOwnerRecord, spec: StagedBatchSpec): Record<string, string> {
+    return record[spec.stampKey];
+}
+
+function batchTombstones(record: StagedOwnerRecord, spec: StagedBatchSpec): Record<string, { id: string; deletedAt: string }> {
+    return record[spec.tombstoneKey];
+}
+
+function stagedBatchSpecs(): StagedBatchSpec[] {
+    type PetCollectionOverrides = Record<string, unknown>;
+    return [
+        {
+            label: "habits",
+            recordKey: "habits",
+            stampKey: "habitUpdatedAt",
+            tombstoneKey: "habitTombstones",
+            baselineKey: "habits",
+            pendingPrefix: "habit",
+            valueCarriesUpdatedAt: true,
+            make: (id, overrides = {}) => asBatchRow(H(id, overrides as Partial<Habit>)),
+            apply: (data, changes) => data.applyHabitChanges({ habits: changes as unknown as RecordChanges<Habit> }),
+            patchField: "name",
+            patchValue: "Patched habit",
+            concurrentField: "description",
+            concurrentValue: "From another surface",
+        },
+        {
+            label: "to-dos",
+            recordKey: "todos",
+            stampKey: "todoUpdatedAt",
+            tombstoneKey: "todoTombstones",
+            baselineKey: "todos",
+            pendingPrefix: "todo",
+            valueCarriesUpdatedAt: true,
+            make: (id, overrides = {}) => asBatchRow(TD(id, overrides as Partial<Todo>)),
+            apply: (data, changes) => data.applyTodoChanges({ todos: changes as unknown as RecordChanges<Todo> }),
+            patchField: "title",
+            patchValue: "Patched todo",
+            concurrentField: "dueDate",
+            concurrentValue: "2026-02-01",
+        },
+        {
+            label: "goal trackers",
+            recordKey: "goalTrackers",
+            stampKey: "goalTrackerUpdatedAt",
+            tombstoneKey: "goalTrackerTombstones",
+            baselineKey: "goalTrackers",
+            pendingPrefix: "goalTracker",
+            valueCarriesUpdatedAt: true,
+            make: (id, overrides = {}) => asBatchRow(canonicalizeTimestampFields(createGoalTracker({
+                name: `Tracker ${id}`,
+                cadence: { kind: "every-n-weeks", weekday: 0, intervalWeeks: 2 },
+                cadenceAnchorAt: "2026-10-04",
+                ...(overrides as Partial<GoalTracker>),
+            }, BATCH_T0_DATE, id), VALUE_TIMESTAMP_FIELDS.goalTracker)),
+            apply: (data, changes) =>
+                data.applyGoalChanges({ trackers: changes as unknown as RecordChanges<GoalTracker> }),
+            patchField: "name",
+            patchValue: "Patched tracker",
+            concurrentField: "purpose",
+            concurrentValue: "From another surface",
+        },
+        {
+            label: "goals",
+            recordKey: "goals",
+            stampKey: "goalUpdatedAt",
+            tombstoneKey: "goalTombstones",
+            baselineKey: "goals",
+            pendingPrefix: "goal",
+            valueCarriesUpdatedAt: true,
+            make: (id, overrides = {}) => asBatchRow(canonicalizeTimestampFields(createGoal({
+                trackerId: "tracker-base",
+                title: `Goal ${id}`,
+                ...(overrides as Partial<Goal>),
+            }, BATCH_T0_DATE, id), VALUE_TIMESTAMP_FIELDS.goal)),
+            apply: (data, changes) => data.applyGoalChanges({ goals: changes as unknown as RecordChanges<Goal> }),
+            patchField: "title",
+            patchValue: "Patched goal",
+            concurrentField: "notes",
+            concurrentValue: "From another surface",
+        },
+        {
+            label: "goal check-ins",
+            recordKey: "goalCheckIns",
+            stampKey: "goalCheckInUpdatedAt",
+            tombstoneKey: "goalCheckInTombstones",
+            baselineKey: "goalCheckIns",
+            pendingPrefix: "goalCheckIn",
+            valueCarriesUpdatedAt: true,
+            make: (id, overrides = {}) => asBatchRow(canonicalizeTimestampFields(createGoalCheckIn({
+                goalId: "goal-base",
+                periodStart: "2026-10-04",
+                ...(overrides as Partial<GoalCheckIn>),
+            }, BATCH_T0_DATE, id), VALUE_TIMESTAMP_FIELDS.goalCheckIn)),
+            apply: (data, changes) =>
+                data.applyGoalChanges({ checkIns: changes as unknown as RecordChanges<GoalCheckIn> }),
+            patchField: "did",
+            patchValue: "Patched progress",
+            concurrentField: "current",
+            concurrentValue: "From another surface",
+        },
+        {
+            label: "pet activity",
+            recordKey: "petActivityRecords",
+            stampKey: "petActivityUpdatedAt",
+            tombstoneKey: "petActivityTombstones",
+            baselineKey: "petActivityRecords",
+            pendingPrefix: "petActivity",
+            valueCarriesUpdatedAt: false,
+            make: (id, overrides: PetCollectionOverrides = {}) =>
+                asBatchRow(PA(id, "potty", overrides as Partial<PetActivityRecord>)),
+            apply: (data, changes) =>
+                data.applyPetActivityChanges(changes as unknown as RecordChanges<PetActivityRecord>),
+            patchField: "durationMinutes",
+            patchValue: 15,
+            concurrentField: "timestamp",
+            concurrentValue: "2026-01-01T09:30:00.000000Z",
+        },
+        {
+            label: "pet schedule items",
+            recordKey: "petScheduleItems",
+            stampKey: "petScheduleUpdatedAt",
+            tombstoneKey: "petScheduleTombstones",
+            baselineKey: "petScheduleItems",
+            pendingPrefix: "petSchedule",
+            valueCarriesUpdatedAt: true,
+            make: (id, overrides = {}) => asBatchRow(PSI(id, overrides as Partial<PetScheduleItem>)),
+            apply: (data, changes) =>
+                data.applyPetCollectionChanges("schedule", changes as unknown as RecordChanges<PetScheduleItem>),
+            patchField: "label",
+            patchValue: "Patched schedule",
+            concurrentField: "priority",
+            concurrentValue: 9,
+        },
+        {
+            label: "pet naps",
+            recordKey: "petNapRecords",
+            stampKey: "petNapUpdatedAt",
+            tombstoneKey: "petNapTombstones",
+            baselineKey: "petNapRecords",
+            pendingPrefix: "petNap",
+            valueCarriesUpdatedAt: true,
+            make: (id, overrides = {}) => asBatchRow(PN(id, overrides as Partial<PetNapRecord>)),
+            apply: (data, changes) =>
+                data.applyPetCollectionChanges("nap", changes as unknown as RecordChanges<PetNapRecord>),
+            patchField: "end",
+            patchValue: "2026-01-01T13:45:00.000000Z",
+            concurrentField: "start",
+            concurrentValue: "2026-01-01T12:30:00.000000Z",
+        },
+        {
+            label: "pet weight entries",
+            recordKey: "petWeightEntries",
+            stampKey: "petWeightUpdatedAt",
+            tombstoneKey: "petWeightTombstones",
+            baselineKey: "petWeightEntries",
+            pendingPrefix: "petWeight",
+            valueCarriesUpdatedAt: true,
+            make: (id, overrides = {}) => asBatchRow(PW(id, overrides as Partial<PetWeightEntry>)),
+            apply: (data, changes) =>
+                data.applyPetCollectionChanges("weight", changes as unknown as RecordChanges<PetWeightEntry>),
+            patchField: "weight",
+            patchValue: 5.5,
+            concurrentField: "timestamp",
+            concurrentValue: "2026-01-01T09:30:00.000000Z",
+        },
+        {
+            label: "pet training skills",
+            recordKey: "petTrainingSkills",
+            stampKey: "petTrainingSkillUpdatedAt",
+            tombstoneKey: "petTrainingSkillTombstones",
+            baselineKey: "petTrainingSkills",
+            pendingPrefix: "petTrainingSkill",
+            valueCarriesUpdatedAt: true,
+            make: (id, overrides = {}) => asBatchRow(PK(id, overrides as Partial<PetTrainingSkill>)),
+            apply: (data, changes) =>
+                data.applyPetCollectionChanges("trainingSkill", changes as unknown as RecordChanges<PetTrainingSkill>),
+            patchField: "label",
+            patchValue: "Patched skill",
+            concurrentField: "notes",
+            concurrentValue: "From another surface",
+        },
+        {
+            label: "pet fixations",
+            recordKey: "petFixations",
+            stampKey: "petFixationUpdatedAt",
+            tombstoneKey: "petFixationTombstones",
+            baselineKey: "petFixations",
+            pendingPrefix: "petFixation",
+            valueCarriesUpdatedAt: true,
+            make: (id, overrides = {}) => asBatchRow(PF(id, overrides as Partial<PetFixation>)),
+            apply: (data, changes) =>
+                data.applyPetCollectionChanges("fixation", changes as unknown as RecordChanges<PetFixation>),
+            patchField: "label",
+            patchValue: "Patched fixation",
+            concurrentField: "notes",
+            concurrentValue: "From another surface",
+        },
+        {
+            label: "pet notable events",
+            recordKey: "petNotableEvents",
+            stampKey: "petNotableEventUpdatedAt",
+            tombstoneKey: "petNotableEventTombstones",
+            baselineKey: "petNotableEvents",
+            pendingPrefix: "petNotableEvent",
+            valueCarriesUpdatedAt: true,
+            make: (id, overrides = {}) => asBatchRow(PE(id, overrides as Partial<PetNotableEvent>)),
+            apply: (data, changes) =>
+                data.applyPetCollectionChanges("notableEvent", changes as unknown as RecordChanges<PetNotableEvent>),
+            patchField: "title",
+            patchValue: "Patched event",
+            concurrentField: "notes",
+            concurrentValue: "From another surface",
+        },
+    ];
+}
+
+const BATCH_IDS = ["r1", "r2", "r3", "r4", "r5"];
+const BATCH_TIMER_STATE = {
+    value: { active_task: null, current_cycle_pomodoros: 0, timer: null },
+    updatedAt: BATCH_T0,
+    completed: false,
+};
+
+/** An initialized baseline whose timer slice matches the default app state. */
+function batchBaseline(overrides: Partial<SyncSnapshot> = {}): SyncSnapshot {
+    return makeBaseline(null, { timerState: BATCH_TIMER_STATE, ...overrides });
+}
+
+function patchedRow(spec: StagedBatchSpec, base = spec.make("r1")): BatchRow {
+    return {
+        ...base,
+        [spec.patchField]: spec.patchValue,
+        ...(spec.valueCarriesUpdatedAt ? { updatedAt: BATCH_NOW } : {}),
+    };
+}
+
+async function seedBatch(store: LocalStagingStore, spec: StagedBatchSpec, ids: string[]): Promise<void> {
+    await store.update(OWNER_A, (current) => {
+        const values = Object.fromEntries(ids.map((id) => [id, spec.make(id)]));
+        const baseline = Object.fromEntries(
+            ids.map((id) => [id, { value: spec.make(id), updatedAt: BATCH_T0 }]),
+        );
+        return {
+            ...current,
+            initialized: true,
+            lastSynced: batchBaseline({ [spec.baselineKey]: baseline } as Partial<SyncSnapshot>),
+            [spec.recordKey]: values,
+            [spec.stampKey]: Object.fromEntries(ids.map((id) => [id, BATCH_T0])),
+            [spec.tombstoneKey]: {},
+        } as unknown as StagedOwnerRecord;
+    });
+}
+
+describe("batch record changes", () => {
+    it.each(stagedBatchSpecs())(
+        "$label: patches only the listed fields over the latest stored value",
+        async (spec) => {
+            const { executor } = makeSyncExecutor();
+            const store = new LocalStagingStore(window.localStorage);
+            const data = new StagedDataAccess(OWNER_A, store, executor, { now: () => new Date(BATCH_NOW) });
+            await seedBatch(store, spec, BATCH_IDS);
+            // Another Surface changed a field of the same record before this save.
+            await store.update(OWNER_A, (current) => {
+                const rows = { ...batchRows(current, spec) };
+                rows.r1 = { ...rows.r1, [spec.concurrentField]: spec.concurrentValue };
+                return { ...current, [spec.recordKey]: rows } as unknown as StagedOwnerRecord;
+            });
+
+            const update = vi.spyOn(store, "update");
+            await spec.apply(data, {
+                patch: [{ id: "r1", fields: { [spec.patchField]: spec.patchValue }, base: spec.make("r1") }],
+            });
+
+            const record = store.read(OWNER_A);
+            expect(update).toHaveBeenCalledTimes(1);
+            expect(batchRows(record, spec).r1).toEqual({
+                ...patchedRow(spec),
+                [spec.concurrentField]: spec.concurrentValue,
+            });
+            expect(batchStamps(record, spec).r1).toBe(BATCH_NOW);
+        },
+    );
+
+    it.each(stagedBatchSpecs())("$label: untouched records keep their stamps", async (spec) => {
+        const { executor } = makeSyncExecutor();
+        const store = new LocalStagingStore(window.localStorage);
+        const data = new StagedDataAccess(OWNER_A, store, executor, { now: () => new Date(BATCH_NOW) });
+        await seedBatch(store, spec, BATCH_IDS);
+
+        await spec.apply(data, {
+            patch: [{ id: "r1", fields: { [spec.patchField]: spec.patchValue }, base: spec.make("r1") }],
+        });
+
+        const record = store.read(OWNER_A);
+        for (const id of ["r2", "r3", "r4", "r5"]) {
+            expect(batchRows(record, spec)[id]).toEqual(spec.make(id));
+            expect(batchStamps(record, spec)[id]).toBe(BATCH_T0);
+        }
+    });
+
+    it.each(stagedBatchSpecs())(
+        "$label: a patch on a missing record recreates it and clears the tombstone",
+        async (spec) => {
+            const { executor } = makeSyncExecutor();
+            const store = new LocalStagingStore(window.localStorage);
+            const data = new StagedDataAccess(OWNER_A, store, executor, { now: () => new Date(BATCH_NOW) });
+            await seedBatch(store, spec, BATCH_IDS);
+            await store.update(OWNER_A, (current) => {
+                const rows = { ...batchRows(current, spec) };
+                delete rows.r1;
+                const stamps = { ...batchStamps(current, spec) };
+                delete stamps.r1;
+                return {
+                    ...current,
+                    [spec.recordKey]: rows,
+                    [spec.stampKey]: stamps,
+                    [spec.tombstoneKey]: {
+                        ...batchTombstones(current, spec),
+                        r1: { id: "r1", deletedAt: BATCH_T0 },
+                    },
+                } as unknown as StagedOwnerRecord;
+            });
+            const base = spec.make("r1");
+
+            await spec.apply(data, { patch: [{ id: "r1", fields: { [spec.patchField]: spec.patchValue }, base }] });
+
+            const record = store.read(OWNER_A);
+            expect(batchRows(record, spec).r1).toEqual(patchedRow(spec, base));
+            expect(batchStamps(record, spec).r1).toBe(BATCH_NOW);
+            expect(batchTombstones(record, spec).r1).toBeUndefined();
+        },
+    );
+
+    it.each(stagedBatchSpecs())("$label: deletes stored ids and ignores unknown ones", async (spec) => {
+        const { executor } = makeSyncExecutor();
+        const store = new LocalStagingStore(window.localStorage);
+        const data = new StagedDataAccess(OWNER_A, store, executor, { now: () => new Date(BATCH_NOW) });
+        await seedBatch(store, spec, BATCH_IDS);
+
+        await spec.apply(data, { delete: ["r3", "not-stored"] });
+
+        const record = store.read(OWNER_A);
+        expect(batchRows(record, spec).r3).toBeUndefined();
+        expect(batchStamps(record, spec).r3).toBeUndefined();
+        expect(batchTombstones(record, spec).r3).toEqual({ id: "r3", deletedAt: BATCH_NOW });
+        expect(batchTombstones(record, spec)["not-stored"]).toBeUndefined();
+    });
+
+    it.each(stagedBatchSpecs())("$label: creates records with a stamp and a pending key", async (spec) => {
+        const { executor } = makeSyncExecutor();
+        const store = new LocalStagingStore(window.localStorage);
+        const data = new StagedDataAccess(OWNER_A, store, executor, { now: () => new Date(BATCH_NOW) });
+        await seedBatch(store, spec, BATCH_IDS);
+        const created = spec.make("r6");
+
+        await spec.apply(data, { create: [created] });
+
+        const record = store.read(OWNER_A);
+        expect(batchRows(record, spec).r6).toEqual({
+            ...created,
+            ...(spec.valueCarriesUpdatedAt ? { updatedAt: BATCH_NOW } : {}),
+        });
+        expect(batchStamps(record, spec).r6).toBe(BATCH_NOW);
+        expect([...pendingRecordKeys(record)]).toEqual([`${spec.pendingPrefix}:r6`]);
+    });
+
+    it.each(stagedBatchSpecs())(
+        "$label: a one-record patch leaves exactly that record pending",
+        async (spec) => {
+            const { executor } = makeSyncExecutor();
+            const store = new LocalStagingStore(window.localStorage);
+            const data = new StagedDataAccess(OWNER_A, store, executor, { now: () => new Date(BATCH_NOW) });
+            await seedBatch(store, spec, BATCH_IDS);
+            expect(pendingRecordKeys(store.read(OWNER_A)).size).toBe(0);
+
+            await spec.apply(data, {
+                patch: [{ id: "r1", fields: { [spec.patchField]: spec.patchValue }, base: spec.make("r1") }],
+            });
+
+            expect([...pendingRecordKeys(store.read(OWNER_A))]).toEqual([`${spec.pendingPrefix}:r1`]);
+        },
+    );
+
+    it.each(stagedBatchSpecs())("$label: an empty batch writes nothing and does not notify", async (spec) => {
+        const { executor } = makeSyncExecutor();
+        const storage: StorageLike = {
+            getItem: (key) => window.localStorage.getItem(key),
+            setItem: vi.fn((key, value) => window.localStorage.setItem(key, value)),
+            removeItem: (key) => window.localStorage.removeItem(key),
+        };
+        const store = new LocalStagingStore(storage);
+        const data = new StagedDataAccess(OWNER_A, store, executor, { now: () => new Date(BATCH_NOW) });
+        await seedBatch(store, spec, BATCH_IDS);
+        const update = vi.spyOn(store, "update");
+        const listener = vi.fn();
+        const unsubscribe = data.subscribe(listener);
+        const before = store.read(OWNER_A);
+        vi.mocked(storage.setItem).mockClear();
+
+        await spec.apply(data, {});
+        await spec.apply(data, { create: [], patch: [], delete: [] });
+        await spec.apply(data, { delete: ["not-stored"] });
+
+        expect(update).not.toHaveBeenCalled();
+        expect(storage.setItem).not.toHaveBeenCalled();
+        expect(listener).not.toHaveBeenCalled();
+        expect(store.read(OWNER_A)).toEqual(before);
+        unsubscribe();
+    });
+
+    it("deleting a habit tombstones its completions with provenance", async () => {
+        const { executor } = makeSyncExecutor();
+        const store = new LocalStagingStore(window.localStorage);
+        const data = new StagedDataAccess(OWNER_A, store, executor, { now: () => new Date(BATCH_NOW) });
+        await store.update(OWNER_A, (current) => ({
+            ...current,
+            initialized: true,
+            lastSynced: batchBaseline({
+                habits: {
+                    h1: { value: H("h1"), updatedAt: BATCH_T0 },
+                    h2: { value: H("h2"), updatedAt: BATCH_T0 },
+                },
+                habitCompletions: { c1: HC("c1", "h1"), c2: HC("c2", "h1"), c3: HC("c3", "h2") },
+            }),
+            habits: { h1: H("h1"), h2: H("h2") },
+            habitCompletions: { c1: HC("c1", "h1"), c2: HC("c2", "h1"), c3: HC("c3", "h2") },
+            habitUpdatedAt: { h1: BATCH_T0, h2: BATCH_T0 },
+        }));
+
+        await data.applyHabitChanges({ habits: { delete: ["h1"] } });
+
+        const record = store.read(OWNER_A);
+        expect(record.habits.h1).toBeUndefined();
+        expect(record.habitCompletions.c1).toBeUndefined();
+        expect(record.habitCompletions.c2).toBeUndefined();
+        expect(record.habitCompletions.c3).toBeDefined();
+        expect(record.habitTombstones.h1).toEqual({ id: "h1", deletedAt: BATCH_NOW });
+        expect(record.habitCompletionTombstones.c1).toEqual({ id: "c1", deletedAt: BATCH_NOW, habitId: "h1" });
+        expect(record.habitCompletionTombstones.c2).toEqual({ id: "c2", deletedAt: BATCH_NOW, habitId: "h1" });
+        expect(record.habitCompletionTombstones.c3).toBeUndefined();
+        expect([...pendingRecordKeys(record)].sort()).toEqual([
+            "habitCompletionTombstone:c1",
+            "habitCompletionTombstone:c2",
+            "habitTombstone:h1",
+        ]);
+    });
+
+    it("deleting a to-do tombstones its completions with provenance", async () => {
+        const { executor } = makeSyncExecutor();
+        const store = new LocalStagingStore(window.localStorage);
+        const data = new StagedDataAccess(OWNER_A, store, executor, { now: () => new Date(BATCH_NOW) });
+        await store.update(OWNER_A, (current) => ({
+            ...current,
+            initialized: true,
+            lastSynced: batchBaseline({
+                todos: {
+                    d1: { value: TD("d1"), updatedAt: BATCH_T0 },
+                    d2: { value: TD("d2"), updatedAt: BATCH_T0 },
+                },
+                todoCompletions: { q1: TC("q1", "d1"), q2: TC("q2", "d2") },
+            }),
+            todos: { d1: TD("d1"), d2: TD("d2") },
+            todoCompletions: { q1: TC("q1", "d1"), q2: TC("q2", "d2") },
+            todoUpdatedAt: { d1: BATCH_T0, d2: BATCH_T0 },
+        }));
+
+        await data.applyTodoChanges({ todos: { delete: ["d1"] } });
+
+        const record = store.read(OWNER_A);
+        expect(record.todos.d1).toBeUndefined();
+        expect(record.todoCompletions.q1).toBeUndefined();
+        expect(record.todoCompletions.q2).toBeDefined();
+        expect(record.todoTombstones.d1).toEqual({ id: "d1", deletedAt: BATCH_NOW });
+        expect(record.todoCompletionTombstones.q1).toEqual({ id: "q1", deletedAt: BATCH_NOW, todoId: "d1" });
+        expect(record.todoCompletionTombstones.q2).toBeUndefined();
+        expect([...pendingRecordKeys(record)].sort()).toEqual([
+            "todoCompletionTombstone:q1",
+            "todoTombstone:d1",
+        ]);
+    });
+
+    it("drops an orphan completion create without writing or notifying", async () => {
+        const { executor } = makeSyncExecutor();
+        const store = new LocalStagingStore(window.localStorage);
+        const data = new StagedDataAccess(OWNER_A, store, executor, { now: () => new Date(BATCH_NOW) });
+        await store.update(OWNER_A, (current) => ({
+            ...current,
+            initialized: true,
+            habits: { h1: H("h1") },
+            habitUpdatedAt: { h1: BATCH_T0 },
+        }));
+        const update = vi.spyOn(store, "update");
+        const listener = vi.fn();
+        const unsubscribe = data.subscribe(listener);
+        const before = store.read(OWNER_A);
+
+        await data.applyHabitChanges({ completions: { create: [HC("c-orphan", "missing")] } });
+
+        expect(update).not.toHaveBeenCalled();
+        expect(listener).not.toHaveBeenCalled();
+        expect(store.read(OWNER_A)).toEqual(before);
+        unsubscribe();
+    });
+
+    it("keeps a completion create whose habit is recreated in the same batch", async () => {
+        const { executor } = makeSyncExecutor();
+        const store = new LocalStagingStore(window.localStorage);
+        const data = new StagedDataAccess(OWNER_A, store, executor, { now: () => new Date(BATCH_NOW) });
+        await store.update(OWNER_A, (current) => ({
+            ...current,
+            initialized: true,
+            habitTombstones: { h1: { id: "h1", deletedAt: BATCH_T0 } },
+        }));
+
+        await data.applyHabitChanges({
+            habits: { patch: [{ id: "h1", fields: { name: "Restored" }, base: H("h1") }] },
+            completions: { create: [HC("c-new", "h1")] },
+        });
+
+        const record = store.read(OWNER_A);
+        expect(record.habits.h1.name).toBe("Restored");
+        expect(record.habitTombstones.h1).toBeUndefined();
+        expect(record.habitCompletions["c-new"]).toEqual(HC("c-new", "h1", { updatedAt: BATCH_NOW }));
+    });
+
+    it("keeps a goal row's stamp strictly after its previous and Last-synced stamps", async () => {
+        const { executor } = makeSyncExecutor();
+        const store = new LocalStagingStore(window.localStorage);
+        const data = new StagedDataAccess(OWNER_A, store, executor, { now: () => new Date(BATCH_NOW) });
+        const previous = "2026-06-01T00:00:00.000000Z";
+        const baseline = "2026-07-01T00:00:00.000000Z";
+        await store.update(OWNER_A, (current) => ({
+            ...current,
+            initialized: true,
+            lastSynced: batchBaseline({
+                goals: { g1: { value: { ...canonicalizeTimestampFields(createGoal({
+                    trackerId: "tracker-base",
+                    title: "Ship",
+                }, BATCH_T0_DATE, "g1"), VALUE_TIMESTAMP_FIELDS.goal), title: "Ship" }, updatedAt: baseline } },
+            }),
+            goals: { g1: canonicalizeTimestampFields(createGoal({
+                trackerId: "tracker-base",
+                title: "Ship",
+            }, BATCH_T0_DATE, "g1"), VALUE_TIMESTAMP_FIELDS.goal) },
+            goalUpdatedAt: { g1: previous },
+        }));
+
+        await data.applyGoalChanges({
+            goals: { patch: [{ id: "g1", fields: { title: "Ship v2" }, base: canonicalizeTimestampFields(createGoal({
+                trackerId: "tracker-base",
+                title: "Ship",
+            }, BATCH_T0_DATE, "g1"), VALUE_TIMESTAMP_FIELDS.goal) }] },
+        });
+
+        const record = store.read(OWNER_A);
+        expect(record.goalUpdatedAt.g1 > baseline).toBe(true);
+        expect(record.goals.g1.updatedAt).toBe(record.goalUpdatedAt.g1);
+        expect(record.goals.g1.title).toBe("Ship v2");
+    });
+
+    it("rejects a goal tracker build key that moves backwards without writing", async () => {
+        const { executor } = makeSyncExecutor();
+        const store = new LocalStagingStore(window.localStorage);
+        const data = new StagedDataAccess(OWNER_A, store, executor, { now: () => new Date(BATCH_NOW) });
+        await store.update(OWNER_A, (current) => ({
+            ...current,
+            initialized: true,
+            goalTrackers: { t1: { ...trackerFixture("t1"), lastBuiltPeriodStart: "2026-10-11" } },
+            goalTrackerUpdatedAt: { t1: BATCH_T0 },
+        }));
+        const update = vi.spyOn(store, "update");
+        const before = store.read(OWNER_A);
+
+        await expect(data.applyGoalChanges({
+            trackers: { patch: [{
+                id: "t1",
+                fields: { lastBuiltPeriodStart: "2026-10-04" },
+                base: { ...trackerFixture("t1"), lastBuiltPeriodStart: "2026-10-04" },
+            }] },
+        })).rejects.toThrow("cannot move backwards");
+
+        expect(update).not.toHaveBeenCalled();
+        expect(store.read(OWNER_A)).toEqual(before);
+    });
+});
+
+function trackerFixture(id: string): GoalTracker {
+    return canonicalizeTimestampFields(createGoalTracker({
+        name: `Tracker ${id}`,
+        cadence: { kind: "every-n-weeks", weekday: 0, intervalWeeks: 2 },
+        cadenceAnchorAt: "2026-10-04",
+    }, BATCH_T0_DATE, id), VALUE_TIMESTAMP_FIELDS.goalTracker);
+}
 
 describe("energy data access", () => {
     it.each(["duplicate create", "missing rating", "empty patch"])(

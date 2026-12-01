@@ -43,6 +43,8 @@ import type {
     Task,
 } from "../../state/types";
 import type { Todo, TodoCompletion } from "../todos";
+import { applyRecordChanges } from "./recordChanges";
+import type { RecordChanges } from "./recordChanges";
 import type { LocalStagingStore } from "./staging/LocalStagingStore";
 import type { StoreChangeEvent } from "./staging/LocalStagingStore";
 import { deepValuesEqual } from "./staging/serialization";
@@ -63,10 +65,16 @@ import type {
     CompleteTimerResult,
     DataAccess,
     FetchStateResult,
+    GoalChanges,
+    HabitChanges,
+    PetCollectionKind,
+    PetCollectionRecord,
+    PetCollectionRecords,
     SyncExecutor,
     SyncOptions,
     SyncResult,
     SyncedPMState,
+    TodoChanges,
 } from "./DataAccess";
 
 function clone<T>(value: T): T {
@@ -124,6 +132,397 @@ function canonicalizeEngineValue(value: unknown): void {
         Object.assign(record, canonicalizeTimestampFields(record, VALUE_TIMESTAMP_FIELDS.log));
     }
 }
+
+/** Storage maps for each pet collection written by `applyPetCollectionChanges`. */
+const PET_COLLECTION_CONFIG = {
+    schedule: {
+        recordsKey: "petScheduleItems",
+        updatedAtKey: "petScheduleUpdatedAt",
+        tombstonesKey: "petScheduleTombstones",
+        timestampFields: VALUE_TIMESTAMP_FIELDS.petSchedule,
+    },
+    nap: {
+        recordsKey: "petNapRecords",
+        updatedAtKey: "petNapUpdatedAt",
+        tombstonesKey: "petNapTombstones",
+        timestampFields: VALUE_TIMESTAMP_FIELDS.petNap,
+    },
+    weight: {
+        recordsKey: "petWeightEntries",
+        updatedAtKey: "petWeightUpdatedAt",
+        tombstonesKey: "petWeightTombstones",
+        timestampFields: VALUE_TIMESTAMP_FIELDS.petWeight,
+    },
+    trainingSkill: {
+        recordsKey: "petTrainingSkills",
+        updatedAtKey: "petTrainingSkillUpdatedAt",
+        tombstonesKey: "petTrainingSkillTombstones",
+        timestampFields: VALUE_TIMESTAMP_FIELDS.petTrainingSkill,
+    },
+    fixation: {
+        recordsKey: "petFixations",
+        updatedAtKey: "petFixationUpdatedAt",
+        tombstonesKey: "petFixationTombstones",
+        timestampFields: VALUE_TIMESTAMP_FIELDS.petFixation,
+    },
+    notableEvent: {
+        recordsKey: "petNotableEvents",
+        updatedAtKey: "petNotableEventUpdatedAt",
+        tombstonesKey: "petNotableEventTombstones",
+        timestampFields: VALUE_TIMESTAMP_FIELDS.petNotableEvent,
+    },
+} as const;
+
+/**
+ * The stamp for one changed goal row: strictly after the write time, its
+ * previous **Edit time** and its **Last-synced copy**'s stamp, by one
+ * microsecond. An unreadable stored stamp cannot order and is skipped.
+ */
+function goalRowStamp(stamp: string, previous: string | undefined, baseline: string | undefined): string {
+    let candidate = stamp;
+    for (const value of [previous, baseline]) {
+        if (value === undefined) continue;
+        try {
+            const bumped = strictlyAfter(value);
+            if (compareTimestamps(bumped, candidate) > 0) candidate = bumped;
+        } catch {
+            // An unreadable stored stamp cannot order.
+        }
+    }
+    return candidate;
+}
+
+/**
+ * One removed habit completion's tombstone. Leaving the parent habit in the
+ * resulting set keeps an uncheck an unconditional identity delete; a removal
+ * because the habit is gone records `habitId` provenance so a newer remote
+ * habit update can retain the history.
+ */
+function removedHabitCompletionTombstone(
+    id: string,
+    removed: HabitCompletion,
+    stamp: string,
+    habits: Record<string, Habit>,
+): { id: string; deletedAt: string; habitId?: string } {
+    const habitId = habits[removed.habitId] ? undefined : removed.habitId;
+    return habitId === undefined ? { id, deletedAt: stamp } : { id, deletedAt: stamp, habitId };
+}
+
+/** The to-do completion counterpart of `removedHabitCompletionTombstone`. */
+function removedTodoCompletionTombstone(
+    id: string,
+    removed: TodoCompletion,
+    stamp: string,
+    todos: Record<string, Todo>,
+): { id: string; deletedAt: string; todoId?: string } {
+    const todoId = todos[removed.todoId] ? undefined : removed.todoId;
+    return todoId === undefined ? { id, deletedAt: stamp } : { id, deletedAt: stamp, todoId };
+}
+
+/**
+ * Writes the per-record stamp for each changed id and a tombstone for each
+ * deleted one, clearing the opposite marker. Changed records clear their
+ * tombstone; deleted records lose their stamp because the tombstone owns the
+ * pending state.
+ */
+function stampAndTombstone(
+    stamps: Record<string, string>,
+    tombstones: Record<string, { id: string; deletedAt: string }>,
+    changed: ReadonlyMap<string, string>,
+    deleted: ReadonlySet<string>,
+    stamp: string,
+): { stamps: Record<string, string>; tombstones: Record<string, { id: string; deletedAt: string }> } {
+    const nextStamps = { ...stamps };
+    const nextTombstones = { ...tombstones };
+    for (const [id, rowStamp] of changed) {
+        nextStamps[id] = rowStamp;
+        delete nextTombstones[id];
+    }
+    for (const id of deleted) {
+        delete nextStamps[id];
+        nextTombstones[id] = { id, deletedAt: stamp };
+    }
+    return { stamps: nextStamps, tombstones: nextTombstones };
+}
+
+/**
+ * Plans one habit/completion batch against the latest stored record, or
+ * `null` when nothing in it changes. Creates and patches touch only their own
+ * ids; deleting a habit also tombstones its completions with `habitId`
+ * provenance. Completion creates without a parent in the resulting set are
+ * dropped.
+ */
+function planHabitChanges(
+    current: StagedOwnerRecord,
+    changes: HabitChanges,
+    stamp: string,
+): StagedOwnerRecord | null {
+    const habits = applyRecordChanges(current.habits, changes.habits ?? {}, stamp, {
+        canonicalize: (habit) => canonicalizeTimestampFields(habit, VALUE_TIMESTAMP_FIELDS.habit),
+    });
+    const completions = applyRecordChanges(current.habitCompletions, changes.completions ?? {}, stamp, {
+        canonicalize: (completion) =>
+            canonicalizeTimestampFields(completion, VALUE_TIMESTAMP_FIELDS.habitCompletion),
+        acceptCreate: (completion) => habits.values[completion.habitId] !== undefined,
+    });
+
+    const completionValues = { ...completions.values };
+    const completionRemoved = { ...completions.removed };
+    const completionChanged = new Map(completions.changed);
+    const completionDeleted = new Set(completions.deleted);
+    for (const [id, completion] of Object.entries(completions.values)) {
+        if (!habits.deleted.has(completion.habitId)) continue;
+        delete completionValues[id];
+        completionRemoved[id] = completion;
+        completionChanged.delete(id);
+        completionDeleted.add(id);
+    }
+
+    if (
+        habits.changed.size === 0 && habits.deleted.size === 0 &&
+        completionChanged.size === 0 && completionDeleted.size === 0
+    ) {
+        return null;
+    }
+
+    const habitStamps = stampAndTombstone(
+        current.habitUpdatedAt,
+        current.habitTombstones,
+        habits.changed,
+        habits.deleted,
+        stamp,
+    );
+    const habitCompletionTombstones = { ...current.habitCompletionTombstones };
+    for (const id of completionChanged.keys()) delete habitCompletionTombstones[id];
+    for (const id of completionDeleted) {
+        habitCompletionTombstones[id] = removedHabitCompletionTombstone(
+            id,
+            completionRemoved[id],
+            stamp,
+            habits.values,
+        );
+    }
+
+    return {
+        ...current,
+        habits: habits.values,
+        habitCompletions: completionValues,
+        habitUpdatedAt: habitStamps.stamps,
+        habitTombstones: habitStamps.tombstones,
+        habitCompletionTombstones,
+    };
+}
+
+/** The to-do counterpart of `planHabitChanges`. */
+function planTodoChanges(
+    current: StagedOwnerRecord,
+    changes: TodoChanges,
+    stamp: string,
+): StagedOwnerRecord | null {
+    const todos = applyRecordChanges(current.todos, changes.todos ?? {}, stamp, {
+        canonicalize: (todo) => canonicalizeTimestampFields(todo, VALUE_TIMESTAMP_FIELDS.todo),
+    });
+    const completions = applyRecordChanges(current.todoCompletions, changes.completions ?? {}, stamp, {
+        canonicalize: (completion) =>
+            canonicalizeTimestampFields(completion, VALUE_TIMESTAMP_FIELDS.todoCompletion),
+        acceptCreate: (completion) => todos.values[completion.todoId] !== undefined,
+    });
+
+    const completionValues = { ...completions.values };
+    const completionRemoved = { ...completions.removed };
+    const completionChanged = new Map(completions.changed);
+    const completionDeleted = new Set(completions.deleted);
+    for (const [id, completion] of Object.entries(completions.values)) {
+        if (!todos.deleted.has(completion.todoId)) continue;
+        delete completionValues[id];
+        completionRemoved[id] = completion;
+        completionChanged.delete(id);
+        completionDeleted.add(id);
+    }
+
+    if (
+        todos.changed.size === 0 && todos.deleted.size === 0 &&
+        completionChanged.size === 0 && completionDeleted.size === 0
+    ) {
+        return null;
+    }
+
+    const todoStamps = stampAndTombstone(
+        current.todoUpdatedAt,
+        current.todoTombstones,
+        todos.changed,
+        todos.deleted,
+        stamp,
+    );
+    const todoCompletionTombstones = { ...current.todoCompletionTombstones };
+    for (const id of completionChanged.keys()) delete todoCompletionTombstones[id];
+    for (const id of completionDeleted) {
+        todoCompletionTombstones[id] = removedTodoCompletionTombstone(
+            id,
+            completionRemoved[id],
+            stamp,
+            todos.values,
+        );
+    }
+
+    return {
+        ...current,
+        todos: todos.values,
+        todoCompletions: completionValues,
+        todoUpdatedAt: todoStamps.stamps,
+        todoTombstones: todoStamps.tombstones,
+        todoCompletionTombstones,
+    };
+}
+
+/** Plans one pet activity batch; the activity value carries no `updatedAt`. */
+function planPetActivityChanges(
+    current: StagedOwnerRecord,
+    changes: RecordChanges<PetActivityRecord>,
+    stamp: string,
+): StagedOwnerRecord | null {
+    const records = applyRecordChanges(current.petActivityRecords, changes, stamp, {
+        canonicalize: (record) => canonicalizeTimestampFields(record, VALUE_TIMESTAMP_FIELDS.petActivity),
+    });
+    if (records.changed.size === 0 && records.deleted.size === 0) return null;
+    const petActivityStamps = stampAndTombstone(
+        current.petActivityUpdatedAt,
+        current.petActivityTombstones,
+        records.changed,
+        records.deleted,
+        stamp,
+    );
+    return {
+        ...current,
+        petActivityRecords: records.values,
+        petActivityUpdatedAt: petActivityStamps.stamps,
+        petActivityTombstones: petActivityStamps.tombstones,
+    };
+}
+
+/** Plans one pet collection batch (schedule, nap, weight, skill, fixation, event). */
+function planPetCollectionChanges(
+    current: StagedOwnerRecord,
+    kind: PetCollectionKind,
+    changes: RecordChanges<PetCollectionRecord>,
+    stamp: string,
+): StagedOwnerRecord | null {
+    const config = PET_COLLECTION_CONFIG[kind];
+    const records = applyRecordChanges(
+        current[config.recordsKey] as unknown as Record<string, PetCollectionRecord>,
+        changes,
+        stamp,
+        { canonicalize: (value) => canonicalizeTimestampFields(value, config.timestampFields) },
+    );
+    if (records.changed.size === 0 && records.deleted.size === 0) return null;
+    const petRecords = stampAndTombstone(
+        current[config.updatedAtKey],
+        current[config.tombstonesKey],
+        records.changed,
+        records.deleted,
+        stamp,
+    );
+    return {
+        ...current,
+        [config.recordsKey]: records.values,
+        [config.updatedAtKey]: petRecords.stamps,
+        [config.tombstonesKey]: petRecords.tombstones,
+    };
+}
+
+/**
+ * Plans one tracker/goal/check-in batch. Each changed row's stamp stays
+ * strictly after its previous **Edit time** and **Last-synced copy**, and a
+ * tracker's build key can never move backwards.
+ */
+function planGoalChanges(
+    current: StagedOwnerRecord,
+    changes: GoalChanges,
+    stamp: string,
+): StagedOwnerRecord | null {
+    const trackers = applyRecordChanges(current.goalTrackers, changes.trackers ?? {}, stamp, {
+        canonicalize: (tracker) => canonicalizeTimestampFields(tracker, VALUE_TIMESTAMP_FIELDS.goalTracker),
+        stampFor: (id) => goalRowStamp(
+            stamp,
+            current.goalTrackerUpdatedAt[id],
+            current.lastSynced?.goalTrackers[id]?.updatedAt,
+        ),
+    });
+    const goals = applyRecordChanges(current.goals, changes.goals ?? {}, stamp, {
+        canonicalize: (goal) => canonicalizeTimestampFields(goal, VALUE_TIMESTAMP_FIELDS.goal),
+        stampFor: (id) => goalRowStamp(
+            stamp,
+            current.goalUpdatedAt[id],
+            current.lastSynced?.goals[id]?.updatedAt,
+        ),
+    });
+    const checkIns = applyRecordChanges(current.goalCheckIns, changes.checkIns ?? {}, stamp, {
+        canonicalize: (checkIn) => canonicalizeTimestampFields(checkIn, VALUE_TIMESTAMP_FIELDS.goalCheckIn),
+        stampFor: (id) => goalRowStamp(
+            stamp,
+            current.goalCheckInUpdatedAt[id],
+            current.lastSynced?.goalCheckIns[id]?.updatedAt,
+        ),
+    });
+
+    for (const id of trackers.changed.keys()) {
+        const tracker = trackers.values[id];
+        if (!isGoalTracker(tracker)) throw new RangeError("Invalid goals payload");
+        const previous = current.goalTrackers[id]?.lastBuiltPeriodStart;
+        if (previous && (!tracker.lastBuiltPeriodStart || tracker.lastBuiltPeriodStart < previous)) {
+            throw new RangeError("lastBuiltPeriodStart cannot move backwards");
+        }
+    }
+    for (const id of goals.changed.keys()) {
+        if (!isGoal(goals.values[id])) throw new RangeError("Invalid goals payload");
+    }
+    for (const id of checkIns.changed.keys()) {
+        if (!isGoalCheckIn(checkIns.values[id])) throw new RangeError("Invalid goals payload");
+    }
+
+    if (
+        trackers.changed.size === 0 && trackers.deleted.size === 0 &&
+        goals.changed.size === 0 && goals.deleted.size === 0 &&
+        checkIns.changed.size === 0 && checkIns.deleted.size === 0
+    ) {
+        return null;
+    }
+
+    const trackerStamps = stampAndTombstone(
+        current.goalTrackerUpdatedAt,
+        current.goalTrackerTombstones,
+        trackers.changed,
+        trackers.deleted,
+        stamp,
+    );
+    const goalStamps = stampAndTombstone(
+        current.goalUpdatedAt,
+        current.goalTombstones,
+        goals.changed,
+        goals.deleted,
+        stamp,
+    );
+    const checkInStamps = stampAndTombstone(
+        current.goalCheckInUpdatedAt,
+        current.goalCheckInTombstones,
+        checkIns.changed,
+        checkIns.deleted,
+        stamp,
+    );
+    return {
+        ...current,
+        goalTrackers: trackers.values,
+        goalTrackerUpdatedAt: trackerStamps.stamps,
+        goalTrackerTombstones: trackerStamps.tombstones,
+        goals: goals.values,
+        goalUpdatedAt: goalStamps.stamps,
+        goalTombstones: goalStamps.tombstones,
+        goalCheckIns: checkIns.values,
+        goalCheckInUpdatedAt: checkInStamps.stamps,
+        goalCheckInTombstones: checkInStamps.tombstones,
+    };
+}
+
 
 /**
  * Compares the before/after app state produced by a local command and stamps
@@ -286,6 +685,19 @@ export class StagedDataAccess implements DataAccess {
             return next;
         });
         return Promise.resolve({ state: cloneAppState(persisted.state), value: clone(value) });
+    }
+
+    /**
+     * Plans a batch against the latest stored record and persists it in one
+     * write. An empty batch (nothing created, patched or deleted after
+     * filtering) performs no write and no notification.
+     */
+    private async applyPlanned(
+        plan: (current: StagedOwnerRecord, stamp: string) => StagedOwnerRecord | null,
+    ): Promise<void> {
+        const stamp = nowTimestamp(this.now());
+        if (plan(this.store.read(this.ownerId), stamp) === null) return;
+        await this.store.update(this.ownerId, (current) => plan(current, stamp) ?? current);
     }
 
     async fetchState(): Promise<FetchStateResult> {
@@ -583,9 +995,12 @@ export class StagedDataAccess implements DataAccess {
                 // keep the history when a newer remote habit update revives the
                 // parent. An uncheck of a habit that stays in the set has no
                 // provenance and remains an unconditional identity delete.
-                const habitId = nextHabits[removed.habitId] ? undefined : removed.habitId;
-                habitCompletionTombstones[id] =
-                    habitId === undefined ? { id, deletedAt: stamp } : { id, deletedAt: stamp, habitId };
+                habitCompletionTombstones[id] = removedHabitCompletionTombstone(
+                    id,
+                    removed,
+                    stamp,
+                    nextHabits,
+                );
             }
 
             return {
@@ -605,6 +1020,11 @@ export class StagedDataAccess implements DataAccess {
             habits: Object.values(record.habits).map((habit) => clone(habit)),
             completions: Object.values(record.habitCompletions).map((completion) => clone(completion)),
         };
+    }
+
+    /** Applies one habit/completion batch against the latest stored record. */
+    async applyHabitChanges(changes: HabitChanges): Promise<void> {
+        await this.applyPlanned((current, stamp) => planHabitChanges(current, changes, stamp));
     }
 
     async sync(options: SyncOptions): Promise<SyncResult> {
@@ -647,10 +1067,7 @@ export class StagedDataAccess implements DataAccess {
             for (const id of Object.keys(current.todoCompletions)) {
                 if (nextCompletions[id]) continue;
                 const removed = current.todoCompletions[id];
-                const todoId = nextTodos[removed.todoId] ? undefined : removed.todoId;
-                todoCompletionTombstones[id] = todoId === undefined
-                    ? { id, deletedAt: stamp }
-                    : { id, deletedAt: stamp, todoId };
+                todoCompletionTombstones[id] = removedTodoCompletionTombstone(id, removed, stamp, nextTodos);
             }
             return { ...current, todos: nextTodos, todoUpdatedAt, todoTombstones, todoCompletions: nextCompletions, todoCompletionTombstones };
         });
@@ -662,6 +1079,11 @@ export class StagedDataAccess implements DataAccess {
             todos: Object.values(record.todos).map((todo) => clone(todo)),
             completions: Object.values(record.todoCompletions).map((completion) => clone(completion)),
         };
+    }
+
+    /** Applies one to-do/completion batch against the latest stored record. */
+    async applyTodoChanges(changes: TodoChanges): Promise<void> {
+        await this.applyPlanned((current, stamp) => planTodoChanges(current, changes, stamp));
     }
 
     /**
@@ -706,6 +1128,20 @@ export class StagedDataAccess implements DataAccess {
     async loadPetActivityRecords(): Promise<PetActivityRecord[]> {
         const record = this.store.read(this.ownerId);
         return Object.values(record.petActivityRecords).map((entry) => clone(entry));
+    }
+
+    /** Applies one pet activity batch against the latest stored record. */
+    async applyPetActivityChanges(changes: RecordChanges<PetActivityRecord>): Promise<void> {
+        await this.applyPlanned((current, stamp) => planPetActivityChanges(current, changes, stamp));
+    }
+
+    /** Applies one pet collection batch against the latest stored record. */
+    async applyPetCollectionChanges<K extends PetCollectionKind>(
+        kind: K,
+        changes: RecordChanges<PetCollectionRecords[K]>,
+    ): Promise<void> {
+        await this.applyPlanned((current, stamp) =>
+            planPetCollectionChanges(current, kind, changes as RecordChanges<PetCollectionRecord>, stamp));
     }
 
     /**
@@ -772,19 +1208,7 @@ export class StagedDataAccess implements DataAccess {
                         // may already be in flight. Identical repeated saves keep their stamp.
                         // The stamp is strictly after the sync's own time, its previous
                         // Edit time and the baseline's, by one microsecond (R-4).
-                        let candidate = stamp;
-                        const consider = (value: string | undefined) => {
-                            if (value === undefined) return;
-                            try {
-                                const bumped = strictlyAfter(value);
-                                if (compareTimestamps(bumped, candidate) > 0) candidate = bumped;
-                            } catch {
-                                // An unreadable stored stamp cannot order.
-                            }
-                        };
-                        consider(updatedAt[id]);
-                        consider(baseline[id]?.updatedAt);
-                        updatedAt[id] = candidate;
+                        updatedAt[id] = goalRowStamp(stamp, updatedAt[id], baseline[id]?.updatedAt);
                     }
                     delete tombstones[id];
                 }
@@ -802,6 +1226,11 @@ export class StagedDataAccess implements DataAccess {
                 goals: goals.values, goalUpdatedAt: goals.updatedAt, goalTombstones: goals.tombstones,
                 goalCheckIns: checkIns.values, goalCheckInUpdatedAt: checkIns.updatedAt, goalCheckInTombstones: checkIns.tombstones };
         });
+    }
+
+    /** Applies one tracker/goal/check-in batch against the latest stored record. */
+    async applyGoalChanges(changes: GoalChanges): Promise<void> {
+        await this.applyPlanned((current, stamp) => planGoalChanges(current, changes, stamp));
     }
 
     /** Replaces one locally-staged pet record collection (full desired set). */
