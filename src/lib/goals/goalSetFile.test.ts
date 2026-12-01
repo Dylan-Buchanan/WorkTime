@@ -130,7 +130,7 @@ describe("goalSetFile serializeGoalSet", () => {
         expect(GOAL_SET_VERSION).toBe(2);
     });
 
-    it("orders goals by sortOrder, then title, then id and omits intervalWeeks for monthly", () => {
+    it("orders goals by sortOrder, then creation time, then title, then id and omits intervalWeeks for monthly", () => {
         const tracker = buildMonthlyWeekdayTrackerFixture();
         const goals = [
             buildGoalFixture({ id: "c", title: "Bravo", sortOrder: 1 }),
@@ -147,6 +147,16 @@ describe("goalSetFile serializeGoalSet", () => {
         expect(Object.keys(raw)).toEqual(["format", "version", "tracker", "goals"]);
         expect(raw.format).toBe(GOAL_SET_FORMAT);
         expect(raw.version).toBe(GOAL_SET_VERSION);
+    });
+
+    it("orders equal-sortOrder goals by creation time before title", () => {
+        const tracker = buildGoalTrackerFixture();
+        const goals = [
+            buildGoalFixture({ id: "later", title: "Alpha", sortOrder: 1, createdAt: "2026-09-20T12:00:02.000Z" }),
+            buildGoalFixture({ id: "earlier", title: "Zulu", sortOrder: 1, createdAt: "2026-09-20T12:00:01.000Z" }),
+        ];
+        const raw = JSON.parse(serializeGoalSet(tracker, goals, {}));
+        expect(raw.goals.map((goal: { title: string }) => goal.title)).toEqual(["Zulu", "Alpha"]);
     });
 
     it("emits definitions only: no ids, progress, history, anchors, or timestamps", () => {

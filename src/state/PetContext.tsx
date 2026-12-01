@@ -193,6 +193,10 @@ export const PetProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     const lastSavedProfile = useRef<PetProfile | null>(null);
     const profileInFlight = useRef(false);
     const inFlight = useRef<Set<PetCollectionKey>>(new Set());
+    /** Blocks new flushes while a failed batch's recovery reload runs. */
+    const recovering = useRef(false);
+    /** Records whose create failed, so a stale edit cannot recreate them. */
+    const discardedCreates = useRef<Partial<Record<PetCollectionKey, Set<string>>>>({});
     const reloadRequested = useRef(false);
     const reloadStarted = useRef(false);
     /** Bumped by every local edit and every batch start/settle; invalidates an in-flight read. */
@@ -273,7 +277,7 @@ export const PetProvider: React.FC<{ children: React.ReactNode }> = ({ children 
      * next diff is computed against.
      */
     const saveChanged = useCallback(() => {
-        if (!hydrated || !initialized) return;
+        if (!hydrated || !initialized || recovering.current) return;
         const current = stateRef.current;
 
         if (!profileInFlight.current && !sameValue(current.profile, lastSavedProfile.current)) {
@@ -283,12 +287,19 @@ export const PetProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             void data.savePetProfile(sentProfile).then(() => {
                 lastSavedProfile.current = sentProfile;
                 reloadRequested.current = true;
-            }).catch((error) => {
+            }).catch(async (error) => {
                 console.warn("[Pet] failed to persist profile", error);
-                // Adopt the attempted copy so this edit is never resent; the reload
-                // below then adopts the stored data instead.
-                lastSavedProfile.current = sentProfile;
-                reloadRequested.current = true;
+                // Drop the failed profile edit from the screen synchronously;
+                // the recovery read may fail or return nothing.
+                const restored = lastSavedProfile.current;
+                stateRef.current = { ...stateRef.current, profile: restored };
+                setState(stateRef.current);
+                recovering.current = true;
+                try {
+                    await reload();
+                } finally {
+                    recovering.current = false;
+                }
             }).finally(() => {
                 profileInFlight.current = false;
                 epoch.current += 1;
@@ -302,6 +313,10 @@ export const PetProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             const previous: Record<string, PetCollectionRecord> = lastSaved.current?.[key] ?? {};
             const next: Record<string, PetCollectionRecord> = current[key];
             const changes = diffRecords(previous, next);
+            const discarded = discardedCreates.current[key];
+            if (discarded) {
+                changes.create = (changes.create ?? []).filter((row) => !discarded.has(row.id));
+            }
             if (isEmptyChanges(changes)) continue;
             // The copy this batch was computed from; only adopted once it lands.
             const sent = current[key];
@@ -310,19 +325,32 @@ export const PetProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             void applyCollection(data, key, changes).then(() => {
                 lastSaved.current = { ...(lastSaved.current ?? collectionsOf(current)), [key]: sent } as PetCollections;
                 reloadRequested.current = true;
-            }).catch((error) => {
+            }).catch(async (error) => {
                 console.warn(`[Pet] failed to persist ${key}`, error);
-                // Adopt the attempted copy so this edit is never resent; the reload
-                // below then adopts the stored data, discarding the failed edit.
-                lastSaved.current = { ...(lastSaved.current ?? collectionsOf(current)), [key]: sent } as PetCollections;
-                reloadRequested.current = true;
+                // A create that failed must never come back through a stale edit.
+                if (changes.create?.length) {
+                    const set = discardedCreates.current[key] ?? (discardedCreates.current[key] = new Set());
+                    for (const row of changes.create) set.add(row.id);
+                }
+                // Roll the failed collection back to the last saved copy now; the
+                // recovery read may fail or return nothing.
+                const baseline = lastSaved.current?.[key] ?? {};
+                const rolledBack = { ...stateRef.current, [key]: baseline } as PetState;
+                stateRef.current = rolledBack;
+                setState(rolledBack);
+                recovering.current = true;
+                try {
+                    await reload();
+                } finally {
+                    recovering.current = false;
+                }
             }).finally(() => {
                 inFlight.current.delete(key);
                 epoch.current += 1;
                 settleRef.current();
             });
         }
-    }, [data, hydrated, initialized]);
+    }, [data, hydrated, initialized, reload]);
 
     /**
      * Settles the context: picks up edits deferred behind an in-flight batch and

@@ -199,7 +199,9 @@ export const TodoProvider: React.FC<{ children: React.ReactNode }> = ({ children
         const generation = failureGenerationRef.current;
         const run = async () => {
             // A batch queued before a failure carries the discarded edit.
-            if (generation !== failureGenerationRef.current) return;
+            if (generation !== failureGenerationRef.current) {
+                throw new Error("Save discarded after an earlier failure");
+            }
             const changes: TodoChanges = {
                 todos: diffRecords(lastSavedRef.current.todos, target.todos),
                 completions: diffRecords(lastSavedRef.current.completions, target.completions),
