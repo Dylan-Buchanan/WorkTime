@@ -5,7 +5,7 @@ import type {
 } from "../../../state/types";
 import type { SyncedPMState } from "../DataAccess";
 import { defaultAppState } from "../../engine";
-import { deepValuesEqual } from "../staging/serialization";
+import { creditValuesEqual, deepValuesEqual, isCreditValueKey } from "../staging/serialization";
 import type { StagedOwnerRecord, SyncSnapshot, TimerStateSlice, VersionedValue, HabitCompletionTombstone, TodoCompletionTombstone } from "../staging/types";
 import type { AcknowledgedChanges, MergeResult, PushPlan } from "./types";
 import { completionMask } from "./timerCompletions";
@@ -102,6 +102,16 @@ function valuesEqual(a: unknown, b: unknown): boolean {
 }
 
 /**
+ * Per-field task comparison. Fractional Work period credit compares at single
+ * precision so a row that the retired `real` column already rounded does not
+ * look locally or remotely edited (ADR-0001); every other field keeps exact
+ * equality.
+ */
+function taskFieldEqual(field: keyof Task, a: unknown, b: unknown): boolean {
+    return isCreditValueKey(field) ? creditValuesEqual(a, b) : a === b;
+}
+
+/**
  * Same change-detection contract as `LocalStagingStore`: a non-null local stamp
  * wins (the record stamps every write); a null stamp falls back to a defensive
  * value comparison so an unstamped edit is still detected.
@@ -180,8 +190,8 @@ function mergeTaskRow(
     // record and cast back once all field decisions have been applied.
     const merged: Record<string, unknown> = { ...localTask };
     for (const field of TASK_FIELDS) {
-        const localChanged = base === undefined || localTask[field] !== base[field];
-        const remoteChanged = base === undefined || remoteRow.value[field] !== base[field];
+        const localChanged = base === undefined || !taskFieldEqual(field, localTask[field], base[field]);
+        const remoteChanged = base === undefined || !taskFieldEqual(field, remoteRow.value[field], base[field]);
         if (remoteChanged && localChanged) {
             // Both branches changed this field: later updated_at wins, remote wins ties.
             if (remoteTs !== undefined && (localTs === undefined || timestampMs(remoteTs) >= timestampMs(localTs))) {

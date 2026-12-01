@@ -490,6 +490,74 @@ describe("mergePulledSnapshot task matrix", () => {
     });
 });
 
+describe("fractional Work period credit comparison", () => {
+    const base = snapshot({
+        tasks: { t1: { value: T("t1", { completed_pomodoros: 0.3 }), updatedAt: T1 } },
+    });
+
+    it("keeps a task that differs from the Last-synced copy only at single precision out of the push plan", () => {
+        const local = recordFromBaseline(base, {
+            state: {
+                ...recordFromBaseline(base).state,
+                tasks: { t1: T("t1", { completed_pomodoros: 0.1 + 0.2 }) },
+            },
+        });
+
+        const merged = mergePulledSnapshot(local, base, NOW);
+
+        // Neither side counts as changed, so no stamp survives and nothing is pushed.
+        expect(merged.record.state.tasks.t1.completed_pomodoros).toBe(0.1 + 0.2);
+        expect(merged.record.taskUpdatedAt.t1).toBeUndefined();
+        expect(merged.pendingCount).toBe(0);
+        expect(buildPushPlan(merged.record).taskUpserts).toEqual([]);
+    });
+
+    it("keeps a pulled task whose credit the retired real column rounded from looking remotely changed", () => {
+        const exact = snapshot({
+            tasks: { t1: { value: T("t1", { completed_pomodoros: 0.3 }), updatedAt: T1 } },
+        });
+        const local = recordFromBaseline(exact);
+        const remote = snapshot({
+            tasks: { t1: { value: T("t1", { completed_pomodoros: 0.1 + 0.2 }), updatedAt: T1 } },
+        });
+
+        const merged = mergePulledSnapshot(local, remote, NOW);
+
+        expect(merged.record.taskUpdatedAt.t1).toBeUndefined();
+        expect(merged.pendingCount).toBe(0);
+        expect(buildPushPlan(merged.record).taskUpserts).toEqual([]);
+    });
+
+    it("still treats a credit change that differs at single precision as a real edit", () => {
+        const local = recordFromBaseline(base, {
+            state: {
+                ...recordFromBaseline(base).state,
+                tasks: { t1: T("t1", { completed_pomodoros: 1.5 }) },
+            },
+            taskUpdatedAt: { t1: T2 },
+        });
+
+        const merged = mergePulledSnapshot(local, base, NOW);
+
+        expect(merged.pendingCount).toBe(1);
+        expect(buildPushPlan(merged.record).taskUpserts).toEqual([
+            { value: T("t1", { completed_pomodoros: 1.5 }), updatedAt: T2 },
+        ]);
+    });
+
+    it("does not re-push a Slice log whose duration only differs at single precision", () => {
+        const logBase = snapshot({ logs: { "log-1": LOG("log-1", { duration_minutes: 0.3 }) } });
+        const local = recordFromBaseline(logBase, {
+            state: {
+                ...recordFromBaseline(logBase).state,
+                logs: [LOG("log-1", { duration_minutes: 0.1 + 0.2 })],
+            },
+        });
+
+        expect(buildPushPlan(local).logUpserts).toEqual([]);
+    });
+});
+
 describe("task merge boundary", () => {
     it("preserves task state without carrying retired owner-local progress", () => {
         const live = T("live");
