@@ -56,6 +56,21 @@ function Probe() {
                 ? { ...item, label: `${item.label}!`, updatedAt: "2026-09-20T13:00:00.000Z" }
                 : item));
         }}>edit-schedule</button>
+        <button onClick={() => {
+            const second = scheduleItems.find((item) => item.id === "schedule-2");
+            if (!second) return;
+            pets.setScheduleItems(scheduleItems.map((item) => item.id === second.id
+                ? { ...item, label: "Second!", updatedAt: "2026-09-20T13:00:00.000Z" }
+                : item));
+        }}>edit-second-schedule</button>
+        <button onClick={() => pets.setScheduleItems([
+            ...scheduleItems,
+            { ...schedule, id: "schedule-new", label: "New", createdAt: T0, updatedAt: T0 },
+        ])}>add-schedule</button>
+        <button onClick={() => pets.setScheduleItems([
+            ...scheduleItems,
+            { ...schedule, id: "schedule-new", label: "Edited", createdAt: T0, updatedAt: T0 },
+        ])}>edit-created-schedule</button>
     </div>;
 }
 
@@ -150,6 +165,16 @@ class GatedInitPetData extends InMemoryDataAccess {
     mergeSchedule(row: PetScheduleItem): void {
         this.store.petScheduleItems = [...this.store.petScheduleItems.filter((item) => item.id !== row.id), row];
         this.notify("external");
+    }
+}
+
+/** Makes the read after a failed batch reject, like an offline reload. */
+class BrokenPetRecoveryData extends InMemoryDataAccess {
+    failScheduleLoads = false;
+
+    override async loadPetScheduleItems(): Promise<PetScheduleItem[]> {
+        if (this.failScheduleLoads) throw new Error("offline");
+        return super.loadPetScheduleItems();
     }
 }
 
@@ -362,5 +387,61 @@ describe("PetContext", () => {
         expect(screen.getByTestId("profile")).toHaveTextContent("Nori");
         expect(profileSave).toHaveBeenCalledTimes(1);
         expect((await data.loadPetProfile())?.name).toBe("Nori");
+    });
+
+    it("rolls a failed batch back to the last saved value when the recovery read rejects", async () => {
+        const data = new BrokenPetRecoveryData(makeAppState());
+        await seed(data);
+        await seedCollections(data, { petSchedule: [secondSchedule] });
+        const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+        const apply = vi.spyOn(data, "applyPetCollectionChanges").mockImplementationOnce(async () => {
+            data.failScheduleLoads = true;
+            throw new Error("storage full");
+        });
+        render(wrap(data, <Probe />));
+        await waitFor(() => expect(screen.getByTestId("counts")).toHaveTextContent("2,1,1,1,1,1"));
+
+        await act(async () => screen.getByText("edit-schedule").click());
+        await waitFor(() => expect(warn).toHaveBeenCalledWith("[Pet] failed to reload", expect.any(Error)));
+        await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+        // The failed edit is gone from the screen even though no stored copy arrived.
+        expect(screen.getByTestId("schedule-label")).toHaveTextContent("Potty");
+        expect(warn).toHaveBeenCalledWith("[Pet] failed to persist scheduleItems", expect.any(Error));
+        expect(apply).toHaveBeenCalledTimes(1);
+
+        data.failScheduleLoads = false;
+        // A later edit of an unrelated record carries only itself.
+        await act(async () => screen.getByText("edit-second-schedule").click());
+        await waitFor(() => expect(apply).toHaveBeenCalledTimes(2));
+        const changes = apply.mock.calls[1][1];
+        expect(changes.create).toEqual([]);
+        expect(changes.delete).toEqual([]);
+        expect(changes.patch?.map((change) => change.id)).toEqual(["schedule-2"]);
+        expect((await data.loadPetScheduleItems()).find((row) => row.id === "schedule")?.label).toBe("Potty");
+        warn.mockRestore();
+    });
+
+    it("does not recreate a failed create when that record is edited afterwards", async () => {
+        const data = new BrokenPetRecoveryData(makeAppState());
+        await seed(data);
+        const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+        const apply = vi.spyOn(data, "applyPetCollectionChanges").mockImplementationOnce(async () => {
+            data.failScheduleLoads = true;
+            throw new Error("storage full");
+        });
+        render(wrap(data, <Probe />));
+        await waitFor(() => expect(screen.getByTestId("schedule-label")).toHaveTextContent("Potty"));
+
+        await act(async () => screen.getByText("add-schedule").click());
+        await waitFor(() => expect(warn).toHaveBeenCalledWith("[Pet] failed to reload", expect.any(Error)));
+        expect(apply).toHaveBeenCalledTimes(1);
+
+        data.failScheduleLoads = false;
+        // A stale edit of the record whose create failed is not sent again.
+        await act(async () => screen.getByText("edit-created-schedule").click());
+        await act(async () => { await Promise.resolve(); });
+        expect(apply).toHaveBeenCalledTimes(1);
+        expect((await data.loadPetScheduleItems()).some((row) => row.id === "schedule-new")).toBe(false);
+        warn.mockRestore();
     });
 });

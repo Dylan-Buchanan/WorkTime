@@ -617,4 +617,40 @@ describe("HabitContext batch saves", () => {
         await waitFor(() => expect(screen.getByTestId("habit-count")).toHaveTextContent("2"));
         expect(screen.getByTestId("first-name")).toHaveTextContent("Updated");
     });
+
+    it("does not let a stale reload overwrite a batch that starts while it reads", async () => {
+        const data = new HeldReadDataAccess(makeAppState());
+        await seedCollections(data, { habits: [habit("h1", { name: "Original" })] });
+        render(wrap(data, <HabitProbe />));
+        await waitFor(() => expect(screen.getByTestId("habit-count")).toHaveTextContent("1"));
+
+        const hold = data.holdNextLoad();
+        // Another Surface's write starts a reload whose snapshot predates the edit.
+        await act(async () => { data.mergeHabit(habit("h2", { name: "Synced", position: 1 })); });
+        await act(async () => { await hold.began; });
+
+        let releaseBatch!: () => void;
+        const batchGate = new Promise<void>((resolve) => { releaseBatch = resolve; });
+        const originalApply = data.applyHabitChanges.bind(data);
+        const apply = vi.spyOn(data, "applyHabitChanges").mockImplementationOnce(async (changes) => {
+            await batchGate;
+            return originalApply(changes);
+        });
+
+        // The edit starts a batch that stays in flight while the held read ends.
+        await act(async () => screen.getByText("update").click());
+        await waitFor(() => expect(apply).toHaveBeenCalledTimes(1));
+
+        await act(async () => {
+            hold.release();
+            await new Promise((resolve) => setTimeout(resolve, 0));
+        });
+        // The read must not replace the edit the in-flight batch owns.
+        expect(screen.getByTestId("first-name")).toHaveTextContent("Updated");
+
+        await act(async () => { releaseBatch(); });
+        await waitFor(async () => expect((await data.loadHabits()).habits.find((row) => row.id === "h1")?.name).toBe("Updated"));
+        expect(screen.getByTestId("first-name")).toHaveTextContent("Updated");
+        expect(screen.getByTestId("habit-count")).toHaveTextContent("2");
+    });
 });

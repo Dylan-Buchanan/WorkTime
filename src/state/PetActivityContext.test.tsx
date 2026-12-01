@@ -1,5 +1,5 @@
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { InMemoryDataAccess } from "../lib/data/InMemoryDataAccess";
 import type { DataAccess, SyncExecutor, SyncOptions, SyncResult } from "../lib/data/DataAccess";
@@ -63,6 +63,19 @@ class GatedInitActivityData extends InMemoryDataAccess {
     }
 }
 
+/** Makes the read after a failed batch reject, like an offline reload. */
+class BrokenActivityRecoveryData extends InMemoryDataAccess {
+    failNextActivityLoad = false;
+
+    override async loadPetActivityRecords(): Promise<PetActivityRecord[]> {
+        if (this.failNextActivityLoad) {
+            this.failNextActivityLoad = false;
+            throw new Error("offline");
+        }
+        return super.loadPetActivityRecords();
+    }
+}
+
 function record(id: string, activityType: PetActivityType, timestamp: Date, durationMinutes?: number): PetActivityRecord {
     return {
         id,
@@ -87,6 +100,7 @@ function Probe() {
     const records = Object.values(state.records);
     const first = records[0];
     const [error, setError] = useState("");
+    const lastLogged = useRef("");
     return <div>
         <span data-testid="count">{records.length}</span>
         <span data-testid="hydrated">{String(hydrated)}</span>
@@ -95,10 +109,17 @@ function Probe() {
         <span data-testid="error">{error}</span>
         <span data-testid="skill-ids">{JSON.stringify(first?.skillIds)}</span>
         <button onClick={() => logActivity({ activityType: "potty", timestamp: new Date() })}>log-potty</button>
-        <button onClick={() => logActivity({ activityType: "training", timestamp: new Date(), durationMinutes: 10 })}>log-training</button>
+        <button onClick={() => { lastLogged.current = logActivity({ activityType: "training", timestamp: new Date(), durationMinutes: 10 }).id; }}>log-training</button>
         <button onClick={() => logActivity({ activityType: "training", timestamp: new Date(), skillIds: ["sit", "stay", "sit"] })}>log-tagged-training</button>
         <button onClick={() => first && setActivitySkillIds(first.id, ["down", "down"])}>set-tags</button>
         <button onClick={() => first && setActivitySkillIds(first.id, [])}>clear-tags</button>
+        <button onClick={() => {
+            try {
+                setActivitySkillIds(lastLogged.current, ["down"]);
+            } catch (caught) {
+                setError(caught instanceof Error ? caught.message : String(caught));
+            }
+        }}>edit-last</button>
         <button onClick={() => first && undoActivity(first.id)}>undo</button>
         <button onClick={() => {
             try {
@@ -503,5 +524,59 @@ describe("PetActivityContext", () => {
         expect(screen.getByTestId("today-potty")).toHaveTextContent("1");
         expect((await data.loadPetActivityRecords()).map((row) => row.activityType).sort())
             .toEqual(["potty", "training"]);
+    });
+
+    it("rolls a failed batch back to the last saved value when the recovery read rejects", async () => {
+        const data = new BrokenActivityRecoveryData(makeAppState());
+        const skillTagged = { ...record("a1", "training", at(9)), skillIds: ["sit"] };
+        await seedCollections(data, { petActivity: [skillTagged] });
+        const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+        const apply = vi.spyOn(data, "applyPetActivityChanges").mockImplementationOnce(async () => {
+            data.failNextActivityLoad = true;
+            throw new Error("storage full");
+        });
+        await renderHydrated(data);
+        await waitFor(() => expect(screen.getByTestId("skill-ids")).toHaveTextContent('["sit"]'));
+
+        await act(async () => { fireEvent.click(screen.getByText("set-tags")); });
+        // The failed edit is gone from the screen even though no stored copy arrived.
+        await waitFor(() => expect(screen.getByTestId("skill-ids")).toHaveTextContent('["sit"]'));
+        await waitFor(() => expect(warn).toHaveBeenCalledWith(
+            "[PetActivity] failed to load activity records", expect.any(Error),
+        ));
+        expect(apply).toHaveBeenCalledTimes(1);
+
+        // A later unrelated log carries only itself.
+        fireEvent.click(screen.getByText("log-potty"));
+        await waitFor(() => expect(apply).toHaveBeenCalledTimes(2));
+        const later = apply.mock.calls[1][0];
+        expect(later.patch ?? []).toEqual([]);
+        expect(later.create?.map((row) => row.id)).not.toContain("a1");
+        expect((await data.loadPetActivityRecords()).find((row) => row.id === "a1")?.skillIds).toEqual(["sit"]);
+        warn.mockRestore();
+    });
+
+    it("does not recreate a failed create when that record is edited afterwards", async () => {
+        const data = new BrokenActivityRecoveryData(makeAppState());
+        const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+        const apply = vi.spyOn(data, "applyPetActivityChanges").mockImplementationOnce(async () => {
+            data.failNextActivityLoad = true;
+            throw new Error("storage full");
+        });
+        await renderHydrated(data);
+
+        fireEvent.click(screen.getByText("log-training"));
+        await waitFor(() => expect(warn).toHaveBeenCalledWith(
+            "[PetActivity] failed to load activity records", expect.any(Error),
+        ));
+        expect(apply).toHaveBeenCalledTimes(1);
+
+        // A stale edit of the record whose create failed cannot bring it back.
+        fireEvent.click(screen.getByText("edit-last"));
+        await waitFor(() => expect(screen.getByTestId("error")).toHaveTextContent("not found"));
+        await act(async () => { await Promise.resolve(); });
+        expect(apply).toHaveBeenCalledTimes(1);
+        expect(await data.loadPetActivityRecords()).toEqual([]);
+        warn.mockRestore();
     });
 });

@@ -152,6 +152,10 @@ export const PetActivityProvider: React.FC<{ children: React.ReactNode }> = ({ c
     /** Records as last read from or written to the data layer. */
     const lastSaved = useRef<Record<string, PetActivityRecord> | null>(null);
     const inFlight = useRef(false);
+    /** Blocks new flushes while a failed batch's recovery reload runs. */
+    const recovering = useRef(false);
+    /** Records whose create failed, so a stale edit cannot recreate them. */
+    const discardedCreates = useRef<Set<string>>(new Set());
     const reloadRequested = useRef(false);
     const reloadStarted = useRef(false);
     /** Bumped by every local edit and every batch start/settle; invalidates an in-flight read. */
@@ -211,8 +215,11 @@ export const PetActivityProvider: React.FC<{ children: React.ReactNode }> = ({ c
 
     /** Sends the user's changes as one batch of creates, field patches and deletes. */
     const saveChanged = useCallback(() => {
-        if (!hydrated || !initialized || inFlight.current) return;
+        if (!hydrated || !initialized || inFlight.current || recovering.current) return;
         const changes = diffRecords(lastSaved.current ?? {}, stateRef.current.records);
+        if (discardedCreates.current.size > 0) {
+            changes.create = (changes.create ?? []).filter((row) => !discardedCreates.current.has(row.id));
+        }
         if (isEmptyChanges(changes)) return;
         // The copy this batch was computed from; only adopted once it lands.
         const sent = stateRef.current.records;
@@ -221,18 +228,27 @@ export const PetActivityProvider: React.FC<{ children: React.ReactNode }> = ({ c
         void data.applyPetActivityChanges(changes).then(() => {
             lastSaved.current = sent;
             reloadRequested.current = true;
-        }).catch((error) => {
+        }).catch(async (error) => {
             console.warn("[PetActivity] failed to persist activity records", error);
-            // Adopt the attempted copy so this edit is never resent; the reload
-            // below then adopts the stored data, discarding the failed edit.
-            lastSaved.current = sent;
-            reloadRequested.current = true;
+            // A create that failed must never come back through a stale edit.
+            for (const row of changes.create ?? []) discardedCreates.current.add(row.id);
+            // Roll the failed log back to the last saved copy now; the recovery
+            // read may fail or return nothing.
+            const rolledBack = { ...stateRef.current, records: lastSaved.current ?? {} };
+            stateRef.current = rolledBack;
+            setState(rolledBack);
+            recovering.current = true;
+            try {
+                await reloadStagedRecords();
+            } finally {
+                recovering.current = false;
+            }
         }).finally(() => {
             inFlight.current = false;
             epoch.current += 1;
             settleRef.current();
         });
-    }, [data, hydrated, initialized]);
+    }, [data, hydrated, initialized, reloadStagedRecords]);
 
     /**
      * Settles the context: picks up edits deferred behind an in-flight batch and
