@@ -2,6 +2,7 @@ import React, { createContext, useCallback, useContext, useEffect, useRef, useSt
 import { isTauri } from "@tauri-apps/api/core";
 import { useData } from "./DataContext";
 import { DataAccessAuthError, type SyncOptions, type SyncResult } from "../lib/data/DataAccess";
+import type { UnsyncedItem } from "../lib/data/sync/unsyncedLabels";
 import { stagingOwnerId } from "../lib/data/staging/LocalStagingStore";
 import { useTauriClose, type CloseSyncHandler } from "./TauriCloseContext";
 
@@ -12,6 +13,8 @@ export interface SyncContextValue {
     pendingCount: number;
     initialized: boolean;
     revision: number;
+    /** Named records the last successful sync could not send; empty when clean. */
+    unsynced: UnsyncedItem[];
     showUnsyncedBanner: boolean;
     sync(options?: Partial<SyncOptions>): Promise<SyncResult>;
     discardPendingChanges(): Promise<void>;
@@ -41,6 +44,7 @@ export const SyncProvider: React.FC<{ ownerId: string; children: React.ReactNode
     const [pendingCount, setPendingCount] = useState(() => data.pendingCount());
     const [initialized, setInitialized] = useState(() => data.isInitialized());
     const [revision, setRevision] = useState(0);
+    const [unsynced, setUnsynced] = useState<UnsyncedItem[]>([]);
     const watchdogRef = useRef<ReturnType<typeof setTimeout> | null>(null);
     // Captured once at mount: pending work from a previous visit is the backstop
     // banner; edits made during the current visit only drive the button badge.
@@ -63,6 +67,8 @@ export const SyncProvider: React.FC<{ ownerId: string; children: React.ReactNode
             const result = await data.sync(opts);
             setPendingCount(result.pendingCount);
             setInitialized(result.initialized);
+            // Every successful result replaces the warning; a clean one clears it.
+            setUnsynced(data.describeUnsynced(result.unsynced));
             // A successful clean sync retires the previous-visit backstop banner.
             if (result.pendingCount === 0) setShowUnsyncedBanner(false);
             setError(null);
@@ -185,6 +191,8 @@ export const SyncProvider: React.FC<{ ownerId: string; children: React.ReactNode
     const discardPendingChanges = useCallback(async (): Promise<void> => {
         await data.discardPendingChanges();
         setShowUnsyncedBanner(false);
+        // Discarded records are no longer pending, so their warning is stale.
+        setUnsynced([]);
         setError(null);
         setErrorKind(null);
         setStatus("idle");
@@ -197,6 +205,7 @@ export const SyncProvider: React.FC<{ ownerId: string; children: React.ReactNode
         pendingCount,
         initialized,
         revision,
+        unsynced,
         showUnsyncedBanner,
         sync,
         discardPendingChanges,

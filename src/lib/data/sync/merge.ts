@@ -7,7 +7,8 @@ import type { SyncedPMState } from "../DataAccess";
 import { defaultAppState } from "../../engine";
 import { creditValuesEqual, deepValuesEqual, isCreditValueKey } from "../staging/serialization";
 import type { StagedOwnerRecord, SyncSnapshot, TimerStateSlice, VersionedValue, HabitCompletionTombstone, TodoCompletionTombstone } from "../staging/types";
-import type { AcknowledgedChanges, AcknowledgedEntity, MergeResult, PushOutcome, PushPlan } from "./types";
+import type { AcknowledgedChanges, AcknowledgedEntity, MergeResult, PushOutcome, PushPlan, UnsyncedRecord } from "./types";
+import { UNREADABLE_SERVER_EDIT_TIME } from "./unsyncedLabels";
 import { completionMask } from "./timerCompletions";
 import type { Todo, TodoCompletion } from "../../todos";
 
@@ -1126,13 +1127,147 @@ function countPending(record: StagedOwnerRecord, base: SyncSnapshot): number {
 }
 
 /**
+ * True when a stored timestamp string can be ordered. Used only to inspect
+ * server **Edit times** before the merge touches them; `timestampMs` keeps
+ * throwing for internal misuse.
+ */
+function stampIsReadable(stamp: string): boolean {
+    return !Number.isNaN(Date.parse(stamp));
+}
+
+interface SanitizedRemote {
+    remote: SyncSnapshot;
+    skipped: UnsyncedRecord[];
+}
+
+/**
+ * Copies one versioned collection with every row whose server **Edit time**
+ * cannot be parsed removed before any ordering by that stamp. The row's
+ * **Last-synced copy** replaces it when one exists, so the merge sees an
+ * unchanged record instead of a deletion; when no copy exists the row is
+ * dropped. The original map is returned untouched when every stamp is readable.
+ */
+function sanitizeRemoteRows<T>(
+    entity: AcknowledgedEntity,
+    rows: Record<string, { value: T; updatedAt: string }>,
+    lastSynced: Record<string, { value: T; updatedAt: string }>,
+    skipped: UnsyncedRecord[],
+): Record<string, { value: T; updatedAt: string }> {
+    let next = rows;
+    for (const [id, row] of Object.entries(rows)) {
+        if (stampIsReadable(row.updatedAt)) continue;
+        if (next === rows) next = { ...rows };
+        skipped.push({ entity, id, reason: UNREADABLE_SERVER_EDIT_TIME });
+        const prior = lastSynced[id];
+        if (prior) next[id] = prior;
+        else delete next[id];
+    }
+    return next;
+}
+
+/** The singleton equivalent of `sanitizeRemoteRows`; `id` is the entity key. */
+function sanitizeRemoteSingleton<T>(
+    entity: AcknowledgedEntity,
+    remote: VersionedValue<T>,
+    lastSynced: VersionedValue<T>,
+    skipped: UnsyncedRecord[],
+): VersionedValue<T> {
+    if (remote.updatedAt === null || stampIsReadable(remote.updatedAt)) return remote;
+    skipped.push({ entity, id: entity, reason: UNREADABLE_SERVER_EDIT_TIME });
+    return lastSynced;
+}
+
+/** `sanitizeRemoteSingleton` for the timer slice, whose row also carries `completed`. */
+function sanitizeRemoteTimer(
+    remote: SyncSnapshot["timerState"],
+    lastSynced: SyncSnapshot["timerState"],
+    skipped: UnsyncedRecord[],
+): SyncSnapshot["timerState"] {
+    if (remote.updatedAt === null || stampIsReadable(remote.updatedAt)) return remote;
+    skipped.push({ entity: "timerState", id: "timerState", reason: UNREADABLE_SERVER_EDIT_TIME });
+    return lastSynced;
+}
+
+/**
+ * Rewrites a pulled snapshot so no unreadable server **Edit time** ever reaches
+ * an ordering decision. Every skipped row keeps its local value, local stamp,
+ * local tombstone and its **Last-synced copy**: the merge treats the record as
+ * unchanged and `lastSynced` never records the bad row. Returns the same
+ * snapshot object when nothing is skipped.
+ */
+function sanitizeRemoteSnapshot(record: StagedOwnerRecord, remote: SyncSnapshot): SanitizedRemote {
+    const base = record.lastSynced ?? EMPTY_SNAPSHOT;
+    const skipped: UnsyncedRecord[] = [];
+    const tasks = sanitizeRemoteRows("taskUpserts", remote.tasks, base.tasks, skipped);
+    const habits = sanitizeRemoteRows("habitUpserts", remote.habits, base.habits, skipped);
+    const todos = sanitizeRemoteRows("todoUpserts", remote.todos, base.todos, skipped);
+    const goalTrackers = sanitizeRemoteRows("goalTrackerUpserts", remote.goalTrackers, base.goalTrackers, skipped);
+    const goals = sanitizeRemoteRows("goalUpserts", remote.goals, base.goals, skipped);
+    const goalCheckIns = sanitizeRemoteRows(
+        "goalCheckInUpserts", remote.goalCheckIns, base.goalCheckIns, skipped,
+    );
+    const petActivityRecords = sanitizeRemoteRows(
+        "petActivityUpserts", remote.petActivityRecords, base.petActivityRecords, skipped,
+    );
+    const petScheduleItems = sanitizeRemoteRows(
+        "petScheduleUpserts", remote.petScheduleItems, base.petScheduleItems, skipped,
+    );
+    const petNapRecords = sanitizeRemoteRows("petNapUpserts", remote.petNapRecords, base.petNapRecords, skipped);
+    const energyEntries = sanitizeRemoteRows("energyUpserts", remote.energyEntries, base.energyEntries, skipped);
+    const petWeightEntries = sanitizeRemoteRows(
+        "petWeightUpserts", remote.petWeightEntries, base.petWeightEntries, skipped,
+    );
+    const petTrainingSkills = sanitizeRemoteRows(
+        "petTrainingSkillUpserts", remote.petTrainingSkills, base.petTrainingSkills, skipped,
+    );
+    const petFixations = sanitizeRemoteRows(
+        "petFixationUpserts", remote.petFixations, base.petFixations, skipped,
+    );
+    const petNotableEvents = sanitizeRemoteRows(
+        "petNotableEventUpserts", remote.petNotableEvents, base.petNotableEvents, skipped,
+    );
+    const settings = sanitizeRemoteSingleton("settings", remote.settings, base.settings, skipped);
+    const timerState = sanitizeRemoteTimer(remote.timerState, base.timerState, skipped);
+    const pmState = sanitizeRemoteSingleton("pmState", remote.pmState, base.pmState, skipped);
+    const petProfile = sanitizeRemoteSingleton("petProfile", remote.petProfile, base.petProfile, skipped);
+
+    if (skipped.length === 0) return { remote, skipped };
+    return {
+        remote: {
+            ...remote,
+            tasks,
+            habits,
+            todos,
+            goalTrackers,
+            goals,
+            goalCheckIns,
+            petActivityRecords,
+            petScheduleItems,
+            petNapRecords,
+            energyEntries,
+            petWeightEntries,
+            petTrainingSkills,
+            petFixations,
+            petNotableEvents,
+            settings,
+            timerState,
+            pmState,
+            petProfile,
+        },
+        skipped,
+    };
+}
+
+/**
  * Pulls a remote snapshot into the latest staging record and returns the merged
  * record plus the count of changes still pending against that snapshot. The
  * merged record is always `initialized` with `lastSynced` advanced to the pull,
  * so a subsequent `buildPushPlan` yields only the delta that still differs from
- * the remote.
+ * the remote. Server rows whose **Edit time** cannot be parsed are skipped
+ * before any ordering and reported in `skipped`.
  */
-export function mergePulledSnapshot(record: StagedOwnerRecord, remote: SyncSnapshot, now: Date): MergeResult {
+export function mergePulledSnapshot(record: StagedOwnerRecord, pulledRemote: SyncSnapshot, now: Date): MergeResult {
+    const { remote, skipped } = sanitizeRemoteSnapshot(record, pulledRemote);
     const base = record.lastSynced ?? EMPTY_SNAPSHOT;
 
     if (record.fullWipe) {
@@ -1177,7 +1312,7 @@ export function mergePulledSnapshot(record: StagedOwnerRecord, remote: SyncSnaps
             ...mergeGoalPatch(record, base, remote, now),
             unbootstrapped: false,
         };
-        return { record: merged, remoteBaseline: remote, pendingCount: countPending(merged, remote) };
+        return { record: merged, remoteBaseline: remote, pendingCount: countPending(merged, remote), skipped };
     }
 
     const tasks = mergeTasks(record.state, record.taskUpdatedAt, record.taskTombstones, base, remote, now);
@@ -1254,7 +1389,7 @@ export function mergePulledSnapshot(record: StagedOwnerRecord, remote: SyncSnaps
         unbootstrapped: false,
     };
 
-    return { record: merged, remoteBaseline: remote, pendingCount: countPending(merged, remote) };
+    return { record: merged, remoteBaseline: remote, pendingCount: countPending(merged, remote), skipped };
 }
 
 interface HabitDeltas {

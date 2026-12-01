@@ -219,6 +219,16 @@ function makeBaseline(timer: ActiveTimer | null, overrides: Partial<SyncSnapshot
 }
 
 describe("StagedDataAccess", () => {
+    it("describes unsynced records from the current staging record", async () => {
+        const { executor } = makeSyncExecutor();
+        const store = new LocalStagingStore(window.localStorage);
+        const data = new StagedDataAccess(OWNER_A, store, executor);
+        await data.createTask("Write report", 1);
+        const task = Object.values(store.read(OWNER_A).state.tasks)[0];
+        expect(data.describeUnsynced([{ entity: "taskUpserts", id: task.id, reason: "check_violation" }]))
+            .toEqual([{ label: "Task 'Write report'", reason: "A value is out of range" }]);
+    });
+
     it.each([false, true])("deferred archive preserves the stored Work owner when paused is %s", async paused => {
         const { executor, sync } = makeSyncExecutor();
         const store = new LocalStagingStore(window.localStorage);

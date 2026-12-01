@@ -4,6 +4,7 @@ import type { EngineResult } from "../engine";
 import type { DeferredFinalizeOutcome } from "../engine/pendingFinalize";
 import type { Todo, TodoCompletion } from "../todos";
 import type { UnsyncedRecord } from "./sync/types";
+import type { UnsyncedItem } from "./sync/unsyncedLabels";
 import type {
     ActiveTimer,
     AppStateData,
@@ -174,6 +175,12 @@ export interface DataAccess {
     savePetNotableEvents(events: PetNotableEvent[]): Promise<void>;
     loadPetNotableEvents(): Promise<PetNotableEvent[]>;
     sync(options: SyncOptions): Promise<SyncResult>;
+    /**
+     * Turns the last sync's unsent records into the sync bar's display items:
+     * a name taken from the staged record (or its Last-synced copy for a
+     * deletion) plus a plain reason sentence.
+     */
+    describeUnsynced(records: UnsyncedRecord[]): UnsyncedItem[];
     discardPendingChanges(): Promise<void>;
     pendingCount(): number;
     isInitialized(): boolean;

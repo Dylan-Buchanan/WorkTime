@@ -47,6 +47,9 @@ import type { LocalStagingStore } from "./staging/LocalStagingStore";
 import { deepValuesEqual } from "./staging/serialization";
 import type { PendingTimerCompletion, StagedOwnerRecord } from "./staging/types";
 import { timerGenerationKey } from "./sync/timerCompletions";
+import { describeUnsynced } from "./sync/unsyncedLabels";
+import type { UnsyncedItem } from "./sync/unsyncedLabels";
+import type { UnsyncedRecord } from "./sync/types";
 import type {
     CompleteTimerResult,
     DataAccess,
@@ -554,6 +557,12 @@ export class StagedDataAccess implements DataAccess {
 
     async sync(options: SyncOptions): Promise<SyncResult> {
         return this.syncExecutor.sync(options);
+    }
+
+    /** Resolves the last sync's unsent records against the current staging record. */
+    describeUnsynced(records: UnsyncedRecord[]): UnsyncedItem[] {
+        const record = this.store.read(this.ownerId);
+        return records.map((item) => describeUnsynced(record, item));
     }
 
     /** Replaces staged to-dos and immutable occurrence completions atomically. */

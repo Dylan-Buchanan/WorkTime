@@ -169,6 +169,12 @@ export interface MergeResult {
     record: StagedOwnerRecord;
     remoteBaseline: SyncSnapshot;
     pendingCount: number;
+    /**
+     * Server rows whose **Edit time** could not be parsed. They were left
+     * unmerged (local value, local stamp, tombstone and Last-synced copy kept
+     * as they were) and are reported in the sync's "couldn't sync" warning.
+     */
+    skipped: UnsyncedRecord[];
 }
 
 // Re-exported for convenience so sync consumers can name the merge primitives
