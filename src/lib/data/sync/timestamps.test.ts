@@ -4,6 +4,7 @@ import {
     compareTimestamps,
     InvalidTimestampError,
     nowTimestamp,
+    sameTimestamp,
     strictlyAfter,
 } from "./timestamps";
 
@@ -40,6 +41,23 @@ describe("compareTimestamps", () => {
         // Same moment written three ways: equal, not ordered by the offset text.
         expect(compareTimestamps("2026-01-02T03:04:05Z", "2026-01-02T03:04:05.000000+00:00")).toBe(0);
         expect(compareTimestamps("2026-01-02T05:04:05+02:00", "2026-01-02T03:04:05.000001Z")).toBe(-1);
+    });
+});
+
+describe("sameTimestamp", () => {
+    it("treats different writer forms of one moment as equal", () => {
+        expect(sameTimestamp("2026-01-02T03:04:05.123Z", "2026-01-02T03:04:05.123000Z")).toBe(true);
+        expect(sameTimestamp("2026-01-02T03:04:05.12+00:00", "2026-01-02T03:04:05.120000Z")).toBe(true);
+        expect(sameTimestamp("2026-01-02T05:04:05+02:00", "2026-01-02T03:04:05.000000Z")).toBe(true);
+    });
+
+    it("does not treat different moments or one unreadable stamp as equal", () => {
+        expect(sameTimestamp("2026-01-02T03:04:05.123456Z", "2026-01-02T03:04:05.123457Z")).toBe(false);
+        expect(sameTimestamp("2026-01-02T03:04:05.123Z", "garbage")).toBe(false);
+        expect(sameTimestamp("garbage", "garbage")).toBe(true);
+        expect(sameTimestamp(null, null)).toBe(true);
+        expect(sameTimestamp(undefined, undefined)).toBe(true);
+        expect(sameTimestamp(null, "2026-01-02T03:04:05.123Z")).toBe(false);
     });
 });
 

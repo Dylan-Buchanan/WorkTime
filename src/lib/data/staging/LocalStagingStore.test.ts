@@ -1193,6 +1193,30 @@ describe("LocalStagingStore", () => {
         expect(migrated.petProfile?.name).toBe("Mochi");
     });
 
+    it("keeps v12 JSONB PM and timer timestamps unchanged through the v13 upgrade", async () => {
+        const store = new LocalStagingStore(window.localStorage);
+        await seedInitialized(store, OWNER_A);
+        const key = stagingKey(OWNER_A);
+        const pmInitializedAt = "2026-01-02T00:00:00.123Z";
+        const timerEndsAt = "2026-01-04T00:25:00.123Z";
+        const timer = makeActiveTimer({ task_id: "t1", started_at: "2026-01-04T00:00:00.000Z", ends_at: timerEndsAt });
+
+        const raw = JSON.parse(window.localStorage.getItem(key) as string);
+        raw.schemaVersion = 12;
+        raw.pmState = { projects: {}, tasks: {}, meta: { initializedAt: pmInitializedAt } };
+        raw.state.timer = timer;
+        raw.state.active_task = "t1";
+        raw.state.current_cycle_pomodoros = 0;
+        window.localStorage.setItem(key, JSON.stringify(raw));
+
+        const migrated = store.read(OWNER_A);
+
+        expect(migrated.schemaVersion).toBe(13);
+        // JSONB contents are not timestamp fields; the upgrade leaves them byte-identical.
+        expect(migrated.pmState).toEqual({ projects: {}, tasks: {}, meta: { initializedAt: pmInitializedAt } });
+        expect(migrated.state.timer?.ends_at).toBe(timerEndsAt);
+    });
+
     it("migrates v4 settings in local state and the sync baseline", async () => {
         const store = new LocalStagingStore(window.localStorage);
         await seedInitialized(store, OWNER_A);

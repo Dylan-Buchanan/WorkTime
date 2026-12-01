@@ -114,6 +114,29 @@ export function compareTimestamps(a: string, b: string): number {
     return canonicalA < canonicalB ? -1 : 1;
 }
 
+/**
+ * True when two **Edit times** name the same moment. Stamps are canonical after
+ * the staging upgrade and transport canonicalization, but a same-moment stamp
+ * written by an older writer (`Z` with 3 digits, `+00:00` with 2) must still
+ * compare equal. Unreadable stamps fall back to exact text equality.
+ */
+export function sameTimestamp(a: string | null | undefined, b: string | null | undefined): boolean {
+    if (a === null || a === undefined || b === null || b === undefined) return a === b;
+    let canonicalA: string;
+    let canonicalB: string;
+    try {
+        canonicalA = canonicalTimestamp(a);
+    } catch {
+        return a === b;
+    }
+    try {
+        canonicalB = canonicalTimestamp(b);
+    } catch {
+        return a === b;
+    }
+    return canonicalA === canonicalB;
+}
+
 /** The canonical moment exactly 1 microsecond after `value`. */
 export function strictlyAfter(value: string): string {
     const { secondsMs, micro } = parseParts(canonicalTimestamp(value));

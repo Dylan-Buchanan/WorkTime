@@ -2489,4 +2489,80 @@ describe("canonical microsecond timestamps (AC-1, AC-3)", () => {
         expect(merged.record.habitUpdatedAt.h1).toBe(localStamp);
         expect(merged.pendingCount).toBe(1);
     });
+
+    it("compares value timestamp fields by moment for tasks, habits and to-dos", () => {
+        const legacy = "2026-01-01T00:00:00.123Z";
+        const canonical = canonicalTimestamp(legacy);
+        const baseline = snapshot({
+            tasks: { t1: { value: T("t1", { created_at: canonical }), updatedAt: T1 } },
+            habits: { h1: { value: H("h1", { createdAt: canonical }), updatedAt: T1 } },
+            todos: { td1: { value: TD("td1", { createdAt: canonical }), updatedAt: T1 } },
+        });
+        const initial = recordFromBaseline(baseline);
+        const record = recordFromBaseline(baseline, {
+            state: { ...initial.state, tasks: { t1: T("t1", { created_at: legacy }) } },
+            taskUpdatedAt: { t1: T2 },
+            habits: { h1: H("h1", { createdAt: legacy }) },
+            habitUpdatedAt: { h1: T2 },
+            todos: { td1: TD("td1", { createdAt: legacy }) },
+            todoUpdatedAt: { td1: T2 },
+        });
+
+        const plan = buildPushPlan(record, NOW);
+        expect(plan.taskUpserts).toEqual([]);
+        expect(plan.habitUpserts).toEqual([]);
+        expect(plan.todoUpserts).toEqual([]);
+        // The stored Edit times are not re-stamped by the comparison.
+        expect(record.taskUpdatedAt.t1).toBe(T2);
+        expect(record.habitUpdatedAt.h1).toBe(T2);
+        expect(record.todoUpdatedAt.td1).toBe(T2);
+    });
+
+    it("does not re-push a habit or to-do when the pulled row is re-stamped later", () => {
+        const pushedStamp = "2026-01-02T03:04:05.120000Z";
+        const serverStamp = "2026-01-02T03:04:09.000000Z";
+        const baseHabit = H("h1", { name: "Base habit", createdAt: T1 });
+        const baseTodo = TD("td1", { title: "Base to-do", createdAt: T1 });
+        const baseline = snapshot({
+            habits: { h1: { value: baseHabit, updatedAt: T1 } },
+            todos: { td1: { value: baseTodo, updatedAt: T1 } },
+        });
+        const localHabit = H("h1", { name: "Edited habit", createdAt: T1, updatedAt: pushedStamp });
+        const localTodo = TD("td1", { title: "Edited to-do", createdAt: T1, updatedAt: pushedStamp });
+        const record = recordFromBaseline(baseline, {
+            habits: { h1: localHabit },
+            habitUpdatedAt: { h1: pushedStamp },
+            todos: { td1: localTodo },
+            todoUpdatedAt: { td1: pushedStamp },
+        });
+
+        const plan = buildPushPlan(record, NOW);
+        expect(plan.habitUpserts).toEqual([{ value: localHabit, updatedAt: pushedStamp }]);
+        expect(plan.todoUpserts).toEqual([{ value: localTodo, updatedAt: pushedStamp }]);
+        const committed = commitAcknowledgedPush(record, plan, pushedSnapshotFromPlan(record, plan));
+        expect(committed.habitUpdatedAt.h1).toBeUndefined();
+        expect(committed.todoUpdatedAt.td1).toBeUndefined();
+
+        // The server re-stamps the stored row later than the Edit time we pushed.
+        const pulled = snapshot({
+            habits: { h1: { value: { ...localHabit, updatedAt: serverStamp }, updatedAt: serverStamp } },
+            todos: { td1: { value: { ...localTodo, updatedAt: serverStamp }, updatedAt: serverStamp } },
+        });
+        const merged = mergePulledSnapshot(committed, pulled, new Date("2026-01-02T03:04:10.000Z"));
+
+        expect(merged.record.habitUpdatedAt.h1).toBeUndefined();
+        expect(merged.record.todoUpdatedAt.td1).toBeUndefined();
+        expect(merged.record.habits.h1.updatedAt).toBe(serverStamp);
+        expect(merged.record.todos.td1.updatedAt).toBe(serverStamp);
+        expect(merged.pendingCount).toBe(0);
+        const retry = buildPushPlan(merged.record, NOW);
+        expect(retry.habitUpserts).toEqual([]);
+        expect(retry.todoUpserts).toEqual([]);
+
+        // A second pull of the same server state also converges.
+        const again = mergePulledSnapshot(merged.record, pulled, new Date("2026-01-02T03:04:11.000Z"));
+        expect(again.pendingCount).toBe(0);
+        expect(buildPushPlan(again.record, NOW).habitUpserts).toEqual([]);
+        expect(buildPushPlan(again.record, NOW).todoUpserts).toEqual([]);
+    });
 });

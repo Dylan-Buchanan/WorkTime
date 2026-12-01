@@ -10,7 +10,7 @@ import type { StagedOwnerRecord, SyncSnapshot, TimerStateSlice, VersionedValue, 
 import type { AcknowledgedChanges, AcknowledgedEntity, MergeResult, PushOutcome, PushPlan, UnsyncedRecord } from "./types";
 import { UNREADABLE_SERVER_EDIT_TIME } from "./unsyncedLabels";
 import { completionMask } from "./timerCompletions";
-import { canonicalTimestamp, compareTimestamps, nowTimestamp, strictlyAfter } from "./timestamps";
+import { canonicalTimestamp, canonicalizeTimestampFields, compareTimestamps, nowTimestamp, sameTimestamp, strictlyAfter, VALUE_TIMESTAMP_FIELDS } from "./timestamps";
 import type { Todo, TodoCompletion } from "../../todos";
 
 /**
@@ -108,6 +108,21 @@ function valuesEqual(a: unknown, b: unknown): boolean {
 }
 
 /**
+ * Compares two entity values while treating each of that entity's timestamp
+ * fields as a moment, never as text. A legacy writer's 3-digit `Z` copy and the
+ * canonical form of the same moment must not look like a difference; nothing
+ * stored is changed.
+ */
+function valuesEqualByMoment<T>(
+    entity: keyof typeof VALUE_TIMESTAMP_FIELDS,
+    a: T,
+    b: T,
+): boolean {
+    const fields = VALUE_TIMESTAMP_FIELDS[entity];
+    return valuesEqual(canonicalizeTimestampFields(a, fields), canonicalizeTimestampFields(b, fields));
+}
+
+/**
  * Per-field task comparison. Fractional Work period credit compares at single
  * precision so a row that the retired `real` column already rounded does not
  * look locally or remotely edited (ADR-0001); every other field keeps exact
@@ -128,7 +143,7 @@ function versionedChanged(
     localValue: unknown,
     baseValue: unknown,
 ): boolean {
-    if (localStamp !== null) return !stampsEqual(localStamp, baseStamp);
+    if (localStamp !== null) return !sameTimestamp(localStamp, baseStamp);
     return baseValue !== null && !deepValuesEqual(localValue, baseValue);
 }
 
@@ -157,20 +172,6 @@ export function readableStamp(value: string | undefined): string | undefined {
     } catch {
         return undefined;
     }
-}
-
-/**
- * True when two **Edit times** name the same moment. Stamps are canonical after
- * the staging upgrade and transport canonicalization, but a same-moment stamp
- * written by an older writer (`Z` with 3 digits, `+00:00` with 2) must still
- * compare equal. Unreadable stamps fall back to exact text equality.
- */
-function stampsEqual(a: string | null | undefined, b: string | null | undefined): boolean {
-    if (a === null || a === undefined || b === null || b === undefined) return a === b;
-    const readableA = readableStamp(a);
-    const readableB = readableStamp(b);
-    if (readableA === undefined || readableB === undefined) return a === b;
-    return compareTimestamps(readableA, readableB) === 0;
 }
 
 /**
@@ -240,10 +241,13 @@ function mergeTaskRow(
 
     // Task fields have mixed types, so build the merged row through a loose
     // record and cast back once all field decisions have been applied.
+    const comparingLocal = canonicalizeTimestampFields(localTask, VALUE_TIMESTAMP_FIELDS.task);
+    const comparingBase = base === undefined ? undefined : canonicalizeTimestampFields(base, VALUE_TIMESTAMP_FIELDS.task);
+    const comparingRemote = canonicalizeTimestampFields(remoteRow.value, VALUE_TIMESTAMP_FIELDS.task);
     const merged: Record<string, unknown> = { ...localTask };
     for (const field of TASK_FIELDS) {
-        const localChanged = base === undefined || !taskFieldEqual(field, localTask[field], base[field]);
-        const remoteChanged = base === undefined || !taskFieldEqual(field, remoteRow.value[field], base[field]);
+        const localChanged = comparingBase === undefined || !taskFieldEqual(field, comparingLocal[field], comparingBase[field]);
+        const remoteChanged = comparingBase === undefined || !taskFieldEqual(field, comparingRemote[field], comparingBase[field]);
         if (remoteChanged && localChanged) {
             // Both branches changed this field: later updated_at wins, remote wins ties.
             if (remoteTs !== undefined && (localTs === undefined || compareTimestamps(remoteTs, localTs) >= 0)) {
@@ -262,7 +266,7 @@ function mergeTaskRow(
                 ? localTs
                 : remoteTs
             : (localTs ?? remoteTs ?? nowTimestamp(now));
-    if (!valuesEqual(mergedTask, remoteRow.value) && compareTimestamps(updatedAt, remoteTs) <= 0) {
+    if (!valuesEqualByMoment("task", mergedTask, comparingRemote) && compareTimestamps(updatedAt, remoteTs) <= 0) {
         return { value: mergedTask, updatedAt: strictlyAfter(remoteTs) };
     }
     return { value: mergedTask, updatedAt };
@@ -308,6 +312,9 @@ function mergeTasks(
         const remoteRow = remote.tasks[id];
 
         if (localTombstone) {
+            // An unreadable `deletedAt` is replaced with the sync time because
+            // the server casts `deleted_at` to timestamptz; an unreadable value
+            // would fail the whole push.
             const deletedAt = readableStamp(localTombstone.deletedAt) ?? nowTimestamp(now);
             if (remoteRow && compareTimestamps(remoteRow.updatedAt, deletedAt) > 0) {
                 // A newer remote update revives the task and clears the tombstone.
@@ -438,9 +445,12 @@ function mergeHabitRow(
     const remoteTs = remoteRow.updatedAt;
 
     const merged: Record<string, unknown> = { ...localHabit };
+    const comparingLocal = canonicalizeTimestampFields(localHabit, VALUE_TIMESTAMP_FIELDS.habit);
+    const comparingBase = base === undefined ? undefined : canonicalizeTimestampFields(base, VALUE_TIMESTAMP_FIELDS.habit);
+    const comparingRemote = canonicalizeTimestampFields(remoteRow.value, VALUE_TIMESTAMP_FIELDS.habit);
     for (const field of HABIT_FIELDS) {
-        const localChanged = base === undefined || localHabit[field] !== base[field];
-        const remoteChanged = base === undefined || remoteRow.value[field] !== base[field];
+        const localChanged = comparingBase === undefined || comparingLocal[field] !== comparingBase[field];
+        const remoteChanged = comparingBase === undefined || comparingRemote[field] !== comparingBase[field];
         if (remoteChanged && localChanged) {
             // Both branches changed this field: later updated_at wins, remote wins ties.
             if (remoteTs !== undefined && (localTs === undefined || compareTimestamps(remoteTs, localTs) >= 0)) {
@@ -463,7 +473,7 @@ function mergeHabitRow(
 
     // Compare against the remote row while `mergedHabit.updatedAt` still equals
     // the un-bumped value so only genuine field divergence re-pushes.
-    if (!valuesEqual(mergedHabit, remoteRow.value) && compareTimestamps(updatedAt, remoteTs) <= 0) {
+    if (!valuesEqualByMoment("habit", mergedHabit, comparingRemote) && compareTimestamps(updatedAt, remoteTs) <= 0) {
         updatedAt = strictlyAfter(remoteTs);
         mergedHabit.updatedAt = updatedAt;
     }
@@ -504,6 +514,7 @@ function mergeHabits(
         const remoteRow = remote.habits[id];
 
         if (localTombstone) {
+            // Same unreadable-`deletedAt` fallback as `mergeTasks`.
             const deletedAt = readableStamp(localTombstone.deletedAt) ?? nowTimestamp(now);
             if (remoteRow && compareTimestamps(remoteRow.updatedAt, deletedAt) > 0) {
                 // A newer remote update revives the habit and clears the tombstone.
@@ -577,9 +588,12 @@ function mergeTodoRow(
     const localTs = readableStamp(localStamp) ?? baseRow?.updatedAt;
     const remoteTs = remoteRow.updatedAt;
     const merged: Record<string, unknown> = { ...localTodo };
+    const comparingLocal = canonicalizeTimestampFields(localTodo, VALUE_TIMESTAMP_FIELDS.todo);
+    const comparingBase = base === undefined ? undefined : canonicalizeTimestampFields(base, VALUE_TIMESTAMP_FIELDS.todo);
+    const comparingRemote = canonicalizeTimestampFields(remoteRow.value, VALUE_TIMESTAMP_FIELDS.todo);
     for (const field of TODO_FIELDS) {
-        const localChanged = base === undefined || !valuesEqual(localTodo[field], base[field]);
-        const remoteChanged = base === undefined || !valuesEqual(remoteRow.value[field], base[field]);
+        const localChanged = comparingBase === undefined || !valuesEqual(comparingLocal[field], comparingBase[field]);
+        const remoteChanged = comparingBase === undefined || !valuesEqual(comparingRemote[field], comparingBase[field]);
         if (remoteChanged && localChanged) {
             if (localTs === undefined || compareTimestamps(remoteTs, localTs) >= 0) merged[field] = remoteRow.value[field];
         } else if (remoteChanged) {
@@ -590,7 +604,7 @@ function mergeTodoRow(
         localTs !== undefined && compareTimestamps(localTs, remoteTs) >= 0 ? localTs : (remoteTs ?? nowTimestamp(now));
     merged.updatedAt = updatedAt;
     const mergedTodo = merged as unknown as Todo;
-    if (!valuesEqual(mergedTodo, remoteRow.value) && compareTimestamps(updatedAt, remoteTs) <= 0) {
+    if (!valuesEqualByMoment("todo", mergedTodo, comparingRemote) && compareTimestamps(updatedAt, remoteTs) <= 0) {
         updatedAt = strictlyAfter(remoteTs);
         mergedTodo.updatedAt = updatedAt;
     }
@@ -617,6 +631,7 @@ function mergeTodos(
         const tombstone = todoTombstones[id];
         const remoteRow = remote.todos[id];
         if (tombstone) {
+            // Same unreadable-`deletedAt` fallback as `mergeTasks`.
             const deletedAt = readableStamp(tombstone.deletedAt) ?? nowTimestamp(now);
             if (remoteRow && compareTimestamps(remoteRow.updatedAt, deletedAt) > 0) todos[id] = { ...remoteRow.value };
             else if (remoteRow) tombstones[id] = { ...tombstone, deletedAt };
@@ -790,7 +805,7 @@ function mergeSingletonValue<T>(
     const baseStamp = base.updatedAt;
     const localChanged =
         localStamp !== null
-            ? !stampsEqual(localStamp, baseStamp)
+            ? !sameTimestamp(localStamp, baseStamp)
             : (baseStamp !== null || baseValue !== null) && !valuesEqual(localValue, baseValue);
     const remoteChanged = !valuesEqual(remote.value ?? null, baseValue);
 
@@ -841,6 +856,7 @@ function mergeVersionedCollection<T>(
         const baseRow = base[id];
         const remoteRow = remote[id];
         if (tombstone) {
+            // Same unreadable-`deletedAt` fallback as `mergeTasks`.
             const deletedAt = readableStamp(tombstone.deletedAt) ?? nowTimestamp(now);
             if (remoteRow && compareTimestamps(remoteRow.updatedAt, deletedAt) > 0) {
                 values[id] = { ...remoteRow.value };
@@ -888,6 +904,7 @@ function mergeVersionedCollection<T>(
 function mergePetProfile(record: StagedOwnerRecord, base: SyncSnapshot, remote: SyncSnapshot, now: Date) {
     const tombstone = record.petProfileTombstone;
     if (tombstone) {
+        // Same unreadable-`deletedAt` fallback as `mergeTasks`.
         const deletedAt = readableStamp(tombstone.deletedAt) ?? nowTimestamp(now);
         if (remote.petProfile.value && remote.petProfile.updatedAt &&
             compareTimestamps(remote.petProfile.updatedAt, deletedAt) > 0) {
@@ -908,7 +925,7 @@ function countVersionedDeltas<T>(
     let count = 0;
     for (const [id, value] of Object.entries(local)) {
         const baseline = base[id];
-        if (!baseline || !valuesEqual(value, baseline.value) || (stamps[id] !== undefined && !stampsEqual(stamps[id], baseline.updatedAt))) count += 1;
+        if (!baseline || !valuesEqual(value, baseline.value) || (stamps[id] !== undefined && !sameTimestamp(stamps[id], baseline.updatedAt))) count += 1;
     }
     for (const id of Object.keys(tombstones)) if (base[id]) count += 1;
     return count;
@@ -1014,9 +1031,9 @@ function countHabitDeltas(record: StagedOwnerRecord, base: SyncSnapshot): number
         const baseline = base.habits[id];
         const localStamp = record.habitUpdatedAt[id];
         const baselineStamp = baseline?.updatedAt;
-        const valueUnchanged = baseline !== undefined && deepValuesEqual(current, baseline.value);
+        const valueUnchanged = baseline !== undefined && valuesEqualByMoment("habit", current, baseline.value);
         const neverTouchedLocally = baseline !== undefined && localStamp === undefined;
-        const stampUnchanged = baseline !== undefined && stampsEqual(localStamp, baselineStamp);
+        const stampUnchanged = baseline !== undefined && sameTimestamp(localStamp, baselineStamp);
         if (valueUnchanged && (neverTouchedLocally || stampUnchanged)) continue;
         count += 1;
     }
@@ -1059,7 +1076,7 @@ function countTodoDeltas(record: StagedOwnerRecord, base: SyncSnapshot): number 
         if (!current) continue;
         const baseline = base.todos[id];
         const stamp = record.todoUpdatedAt[id];
-        if (baseline && valuesEqual(current, baseline.value) && (stamp === undefined || stampsEqual(stamp, baseline.updatedAt))) continue;
+        if (baseline && valuesEqualByMoment("todo", current, baseline.value) && (stamp === undefined || sameTimestamp(stamp, baseline.updatedAt))) continue;
         count += 1;
     }
     for (const id of Object.keys(record.todoTombstones)) if (base.todos[id]) count += 1;
@@ -1109,9 +1126,9 @@ function countPending(record: StagedOwnerRecord, base: SyncSnapshot): number {
         const baseline = base.tasks[id];
         const localStamp = record.taskUpdatedAt[id];
         const baselineStamp = baseline?.updatedAt;
-        const valueUnchanged = baseline !== undefined && deepValuesEqual(current, baseline.value);
+        const valueUnchanged = baseline !== undefined && valuesEqualByMoment("task", current, baseline.value);
         const neverTouchedLocally = baseline !== undefined && localStamp === undefined;
-        const stampUnchanged = baseline !== undefined && stampsEqual(localStamp, baselineStamp);
+        const stampUnchanged = baseline !== undefined && sameTimestamp(localStamp, baselineStamp);
         if (valueUnchanged && (neverTouchedLocally || stampUnchanged)) continue;
         count += 1;
     }
@@ -1465,7 +1482,7 @@ function habitDeltasOf(record: StagedOwnerRecord, base: SyncSnapshot, now: Date)
         const current = record.habits[id];
         if (!current) continue;
         const baseline = base.habits[id];
-        if (baseline !== undefined && valuesEqual(current, baseline.value)) continue;
+        if (baseline !== undefined && valuesEqualByMoment("habit", current, baseline.value)) continue;
         const updatedAt = recoveredEditTime(record.habitUpdatedAt[id], baseline?.updatedAt, now);
         upserts.push({ value: { ...current }, updatedAt });
         upsertAcks[id] = { value: { ...current }, updatedAt };
@@ -1494,7 +1511,7 @@ function todoDeltasOf(record: StagedOwnerRecord, base: SyncSnapshot, now: Date):
     const upsertAcks: AcknowledgedChanges["todoUpserts"] = {};
     for (const [id, current] of Object.entries(record.todos)) {
         const baseline = base.todos[id];
-        if (baseline && valuesEqual(current, baseline.value)) continue;
+        if (baseline && valuesEqualByMoment("todo", current, baseline.value)) continue;
         // A missing or unreadable local Edit time recovers with the sync's time
         // (or just past the Last-synced copy's) instead of failing the plan
         // (ADR-0002).
@@ -1800,7 +1817,7 @@ export function buildPushPlan(record: StagedOwnerRecord, now: Date): PushPlan {
         if (!current) continue;
         if (mask.taskIds.has(id)) continue;
         const baseline = base.tasks[id];
-        if (baseline !== undefined && valuesEqual(current, baseline.value)) continue;
+        if (baseline !== undefined && valuesEqualByMoment("task", current, baseline.value)) continue;
         const updatedAt = recoveredEditTime(record.taskUpdatedAt[id], baseline?.updatedAt, now);
         taskUpserts.push({ value: { ...current }, updatedAt });
         taskUpsertAcks[id] = { value: { ...current }, updatedAt };
@@ -1950,12 +1967,12 @@ function clearAcknowledgedCollection<T>(
     for (const [id, acknowledged] of Object.entries(upserts)) {
         const stamp = nextStamps[id];
         if (values[id] && valuesEqual(values[id], acknowledged.value) &&
-            (stampsEqual(stamp, acknowledged.updatedAt) || readableStamp(stamp) === undefined)) {
+            (sameTimestamp(stamp, acknowledged.updatedAt) || readableStamp(stamp) === undefined)) {
             nextStamps = omitStamp(nextStamps, id);
         }
     }
     for (const [id, acknowledged] of Object.entries(deleted)) {
-        if (stampsEqual(nextTombstones[id]?.deletedAt, acknowledged.deletedAt)) nextTombstones = omitTombstone(nextTombstones, id);
+        if (sameTimestamp(nextTombstones[id]?.deletedAt, acknowledged.deletedAt)) nextTombstones = omitTombstone(nextTombstones, id);
     }
     return { stamps: nextStamps, tombstones: nextTombstones };
 }
@@ -2010,7 +2027,7 @@ export function commitAcknowledgedPush(record: StagedOwnerRecord, plan: PushPlan
         const current = next.state.tasks[id];
         const stamp = taskUpdatedAt[id];
         if (current && valuesEqual(current, acknowledged.value) &&
-            (stampsEqual(stamp, acknowledged.updatedAt) || readableStamp(stamp) === undefined)) {
+            (sameTimestamp(stamp, acknowledged.updatedAt) || readableStamp(stamp) === undefined)) {
             taskUpdatedAt = omitStamp(taskUpdatedAt, id);
         }
     }
@@ -2019,7 +2036,7 @@ export function commitAcknowledgedPush(record: StagedOwnerRecord, plan: PushPlan
     let taskTombstones = next.taskTombstones;
     for (const [id, acknowledged] of Object.entries(ack.taskTombstones)) {
         const current = taskTombstones[id];
-        if (current && stampsEqual(current.deletedAt, acknowledged.deletedAt)) {
+        if (current && sameTimestamp(current.deletedAt, acknowledged.deletedAt)) {
             taskTombstones = omitTombstone(taskTombstones, id);
         }
     }
@@ -2028,7 +2045,7 @@ export function commitAcknowledgedPush(record: StagedOwnerRecord, plan: PushPlan
     let logTombstones = next.logTombstones;
     for (const [id, acknowledged] of Object.entries(ack.logTombstones)) {
         const current = logTombstones[id];
-        if (current && stampsEqual(current.deletedAt, acknowledged.deletedAt)) {
+        if (current && sameTimestamp(current.deletedAt, acknowledged.deletedAt)) {
             logTombstones = omitTombstone(logTombstones, id);
         }
     }
@@ -2039,7 +2056,7 @@ export function commitAcknowledgedPush(record: StagedOwnerRecord, plan: PushPlan
         const current = next.habits[id];
         const stamp = habitUpdatedAt[id];
         if (current && valuesEqual(current, acknowledged.value) &&
-            (stampsEqual(stamp, acknowledged.updatedAt) || readableStamp(stamp) === undefined)) {
+            (sameTimestamp(stamp, acknowledged.updatedAt) || readableStamp(stamp) === undefined)) {
             habitUpdatedAt = omitStamp(habitUpdatedAt, id);
         }
     }
@@ -2048,7 +2065,7 @@ export function commitAcknowledgedPush(record: StagedOwnerRecord, plan: PushPlan
     let habitTombstones = next.habitTombstones;
     for (const [id, acknowledged] of Object.entries(ack.habitTombstones)) {
         const current = habitTombstones[id];
-        if (current && stampsEqual(current.deletedAt, acknowledged.deletedAt)) {
+        if (current && sameTimestamp(current.deletedAt, acknowledged.deletedAt)) {
             habitTombstones = omitTombstone(habitTombstones, id);
         }
     }
@@ -2057,7 +2074,7 @@ export function commitAcknowledgedPush(record: StagedOwnerRecord, plan: PushPlan
     let habitCompletionTombstones = next.habitCompletionTombstones;
     for (const [id, acknowledged] of Object.entries(ack.habitCompletionTombstones)) {
         const current = habitCompletionTombstones[id];
-        if (current && stampsEqual(current.deletedAt, acknowledged.deletedAt)) {
+        if (current && sameTimestamp(current.deletedAt, acknowledged.deletedAt)) {
             habitCompletionTombstones = omitTombstone(habitCompletionTombstones, id);
         }
     }
@@ -2068,7 +2085,7 @@ export function commitAcknowledgedPush(record: StagedOwnerRecord, plan: PushPlan
         const current = next.todos[id];
         const stamp = todoUpdatedAt[id];
         if (current && valuesEqual(current, acknowledged.value) &&
-            (stampsEqual(stamp, acknowledged.updatedAt) || readableStamp(stamp) === undefined)) {
+            (sameTimestamp(stamp, acknowledged.updatedAt) || readableStamp(stamp) === undefined)) {
             todoUpdatedAt = omitStamp(todoUpdatedAt, id);
         }
     }
@@ -2077,14 +2094,14 @@ export function commitAcknowledgedPush(record: StagedOwnerRecord, plan: PushPlan
     let todoTombstones = next.todoTombstones;
     for (const [id, acknowledged] of Object.entries(ack.todoTombstones)) {
         const current = todoTombstones[id];
-        if (current && stampsEqual(current.deletedAt, acknowledged.deletedAt)) todoTombstones = omitTombstone(todoTombstones, id);
+        if (current && sameTimestamp(current.deletedAt, acknowledged.deletedAt)) todoTombstones = omitTombstone(todoTombstones, id);
     }
     next = { ...next, todoTombstones };
 
     let todoCompletionTombstones = next.todoCompletionTombstones;
     for (const [id, acknowledged] of Object.entries(ack.todoCompletionTombstones)) {
         const current = todoCompletionTombstones[id];
-        if (current && stampsEqual(current.deletedAt, acknowledged.deletedAt)) {
+        if (current && sameTimestamp(current.deletedAt, acknowledged.deletedAt)) {
             todoCompletionTombstones = omitTombstone(todoCompletionTombstones, id);
         }
     }
@@ -2116,11 +2133,11 @@ export function commitAcknowledgedPush(record: StagedOwnerRecord, plan: PushPlan
         petNotableEventUpdatedAt: petEvents.stamps, petNotableEventTombstones: petEvents.tombstones,
     };
     if (ack.petProfile && next.petProfile && valuesEqual(next.petProfile, ack.petProfile.value) &&
-        (stampsEqual(next.petProfileUpdatedAt, ack.petProfile.updatedAt) ||
+        (sameTimestamp(next.petProfileUpdatedAt, ack.petProfile.updatedAt) ||
             readableStamp(next.petProfileUpdatedAt ?? undefined) === undefined)) {
         next = { ...next, petProfileUpdatedAt: null };
     }
-    if (ack.petProfileTombstone && stampsEqual(next.petProfileTombstone?.deletedAt, ack.petProfileTombstone.deletedAt)) {
+    if (ack.petProfileTombstone && sameTimestamp(next.petProfileTombstone?.deletedAt, ack.petProfileTombstone.deletedAt)) {
         next = { ...next, petProfileTombstone: null };
     }
 
@@ -2131,7 +2148,7 @@ export function commitAcknowledgedPush(record: StagedOwnerRecord, plan: PushPlan
     if (ack.settings) {
         if (
             valuesEqual(next.state.settings, ack.settings.value) &&
-            (stampsEqual(next.settingsUpdatedAt, ack.settings.updatedAt) ||
+            (sameTimestamp(next.settingsUpdatedAt, ack.settings.updatedAt) ||
                 readableStamp(next.settingsUpdatedAt ?? undefined) === undefined)
         ) {
             next = { ...next, settingsUpdatedAt: null };
@@ -2141,7 +2158,7 @@ export function commitAcknowledgedPush(record: StagedOwnerRecord, plan: PushPlan
     if (ack.timerState) {
         if (
             valuesEqual(timerSliceOf(next.state), ack.timerState.value) &&
-            (stampsEqual(next.timerUpdatedAt, ack.timerState.updatedAt) ||
+            (sameTimestamp(next.timerUpdatedAt, ack.timerState.updatedAt) ||
                 readableStamp(next.timerUpdatedAt ?? undefined) === undefined)
         ) {
             next = { ...next, timerUpdatedAt: null };
@@ -2151,14 +2168,14 @@ export function commitAcknowledgedPush(record: StagedOwnerRecord, plan: PushPlan
     if (ack.pmState) {
         if (
             valuesEqual(next.pmState, ack.pmState.value) &&
-            (stampsEqual(next.pmUpdatedAt, ack.pmState.updatedAt) ||
+            (sameTimestamp(next.pmUpdatedAt, ack.pmState.updatedAt) ||
                 readableStamp(next.pmUpdatedAt ?? undefined) === undefined)
         ) {
             next = { ...next, pmUpdatedAt: null };
         }
     }
 
-    if (ack.fullWipe && next.fullWipe && stampsEqual(next.fullWipe.createdAt, ack.fullWipe.createdAt)) {
+    if (ack.fullWipe && next.fullWipe && sameTimestamp(next.fullWipe.createdAt, ack.fullWipe.createdAt)) {
         next = { ...next, fullWipe: null };
     }
 
