@@ -5,6 +5,7 @@ import type { DeferredFinalizeOutcome } from "../engine/pendingFinalize";
 import type { Todo, TodoCompletion } from "../todos";
 import type { UnsyncedRecord } from "./sync/types";
 import type { UnsyncedItem } from "./sync/unsyncedLabels";
+import type { StoreChangeEvent } from "./staging/LocalStagingStore";
 import type {
     ActiveTimer,
     AppStateData,
@@ -185,6 +186,13 @@ export interface DataAccess {
     /** Exactly the records the next sync would send. */
     pendingCount(): number;
     /**
+     * The same records as `pendingCount`, identified by their stable keys
+     * (`task:<id>`, `habitTombstone:<id>`, `completion:<generation>:<seq>`, …).
+     * The sync bar unions the pre-sync keys with keys added by local edits so
+     * the badge stays steady while a sync runs.
+     */
+    pendingKeys(): ReadonlySet<string>;
+    /**
      * True when a refresh would lose staged local work. Unlike `pendingCount`
      * this also covers edits staged before the first sync, where no baseline
      * exists yet. Drives the unsynced-data banner and the desktop close warning.
@@ -192,7 +200,7 @@ export interface DataAccess {
     hasUnsyncedWork(): boolean;
     isInitialized(): boolean;
     reloadFromStorage(): void;
-    subscribe(listener: () => void): () => void;
+    subscribe(listener: (event: StoreChangeEvent) => void): () => void;
 }
 
 export type { PMTask };

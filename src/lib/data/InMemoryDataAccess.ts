@@ -48,6 +48,7 @@ import type { CompleteTimerResult, DataAccess, FetchStateResult, SyncOptions, Sy
 import type { UnsyncedRecord } from "./sync/types";
 import { fallbackUnsyncedLabel, unsyncedReasonText } from "./sync/unsyncedLabels";
 import type { UnsyncedItem } from "./sync/unsyncedLabels";
+import type { StoreChangeEvent, StoreChangeOrigin } from "./staging/LocalStagingStore";
 
 function clone<T>(value: T): T {
     return value === undefined ? value : (JSON.parse(JSON.stringify(value)) as T);
@@ -125,8 +126,8 @@ export class InMemoryDataAccess implements DataAccess {
     private readonly beforeCompletionCommit?: () => void | Promise<void>;
     private readonly onSync?: (options: SyncOptions) => void | Promise<void>;
     private readonly pendingAfterSync?: number;
-    private readonly listeners = new Set<() => void>();
-    private pending = 0;
+    private readonly listeners = new Set<(event: StoreChangeEvent) => void>();
+    protected pending = 0;
     private baseline: InMemoryDataStore;
 
     constructor(initial?: Partial<AppStateData> | InMemoryDataStore, options: InMemoryDataAccessOptions = {}) {
@@ -189,10 +190,11 @@ export class InMemoryDataAccess implements DataAccess {
         this.unsyncedAfterSync = options.unsyncedAfterSync ? options.unsyncedAfterSync.map((item) => ({ ...item })) : [];
     }
 
-    private notify(): void {
+    protected notify(origin: StoreChangeOrigin = "local"): void {
+        const event: StoreChangeEvent = { origin };
         for (const listener of [...this.listeners]) {
             try {
-                listener();
+                listener(event);
             } catch {
                 // A subscriber failure must not break the command or other listeners.
             }
@@ -526,6 +528,16 @@ export class InMemoryDataAccess implements DataAccess {
         return this.pending;
     }
 
+    /**
+     * The fake has no per-record identity, so each pending step gets one
+     * synthetic key; the set size always matches `pendingCount`.
+     */
+    pendingKeys(): ReadonlySet<string> {
+        const keys = new Set<string>();
+        for (let index = 0; index < this.pending; index += 1) keys.add(`pending:${index}`);
+        return keys;
+    }
+
     hasUnsyncedWork(): boolean {
         return this.pending > 0;
     }
@@ -535,10 +547,10 @@ export class InMemoryDataAccess implements DataAccess {
     }
 
     reloadFromStorage(): void {
-        this.notify();
+        this.notify("external");
     }
 
-    subscribe(listener: () => void): () => void {
+    subscribe(listener: (event: StoreChangeEvent) => void): () => void {
         this.listeners.add(listener);
         return () => {
             this.listeners.delete(listener);

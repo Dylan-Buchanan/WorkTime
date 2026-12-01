@@ -4,6 +4,7 @@ import { StagedDataAccess } from "../StagedDataAccess";
 import type { ActiveTimer, Habit, HabitCompletion, PomodoroLogEntry, Task } from "../../../state/types";
 import { defaultAppState } from "../../engine";
 import { LocalStagingStore, stagingKey, type StorageLike } from "../staging/LocalStagingStore";
+import type { StoreChangeOrigin } from "../staging/LocalStagingStore";
 import type { PendingTimerCompletion, SyncSnapshot, TimerStateSlice } from "../staging/types";
 import { DataAccessAuthError, DataAccessJwtTimingError } from "../DataAccess";
 import type { PushOutcome, PushPlan, SyncRemote } from "./types";
@@ -1402,5 +1403,47 @@ describe("per-record push outcome", () => {
         expect(record.habitUpdatedAt.h1).toBe(C1);
         expect(result.pendingCount).toBe(1);
         expect(remote.push).toHaveBeenCalledTimes(1);
+    });
+});
+
+describe("store notification origins", () => {
+    it("notifies every coordinator write with origin sync", async () => {
+        const { remote } = makeRemote(snapshot());
+        const store = new LocalStagingStore(makeStorage());
+        const coordinator = new SyncCoordinator(OWNER, store, remote, { now: () => NOW });
+        const data = new StagedDataAccess(OWNER, store, coordinator);
+        await data.sync({ reason: "manual" });
+
+        const origins: StoreChangeOrigin[] = [];
+        store.subscribe(OWNER, (event) => origins.push(event.origin));
+        await data.createTask("Local edit", 1);
+        expect(origins).toEqual(["local"]);
+
+        origins.length = 0;
+        await data.sync({ reason: "manual" });
+        // The pull merge and the push commit are the sync's own writes.
+        expect(origins.length).toBeGreaterThanOrEqual(2);
+        expect(origins.every((origin) => origin === "sync")).toBe(true);
+        expect(data.pendingCount()).toBe(0);
+    });
+
+    it("notifies the completion pull and replay writes with origin sync", async () => {
+        const entry = completionEntry();
+        const baseline = snapshot({
+            tasks: { t1: { value: entry.taskBefore as Task, updatedAt: T1 } },
+            timerState: { value: entry.expectedTimerState, updatedAt: T1, completed: false },
+        });
+        const { remote } = makeRemote(baseline);
+        const store = new LocalStagingStore(makeStorage());
+        await seedCompletion(store, entry, baseline);
+
+        const origins: StoreChangeOrigin[] = [];
+        store.subscribe(OWNER, (event) => origins.push(event.origin));
+        const coordinator = new SyncCoordinator(OWNER, store, remote, { now: () => NOW });
+        await coordinator.sync({ reason: "manual" });
+
+        // Pull merge, post-CAS pull merge, and the winner/loser replay.
+        expect(origins.length).toBeGreaterThanOrEqual(3);
+        expect(origins.every((origin) => origin === "sync")).toBe(true);
     });
 });
