@@ -2163,3 +2163,42 @@ describe("energy sync domain", () => {
         expect(commitAcknowledgedPush(newer, plan, pushedSnapshotFromPlan(record, plan)).energyUpdatedAt).toEqual({ [T1]: T3 });
     });
 });
+
+describe("unreadable server Edit times", () => {
+    it("skips and reports a pulled row whose stamp cannot be parsed while another task merges normally", () => {
+        const base = snapshot({
+            tasks: { t1: { value: T("t1", { name: "Base" }), updatedAt: T1 } },
+        });
+        const record = recordFromBaseline(base);
+        const remote = snapshot({
+            tasks: {
+                // Unreadable server Edit time: skipped, local value and
+                // Last-synced copy untouched, and reported in `skipped`.
+                t1: { value: T("t1", { name: "Garbage" }), updatedAt: "garbage" },
+                // A readable remote row in the same pull merges normally.
+                t2: { value: T("t2", { name: "Remote" }), updatedAt: T2 },
+            },
+        });
+
+        const merged = mergePulledSnapshot(record, remote, NOW);
+
+        expect(merged.skipped).toEqual([
+            { entity: "taskUpserts", id: "t1", reason: "unreadable_server_edit_time" },
+        ]);
+        // The bad row is never copied into the Last-synced copy.
+        expect(merged.record.lastSynced!.tasks.t1).toEqual(base.tasks.t1);
+        expect(merged.record.state.tasks.t1).toEqual(base.tasks.t1.value);
+        // The other task merged from the same pull.
+        expect(merged.record.state.tasks.t2).toEqual(T("t2", { name: "Remote" }));
+        expect(merged.record.lastSynced!.tasks.t2).toEqual(remote.tasks.t2);
+        expect(merged.record.taskUpdatedAt).toEqual({});
+    });
+
+    it("reports no skipped rows and keeps the pulled snapshot identity when every stamp reads", () => {
+        const record = recordFromBaseline(snapshot());
+        const remote = snapshot({ tasks: { t2: { value: T("t2"), updatedAt: T2 } } });
+        const merged = mergePulledSnapshot(record, remote, NOW);
+        expect(merged.skipped).toEqual([]);
+        expect(merged.remoteBaseline).toBe(remote);
+    });
+});

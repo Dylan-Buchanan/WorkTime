@@ -1234,4 +1234,44 @@ describe("per-record push outcome", () => {
         expect(record.taskUpdatedAt).toEqual({ t1: T1, t2: T1 });
         expect(record.settingsUpdatedAt).toBe(T1);
     });
+
+    it("reports a skipped server row and a failed push record in the same result", async () => {
+        const initial = snapshot();
+        const { remote, server } = makeRemote(initial);
+        const store = new LocalStagingStore(makeStorage());
+        await store.update(OWNER, (current) => ({
+            ...current,
+            initialized: true,
+            lastSynced: clone(initial),
+            habits: { h1: H("h1", { name: "Local" }) },
+            habitUpdatedAt: { h1: T1 },
+        }));
+        // The server gains a task row whose Edit time cannot be parsed while the
+        // staged habit is refused with a stable reason code.
+        server.tasks.t1 = { value: T("t1", { name: "Server" }), updatedAt: "garbage" };
+        remote.push.mockImplementationOnce(async (_owner, plan) => {
+            const outcome: PushOutcome = {
+                rejectedOlder: [],
+                failed: [{ entity: "habitUpserts", id: "h1", reason: "check_violation" }],
+            };
+            applyPlanToServer(server, withoutRejected(plan, outcome));
+            return outcome;
+        });
+
+        const coordinator = new SyncCoordinator(OWNER, store, remote, { now: () => NOW });
+        const result = await coordinator.sync({ reason: "manual" });
+
+        expect(result.unsynced).toEqual([
+            { entity: "taskUpserts", id: "t1", reason: "unreadable_server_edit_time" },
+            { entity: "habitUpserts", id: "h1", reason: "check_violation" },
+        ]);
+        // The unreadable row was not merged into the Last-synced copy and the
+        // failed habit still holds its local value and Edit time.
+        const record = store.read(OWNER);
+        expect(record.lastSynced!.tasks.t1).toBeUndefined();
+        expect(record.habits.h1.name).toBe("Local");
+        expect(record.habitUpdatedAt.h1).toBe(T1);
+        expect(result.pendingCount).toBe(1);
+        expect(remote.push).toHaveBeenCalledTimes(1);
+    });
 });

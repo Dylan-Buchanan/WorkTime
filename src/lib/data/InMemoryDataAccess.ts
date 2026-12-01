@@ -45,6 +45,9 @@ import type {
 } from "../../state/types";
 import type { Todo, TodoCompletion } from "../todos";
 import type { CompleteTimerResult, DataAccess, FetchStateResult, SyncOptions, SyncResult, SyncedPMState } from "./DataAccess";
+import type { UnsyncedRecord } from "./sync/types";
+import { fallbackUnsyncedLabel, unsyncedReasonText } from "./sync/unsyncedLabels";
+import type { UnsyncedItem } from "./sync/unsyncedLabels";
 
 function clone<T>(value: T): T {
     return value === undefined ? value : (JSON.parse(JSON.stringify(value)) as T);
@@ -104,19 +107,25 @@ export interface InMemoryDataAccessOptions {
      * default resets pending to zero as before.
      */
     pendingAfterSync?: number;
+    /**
+     * Records a successful `sync()` reports as refused by the server. Tests may
+     * replace the public field between syncs to model a later clean result.
+     */
+    unsyncedAfterSync?: UnsyncedRecord[];
 }
 
 export class InMemoryDataAccess implements DataAccess {
     readonly store: InMemoryDataStore;
     readonly syncCalls: SyncOptions[] = [];
+    /** Mutate between syncs to model a later result. */
+    unsyncedAfterSync: UnsyncedRecord[] = [];
     private readonly now: () => Date;
     private readonly createTaskId: () => string;
     private readonly createLogId: () => string;
     private readonly beforeCompletionCommit?: () => void | Promise<void>;
     private readonly onSync?: (options: SyncOptions) => void | Promise<void>;
     private readonly pendingAfterSync?: number;
-    private readonly listeners = new Set<() => void>();
-    private pending = 0;
+    private readonly listeners = new Set<() => void>();    private pending = 0;
     private baseline: InMemoryDataStore;
 
     constructor(initial?: Partial<AppStateData> | InMemoryDataStore, options: InMemoryDataAccessOptions = {}) {
@@ -176,6 +185,7 @@ export class InMemoryDataAccess implements DataAccess {
         this.beforeCompletionCommit = options.beforeCompletionCommit;
         this.onSync = options.onSync;
         this.pendingAfterSync = options.pendingAfterSync;
+        this.unsyncedAfterSync = options.unsyncedAfterSync ? options.unsyncedAfterSync.map((item) => ({ ...item })) : [];
     }
 
     private notify(): void {
@@ -331,8 +341,19 @@ export class InMemoryDataAccess implements DataAccess {
             pmState: this.store.pmState ? clone(this.store.pmState) : null,
             pendingCount: this.pending,
             initialized: true,
-            unsynced: [],
+            unsynced: this.unsyncedAfterSync.map((item) => ({ ...item })),
         };
+    }
+
+    /**
+     * The fake store has no per-record identity to look names up from, so every
+     * record falls back to its type word and the mapped reason sentence.
+     */
+    describeUnsynced(records: UnsyncedRecord[]): UnsyncedItem[] {
+        return records.map((item) => ({
+            label: fallbackUnsyncedLabel(item.entity),
+            reason: unsyncedReasonText(item.reason),
+        }));
     }
 
     async saveTodos(todos: Todo[], completions: TodoCompletion[]): Promise<void> {

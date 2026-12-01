@@ -13,6 +13,19 @@ function clone<T>(value: T): T {
 const JWT_TIMING_RETRY_DELAYS_MS = [2_000, 5_000] as const;
 const wait = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 
+/** Keeps the first occurrence of each `entity`/`id` pair. */
+function dedupeUnsynced(records: UnsyncedRecord[]): UnsyncedRecord[] {
+    const seen = new Set<string>();
+    const unique: UnsyncedRecord[] = [];
+    for (const record of records) {
+        const key = `${record.entity}\u0000${record.id}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        unique.push(record);
+    }
+    return unique;
+}
+
 /** True when a push plan carries at least one entity/marker to apply. */
 export function isPlanNonEmpty(plan: PushPlan): boolean {
     return (
@@ -262,15 +275,20 @@ export class SyncCoordinator implements SyncExecutor {
     }
 
     private async syncOnce(): Promise<SyncResult> {
+        // Records whose server Edit time cannot be parsed are skipped by every
+        // merge in this sync; the final result reports them once each.
+        const skipped: UnsyncedRecord[] = [];
         // 1. Pull first. A failed initial pull leaves `initialized` untouched and
         //    no remote write method is ever reached.
         const pulled = await this.remote.pull(this.ownerId);
 
         // 2. Merge the pull into the latest stored revision and persist the real
         //    baseline. The merge always advances `initialized` to true.
-        await this.store.update(this.ownerId, (current) =>
-            mergePulledSnapshot(current, pulled, this.now()).record,
-        );
+        await this.store.update(this.ownerId, (current) => {
+            const merged = mergePulledSnapshot(current, pulled, this.now());
+            skipped.push(...merged.skipped);
+            return merged.record;
+        });
 
         // 3. Resolve pending completion entries chronologically. Each entry may
         //    install a local-only generation only when the local timer LWW wins,
@@ -282,7 +300,7 @@ export class SyncCoordinator implements SyncExecutor {
         let completionError: unknown = null;
         for (const entry of entries) {
             try {
-                await this.resolveCompletion(entry);
+                await this.resolveCompletion(entry, skipped);
             } catch (error) {
                 // Auth failures still need the outer refresh/retry path. Other
                 // completion failures leave the journal entry intact, but must
@@ -302,11 +320,11 @@ export class SyncCoordinator implements SyncExecutor {
         //    Pending items and are retried (and field-merged) next sync.
         const latest = this.store.read(this.ownerId);
         const plan = buildPushPlan(latest, this.now());
-        let unsynced: UnsyncedRecord[] = [];
+        let pushFailed: UnsyncedRecord[] = [];
         if (isPlanNonEmpty(plan)) {
             const outcome = await this.remote.push(this.ownerId, plan);
             const accepted = withoutRejected(plan, outcome);
-            unsynced = outcome.failed.map(({ entity, id, reason }) => ({ entity, id, reason }));
+            pushFailed = outcome.failed.map(({ entity, id, reason }) => ({ entity, id, reason }));
             await this.store.update(this.ownerId, (current) => {
                 // A storage clear during the push replaces the record; the
                 // fresh record has no baseline and must never be treated as
@@ -317,20 +335,20 @@ export class SyncCoordinator implements SyncExecutor {
         }
 
         // 5. Return the final local state, PM slice, pending count, and
-        //    initialized flag.
+        //    initialized flag plus every record the sync could not send.
         const final = this.store.read(this.ownerId);
         const result = {
             state: clone(final.state),
             pmState: clone(final.pmState),
             pendingCount: this.store.pendingCount(this.ownerId),
             initialized: final.initialized,
-            unsynced,
+            unsynced: [...dedupeUnsynced(skipped), ...pushFailed],
         };
         if (completionError) throw completionError;
         return result;
     }
 
-    private async resolveCompletion(entry: PendingTimerCompletion): Promise<void> {
+    private async resolveCompletion(entry: PendingTimerCompletion, skipped: UnsyncedRecord[]): Promise<void> {
         if (entry.localOnlyGeneration && this.localTimerLwwWins(entry)) {
             // The install decision may rest on an empty timer baseline (the last
             // pull observed no timer row). A concurrent tab could have started a
@@ -340,9 +358,11 @@ export class SyncCoordinator implements SyncExecutor {
             if (baselineTimerUpdatedAt === null) {
                 const now = this.now();
                 const recheck = await this.remote.pull(this.ownerId);
-                await this.store.update(this.ownerId, (current) =>
-                    mergePulledSnapshot(current, recheck, now).record,
-                );
+                await this.store.update(this.ownerId, (current) => {
+                    const merged = mergePulledSnapshot(current, recheck, now);
+                    skipped.push(...merged.skipped);
+                    return merged.record;
+                });
             }
             if (this.localTimerLwwWins(entry)) {
                 await this.remote.installTimerGeneration(this.ownerId, entry);
@@ -355,9 +375,11 @@ export class SyncCoordinator implements SyncExecutor {
         // reconciliation observes the server state produced by the CAS attempt.
         const now = this.now();
         const freshPull = await this.remote.pull(this.ownerId);
-        await this.store.update(this.ownerId, (current) =>
-            mergePulledSnapshot(current, freshPull, now).record,
-        );
+        await this.store.update(this.ownerId, (current) => {
+            const merged = mergePulledSnapshot(current, freshPull, now);
+            skipped.push(...merged.skipped);
+            return merged.record;
+        });
         await this.store.update(this.ownerId, (current) =>
             applied
                 ? applyCompletionWinner(current, entry, freshPull)

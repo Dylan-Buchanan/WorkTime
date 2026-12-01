@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useSync } from "../state/SyncContext";
 
@@ -7,17 +7,41 @@ import { useSync } from "../state/SyncContext";
  * pending-change badge and an adjacent live region exposing idle/syncing/
  * success/error states. Auth failures tell the user to reauthenticate and
  * retry without claiming staged data was lost.
+ *
+ * A successful sync that left records behind shows a non-blocking amber
+ * warning inside the same live region, with a Details list of each named
+ * record and its plain reason. A thrown error always wins over the warning.
  */
 export const SyncControls: React.FC = () => {
-    const { status, error, errorKind, pendingCount, sync, discardPendingChanges } = useSync();
+    const { status, error, errorKind, pendingCount, unsynced, sync, discardPendingChanges } = useSync();
     const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
     const [confirmation, setConfirmation] = useState("");
     const [deleteError, setDeleteError] = useState<string | null>(null);
     const [deleting, setDeleting] = useState(false);
+    const [showUnsyncedDetails, setShowUnsyncedDetails] = useState(false);
+    const detailsButtonRef = useRef<HTMLButtonElement | null>(null);
     const confirmationMatches = confirmation.trim().toLowerCase() === "confirm";
     const handleSync = () => {
         void sync({ reason: "manual" }).catch(() => undefined);
     };
+    const showUnsyncedWarning = status !== "error" && unsynced.length > 0;
+
+    // The warning only exists for one sync result; close its list when it goes
+    // away (a clean result or an error), and let Escape return focus.
+    useEffect(() => {
+        if (!showUnsyncedWarning) setShowUnsyncedDetails(false);
+    }, [showUnsyncedWarning]);
+
+    useEffect(() => {
+        if (!showUnsyncedDetails) return;
+        const onKeyDown = (event: KeyboardEvent) => {
+            if (event.key !== "Escape") return;
+            setShowUnsyncedDetails(false);
+            detailsButtonRef.current?.focus();
+        };
+        document.addEventListener("keydown", onKeyDown);
+        return () => document.removeEventListener("keydown", onKeyDown);
+    }, [showUnsyncedDetails]);
 
     let statusText: string;
     if (status === "syncing") {
@@ -65,7 +89,40 @@ export const SyncControls: React.FC = () => {
             </button>
             <span role="status" aria-live="polite" data-testid="sync-status" className="text-neutral-500">
                 {statusText}
+                {showUnsyncedWarning && (
+                    <span data-testid="sync-warning" className="ml-2 text-amber-400">
+                        {unsynced.length === 1
+                            ? `1 item couldn't sync: ${unsynced[0].label}`
+                            : `${unsynced.length} items couldn't sync`}
+                        <button
+                            ref={detailsButtonRef}
+                            type="button"
+                            onClick={() => setShowUnsyncedDetails((open) => !open)}
+                            aria-expanded={showUnsyncedDetails}
+                            className="ml-1 rounded px-1 underline hover:bg-amber-950/50"
+                        >
+                            Details
+                        </button>
+                    </span>
+                )}
             </span>
+            {showUnsyncedWarning && showUnsyncedDetails && (
+                <div
+                    role="group"
+                    aria-label="Items that couldn't sync"
+                    data-testid="unsynced-details"
+                    className="w-full rounded border border-neutral-700 bg-neutral-900 p-2 text-xs text-neutral-200 shadow-lg"
+                >
+                    <ul className="space-y-1">
+                        {unsynced.map((item, index) => (
+                            <li key={`${index}-${item.label}`} data-testid="unsynced-details-item">
+                                <span className="text-amber-300">{item.label}</span>
+                                <span className="text-neutral-400"> — {item.reason}</span>
+                            </li>
+                        ))}
+                    </ul>
+                </div>
+            )}
             {showDeleteConfirm && createPortal(
                 <div
                     className="fixed inset-0 z-50 bg-black/70 px-4 backdrop-blur-sm"
