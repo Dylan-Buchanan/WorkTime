@@ -81,6 +81,9 @@ export const SyncProvider: React.FC<{ ownerId: string; children: React.ReactNode
                 (err instanceof Error && err.name === "DataAccessAuthError");
             setErrorKind(authFailure ? "auth" : "sync");
             setError(err instanceof Error ? err.message : String(err));
+            // A thrown sync produces no result, so the previous warning no
+            // longer describes it; the next successful sync reports again.
+            setUnsynced([]);
             setStatus("error");
             throw err;
         } finally {

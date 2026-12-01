@@ -20,6 +20,10 @@ The local Auth configuration disables direct email/password signup while preserv
 
 The browser and Tauri builds require the public variables `VITE_SUPABASE_URL`, `VITE_SUPABASE_ANON_KEY`, and (for production builds) `VITE_PUBLIC_APP_URL`. Set the last value to the canonical Cloudflare Pages origin, without a path or trailing slash. Password-reset emails use its `/reset-password` route, so add that exact URL to the hosted Supabase Auth redirect allow-list. Local development also allows the `http://localhost:3000/reset-password` and `http://127.0.0.1:3000/reset-password` routes above.
 
+## Full-precision Work period credit
+
+`migrations/20261201000000_full_precision_work_period_credit.sql` sets `alter role authenticator set extra_float_digits = 1`. Pooled PostgREST connections use the new setting only after they reconnect, so restart PostgREST (or wait for the pool to recycle) after deploying. Until then, ADR-0001's single-precision comparison keeps a rounded value from surfacing as a phantom Pending item.
+
 ## Invite function
 
 Create the ignored `supabase/.env.local` file with a temporary local secret:
