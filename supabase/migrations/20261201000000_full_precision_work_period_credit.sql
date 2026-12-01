@@ -21,6 +21,11 @@ alter table public.pomodoro_logs
 -- fractional Work period credit survives the pull (ADR-0001, AC-4).
 alter role authenticator set extra_float_digits = 1;
 
+-- Pooled PostgREST connections only pick this up after they reconnect, so
+-- restart PostgREST (or wait for the pool to recycle) after deploying. Until
+-- then, ADR-0001's single-precision comparison keeps a rounded value from
+-- surfacing as a phantom Pending item.
+
 -- Bodies copied verbatim from their newest live definitions in
 -- 20261108000000_log_work_window_id.sql, with ::real replaced by
 -- ::double precision. persist_transition and complete_timer were last defined

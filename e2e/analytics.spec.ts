@@ -50,7 +50,7 @@ test.describe("Analytics", () => {
         // Daily trend and quality panels render.
         await expect(page.getByText("Daily Trend")).toBeVisible();
         await expect(page.getByText("Quality & Planning")).toBeVisible();
-        await expect(page.getByText("Break Discipline")).toBeVisible();
+        await expect(page.getByText("Break Discipline", { exact: true })).toBeVisible();
         } finally { await app.cleanup(); }
     });
 });

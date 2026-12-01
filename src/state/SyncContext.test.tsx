@@ -288,4 +288,23 @@ describe("SyncContext unsynced warning", () => {
         await waitFor(() => expect(screen.getByTestId("status")).toHaveTextContent("success"));
         expect(screen.getByTestId("unsynced")).toHaveTextContent("none");
     });
+
+    it("clears the reported records when a later sync throws", async () => {
+        let attempts = 0;
+        const data = new InMemoryDataAccess(makeAppState(), {
+            unsyncedAfterSync: [{ entity: "taskUpserts", id: "t1", reason: "check_violation" }],
+            onSync: () => {
+                attempts += 1;
+                if (attempts > 1) throw new Error("network down");
+            },
+        });
+        render(wrap(data, <Probe />));
+        await waitFor(() => expect(screen.getByTestId("unsynced")).toHaveTextContent("Task (unnamed)"));
+
+        act(() => screen.getByText("sync-manual").click());
+
+        await waitFor(() => expect(screen.getByTestId("status")).toHaveTextContent("error"));
+        expect(screen.getByTestId("unsynced")).toHaveTextContent("none");
+        expect(screen.getByTestId("unsynced-reasons")).toHaveTextContent("none");
+    });
 });

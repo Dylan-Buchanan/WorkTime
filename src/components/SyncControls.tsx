@@ -2,6 +2,9 @@ import React, { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useSync } from "../state/SyncContext";
 
+/** Stable id for the Details list, referenced by the button's `aria-controls`. */
+export const UNSYNCED_DETAILS_ID = "sync-unsynced-details";
+
 /**
  * Global authenticated sync controls: an accessible "Sync data" button with a
  * pending-change badge and an adjacent live region exposing idle/syncing/
@@ -9,8 +12,10 @@ import { useSync } from "../state/SyncContext";
  * retry without claiming staged data was lost.
  *
  * A successful sync that left records behind shows a non-blocking amber
- * warning inside the same live region, with a Details list of each named
- * record and its plain reason. A thrown error always wins over the warning.
+ * warning sentence inside the same live region, with a Details button visually
+ * beside it (outside the live region, so the control is not re-announced) and a
+ * list of each named record and its plain reason. A thrown error always wins
+ * over the warning.
  */
 export const SyncControls: React.FC = () => {
     const { status, error, errorKind, pendingCount, unsynced, sync, discardPendingChanges } = useSync();
@@ -24,7 +29,7 @@ export const SyncControls: React.FC = () => {
     const handleSync = () => {
         void sync({ reason: "manual" }).catch(() => undefined);
     };
-    const showUnsyncedWarning = status !== "error" && unsynced.length > 0;
+    const showUnsyncedWarning = status === "success" && unsynced.length > 0;
 
     // The warning only exists for one sync result; close its list when it goes
     // away (a clean result or an error), and let Escape return focus.
@@ -87,27 +92,33 @@ export const SyncControls: React.FC = () => {
             >
                 Delete Changes
             </button>
-            <span role="status" aria-live="polite" data-testid="sync-status" className="text-neutral-500">
-                {statusText}
+            <span className="inline-flex flex-wrap items-center">
+                <span role="status" aria-live="polite" data-testid="sync-status" className="text-neutral-500">
+                    {statusText}
+                    {showUnsyncedWarning && (
+                        <span data-testid="sync-warning" className="ml-2 text-amber-400">
+                            {unsynced.length === 1
+                                ? `1 item couldn't sync: ${unsynced[0].label}`
+                                : `${unsynced.length} items couldn't sync`}
+                        </span>
+                    )}
+                </span>
                 {showUnsyncedWarning && (
-                    <span data-testid="sync-warning" className="ml-2 text-amber-400">
-                        {unsynced.length === 1
-                            ? `1 item couldn't sync: ${unsynced[0].label}`
-                            : `${unsynced.length} items couldn't sync`}
-                        <button
-                            ref={detailsButtonRef}
-                            type="button"
-                            onClick={() => setShowUnsyncedDetails((open) => !open)}
-                            aria-expanded={showUnsyncedDetails}
-                            className="ml-1 rounded px-1 underline hover:bg-amber-950/50"
-                        >
-                            Details
-                        </button>
-                    </span>
+                    <button
+                        ref={detailsButtonRef}
+                        type="button"
+                        onClick={() => setShowUnsyncedDetails((open) => !open)}
+                        aria-expanded={showUnsyncedDetails}
+                        aria-controls={UNSYNCED_DETAILS_ID}
+                        className="ml-1 rounded px-1 text-amber-400 underline hover:bg-amber-950/50"
+                    >
+                        Details
+                    </button>
                 )}
             </span>
             {showUnsyncedWarning && showUnsyncedDetails && (
                 <div
+                    id={UNSYNCED_DETAILS_ID}
                     role="group"
                     aria-label="Items that couldn't sync"
                     data-testid="unsynced-details"
