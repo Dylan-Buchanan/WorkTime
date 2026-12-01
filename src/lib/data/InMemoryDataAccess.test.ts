@@ -4,7 +4,7 @@ import { InMemoryDataAccess, type InMemoryDataStore } from "./InMemoryDataAccess
 import { defaultSettings, makeAppState, makeActiveTimer } from "../../test/mockTauri";
 import { createGoal, createGoalCheckIn, createGoalTracker } from "../goals/factories";
 import type { RecordChanges } from "./recordChanges";
-import { canonicalizeTimestampFields, VALUE_TIMESTAMP_FIELDS } from "./sync/timestamps";
+import { canonicalizeTimestampFields, strictlyAfter, VALUE_TIMESTAMP_FIELDS } from "./sync/timestamps";
 import type { Todo, TodoCompletion } from "../todos";
 import type {
     Goal,
@@ -548,6 +548,14 @@ function asBatchRow(value: unknown): BatchRow {
     return value as BatchRow;
 }
 
+function memoryTracker(id: string): GoalTracker {
+    return canonicalizeTimestampFields(createGoalTracker({
+        name: `Tracker ${id}`,
+        cadence: { kind: "every-n-weeks", weekday: 0, intervalWeeks: 2 },
+        cadenceAnchorAt: "2026-10-04",
+    }, MEM_T0_DATE, id), VALUE_TIMESTAMP_FIELDS.goalTracker);
+}
+
 function memoryBatchSpecs(): MemoryBatchSpec[] {
     const habits = {
         label: "habits",
@@ -917,6 +925,64 @@ describe("batch record changes", () => {
         expect(data.store.habitCompletions).toEqual([
             { ...HC("c9", "h9", { updatedAt: MEM_NOW }), createdAt: MEM_T0 },
         ]);
+    });
+
+    it("stamps a goal row strictly after a future stored Edit time", async () => {
+        const data = new InMemoryDataAccess(undefined, { now: () => new Date(MEM_NOW) });
+        const future = "2027-01-01T00:00:00.000000Z";
+        const goal = {
+            ...canonicalizeTimestampFields(createGoal({
+                trackerId: "tracker-base",
+                title: "Ship",
+            }, MEM_T0_DATE, "g1"), VALUE_TIMESTAMP_FIELDS.goal),
+            updatedAt: future,
+        };
+        data.store.goals = [goal];
+
+        await data.applyGoalChanges({
+            goals: { patch: [{ id: "g1", fields: { title: "Ship v2" }, base: goal }] },
+        });
+
+        expect(data.store.goals[0].title).toBe("Ship v2");
+        expect(data.store.goals[0].updatedAt).toBe(strictlyAfter(future));
+        expect(data.store.goals[0].updatedAt! > future).toBe(true);
+    });
+
+    it("rejects a goal tracker build key that moves backwards without writing", async () => {
+        const data = new InMemoryDataAccess(undefined, { now: () => new Date(MEM_NOW) });
+        const tracker: GoalTracker = { ...memoryTracker("t1"), lastBuiltPeriodStart: "2026-10-11" };
+        data.store.goalTrackers = [tracker];
+
+        await expect(data.applyGoalChanges({
+            trackers: { patch: [{
+                id: "t1",
+                fields: { lastBuiltPeriodStart: "2026-10-04" },
+                base: { ...memoryTracker("t1"), lastBuiltPeriodStart: "2026-10-04" },
+            }] },
+        })).rejects.toThrow("cannot move backwards");
+
+        expect(data.store.goalTrackers).toEqual([tracker]);
+        expect(data.pendingCount()).toBe(0);
+    });
+
+    it("rejects an invalid tracker, goal and check-in payload without writing", async () => {
+        const data = new InMemoryDataAccess(undefined, { now: () => new Date(MEM_NOW) });
+        data.store.habits = [H("h1")];
+
+        await expect(data.applyGoalChanges({
+            trackers: { create: [{ id: "t1" } as unknown as GoalTracker] },
+        })).rejects.toThrow("Invalid goals payload");
+        await expect(data.applyGoalChanges({
+            goals: { create: [{ id: "g1" } as unknown as Goal] },
+        })).rejects.toThrow("Invalid goals payload");
+        await expect(data.applyGoalChanges({
+            checkIns: { create: [{ id: "c1" } as unknown as GoalCheckIn] },
+        })).rejects.toThrow("Invalid goals payload");
+
+        expect(data.store.goalTrackers).toEqual([]);
+        expect(data.store.goals).toEqual([]);
+        expect(data.store.goalCheckIns).toEqual([]);
+        expect(data.pendingCount()).toBe(0);
     });
 });
 

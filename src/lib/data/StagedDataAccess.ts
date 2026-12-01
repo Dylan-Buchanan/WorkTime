@@ -43,7 +43,7 @@ import type {
     Task,
 } from "../../state/types";
 import type { Todo, TodoCompletion } from "../todos";
-import { applyRecordChanges } from "./recordChanges";
+import { applyChildRecordChanges, applyRecordChanges, goalRowStamp } from "./recordChanges";
 import type { RecordChanges } from "./recordChanges";
 import type { LocalStagingStore } from "./staging/LocalStagingStore";
 import type { StoreChangeEvent } from "./staging/LocalStagingStore";
@@ -52,9 +52,7 @@ import type { PendingTimerCompletion, StagedOwnerRecord } from "./staging/types"
 import { timerGenerationKey } from "./sync/timerCompletions";
 import {
     canonicalizeTimestampFields,
-    compareTimestamps,
     nowTimestamp,
-    strictlyAfter,
     tryCanonicalTimestamp,
     VALUE_TIMESTAMP_FIELDS,
 } from "./sync/timestamps";
@@ -174,25 +172,6 @@ const PET_COLLECTION_CONFIG = {
 } as const;
 
 /**
- * The stamp for one changed goal row: strictly after the write time, its
- * previous **Edit time** and its **Last-synced copy**'s stamp, by one
- * microsecond. An unreadable stored stamp cannot order and is skipped.
- */
-function goalRowStamp(stamp: string, previous: string | undefined, baseline: string | undefined): string {
-    let candidate = stamp;
-    for (const value of [previous, baseline]) {
-        if (value === undefined) continue;
-        try {
-            const bumped = strictlyAfter(value);
-            if (compareTimestamps(bumped, candidate) > 0) candidate = bumped;
-        } catch {
-            // An unreadable stored stamp cannot order.
-        }
-    }
-    return candidate;
-}
-
-/**
  * One removed habit completion's tombstone. Leaving the parent habit in the
  * resulting set keeps an uncheck an unconditional identity delete; a removal
  * because the habit is gone records `habitId` provenance so a newer remote
@@ -260,27 +239,16 @@ function planHabitChanges(
     const habits = applyRecordChanges(current.habits, changes.habits ?? {}, stamp, {
         canonicalize: (habit) => canonicalizeTimestampFields(habit, VALUE_TIMESTAMP_FIELDS.habit),
     });
-    const completions = applyRecordChanges(current.habitCompletions, changes.completions ?? {}, stamp, {
+    const completions = applyChildRecordChanges(current.habitCompletions, changes.completions ?? {}, stamp, {
+        parents: habits,
+        parentOf: (completion) => completion.habitId,
         canonicalize: (completion) =>
             canonicalizeTimestampFields(completion, VALUE_TIMESTAMP_FIELDS.habitCompletion),
-        acceptCreate: (completion) => habits.values[completion.habitId] !== undefined,
     });
-
-    const completionValues = { ...completions.values };
-    const completionRemoved = { ...completions.removed };
-    const completionChanged = new Map(completions.changed);
-    const completionDeleted = new Set(completions.deleted);
-    for (const [id, completion] of Object.entries(completions.values)) {
-        if (!habits.deleted.has(completion.habitId)) continue;
-        delete completionValues[id];
-        completionRemoved[id] = completion;
-        completionChanged.delete(id);
-        completionDeleted.add(id);
-    }
 
     if (
         habits.changed.size === 0 && habits.deleted.size === 0 &&
-        completionChanged.size === 0 && completionDeleted.size === 0
+        completions.changed.size === 0 && completions.deleted.size === 0
     ) {
         return null;
     }
@@ -293,11 +261,11 @@ function planHabitChanges(
         stamp,
     );
     const habitCompletionTombstones = { ...current.habitCompletionTombstones };
-    for (const id of completionChanged.keys()) delete habitCompletionTombstones[id];
-    for (const id of completionDeleted) {
+    for (const id of completions.changed.keys()) delete habitCompletionTombstones[id];
+    for (const id of completions.deleted) {
         habitCompletionTombstones[id] = removedHabitCompletionTombstone(
             id,
-            completionRemoved[id],
+            completions.removed[id],
             stamp,
             habits.values,
         );
@@ -306,7 +274,7 @@ function planHabitChanges(
     return {
         ...current,
         habits: habits.values,
-        habitCompletions: completionValues,
+        habitCompletions: completions.values,
         habitUpdatedAt: habitStamps.stamps,
         habitTombstones: habitStamps.tombstones,
         habitCompletionTombstones,
@@ -322,27 +290,16 @@ function planTodoChanges(
     const todos = applyRecordChanges(current.todos, changes.todos ?? {}, stamp, {
         canonicalize: (todo) => canonicalizeTimestampFields(todo, VALUE_TIMESTAMP_FIELDS.todo),
     });
-    const completions = applyRecordChanges(current.todoCompletions, changes.completions ?? {}, stamp, {
+    const completions = applyChildRecordChanges(current.todoCompletions, changes.completions ?? {}, stamp, {
+        parents: todos,
+        parentOf: (completion) => completion.todoId,
         canonicalize: (completion) =>
             canonicalizeTimestampFields(completion, VALUE_TIMESTAMP_FIELDS.todoCompletion),
-        acceptCreate: (completion) => todos.values[completion.todoId] !== undefined,
     });
-
-    const completionValues = { ...completions.values };
-    const completionRemoved = { ...completions.removed };
-    const completionChanged = new Map(completions.changed);
-    const completionDeleted = new Set(completions.deleted);
-    for (const [id, completion] of Object.entries(completions.values)) {
-        if (!todos.deleted.has(completion.todoId)) continue;
-        delete completionValues[id];
-        completionRemoved[id] = completion;
-        completionChanged.delete(id);
-        completionDeleted.add(id);
-    }
 
     if (
         todos.changed.size === 0 && todos.deleted.size === 0 &&
-        completionChanged.size === 0 && completionDeleted.size === 0
+        completions.changed.size === 0 && completions.deleted.size === 0
     ) {
         return null;
     }
@@ -355,11 +312,11 @@ function planTodoChanges(
         stamp,
     );
     const todoCompletionTombstones = { ...current.todoCompletionTombstones };
-    for (const id of completionChanged.keys()) delete todoCompletionTombstones[id];
-    for (const id of completionDeleted) {
+    for (const id of completions.changed.keys()) delete todoCompletionTombstones[id];
+    for (const id of completions.deleted) {
         todoCompletionTombstones[id] = removedTodoCompletionTombstone(
             id,
-            completionRemoved[id],
+            completions.removed[id],
             stamp,
             todos.values,
         );
@@ -368,7 +325,7 @@ function planTodoChanges(
     return {
         ...current,
         todos: todos.values,
-        todoCompletions: completionValues,
+        todoCompletions: completions.values,
         todoUpdatedAt: todoStamps.stamps,
         todoTombstones: todoStamps.tombstones,
         todoCompletionTombstones,

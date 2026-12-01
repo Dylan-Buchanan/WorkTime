@@ -174,7 +174,9 @@ describe("LocalStagingStore", () => {
             },
         });
         expect(JSON.parse(storage.getItem(key)!).schemaVersion).toBe(schemaVersion);
-        const saved = await store.update(OWNER_A, current => current);
+        // An identity update itself is a no-op; a real write persists the
+        // record in its upgraded shape.
+        const saved = await store.update(OWNER_A, current => ({ ...current }));
         expect(JSON.parse(storage.getItem(key)!)).toEqual(saved);
         expect(new LocalStagingStore(storage).read(OWNER_A)).toEqual({ ...migrated, revision: migrated.revision + 1 });
     });
@@ -318,7 +320,7 @@ describe("LocalStagingStore", () => {
 
     it("defaults pet activity maps when an existing record predates them", async () => {
         const store = new LocalStagingStore(window.localStorage);
-        await store.update(OWNER_A, (r) => r);
+        await seedInitialized(store, OWNER_A);
         const key = stagingKey(OWNER_A);
         const legacy = JSON.parse(window.localStorage.getItem(key) as string) as Record<string, unknown>;
         delete legacy.petActivityRecords;
@@ -419,7 +421,7 @@ describe("LocalStagingStore", () => {
         expect(fresh.petWeightUpdatedAt).toEqual({});
         expect(fresh.petWeightTombstones).toEqual({});
 
-        await store.update(OWNER_A, (r) => r);
+        await seedInitialized(store, OWNER_A);
         const key = stagingKey(OWNER_A);
         const legacy = JSON.parse(window.localStorage.getItem(key) as string) as Record<string, unknown>;
         delete legacy.petProfile;
@@ -498,7 +500,7 @@ describe("LocalStagingStore", () => {
         expect(fresh.petFixationUpdatedAt).toEqual({});
         expect(fresh.petFixationTombstones).toEqual({});
 
-        await store.update(OWNER_A, (r) => r);
+        await seedInitialized(store, OWNER_A);
         const key = stagingKey(OWNER_A);
         const legacy = JSON.parse(window.localStorage.getItem(key) as string) as Record<string, unknown>;
         delete legacy.petTrainingSkills;
@@ -557,7 +559,7 @@ describe("LocalStagingStore", () => {
         expect(fresh.petNotableEventUpdatedAt).toEqual({});
         expect(fresh.petNotableEventTombstones).toEqual({});
 
-        await store.update(OWNER_A, (r) => r);
+        await seedInitialized(store, OWNER_A);
         const key = stagingKey(OWNER_A);
         const legacy = JSON.parse(window.localStorage.getItem(key) as string) as Record<string, unknown>;
         delete legacy.petNotableEvents;
@@ -705,16 +707,38 @@ describe("LocalStagingStore", () => {
         const unsubscribe = store.subscribe(OWNER_A, listener);
         store.subscribe(OWNER_B, otherOwnerListener);
 
-        await store.update(OWNER_A, (r) => r);
+        await store.update(OWNER_A, (r) => ({ ...r, initialized: true }));
         expect(listener).toHaveBeenCalledTimes(1);
         expect(otherOwnerListener).not.toHaveBeenCalled();
 
         unsubscribe();
-        await store.update(OWNER_A, (r) => r);
+        await store.update(OWNER_A, (r) => ({ ...r, initialized: true }));
         expect(listener).toHaveBeenCalledTimes(1);
 
         store.replaceFromExternal(OWNER_A);
         expect(listener).toHaveBeenCalledTimes(1);
+    });
+
+    it("treats an identity update as a no-op with no persistence and no notification", async () => {
+        const storage: StorageLike = {
+            getItem: (key) => window.localStorage.getItem(key),
+            setItem: vi.fn((key, value) => window.localStorage.setItem(key, value)),
+            removeItem: (key) => window.localStorage.removeItem(key),
+        };
+        const store = new LocalStagingStore(storage);
+        await store.update(OWNER_A, (r) => ({ ...r, initialized: true }));
+        const before = store.read(OWNER_A);
+        const listener = vi.fn();
+        const unsubscribe = store.subscribe(OWNER_A, listener);
+        vi.mocked(storage.setItem).mockClear();
+
+        const saved = await store.update(OWNER_A, (current) => current);
+
+        expect(saved).toEqual(before);
+        expect(storage.setItem).not.toHaveBeenCalled();
+        expect(listener).not.toHaveBeenCalled();
+        expect(store.read(OWNER_A)).toEqual(before);
+        unsubscribe();
     });
 
     it("reports the origin of each notification and defaults to local", async () => {
@@ -722,9 +746,9 @@ describe("LocalStagingStore", () => {
         const origins: StoreChangeOrigin[] = [];
         store.subscribe(OWNER_A, (event) => origins.push(event.origin));
 
-        await store.update(OWNER_A, (r) => r);
-        await store.update(OWNER_A, (r) => r, { origin: "sync" });
-        await store.update(OWNER_A, (r) => r, { origin: "external" });
+        await store.update(OWNER_A, (r) => ({ ...r, initialized: true }));
+        await store.update(OWNER_A, (r) => ({ ...r, initialized: true }), { origin: "sync" });
+        await store.update(OWNER_A, (r) => ({ ...r, initialized: true }), { origin: "external" });
         store.replaceFromExternal(OWNER_A);
         await store.discardPendingChanges(OWNER_A);
 
@@ -748,7 +772,7 @@ describe("LocalStagingStore", () => {
         const store = new LocalStagingStore(throwingStorage());
         const listener = vi.fn();
         store.subscribe(OWNER_A, listener);
-        await expect(store.update(OWNER_A, (r) => r)).rejects.toThrow(StagingStorageError);
+        await expect(store.update(OWNER_A, (r) => ({ ...r, initialized: true }))).rejects.toThrow(StagingStorageError);
         expect(listener).not.toHaveBeenCalled();
     });
 
@@ -779,7 +803,7 @@ describe("LocalStagingStore", () => {
         expect(() => store.read(OWNER_A)).toThrow(/Unsupported staging schema version/);
 
         window.localStorage.clear();
-        await store.update(OWNER_A, (r) => r);
+        await seedInitialized(store, OWNER_A);
         const tampered = JSON.parse(window.localStorage.getItem(key) as string) as { ownerId: string };
         tampered.ownerId = OWNER_B;
         window.localStorage.setItem(key, JSON.stringify(tampered));
@@ -1453,9 +1477,9 @@ describe("LocalStagingStore", () => {
 
     it("serializes interleaved two-store writes through an owner-scoped lock", async () => {
         const lockNames: string[] = [];
-        const lockMock = vi.fn(async (name: string, callback: () => Promise<void>) => {
+        const lockMock = vi.fn(async (name: string, callback: () => Promise<unknown>) => {
             lockNames.push(name);
-            await callback();
+            return callback();
         });
         Object.defineProperty(navigator, "locks", { value: { request: lockMock }, configurable: true });
 
