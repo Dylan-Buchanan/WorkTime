@@ -7,7 +7,7 @@ import type { SyncedPMState } from "../DataAccess";
 import { defaultAppState } from "../../engine";
 import { creditValuesEqual, deepValuesEqual, isCreditValueKey } from "../staging/serialization";
 import type { StagedOwnerRecord, SyncSnapshot, TimerStateSlice, VersionedValue, HabitCompletionTombstone, TodoCompletionTombstone } from "../staging/types";
-import type { AcknowledgedChanges, MergeResult, PushPlan } from "./types";
+import type { AcknowledgedChanges, AcknowledgedEntity, MergeResult, PushOutcome, PushPlan } from "./types";
 import { completionMask } from "./timerCompletions";
 import type { Todo, TodoCompletion } from "../../todos";
 
@@ -1554,7 +1554,11 @@ export function buildPushPlan(record: StagedOwnerRecord, now: Date): PushPlan {
         };
         let pmState: VersionedValue<SyncedPMState> | null = null;
         if (record.pmState !== null && pmDiffers(record, base)) {
-            pmState = { value: record.pmState, updatedAt: record.pmUpdatedAt ?? record.fullWipe.createdAt };
+            // An unreadable local PM stamp falls back like a missing one.
+            pmState = {
+                value: record.pmState,
+                updatedAt: readableStamp(record.pmUpdatedAt ?? undefined) ?? record.fullWipe.createdAt,
+            };
         }
         // Habit/completion deltas are outside the wipe scope and still ride the
         // wipe request so durable habit work is never dropped by a reset.
@@ -1768,6 +1772,41 @@ function clearAcknowledgedCollection<T>(
         if (nextTombstones[id]?.deletedAt === acknowledged.deletedAt) nextTombstones = omitTombstone(nextTombstones, id);
     }
     return { stamps: nextStamps, tombstones: nextTombstones };
+}
+
+/** `AcknowledgedChanges` keys that hold one value rather than a map by id. */
+const SINGLE_ACKNOWLEDGEMENTS: ReadonlySet<AcknowledgedEntity> = new Set<AcknowledgedEntity>([
+    "settings", "timerState", "pmState", "petProfile", "petProfileTombstone", "fullWipe",
+]);
+
+/**
+ * Returns `plan` with every record the server rejected as older or failed
+ * removed from `plan.acknowledged`, so `pushedSnapshotFromPlan` and
+ * `commitAcknowledgedPush` record only accepted records as uploaded. An
+ * excluded record keeps its old Last-synced copy and its Edit time (or
+ * tombstone), so it stays a Pending item and is retried on the next sync. A
+ * singleton (settings, timer, PM, pet profile) is excluded as a whole. The
+ * sent lists themselves are left unchanged: they describe what was sent.
+ */
+export function withoutRejected(plan: PushPlan, outcome: PushOutcome): PushPlan {
+    const excluded = [...outcome.rejectedOlder, ...outcome.failed];
+    if (excluded.length === 0) return plan;
+    const acknowledged = { ...plan.acknowledged } as Record<AcknowledgedEntity, unknown>;
+    const copied = new Set<AcknowledgedEntity>();
+    for (const { entity, id } of excluded) {
+        if (SINGLE_ACKNOWLEDGEMENTS.has(entity)) {
+            acknowledged[entity] = null;
+            continue;
+        }
+        const current = acknowledged[entity] as Record<string, unknown> | undefined;
+        if (!current || !Object.prototype.hasOwnProperty.call(current, id)) continue;
+        if (!copied.has(entity)) {
+            acknowledged[entity] = { ...current };
+            copied.add(entity);
+        }
+        delete (acknowledged[entity] as Record<string, unknown>)[id];
+    }
+    return { ...plan, acknowledged: acknowledged as unknown as AcknowledgedChanges };
 }
 
 /**

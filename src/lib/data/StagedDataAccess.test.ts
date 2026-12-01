@@ -1260,6 +1260,7 @@ describe("StagedDataAccess", () => {
             pmState: null,
             pendingCount: 0,
             initialized: true,
+            unsynced: [],
         };
         sync.mockResolvedValue(result);
         const store = new LocalStagingStore(window.localStorage);

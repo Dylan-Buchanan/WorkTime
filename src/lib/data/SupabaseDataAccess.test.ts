@@ -3,6 +3,7 @@ import { createGoalTracker, createGoal, createGoalCheckIn } from "../goals/facto
 import { describe, expect, it, vi } from "vitest";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { SupabaseDataAccess } from "./SupabaseDataAccess";
+import { defaultAppState } from "../engine";
 import { DataAccessJwtTimingError } from "./DataAccess";
 import type { Habit, HabitCompletion } from "../../state/types";
 import type { PushPlan } from "./sync/types";
@@ -45,7 +46,8 @@ function TC(id: string, todoId: string): TodoCompletion {
 }
 
 function mockClient(): { client: SupabaseClient; rpc: ReturnType<typeof vi.fn> } {
-    const rpc = vi.fn().mockResolvedValue({ data: null, error: null });
+    // apply_staged_sync returns its per-record outcome; everything accepted.
+    const rpc = vi.fn().mockResolvedValue({ data: { rejected_older: [], failed: [] }, error: null });
     const client = {
         auth: {
             getSession: vi.fn().mockResolvedValue({
@@ -557,4 +559,64 @@ describe("energy remote transport", () => {
                 [valid.work_window_id]: { value: valid, updatedAt: valid.updated_at },
             });
         });
+});
+
+describe("staged sync push outcome", () => {
+    function outcomePlan(): PushPlan {
+        return {
+            ...emptyPlan(),
+            taskUpserts: [{ value: { id: "t1", name: "A", target_pomodoros: 1, completed_pomodoros: 0, created_at: "2026-01-01T00:00:00.000Z", completed_at: null, break_skips: 0, archived: false }, updatedAt: "2026-01-02T00:00:00.000Z" }],
+            taskTombstones: [{ id: "t2", deletedAt: "2026-01-02T00:00:00.000Z" }],
+            habitUpserts: [{ value: H("h1"), updatedAt: "2026-01-02T00:00:00.000Z" }],
+            energyUpserts: [{ value: composeEnergyEntry({ workWindowId: "2026-01-02T00:00:00.000Z", prefill: { energy: 3, clarity: 3 }, explicit: {}, now: "2026-01-02T00:00:00.000Z" }), updatedAt: "2026-01-02T00:00:00.000Z" }],
+            settings: { value: { ...defaultAppState().settings }, updatedAt: "2026-01-02T00:00:00.000Z" },
+        };
+    }
+    async function pushWith(data: unknown, plan = outcomePlan()) {
+        const { client, rpc } = mockClient();
+        rpc.mockResolvedValue({ data, error: null });
+        return new SupabaseDataAccess(client).push(OWNER, plan);
+    }
+
+    it("parses an all-accepted response into empty lists", async () => {
+        await expect(pushWith({ rejected_older: [], failed: [] })).resolves.toEqual({ rejectedOlder: [], failed: [] });
+    });
+
+    it("maps each server entity onto the acknowledgement key of the list its id was sent in", async () => {
+        await expect(pushWith({
+            rejected_older: [{ entity: "tasks", id: "t1" }, { entity: "tasks", id: "t2" }, { entity: "settings", id: OWNER }],
+            failed: [
+                { entity: "habits", id: "h1", reason: "check_violation" },
+                { entity: "energy_sessions", id: "2026-01-02T00:00:00.000Z", reason: "invalid_value" },
+            ],
+        })).resolves.toEqual({
+            rejectedOlder: [
+                { entity: "taskUpserts", id: "t1" },
+                { entity: "taskTombstones", id: "t2" },
+                { entity: "settings", id: OWNER },
+            ],
+            failed: [
+                { entity: "habitUpserts", id: "h1", reason: "check_violation" },
+                { entity: "energyUpserts", id: "2026-01-02T00:00:00.000Z", reason: "invalid_value" },
+            ],
+        });
+    });
+
+    it.each([
+        ["a missing body", null],
+        ["a non-object body", "ok"],
+        ["a list body", []],
+        ["a missing rejected_older list", { failed: [] }],
+        ["a missing failed list", { rejected_older: [] }],
+        ["a non-list failed value", { rejected_older: [], failed: {} }],
+        ["an element without an id", { rejected_older: [{ entity: "tasks" }], failed: [] }],
+        ["a non-string id", { rejected_older: [{ entity: "tasks", id: 1 }], failed: [] }],
+        ["a failed element without a reason", { rejected_older: [], failed: [{ entity: "tasks", id: "t1" }] }],
+        ["an unknown entity", { rejected_older: [{ entity: "projects", id: "t1" }], failed: [] }],
+        ["an inherited property name as entity", { rejected_older: [{ entity: "constructor", id: "t1" }], failed: [] }],
+        ["an id the plan never sent", { rejected_older: [], failed: [{ entity: "tasks", id: "t9", reason: "unknown" }] }],
+        ["a singleton the plan never sent", { rejected_older: [{ entity: "pm_state", id: OWNER }], failed: [] }],
+    ])("throws a transport error on %s instead of treating it as all accepted", async (_label, data) => {
+        await expect(pushWith(data)).rejects.toThrow(/apply_staged_sync returned a malformed response/);
+    });
 });

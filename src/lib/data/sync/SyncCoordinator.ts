@@ -2,8 +2,8 @@ import { DataAccessAuthError, DataAccessJwtTimingError } from "../DataAccess";
 import type { SyncExecutor, SyncOptions, SyncResult } from "../DataAccess";
 import type { LocalStagingStore } from "../staging/LocalStagingStore";
 import type { PendingTimerCompletion, StagedOwnerRecord, SyncSnapshot } from "../staging/types";
-import type { PushPlan, SyncRemote } from "./types";
-import { buildPushPlan, commitAcknowledgedPush, mergePulledSnapshot, timestampMs } from "./merge";
+import type { PushPlan, SyncRemote, UnsyncedRecord } from "./types";
+import { buildPushPlan, commitAcknowledgedPush, mergePulledSnapshot, timestampMs, withoutRejected } from "./merge";
 import { applyCompletionLoser, applyCompletionWinner } from "./timerCompletions";
 
 function clone<T>(value: T): T {
@@ -296,16 +296,23 @@ export class SyncCoordinator implements SyncExecutor {
         //    delta. completionMask excludes unresolved completion-owned
         //    entities from this plan, so unrelated settings/PM/task changes can
         //    safely move forward while a completion journal entry is retried.
+        //    The server saves each record on its own; only the records it
+        //    accepted are recorded as uploaded. Records rejected as older or
+        //    failed keep their Last-synced copy and Edit time, so they stay
+        //    Pending items and are retried (and field-merged) next sync.
         const latest = this.store.read(this.ownerId);
         const plan = buildPushPlan(latest, this.now());
+        let unsynced: UnsyncedRecord[] = [];
         if (isPlanNonEmpty(plan)) {
-            await this.remote.push(this.ownerId, plan);
+            const outcome = await this.remote.push(this.ownerId, plan);
+            const accepted = withoutRejected(plan, outcome);
+            unsynced = outcome.failed.map(({ entity, id, reason }) => ({ entity, id, reason }));
             await this.store.update(this.ownerId, (current) => {
                 // A storage clear during the push replaces the record; the
                 // fresh record has no baseline and must never be treated as
                 // the acknowledged owner of this push.
                 if (current.lastSynced === null) return current;
-                return commitAcknowledgedPush(current, plan, pushedSnapshotFromPlan(current, plan));
+                return commitAcknowledgedPush(current, accepted, pushedSnapshotFromPlan(current, accepted));
             });
         }
 
@@ -317,6 +324,7 @@ export class SyncCoordinator implements SyncExecutor {
             pmState: clone(final.pmState),
             pendingCount: this.store.pendingCount(this.ownerId),
             initialized: final.initialized,
+            unsynced,
         };
         if (completionError) throw completionError;
         return result;
@@ -377,6 +385,8 @@ export class SyncCoordinator implements SyncExecutor {
             pmState: clone(record.pmState),
             pendingCount: this.store.pendingCount(this.ownerId),
             initialized: record.initialized,
+            // A failed attempt reports no per-record outcome.
+            unsynced: [],
         };
     }
 }
