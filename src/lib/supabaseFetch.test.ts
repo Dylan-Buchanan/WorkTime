@@ -10,6 +10,11 @@ function hangingFetch(): typeof fetch {
 
 const RESPONSE = { ok: true, status: 200 } as unknown as Response;
 
+/** A response whose headers arrived but whose body never delivers a byte. */
+function stalledBodyResponse(): Response {
+    return new Response(new ReadableStream<Uint8Array>({ start() {} }), { status: 200 });
+}
+
 describe("createSupabaseFetch", () => {
     it("fails a request that outlives the 20 s limit with the timeout marker", async () => {
         vi.useFakeTimers();
@@ -118,16 +123,98 @@ describe("createSupabaseFetch", () => {
     it("combines the caller's signal with the limit", async () => {
         const controller = new AbortController();
         let signal: AbortSignal | undefined;
-        const baseFetch = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+        const baseFetch = vi.fn((_input: RequestInfo | URL, init?: RequestInit) => {
             signal = init?.signal ?? undefined;
-            return RESPONSE;
+            return new Promise<Response>(() => {});
         }) as unknown as typeof fetch;
 
-        await createSupabaseFetch(baseFetch)(REQUEST_URL, { signal: controller.signal });
+        const request = createSupabaseFetch(baseFetch)(REQUEST_URL, { signal: controller.signal });
+        const settled = request.catch((error: unknown) => error);
         expect(signal).toBeInstanceOf(AbortSignal);
         expect(signal).not.toBe(controller.signal);
 
         controller.abort();
         expect(signal?.aborted).toBe(true);
+        await settled;
+    });
+
+    it("keeps the limit armed when the headers arrive but the body stalls", async () => {
+        vi.useFakeTimers();
+        try {
+            const baseFetch = vi.fn(async () => stalledBodyResponse()) as unknown as typeof fetch;
+            const response = await createSupabaseFetch(baseFetch)(REQUEST_URL);
+            const body = response.text();
+            const assertion = expect(body).rejects.toMatchObject({
+                name: "AbortError",
+                message: requestTimeoutMessage(SUPABASE_REQUEST_TIMEOUT_MS),
+            });
+
+            // The headers alone do not end the request: the deadline is still
+            // armed while the body is outstanding.
+            await vi.advanceTimersByTimeAsync(SUPABASE_REQUEST_TIMEOUT_MS - 1);
+            expect(vi.getTimerCount()).toBe(1);
+            await vi.advanceTimersByTimeAsync(1);
+
+            await assertion;
+            expect(vi.getTimerCount()).toBe(0);
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
+    it("clears the limit once the body is fully read", async () => {
+        vi.useFakeTimers();
+        try {
+            let signal: AbortSignal | undefined;
+            const baseFetch = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+                signal = init?.signal ?? undefined;
+                return new Response('{"ok":true}', { status: 200 });
+            }) as unknown as typeof fetch;
+
+            const response = await createSupabaseFetch(baseFetch)(REQUEST_URL);
+            expect(vi.getTimerCount()).toBe(1);
+
+            await expect(response.json()).resolves.toEqual({ ok: true });
+            expect(vi.getTimerCount()).toBe(0);
+
+            await vi.advanceTimersByTimeAsync(SUPABASE_REQUEST_TIMEOUT_MS);
+            expect(signal?.aborted).toBe(false);
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
+    it("does not report a caller abort during the body read as a timeout", async () => {
+        vi.useFakeTimers();
+        try {
+            const controller = new AbortController();
+            const baseFetch = vi.fn(async () => stalledBodyResponse()) as unknown as typeof fetch;
+            const response = await createSupabaseFetch(baseFetch)(REQUEST_URL, { signal: controller.signal });
+            const settled = response.text().catch((error: unknown) => error);
+
+            controller.abort();
+
+            const failure = await settled;
+            expect(failure).toMatchObject({ name: "AbortError" });
+            expect(isRequestTimeoutMessage(String((failure as Error).message))).toBe(false);
+            expect(vi.getTimerCount()).toBe(0);
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
+    it("removes every listener it added to the caller's signal once the request settles", async () => {
+        const controller = new AbortController();
+        const added = vi.spyOn(controller.signal, "addEventListener");
+        const removed = vi.spyOn(controller.signal, "removeEventListener");
+        const baseFetch = vi.fn(async () => RESPONSE) as unknown as typeof fetch;
+
+        await createSupabaseFetch(baseFetch)(REQUEST_URL, { signal: controller.signal });
+
+        expect(added).toHaveBeenCalled();
+        for (const [, listener] of added.mock.calls) {
+            expect(removed.mock.calls.some(([, candidate]) => candidate === listener)).toBe(true);
+        }
+        expect(removed.mock.calls).toHaveLength(added.mock.calls.length);
     });
 });

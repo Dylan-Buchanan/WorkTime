@@ -1461,6 +1461,40 @@ describe("pendingItems", () => {
         expect(data.pendingItems()).toHaveLength(pendingRecordKeys(record).size);
     });
 
+    it("names a journaled completion from its own log when the staged log row is missing", async () => {
+        const { executor } = makeSyncExecutor();
+        const store = new LocalStagingStore(window.localStorage);
+        const timer = makeActiveTimer({
+            task_id: "t1",
+            started_at: "2026-01-01T00:00:00.000000Z",
+            ends_at: "2026-01-01T00:24:59.000000Z",
+            planned_secs: 25 * 60,
+        });
+        const tasks = { t1: { ...TASK_T1, name: "Write report" } };
+        await store.update(OWNER_A, (current) => ({
+            ...current,
+            initialized: true,
+            lastSynced: makeBaseline(timer, {
+                tasks: { t1: { value: tasks.t1, updatedAt: "2026-01-01T00:00:00.000000Z" } },
+            }),
+            state: makeAppState({ tasks, active_task: "t1", timer }),
+        }));
+        const data = new StagedDataAccess(OWNER_A, store, executor, {
+            now: () => new Date("2026-01-01T01:00:00.000000Z"),
+            createLogId: () => "log-1",
+        });
+        await data.completeTimer(timer);
+        expect(store.read(OWNER_A).pendingCompletions).toHaveLength(1);
+
+        // The journal entry keeps its own log even when the staged log list no
+        // longer carries the row, so the label still names the task.
+        await store.update(OWNER_A, (current) => ({ ...current, state: { ...current.state, logs: [] } }));
+
+        const labels = data.pendingItems();
+        expect(labels).toContain("Finished Work period on 'Write report'");
+        expect(labels).not.toContain("Finished Work period (unnamed)");
+    });
+
     it("is empty before the first sync, when the pending rule has no baseline", async () => {
         const { executor } = makeSyncExecutor();
         const store = new LocalStagingStore(window.localStorage);

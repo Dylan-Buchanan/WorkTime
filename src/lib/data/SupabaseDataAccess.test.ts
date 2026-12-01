@@ -975,4 +975,36 @@ describe("request limit", () => {
             vi.useRealTimers();
         }
     });
+
+    it("turns a response body that stalls after its headers into a timeout", async () => {
+        vi.useFakeTimers();
+        try {
+            // Headers arrive immediately; the body never does.
+            const stalledFetch = vi.fn(async () => new Response(new ReadableStream<Uint8Array>({ start() {} }), {
+                status: 200,
+            })) as unknown as typeof fetch;
+            const client = createClient("https://worktime.test", "anon-key", {
+                auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false },
+                global: { fetch: createSupabaseFetch(stalledFetch, SUPABASE_REQUEST_TIMEOUT_MS) },
+            });
+            vi.spyOn(client.auth, "getSession").mockResolvedValue({
+                data: { session: { access_token: "token", user: { id: OWNER } } },
+                error: null,
+            } as never);
+
+            const failure = new SupabaseDataAccess(client).pull(OWNER);
+            const assertion = expect(failure).rejects.toMatchObject({
+                name: "DataAccessNetworkError",
+                kind: "timeout",
+            });
+
+            await vi.advanceTimersByTimeAsync(SUPABASE_REQUEST_TIMEOUT_MS - 1);
+            expect(stalledFetch).toHaveBeenCalled();
+            await vi.advanceTimersByTimeAsync(1);
+
+            await assertion;
+        } finally {
+            vi.useRealTimers();
+        }
+    });
 });
