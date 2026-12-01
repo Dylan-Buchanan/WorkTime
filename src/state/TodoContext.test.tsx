@@ -2,6 +2,11 @@ import { act, render, screen, waitFor } from "@testing-library/react";
 import { useState } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { InMemoryDataAccess } from "../lib/data/InMemoryDataAccess";
+import { StagedDataAccess } from "../lib/data/StagedDataAccess";
+import { LocalStagingStore } from "../lib/data/staging/LocalStagingStore";
+import type { DataAccess, SyncResult } from "../lib/data/DataAccess";
+import { pendingRecordKeys } from "../lib/data/sync/merge";
+import type { SyncSnapshot } from "../lib/data/sync/types";
 import type { Todo } from "../lib/todos";
 import { makeAppState } from "../test/mockTauri";
 import { DataProvider } from "./DataContext";
@@ -11,17 +16,22 @@ import { TodoProvider, useTodos } from "./TodoContext";
 import { AppStateProvider, useAppState } from "./AppStateContext";
 
 const OWNER = "owner-1";
-function todo(id: string, title = id): Todo {
+function todo(id: string, title = id, overrides: Partial<Todo> = {}): Todo {
     return { id, title, rule: { type: "one-off", date: "2026-08-12" }, dueDate: "2026-08-12", estimate: 1, currentTaskId: null,
-        position: 0, isArchived: false, createdAt: "2026-08-11T00:00:00.000Z", updatedAt: "2026-08-11T00:00:00.000Z" };
+        position: 0, isArchived: false, createdAt: "2026-08-11T00:00:00.000Z", updatedAt: "2026-08-11T00:00:00.000Z", ...overrides };
+}
+function byPosition(todos: Record<string, Todo>): Todo[] {
+    return Object.values(todos).sort((left, right) =>
+        left.position - right.position || left.createdAt.localeCompare(right.createdAt) || left.id.localeCompare(right.id));
 }
 function Probe() {
-    const { state, createTodo, updateTodo, deleteTodo, setSelectedTodo } = useTodos();
+    const { state, createTodo, updateTodo, deleteTodo, setSelectedTodo, reorderTodos } = useTodos();
     const id = Object.keys(state.todos)[0] ?? "";
     return <div>
         <span data-testid="count">{Object.keys(state.todos).length}</span>
         <span data-testid="title">{id ? state.todos[id].title : ""}</span>
         <span data-testid="description">{id ? state.todos[id].description : ""}</span>
+        <span data-testid="positions">{byPosition(state.todos).map((entry) => `${entry.id}:${entry.position}`).join(",")}</span>
         <button onClick={() => createTodo({ title: "Notes", description: "  Context\nDetails  " })}>create-notes</button>
         <button onClick={() => updateTodo(id, { description: " Updated " })}>edit-notes</button>
         <button onClick={() => updateTodo(id, { description: "  \n " })}>clear-notes</button>
@@ -29,11 +39,12 @@ function Probe() {
         <span data-testid="selected">{state.ui.selected ?? ""}</span>
         <button onClick={() => createTodo({ title: "Created" })}>create</button>
         <button onClick={() => id && updateTodo(id, { title: "Updated" })}>update</button>
+        <button onClick={() => reorderTodos(byPosition(state.todos).map((entry) => entry.id))}>reorder</button>
         <button onClick={() => id && setSelectedTodo(id)}>select</button>
         <button onClick={() => id && deleteTodo(id)}>delete</button>
     </div>;
 }
-function wrap(data: InMemoryDataAccess) {
+function wrap(data: DataAccess) {
     return <TauriCloseProvider><DataProvider dataAccess={data}><SyncProvider ownerId={OWNER}>
         <TodoProvider><Probe /></TodoProvider>
     </SyncProvider></DataProvider></TauriCloseProvider>;
@@ -55,13 +66,52 @@ function IntegrationProbe() {
         <button onClick={() => app.state?.active_task && void app.finalizeTask(app.state.active_task)}>finalize-linked</button>
     </div>;
 }
-function wrapIntegration(data: InMemoryDataAccess) {
+function wrapIntegration(data: DataAccess) {
     return <TauriCloseProvider><DataProvider dataAccess={data}><SyncProvider ownerId={OWNER}>
         <AppStateProvider><TodoProvider><IntegrationProbe /></TodoProvider></AppStateProvider>
     </SyncProvider></DataProvider></TauriCloseProvider>;
 }
 
 beforeEach(() => localStorage.clear());
+
+const EMPTY_SYNC_SNAPSHOT: SyncSnapshot = {
+    goalTrackers: {}, goalTrackerUpdatedAt: {}, goalTrackerTombstones: {},
+    goals: {}, goalUpdatedAt: {}, goalTombstones: {},
+    goalCheckIns: {}, goalCheckInUpdatedAt: {}, goalCheckInTombstones: {},
+    tasks: {}, logs: {}, habits: {}, habitCompletions: {}, todos: {}, todoCompletions: {},
+    settings: { value: null, updatedAt: null },
+    timerState: { value: null, updatedAt: null, completed: false },
+    pmState: { value: null, updatedAt: null },
+    petActivityRecords: {}, petProfile: { value: null, updatedAt: null }, petScheduleItems: {},
+    petNapRecords: {}, energyEntries: {}, petWeightEntries: {}, petTrainingSkills: {},
+    petFixations: {}, petNotableEvents: {},
+};
+
+/** A staged data layer over a real localStorage-backed store with a fixed clock. */
+function stagedData(initialNow = new Date("2026-08-12T00:00:00.000Z")) {
+    const store = new LocalStagingStore(window.localStorage);
+    let now = initialNow;
+    const sync = vi.fn(async (): Promise<SyncResult> => ({
+        state: makeAppState(), pmState: null, pendingCount: 0, initialized: true, unsynced: [],
+    }));
+    const data = new StagedDataAccess(OWNER, store, { sync }, { now: () => now });
+    return {
+        data,
+        store,
+        advance: (next: Date) => { now = next; },
+    };
+}
+
+/** Marks the staged record as synced with the given to-dos as its baseline. */
+async function seedBaseline(store: LocalStagingStore, ids: string[]) {
+    const record = store.read(OWNER);
+    const todos = Object.fromEntries(ids.map((id) => [id, { value: record.todos[id], updatedAt: record.todoUpdatedAt[id] }]));
+    await store.update(OWNER, (current) => ({
+        ...current,
+        initialized: true,
+        lastSynced: { ...EMPTY_SYNC_SNAPSHOT, todos },
+    }));
+}
 
 async function agendaContext(data: InMemoryDataAccess) {
     let currentTodos: ReturnType<typeof useTodos> | undefined;
@@ -224,7 +274,7 @@ describe("TodoContext", () => {
 
     it("persists mutations without triggering a sync and reloads revisions without restaging", async () => {
         const data = new InMemoryDataAccess(makeAppState());
-        const save = vi.spyOn(data, "saveTodos");
+        const save = vi.spyOn(data, "applyTodoChanges");
         const load = vi.spyOn(data, "loadTodos");
         render(wrap(data));
         await waitFor(() => expect(load).toHaveBeenCalledTimes(2));
@@ -278,6 +328,101 @@ describe("TodoContext", () => {
     });
 });
 
+
+describe("TodoContext staged batches", () => {
+    it("does not delete a record another surface merged into the store", async () => {
+        const { data, store } = stagedData();
+        await data.saveTodos([todo("td1", "Mine")], []);
+        render(wrap(data));
+        await waitFor(() => expect(screen.getByTestId("title")).toHaveTextContent("Mine"));
+
+        // Another surface's sync merges td2 straight into the shared staging record.
+        const otherSurface = new LocalStagingStore(window.localStorage);
+        await otherSurface.update(OWNER, (current) => ({
+            ...current,
+            todos: { ...current.todos, td2: todo("td2", "Synced") },
+        }));
+
+        await act(async () => screen.getByText("edit-notes").click());
+        await waitFor(() => expect(store.read(OWNER).todos.td1.description).toBe("Updated"));
+        expect(store.read(OWNER).todos.td2).toMatchObject({ title: "Synced" });
+        expect(Object.keys(store.read(OWNER).todos).sort()).toEqual(["td1", "td2"]);
+    });
+
+    it("patches only the edited field and keeps a newer stored field", async () => {
+        const { data, store } = stagedData();
+        await data.saveTodos([todo("td1", "Original")], []);
+        render(wrap(data));
+        await waitFor(() => expect(screen.getByTestId("title")).toHaveTextContent("Original"));
+
+        const otherSurface = new LocalStagingStore(window.localStorage);
+        await otherSurface.update(OWNER, (current) => ({
+            ...current,
+            todos: { ...current.todos, td1: { ...current.todos.td1, dueDate: "2026-09-09" } },
+        }));
+
+        await act(async () => screen.getByText("update").click());
+        await waitFor(() => expect(store.read(OWNER).todos.td1.title).toBe("Updated"));
+        expect(store.read(OWNER).todos.td1.dueDate).toBe("2026-09-09");
+    });
+
+    it("leaves only the edited record pending", async () => {
+        const { data, store } = stagedData();
+        await data.saveTodos([todo("td1", "One"), todo("td2", "Two")], []);
+        await seedBaseline(store, ["td1", "td2"]);
+        expect(pendingRecordKeys(store.read(OWNER)).size).toBe(0);
+
+        render(wrap(data));
+        await waitFor(() => expect(screen.getByTestId("count")).toHaveTextContent("2"));
+        await act(async () => screen.getByText("update").click());
+        await waitFor(() => expect(store.read(OWNER).todos.td1.title).toBe("Updated"));
+        expect([...pendingRecordKeys(store.read(OWNER))]).toEqual(["todo:td1"]);
+    });
+
+    it("reloads after a failed batch and never resends the discarded edit", async () => {
+        const { data, store } = stagedData();
+        await data.saveTodos([todo("td1", "Original")], []);
+        render(wrap(data));
+        await waitFor(() => expect(screen.getByTestId("title")).toHaveTextContent("Original"));
+
+        const apply = vi.spyOn(data, "applyTodoChanges").mockRejectedValueOnce(new Error("Unable to save"));
+        await act(async () => screen.getByText("update").click());
+        await waitFor(() => expect(screen.getByTestId("title")).toHaveTextContent("Original"));
+        expect(store.read(OWNER).todos.td1.title).toBe("Original");
+
+        await act(async () => {
+            await store.update(OWNER, (current) => ({ ...current, todos: { ...current.todos, td2: todo("td2", "Synced") } }));
+        });
+        await waitFor(() => expect(screen.getByTestId("count")).toHaveTextContent("2"));
+        expect(apply).toHaveBeenCalledTimes(1);
+        expect(store.read(OWNER).todos.td1.title).toBe("Original");
+        apply.mockRestore();
+    });
+
+    it("re-stamps only the to-dos whose position changed", async () => {
+        const { data, store, advance } = stagedData();
+        await data.saveTodos([
+            todo("td1", "One", { position: 0 }),
+            todo("td2", "Two", { position: 1 }),
+            todo("td3", "Three", { position: 5 }),
+        ], []);
+        await seedBaseline(store, ["td1", "td2", "td3"]);
+        const before = { ...store.read(OWNER).todoUpdatedAt };
+
+        render(wrap(data));
+        await waitFor(() => expect(screen.getByTestId("positions")).toHaveTextContent("td1:0,td2:1,td3:5"));
+
+        advance(new Date("2026-08-12T00:10:00.000Z"));
+        await act(async () => screen.getByText("reorder").click());
+        await waitFor(() => expect(screen.getByTestId("positions")).toHaveTextContent("td1:0,td2:1,td3:2"));
+        await waitFor(() => expect(store.read(OWNER).todoUpdatedAt.td3).not.toBe(before.td3));
+
+        const after = store.read(OWNER).todoUpdatedAt;
+        expect(after.td1).toBe(before.td1);
+        expect(after.td2).toBe(before.td2);
+        expect(store.read(OWNER).todos.td3.position).toBe(2);
+    });
+});
 
 describe("to-do start occupation", () => {
     it.each(["Work", "ShortBreak"] as const)("joins work or refuses a break from the to-do path: %s", async kind => {

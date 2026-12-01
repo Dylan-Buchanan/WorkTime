@@ -357,7 +357,7 @@ describe("Today to-do group", () => {
         const data = await renderSurface({ todos: [surfaceTodo()] });
         expandSurface();
         const checkbox = await screen.findByRole("button", { name: "Complete Agenda to-do" });
-        const save = vi.spyOn(data, "saveTodos").mockRejectedValueOnce(error);
+        const save = vi.spyOn(data, "applyTodoChanges").mockRejectedValueOnce(error);
         try {
             fireEvent.click(checkbox);
             expect(await screen.findByRole("status")).toHaveTextContent(error?.message ?? "Unable to complete the to-do.");
