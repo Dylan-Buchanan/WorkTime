@@ -1,5 +1,5 @@
 import { Browser, BrowserContext, expect, Page } from "@playwright/test";
-import type { SupabaseClient } from "@supabase/supabase-js";
+import type { Session, SupabaseClient } from "@supabase/supabase-js";
 import { supabaseAuthStorageKey } from "../src/lib/supabaseAuthStorage";
 import { createLocalUser, localSupabaseConfig, type LocalUser } from "../tests/supabase/localSupabase";
 import { AppStateData, Habit, HabitCompletion, PetActivityRecord, PetProfile, Settings } from "../src/state/types";
@@ -9,6 +9,8 @@ export interface TestApp {
     page: Page;
     client: SupabaseClient;
     userId: string;
+    /** The signed-in GoTrue session, so a second Surface can share the owner. */
+    session: Session;
     cleanup: () => Promise<void>;
 }
 
@@ -51,11 +53,32 @@ export async function openApp(browser: Browser, seed?: Partial<AppStateData>, pm
         // The close listener and explicit cleanup share one promise so closing the
         // context does not resolve before the Supabase user/cascade deletes finish.
         context.on("close", () => { void cleanup(); });
-        return { context, page, client: user.client, userId: user.userId, cleanup };
+        return { context, page, client: user.client, userId: user.userId, session: user.session, cleanup };
     } catch (err) {
         await cleanup();
         throw err;
     }
+}
+
+/**
+ * Opens a second Surface for the same owner as `app`. A fresh context keeps the
+ * localStorage staging store separate, while the shared session makes both
+ * pages act as two Surfaces of one account. Its cleanup closes only this
+ * context; the owner is deleted once by `app.cleanup()` after both have closed.
+ */
+export async function openSecondSurface(browser: Browser, app: TestApp): Promise<TestApp> {
+    const config = localSupabaseConfig();
+    const context = await browser.newContext();
+    let closed = false;
+    const cleanup = async (): Promise<void> => {
+        if (closed) return;
+        closed = true;
+        await context.close().catch(() => undefined);
+    };
+    await context.addInitScript(({ key, session }) => localStorage.setItem(key, JSON.stringify(session)), { key: supabaseAuthStorageKey(config.url), session: app.session });
+    const page = await context.newPage();
+    context.on("close", () => { void cleanup(); });
+    return { context, page, client: app.client, userId: app.userId, session: app.session, cleanup };
 }
 
 export async function backendState(app: TestApp): Promise<AppStateData> {
