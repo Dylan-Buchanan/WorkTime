@@ -4,6 +4,7 @@ import { defaultAppState } from "../../engine";
 import { parseStagedOwnerRecord } from "../staging/types";
 import type { PendingTimerCompletion, StagedOwnerRecord, SyncSnapshot, TimerStateSlice } from "../staging/types";
 import { buildPushPlan } from "./merge";
+import { canonicalTimestamp } from "./timestamps";
 import {
     applyCompletionLoser,
     applyCompletionWinner,
@@ -110,7 +111,7 @@ function snapshot(overrides: Partial<SyncSnapshot> = {}): SyncSnapshot {
 function record(overrides: Partial<StagedOwnerRecord> = {}): StagedOwnerRecord {
     const base = snapshot();
     return {
-        schemaVersion: 12,
+        schemaVersion: 13,
         ownerId: "owner-a",
         revision: 1,
         initialized: true,
@@ -696,7 +697,7 @@ describe("completionMask", () => {
         // Habit deltas stay visible in the ordinary plan even though the timer
         // journal is unresolved: habit rows are never added to completionMask.
         const plan = buildPushPlan(completed, NOW);
-        expect(plan.habitUpserts).toEqual([{ value: H("h1", { name: "Staged habit" }), updatedAt: T1 }]);
+        expect(plan.habitUpserts).toEqual([{ value: H("h1", { name: "Staged habit" }), updatedAt: canonicalTimestamp(T1) }]);
         expect(plan.habitCompletionUpserts).toEqual([HC("c1", "h1", { bucket: "2026-01-02" })]);
         // The completion-owned task/log/timer rows are masked out.
         expect(plan.taskUpserts).toEqual([]);
