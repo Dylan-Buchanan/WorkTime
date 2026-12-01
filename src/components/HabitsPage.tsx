@@ -64,7 +64,10 @@ export const HabitsPage: React.FC = () => {
     const now = new Date();
 
     const habits = useMemo(
-        () => Object.values(state.habits).sort((a, b) => a.position - b.position || a.createdAt.localeCompare(b.createdAt)),
+        () => Object.values(state.habits).sort((a, b) =>
+            a.position - b.position ||
+            a.createdAt.localeCompare(b.createdAt) ||
+            a.id.localeCompare(b.id)),
         [state.habits],
     );
     const activeHabits = useMemo(
