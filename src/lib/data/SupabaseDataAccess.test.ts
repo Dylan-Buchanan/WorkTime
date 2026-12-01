@@ -1,8 +1,10 @@
 import { composeEnergyEntry } from "../energy";
 import { createGoalTracker, createGoal, createGoalCheckIn } from "../goals/factories";
 import { describe, expect, it, vi } from "vitest";
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import type { SupabaseClient } from "@supabase/supabase-js";
-import { SupabaseDataAccess } from "./SupabaseDataAccess";
+import { parsePushOutcome, SupabaseDataAccess } from "./SupabaseDataAccess";
 import { defaultAppState } from "../engine";
 import { DataAccessJwtTimingError } from "./DataAccess";
 import type { Habit, HabitCompletion } from "../../state/types";
@@ -562,6 +564,86 @@ describe("energy remote transport", () => {
 });
 
 describe("staged sync push outcome", () => {
+    const T = "2026-01-02T00:00:00.000Z";
+    const sourceBlock = /const PUSH_OUTCOME_ENTITIES[^=]*=\s*\{([\s\S]*?)\n\};/.exec(
+        readFileSync(resolve(process.cwd(), "src/lib/data/SupabaseDataAccess.ts"), "utf8"),
+    )?.[1] ?? "";
+    const SOURCE_ENTITIES = [...new Set(
+        [...sourceBlock.matchAll(/^\s{4}([a-z_]+):/gm)].map((match) => match[1]),
+    )].sort();
+    const SQL_ENTITIES = [...new Set(
+        [...readFileSync(
+            resolve(process.cwd(), "supabase/migrations/20261201010000_per_record_staged_sync.sql"),
+            "utf8",
+        ).matchAll(/staged_sync_(?:entry|failure)\('([a-z_]+)'/g)].map((match) => match[1]),
+    )].sort();
+
+    /** A plan that sends one record the named server entity can report on. */
+    function planSending(entity: string): { plan: PushPlan; id: string; key: string } {
+        const id = `id-${entity}`;
+        const plan = emptyPlan() as unknown as Record<string, unknown>;
+        const valueRow = { value: { id }, updatedAt: T };
+        const keys: Record<string, string> = {
+            tasks: "taskUpserts",
+            pomodoro_logs: "logUpserts",
+            habits: "habitUpserts",
+            habit_completions: "habitCompletionUpserts",
+            todos: "todoUpserts",
+            todo_completions: "todoCompletionUpserts",
+            settings: "settings",
+            timer_state: "timerState",
+            pm_state: "pmState",
+            pet_profiles: "petProfile",
+            pet_activity_records: "petActivityUpserts",
+            pet_schedule_items: "petScheduleUpserts",
+            pet_nap_records: "petNapUpserts",
+            pet_weight_entries: "petWeightUpserts",
+            pet_training_skills: "petTrainingSkillUpserts",
+            pet_fixations: "petFixationUpserts",
+            pet_notable_events: "petNotableEventUpserts",
+            goal_trackers: "goalTrackerUpserts",
+            goals: "goalUpserts",
+            goal_check_ins: "goalCheckInUpserts",
+            energy_sessions: "energyUpserts",
+        };
+        switch (entity) {
+            case "tasks": plan.taskUpserts = [valueRow]; break;
+            case "pomodoro_logs": plan.logUpserts = [{ id }]; break;
+            case "habits": plan.habitUpserts = [valueRow]; break;
+            case "habit_completions": plan.habitCompletionUpserts = [{ id }]; break;
+            case "todos": plan.todoUpserts = [valueRow]; break;
+            case "todo_completions": plan.todoCompletionUpserts = [{ id }]; break;
+            case "settings":
+            case "timer_state":
+            case "pm_state": plan[entity === "settings" ? "settings" : entity === "timer_state" ? "timerState" : "pmState"] = valueRow; break;
+            case "pet_profiles": plan.petProfile = valueRow; break;
+            case "pet_activity_records": plan.petActivityUpserts = [valueRow]; break;
+            case "pet_schedule_items": plan.petScheduleUpserts = [valueRow]; break;
+            case "pet_nap_records": plan.petNapUpserts = [valueRow]; break;
+            case "pet_weight_entries": plan.petWeightUpserts = [valueRow]; break;
+            case "pet_training_skills": plan.petTrainingSkillUpserts = [valueRow]; break;
+            case "pet_fixations": plan.petFixationUpserts = [valueRow]; break;
+            case "pet_notable_events": plan.petNotableEventUpserts = [valueRow]; break;
+            case "goal_trackers": plan.goalTrackerUpserts = [valueRow]; break;
+            case "goals": plan.goalUpserts = [valueRow]; break;
+            case "goal_check_ins": plan.goalCheckInUpserts = [valueRow]; break;
+            case "energy_sessions": plan.energyUpserts = [{ value: { id, work_window_id: id }, updatedAt: T }]; break;
+        }
+        return { plan: plan as unknown as PushPlan, id, key: keys[entity] };
+    }
+
+    it("covers exactly the entity strings the staged-sync SQL can emit", () => {
+        expect(SOURCE_ENTITIES).toEqual(SQL_ENTITIES);
+    });
+
+    it.each(SOURCE_ENTITIES)("parses a push outcome for %s", (entity) => {
+        const { plan, id, key } = planSending(entity);
+        expect(parsePushOutcome({ rejected_older: [{ entity, id }], failed: [] }, plan)).toEqual({
+            rejectedOlder: [{ entity: key, id }],
+            failed: [],
+        });
+    });
+
     function outcomePlan(): PushPlan {
         return {
             ...emptyPlan(),
