@@ -1,7 +1,7 @@
 import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from "react";
 import { isTauri } from "@tauri-apps/api/core";
 import { useData } from "./DataContext";
-import { DataAccessAuthError, type SyncOptions, type SyncResult } from "../lib/data/DataAccess";
+import { DataAccessAuthError, type DataAccess, type SyncOptions, type SyncResult } from "../lib/data/DataAccess";
 import type { UnsyncedItem } from "../lib/data/sync/unsyncedLabels";
 import { stagingOwnerId } from "../lib/data/staging/LocalStagingStore";
 import type { StoreChangeOrigin } from "../lib/data/staging/LocalStagingStore";
@@ -37,6 +37,8 @@ interface SyncRun {
     baseKeys: ReadonlySet<string>;
     extraKeys: Set<string>;
     depth: number;
+    /** The data layer the sync started on; an owner change replaces it. */
+    data: DataAccess;
 }
 
 /**
@@ -63,6 +65,10 @@ export const SyncProvider: React.FC<{ ownerId: string; children: React.ReactNode
     const [unsynced, setUnsynced] = useState<UnsyncedItem[]>([]);
     const watchdogRef = useRef<ReturnType<typeof setTimeout> | null>(null);
     const syncRunRef = useRef<SyncRun | null>(null);
+    // Latest data layer, readable from callbacks that outlive their render so a
+    // sync finishing after an owner change can compare against the current one.
+    const dataRef = useRef(data);
+    dataRef.current = data;
     // Captured once at mount: pending work from a previous visit is the backstop
     // banner; edits made during the current visit only drive the button badge.
     // The banner uses the pre-bootstrap-safe check, so a Surface that never
@@ -70,20 +76,40 @@ export const SyncProvider: React.FC<{ ownerId: string; children: React.ReactNode
     const [showUnsyncedBanner, setShowUnsyncedBanner] = useState(() => data.hasUnsyncedWork());
 
     /**
+     * Recounts the badge from `current`. A staging read that fails mid-sync must
+     * not strand the badge or mask the sync outcome, so the previous count
+     * survives until the next notification retries it.
+     */
+    const recountPending = useCallback((current: DataAccess) => {
+        let keys: ReadonlySet<string> | null = null;
+        try {
+            keys = current.pendingKeys();
+        } catch {
+            keys = null;
+        }
+        if (keys !== null) {
+            setPendingCount(keys.size);
+            setHasUnsyncedWork(keys.size > 0 || current.hasUnsyncedWork());
+        }
+        setInitialized(current.isInitialized());
+    }, []);
+
+    /**
      * Settles the steady badge when the last overlapping sync ends: the badge
-     * shows the real pending count again, whatever the outcome was.
+     * shows the real pending count again, whatever the outcome was. A run that
+     * started on a previous data layer publishes nothing; the owner-change
+     * effect has already recounted from the new one.
      */
     const endSyncRun = useCallback(() => {
         const run = syncRunRef.current;
-        if (!run) return;
-        run.depth -= 1;
-        if (run.depth > 0) return;
-        syncRunRef.current = null;
-        const keys = data.pendingKeys();
-        setPendingCount(keys.size);
-        setInitialized(data.isInitialized());
-        setHasUnsyncedWork(keys.size > 0 || data.hasUnsyncedWork());
-    }, [data]);
+        if (run) {
+            run.depth -= 1;
+            if (run.depth > 0) return;
+            syncRunRef.current = null;
+            if (run.data !== dataRef.current) return;
+        }
+        recountPending(dataRef.current);
+    }, [recountPending]);
 
     const sync = useCallback(async (options?: Partial<SyncOptions>): Promise<SyncResult> => {
         const opts: SyncOptions = {
@@ -92,16 +118,6 @@ export const SyncProvider: React.FC<{ ownerId: string; children: React.ReactNode
         };
         setStatus("syncing");
         if (watchdogRef.current !== null) clearTimeout(watchdogRef.current);
-        // Capture K0 before the sync can write anything: the badge holds those
-        // records plus any local edit made while the sync runs.
-        const inFlight = syncRunRef.current;
-        if (inFlight) {
-            inFlight.depth += 1;
-        } else {
-            const baseKeys = data.pendingKeys();
-            syncRunRef.current = { baseKeys, extraKeys: new Set(), depth: 1 };
-            setPendingCount(baseKeys.size);
-        }
         const watchdog = setTimeout(() => {
             setError("Sync timed out. You can retry; your local changes are safe.");
             setErrorKind("sync");
@@ -109,6 +125,18 @@ export const SyncProvider: React.FC<{ ownerId: string; children: React.ReactNode
         }, SYNC_WATCHDOG_MS);
         watchdogRef.current = watchdog;
         try {
+            // Capture K0 before the sync can write anything: the badge holds
+            // those records plus any local edit made while the sync runs. The
+            // read stays inside the try so a failure settles through the normal
+            // error path instead of stranding "syncing" with a counted run.
+            const inFlight = syncRunRef.current;
+            if (inFlight) {
+                inFlight.depth += 1;
+            } else {
+                const baseKeys = data.pendingKeys();
+                syncRunRef.current = { baseKeys, extraKeys: new Set(), depth: 1, data };
+                setPendingCount(baseKeys.size);
+            }
             const result = await data.sync(opts);
             endSyncRun();
             setInitialized(result.initialized);
@@ -145,6 +173,15 @@ export const SyncProvider: React.FC<{ ownerId: string; children: React.ReactNode
     useEffect(() => () => {
         if (watchdogRef.current !== null) clearTimeout(watchdogRef.current);
     }, []);
+
+    // Owner changes swap the data layer. Drop the in-flight bookkeeping and
+    // recount from the new layer so the previous owner's keys and count can
+    // never reach the badge; the bootstrap effect below then starts its sync.
+    useEffect(() => {
+        dataRef.current = data;
+        syncRunRef.current = null;
+        recountPending(data);
+    }, [data, recountPending]);
 
     // Bootstrap once on authenticated mount. StrictMode effect replay shares the
     // coordinator's in-flight promise, so this never produces overlapping pushes.

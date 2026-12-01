@@ -1627,7 +1627,7 @@ function petEntries(record: StagedOwnerRecord, base: SyncSnapshot, parts: PlanPa
                     ),
                 };
                 parts.petProfile = row;
-                parts.acknowledged.petProfile = row;
+                parts.acknowledged.petProfile = { ...row };
             },
         });
     }
@@ -1668,7 +1668,7 @@ function pmEntry(
                     : readableStamp(record.pmUpdatedAt ?? undefined) ?? wipeCreatedAt,
             };
             parts.pmState = row;
-            parts.acknowledged.pmState = row;
+            parts.acknowledged.pmState = { ...row };
         },
     };
 }
@@ -1705,8 +1705,8 @@ function planEntries(record: StagedOwnerRecord, parts: PlanParts): PlanEntry[] {
                 parts.fullWipe = true;
                 parts.settings = settings;
                 parts.timerState = timerState;
-                parts.acknowledged.settings = settings;
-                parts.acknowledged.timerState = timerState;
+                parts.acknowledged.settings = { ...settings };
+                parts.acknowledged.timerState = { ...timerState };
                 parts.acknowledged.fullWipe = { createdAt };
             },
         });
@@ -1793,7 +1793,7 @@ function planEntries(record: StagedOwnerRecord, parts: PlanParts): PlanEntry[] {
                     ),
                 };
                 parts.settings = row;
-                parts.acknowledged.settings = row;
+                parts.acknowledged.settings = { ...row };
             },
         });
     }
@@ -1820,7 +1820,7 @@ function planEntries(record: StagedOwnerRecord, parts: PlanParts): PlanEntry[] {
                     newGeneration: !record.timerCompleted,
                 };
                 parts.timerState = row;
-                parts.acknowledged.timerState = row;
+                parts.acknowledged.timerState = { ...row };
             },
         });
     }
