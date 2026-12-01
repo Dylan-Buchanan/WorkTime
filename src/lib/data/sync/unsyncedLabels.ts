@@ -250,12 +250,23 @@ function resolveLabel(
     }
 }
 
+/** True when the deletion unchecks a habit or to-do completion rather than deleting its record. */
+function isCompletionDeletion(entity: AcknowledgedEntity): boolean {
+    return entity === "habitCompletionTombstones" || entity === "todoCompletionTombstones";
+}
+
 /** Turns one unsent record into the warning's label and plain reason sentence. */
 export function describeUnsynced(record: StagedOwnerRecord, item: UnsyncedRecord): UnsyncedItem {
     const deletion = isDeletion(item.entity);
     const label = resolveLabel(record, item.entity, item.id, deletion);
+    let displayLabel = label;
+    if (isCompletionDeletion(item.entity)) {
+        displayLabel = `Unchecked ${lowerFirst(label)}`;
+    } else if (deletion) {
+        displayLabel = `Deleted ${lowerFirst(label)}`;
+    }
     return {
-        label: deletion ? `Deleted ${lowerFirst(label)}` : label,
+        label: displayLabel,
         reason: unsyncedReasonText(item.reason),
     };
 }

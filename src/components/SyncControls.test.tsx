@@ -279,6 +279,22 @@ describe("SyncControls couldn't-sync warning", () => {
         expect(liveRegion).not.toContainElement(detailsButton);
     });
 
+    it("keeps the warning after a local edit moves the status from success to idle", async () => {
+        const data = new InMemoryDataAccess(makeAppState(), {
+            unsyncedAfterSync: [{ entity: "taskUpserts", id: "t1", reason: "check_violation" }],
+        });
+        namedUnsynced(data, [{ label: "Task 'Write report'", reason: "A value is out of range" }]);
+        render(wrap(data, <SyncControls />));
+        await waitFor(() => expect(screen.getByTestId("sync-warning")).toBeInTheDocument());
+
+        await act(async () => {
+            await data.createTask("Pending", 1);
+        });
+
+        await waitFor(() => expect(screen.getByTestId("sync-status")).toHaveTextContent("Ready"));
+        expect(screen.getByTestId("sync-warning")).toHaveTextContent("1 item couldn't sync: Task 'Write report'");
+    });
+
     it("hides the warning while a new sync is in flight and restores it on a successful result", async () => {
         const retryGate = deferred();
         let attempts = 0;
