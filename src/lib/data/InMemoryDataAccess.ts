@@ -57,7 +57,7 @@ import type {
     SyncedPMState,
     TodoChanges,
 } from "./DataAccess";
-import { applyRecordChanges } from "./recordChanges";
+import { applyChildRecordChanges, applyRecordChanges, goalRowStamp } from "./recordChanges";
 import type { RecordChanges } from "./recordChanges";
 import { canonicalizeTimestampFields, nowTimestamp, VALUE_TIMESTAMP_FIELDS } from "./sync/timestamps";
 import type { UnsyncedRecord } from "./sync/types";
@@ -380,10 +380,11 @@ export class InMemoryDataAccess implements DataAccess {
         const habitPlan = applyRecordChanges(habits, changes.habits ?? {}, stamp, {
             canonicalize: (habit) => canonicalizeTimestampFields(habit, VALUE_TIMESTAMP_FIELDS.habit),
         });
-        const completionPlan = applyRecordChanges(completions, changes.completions ?? {}, stamp, {
+        const completionPlan = applyChildRecordChanges(completions, changes.completions ?? {}, stamp, {
+            parents: habitPlan,
+            parentOf: (completion) => completion.habitId,
             canonicalize: (completion) =>
                 canonicalizeTimestampFields(completion, VALUE_TIMESTAMP_FIELDS.habitCompletion),
-            acceptCreate: (completion) => habitPlan.values[completion.habitId] !== undefined,
         });
         if (
             habitPlan.changed.size === 0 && habitPlan.deleted.size === 0 &&
@@ -392,8 +393,7 @@ export class InMemoryDataAccess implements DataAccess {
             return;
         }
         this.store.habits = Object.values(habitPlan.values);
-        this.store.habitCompletions = Object.values(completionPlan.values)
-            .filter((completion) => !habitPlan.deleted.has(completion.habitId));
+        this.store.habitCompletions = Object.values(completionPlan.values);
         this.pending += 1;
         this.notify();
     }
@@ -448,10 +448,11 @@ export class InMemoryDataAccess implements DataAccess {
         const todoPlan = applyRecordChanges(todos, changes.todos ?? {}, stamp, {
             canonicalize: (todo) => canonicalizeTimestampFields(todo, VALUE_TIMESTAMP_FIELDS.todo),
         });
-        const completionPlan = applyRecordChanges(completions, changes.completions ?? {}, stamp, {
+        const completionPlan = applyChildRecordChanges(completions, changes.completions ?? {}, stamp, {
+            parents: todoPlan,
+            parentOf: (completion) => completion.todoId,
             canonicalize: (completion) =>
                 canonicalizeTimestampFields(completion, VALUE_TIMESTAMP_FIELDS.todoCompletion),
-            acceptCreate: (completion) => todoPlan.values[completion.todoId] !== undefined,
         });
         if (
             todoPlan.changed.size === 0 && todoPlan.deleted.size === 0 &&
@@ -460,8 +461,7 @@ export class InMemoryDataAccess implements DataAccess {
             return;
         }
         this.store.todos = Object.values(todoPlan.values);
-        this.store.todoCompletions = Object.values(completionPlan.values)
-            .filter((completion) => !todoPlan.deleted.has(completion.todoId));
+        this.store.todoCompletions = Object.values(completionPlan.values);
         this.pending += 1;
         this.notify();
     }
@@ -650,23 +650,39 @@ export class InMemoryDataAccess implements DataAccess {
     /** Applies one tracker/goal/check-in batch with the same guards as `saveGoals`. */
     async applyGoalChanges(changes: GoalChanges): Promise<void> {
         const stamp = nowTimestamp(this.now());
+        const currentTrackers = Object.fromEntries(
+            this.store.goalTrackers.map((row): [string, GoalTracker] => [row.id, row]),
+        );
+        const currentGoals = Object.fromEntries(this.store.goals.map((row): [string, Goal] => [row.id, row]));
+        const currentCheckIns = Object.fromEntries(
+            this.store.goalCheckIns.map((row): [string, GoalCheckIn] => [row.id, row]),
+        );
         const trackers = applyRecordChanges(
-            Object.fromEntries(this.store.goalTrackers.map((row): [string, GoalTracker] => [row.id, row])),
+            currentTrackers,
             changes.trackers ?? {},
             stamp,
-            { canonicalize: (row) => canonicalizeTimestampFields(row, VALUE_TIMESTAMP_FIELDS.goalTracker) },
+            {
+                canonicalize: (row) => canonicalizeTimestampFields(row, VALUE_TIMESTAMP_FIELDS.goalTracker),
+                stampFor: (id) => goalRowStamp(stamp, currentTrackers[id]?.updatedAt),
+            },
         );
         const goals = applyRecordChanges(
-            Object.fromEntries(this.store.goals.map((row): [string, Goal] => [row.id, row])),
+            currentGoals,
             changes.goals ?? {},
             stamp,
-            { canonicalize: (row) => canonicalizeTimestampFields(row, VALUE_TIMESTAMP_FIELDS.goal) },
+            {
+                canonicalize: (row) => canonicalizeTimestampFields(row, VALUE_TIMESTAMP_FIELDS.goal),
+                stampFor: (id) => goalRowStamp(stamp, currentGoals[id]?.updatedAt),
+            },
         );
         const checkIns = applyRecordChanges(
-            Object.fromEntries(this.store.goalCheckIns.map((row): [string, GoalCheckIn] => [row.id, row])),
+            currentCheckIns,
             changes.checkIns ?? {},
             stamp,
-            { canonicalize: (row) => canonicalizeTimestampFields(row, VALUE_TIMESTAMP_FIELDS.goalCheckIn) },
+            {
+                canonicalize: (row) => canonicalizeTimestampFields(row, VALUE_TIMESTAMP_FIELDS.goalCheckIn),
+                stampFor: (id) => goalRowStamp(stamp, currentCheckIns[id]?.updatedAt),
+            },
         );
 
         for (const id of trackers.changed.keys()) {

@@ -1918,6 +1918,105 @@ describe("batch record changes", () => {
         unsubscribe();
     });
 
+    it.each(stagedBatchSpecs())(
+        "$label: a patch carrying only a stale stamp writes nothing and stays unpending",
+        async (spec) => {
+            const { executor } = makeSyncExecutor();
+            const store = new LocalStagingStore(window.localStorage);
+            const data = new StagedDataAccess(OWNER_A, store, executor, { now: () => new Date(BATCH_NOW) });
+            await seedBatch(store, spec, BATCH_IDS);
+            const before = store.read(OWNER_A);
+            const update = vi.spyOn(store, "update");
+            const { id: _id, ...storedFields } = spec.make("r1");
+
+            await spec.apply(data, {
+                patch: [{
+                    id: "r1",
+                    fields: {
+                        ...storedFields,
+                        ...(spec.valueCarriesUpdatedAt ? { updatedAt: "2025-06-01T00:00:00.000000Z" } : {}),
+                    },
+                    base: spec.make("r1"),
+                }],
+            });
+
+            const record = store.read(OWNER_A);
+            expect(update).not.toHaveBeenCalled();
+            expect(batchRows(record, spec).r1).toEqual(batchRows(before, spec).r1);
+            expect(batchStamps(record, spec).r1).toBe(BATCH_T0);
+            expect(pendingRecordKeys(record).size).toBe(0);
+        },
+    );
+
+    it.each(stagedBatchSpecs())(
+        "$label: a real change with a stale stamp takes the batch stamp, not the stale one",
+        async (spec) => {
+            const { executor } = makeSyncExecutor();
+            const store = new LocalStagingStore(window.localStorage);
+            const data = new StagedDataAccess(OWNER_A, store, executor, { now: () => new Date(BATCH_NOW) });
+            await seedBatch(store, spec, BATCH_IDS);
+            const stale = "2025-06-01T00:00:00.000000Z";
+
+            await spec.apply(data, {
+                patch: [{
+                    id: "r1",
+                    fields: {
+                        [spec.patchField]: spec.patchValue,
+                        ...(spec.valueCarriesUpdatedAt ? { updatedAt: stale } : {}),
+                    },
+                    base: spec.make("r1"),
+                }],
+            });
+
+            const record = store.read(OWNER_A);
+            expect(batchStamps(record, spec).r1).toBe(BATCH_NOW);
+            expect(batchRows(record, spec).r1[spec.patchField]).toEqual(spec.patchValue);
+            if (spec.valueCarriesUpdatedAt) {
+                expect(batchRows(record, spec).r1.updatedAt).toBe(BATCH_NOW);
+            }
+        },
+    );
+
+    it.each(stagedBatchSpecs())(
+        "$label: a create for an already stored identical record writes nothing",
+        async (spec) => {
+            const { executor } = makeSyncExecutor();
+            const store = new LocalStagingStore(window.localStorage);
+            const data = new StagedDataAccess(OWNER_A, store, executor, { now: () => new Date(BATCH_NOW) });
+            await seedBatch(store, spec, BATCH_IDS);
+            const before = store.read(OWNER_A);
+            const update = vi.spyOn(store, "update");
+
+            await spec.apply(data, { create: [spec.make("r1")] });
+
+            const record = store.read(OWNER_A);
+            expect(update).not.toHaveBeenCalled();
+            expect(record).toEqual(before);
+            expect(pendingRecordKeys(record).size).toBe(0);
+        },
+    );
+
+    it.each(stagedBatchSpecs())("$label: a patch ignores fields.id", async (spec) => {
+        const { executor } = makeSyncExecutor();
+        const store = new LocalStagingStore(window.localStorage);
+        const data = new StagedDataAccess(OWNER_A, store, executor, { now: () => new Date(BATCH_NOW) });
+        await seedBatch(store, spec, BATCH_IDS);
+
+        await spec.apply(data, {
+            patch: [{
+                id: "r1",
+                fields: { [spec.patchField]: spec.patchValue, id: "r2" } as unknown as Partial<BatchRow>,
+                base: spec.make("r1"),
+            }],
+        });
+
+        const record = store.read(OWNER_A);
+        expect(batchRows(record, spec).r1.id).toBe("r1");
+        expect(batchRows(record, spec).r1[spec.patchField]).toEqual(spec.patchValue);
+        expect(batchRows(record, spec).r2).toEqual(spec.make("r2"));
+        expect(batchStamps(record, spec).r2).toBe(BATCH_T0);
+    });
+
     it("deleting a habit tombstones its completions with provenance", async () => {
         const { executor } = makeSyncExecutor();
         const store = new LocalStagingStore(window.localStorage);
@@ -2010,6 +2109,41 @@ describe("batch record changes", () => {
         expect(listener).not.toHaveBeenCalled();
         expect(store.read(OWNER_A)).toEqual(before);
         unsubscribe();
+    });
+
+    it("drops a same-batch completion create for a habit deleted in that batch", async () => {
+        const { executor } = makeSyncExecutor();
+        const store = new LocalStagingStore(window.localStorage);
+        const data = new StagedDataAccess(OWNER_A, store, executor, { now: () => new Date(BATCH_NOW) });
+        await store.update(OWNER_A, (current) => ({
+            ...current,
+            initialized: true,
+            lastSynced: batchBaseline({
+                habits: { h1: { value: H("h1"), updatedAt: BATCH_T0 }, h2: { value: H("h2"), updatedAt: BATCH_T0 } },
+                habitCompletions: { c1: HC("c1", "h1"), c3: HC("c3", "h2") },
+            }),
+            habits: { h1: H("h1"), h2: H("h2") },
+            habitCompletions: { c1: HC("c1", "h1"), c3: HC("c3", "h2") },
+            habitUpdatedAt: { h1: BATCH_T0, h2: BATCH_T0 },
+        }));
+
+        await data.applyHabitChanges({
+            habits: { delete: ["h1"] },
+            completions: { create: [HC("c-new", "h1")] },
+        });
+
+        const record = store.read(OWNER_A);
+        expect(record.habits.h1).toBeUndefined();
+        expect(record.habitTombstones.h1).toEqual({ id: "h1", deletedAt: BATCH_NOW });
+        expect(record.habitCompletions.c1).toBeUndefined();
+        expect(record.habitCompletions["c-new"]).toBeUndefined();
+        expect(record.habitCompletions.c3).toEqual(HC("c3", "h2"));
+        expect(record.habitCompletionTombstones.c1).toEqual({ id: "c1", deletedAt: BATCH_NOW, habitId: "h1" });
+        expect(record.habitCompletionTombstones["c-new"]).toBeUndefined();
+        expect([...pendingRecordKeys(record)].sort()).toEqual([
+            "habitCompletionTombstone:c1",
+            "habitTombstone:h1",
+        ]);
     });
 
     it("keeps a completion create whose habit is recreated in the same batch", async () => {

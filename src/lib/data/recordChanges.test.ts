@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { applyRecordChanges, diffRecords } from "./recordChanges";
+import { applyChildRecordChanges, applyRecordChanges, diffRecords } from "./recordChanges";
 
 interface Row {
     id: string;
@@ -59,6 +59,14 @@ describe("diffRecords", () => {
                 fields: { nested: { enabled: true, label: "off" } },
                 base: row("r1", { nested: { enabled: true, label: "off" } }),
             },
+        ]);
+    });
+
+    it("never emits id in the patch fields", () => {
+        const before = { r1: { ...row("r1"), id: "r1" } };
+        const after = { r1: { ...row("r1", { name: "Renamed" }), id: "other" } };
+        expect(diffRecords(before, after).patch).toEqual([
+            { id: "r1", fields: { name: "Renamed" }, base: after.r1 },
         ]);
     });
 });
@@ -133,5 +141,104 @@ describe("applyRecordChanges", () => {
         );
         expect(applied.values.r1.updatedAt).toBe("2026-01-03T00:00:00.000000Z");
         expect(applied.changed.get("r1")).toBe("2026-01-03T00:00:00.000000Z");
+    });
+
+    it("leaves a patch that only carries a stale updatedAt untouched", () => {
+        const current = { r1: row("r1") };
+        const applied = applyRecordChanges(
+            current,
+            { patch: [{ id: "r1", fields: { updatedAt: "2025-06-01T00:00:00.000000Z" }, base: row("r1") }] },
+            stamp,
+        );
+        expect(applied.values.r1).toBe(current.r1);
+        expect(applied.changed.size).toBe(0);
+    });
+
+    it("writes the batch stamp for a real change beside a stale updatedAt", () => {
+        const current = { r1: row("r1") };
+        const applied = applyRecordChanges(
+            current,
+            { patch: [{ id: "r1", fields: { count: 2, updatedAt: "2025-06-01T00:00:00.000000Z" }, base: row("r1") }] },
+            stamp,
+        );
+        expect(applied.values.r1).toEqual(row("r1", { count: 2, updatedAt: stamp }));
+        expect([...applied.changed]).toEqual([["r1", stamp]]);
+    });
+
+    it("treats a create for a stored identical record as a no-op", () => {
+        const current = { r1: row("r1") };
+        const applied = applyRecordChanges(
+            current,
+            { create: [row("r1", { updatedAt: "2025-06-01T00:00:00.000000Z" })] },
+            stamp,
+        );
+        expect(applied.values.r1).toBe(current.r1);
+        expect(applied.changed.size).toBe(0);
+    });
+
+    it("treats a create for a stored record with a different value as a full patch", () => {
+        const current = { r1: row("r1", { name: "Stored" }) };
+        const applied = applyRecordChanges(current, { create: [row("r1", { name: "Created" })] }, stamp);
+        expect(applied.values.r1).toEqual(row("r1", { name: "Created", updatedAt: stamp }));
+        expect([...applied.changed]).toEqual([["r1", stamp]]);
+    });
+
+    it("ignores fields.id and skips a patch whose base names another record", () => {
+        const current = { r1: row("r1"), r2: row("r2") };
+        const applied = applyRecordChanges(
+            current,
+            {
+                patch: [
+                    { id: "r1", fields: { id: "r2", count: 4 } as Partial<Row>, base: row("r1") },
+                    { id: "r2", fields: { count: 9 }, base: row("r2", { id: "elsewhere" }) },
+                ],
+            },
+            stamp,
+        );
+        expect(applied.values.r1).toEqual(row("r1", { count: 4, updatedAt: stamp }));
+        expect(applied.values.r2).toBe(current.r2);
+        expect([...applied.changed]).toEqual([["r1", stamp]]);
+    });
+});
+
+describe("applyChildRecordChanges", () => {
+    interface Parent {
+        id: string;
+    }
+
+    interface Child {
+        id: string;
+        parentId: string;
+        updatedAt?: string;
+    }
+
+    it("drops an orphan create and cascades a parent deleted in the same batch", () => {
+        const stamp = "2026-01-02T00:00:00.000000Z";
+        const parents = applyRecordChanges(
+            { p1: { id: "p1" }, p2: { id: "p2" } } as Record<string, Parent>,
+            { delete: ["p1"] },
+            stamp,
+        );
+
+        const children = applyChildRecordChanges(
+            {
+                c1: { id: "c1", parentId: "p1" },
+                c2: { id: "c2", parentId: "p2" },
+            } as Record<string, Child>,
+            {
+                create: [
+                    { id: "c3", parentId: "p1" },
+                    { id: "c4", parentId: "p2" },
+                    { id: "c5", parentId: "missing" },
+                ],
+            },
+            stamp,
+            { parents, parentOf: (child) => child.parentId },
+        );
+
+        expect(Object.keys(children.values)).toEqual(["c2", "c4"]);
+        expect([...children.changed.keys()]).toEqual(["c4"]);
+        expect([...children.deleted]).toEqual(["c1"]);
+        expect(children.removed.c1).toEqual({ id: "c1", parentId: "p1" });
     });
 });

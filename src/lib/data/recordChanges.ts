@@ -10,6 +10,7 @@
  */
 
 import { deepValuesEqual } from "./staging/serialization";
+import { compareTimestamps, strictlyAfter } from "./sync/timestamps";
 
 /** A field-level edit of one stored record. */
 export interface RecordPatch<T extends { id: string }> {
@@ -70,6 +71,37 @@ function withValueStamp<T extends { id: string }>(value: T, stamp: string): T {
 }
 
 /**
+ * True when two rows hold the same value once the value-carried `updatedAt` is
+ * store-owned: a caller's stale copy of the stamp can never make a row look
+ * changed, because the write stamp comes from the batch. Applies to patches and
+ * to a create of a record the store already holds.
+ */
+function sameStoredValue<T extends { id: string }>(stored: T, candidate: T): boolean {
+    const storedStamp = (stored as { updatedAt?: unknown }).updatedAt;
+    if (typeof storedStamp !== "string") return deepValuesEqual(stored, candidate);
+    return deepValuesEqual(stored, { ...candidate, updatedAt: storedStamp });
+}
+
+/**
+ * The stamp for one changed goal row: strictly after the write time and each
+ * previous stamp, by one microsecond. An unreadable stored stamp cannot order
+ * and is skipped.
+ */
+export function goalRowStamp(stamp: string, ...previous: ReadonlyArray<string | undefined>): string {
+    let candidate = stamp;
+    for (const value of previous) {
+        if (value === undefined) continue;
+        try {
+            const bumped = strictlyAfter(value);
+            if (compareTimestamps(bumped, candidate) > 0) candidate = bumped;
+        } catch {
+            // An unreadable stored stamp cannot order.
+        }
+    }
+    return candidate;
+}
+
+/**
  * Creates, patches and deletes between two id-keyed snapshots. A record present
  * only in `next` is a create, one present only in `previous` is a delete, and
  * one present in both with any different top-level field becomes a patch of
@@ -94,6 +126,8 @@ export function diffRecords<T extends { id: string }>(
         const fields: Record<string, unknown> = {};
         const keys = new Set([...Object.keys(before), ...Object.keys(value)]);
         for (const key of keys) {
+            // The record id is the map key; a copied value's own `id` is never a field edit.
+            if (key === "id") continue;
             const beforeField = (before as Record<string, unknown>)[key];
             const nextField = (value as Record<string, unknown>)[key];
             if (deepValuesEqual(beforeField, nextField)) continue;
@@ -109,13 +143,16 @@ export function diffRecords<T extends { id: string }>(
 }
 
 /**
- * Applies one batch to a stored collection. Creates are written and stamped;
- * an existing record is patched by merging the change's `fields` over the
- * current stored value and writing value plus stamp only when the merged value
- * differs, so an unchanged patch leaves both untouched. A patch for a missing
- * record recreates `{ ...base, ...fields }`. Deletes remove stored ids (an
- * unknown id is a no-op). A changed value that carries `updatedAt` gets its
- * write stamp written into the value as well (R-5).
+ * Applies one batch to a stored collection. A create is written and stamped,
+ * unless the store already holds that id with the same value. An existing
+ * record is patched by merging the change's `fields` over the current stored
+ * value and writing value plus stamp only when the merged value differs, so an
+ * unchanged patch leaves both untouched; the value-carried `updatedAt` is
+ * store-owned for both checks, since the write stamp comes from the batch. A
+ * patch for a missing record recreates `{ ...base, ...fields }`; a patch whose
+ * `base.id` names another record is skipped and `fields.id` is ignored. Deletes
+ * remove stored ids (an unknown id is a no-op). A changed value that carries
+ * `updatedAt` gets its write stamp written into the value as well (R-5).
  */
 export function applyRecordChanges<T extends { id: string }>(
     current: Record<string, T>,
@@ -129,16 +166,26 @@ export function applyRecordChanges<T extends { id: string }>(
 
     for (const row of changes.create ?? []) {
         if (options.acceptCreate && !options.acceptCreate(row, values)) continue;
-        values[row.id] = canonicalize(clone(row));
+        const stored = values[row.id];
+        const written = canonicalize(clone(row));
+        // A create for an id the store already holds is a full-value patch: it
+        // writes only when the value differs from the stored one.
+        if (stored !== undefined && sameStoredValue(stored, written)) continue;
+        values[row.id] = written;
         changedIds.add(row.id);
     }
 
     for (const change of changes.patch ?? []) {
+        // The record id is the patch's `id`; a fields.id is ignored and a copy
+        // naming a different record cannot be placed, so the patch is skipped.
+        if (change.base.id !== change.id) continue;
+        const fields = { ...(change.fields as Record<string, unknown>) };
+        delete fields.id;
         const stored = values[change.id];
         const merged = canonicalize(clone(
-            stored === undefined ? { ...change.base, ...change.fields } : { ...stored, ...change.fields },
+            (stored === undefined ? { ...change.base, ...fields } : { ...stored, ...fields }) as T,
         ));
-        if (stored !== undefined && deepValuesEqual(stored, merged)) continue;
+        if (stored !== undefined && sameStoredValue(stored, merged)) continue;
         values[change.id] = merged;
         changedIds.add(change.id);
     }
@@ -162,4 +209,46 @@ export function applyRecordChanges<T extends { id: string }>(
     }
 
     return { values, changed, deleted, removed };
+}
+
+export interface ApplyChildRecordChangesOptions<C extends { id: string }, P extends { id: string }> {
+    /** The parent batch, already applied against the same stored snapshot. */
+    parents: AppliedRecordChanges<P>;
+    /** Reads the child's parent id. */
+    parentOf: (child: C) => string;
+    /** Canonicalizes the child's timestamp fields at the write boundary. */
+    canonicalize?: (value: C) => C;
+}
+
+/**
+ * Applies one child collection's batch (habit or to-do completions) against its
+ * parent batch: a create whose parent is missing from the resulting parent set
+ * is dropped, and every child of a parent deleted in the same batch is removed
+ * with its value kept in `removed`, so the caller can write the same
+ * `habitId` / `todoId` provenance tombstone a whole-list cascade writes.
+ */
+export function applyChildRecordChanges<C extends { id: string }, P extends { id: string }>(
+    current: Record<string, C>,
+    changes: RecordChanges<C>,
+    stamp: string,
+    options: ApplyChildRecordChangesOptions<C, P>,
+): AppliedRecordChanges<C> {
+    const applied = applyRecordChanges(current, changes, stamp, {
+        canonicalize: options.canonicalize,
+        acceptCreate: (child) => options.parents.values[options.parentOf(child)] !== undefined,
+    });
+    if (options.parents.deleted.size === 0) return applied;
+
+    const values = { ...applied.values };
+    const removed = { ...applied.removed };
+    const changed = new Map(applied.changed);
+    const deleted = new Set(applied.deleted);
+    for (const [id, child] of Object.entries(applied.values)) {
+        if (!options.parents.deleted.has(options.parentOf(child))) continue;
+        delete values[id];
+        removed[id] = child;
+        changed.delete(id);
+        deleted.add(id);
+    }
+    return { values, removed, changed, deleted };
 }
