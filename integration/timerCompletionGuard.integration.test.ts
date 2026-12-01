@@ -167,6 +167,20 @@ describe("timer completion guard migration", () => {
         expect(timerRow.data!.completed).toBe(false);
     });
 
+    it("round-trips a fractional Slice duration through complete_timer at full precision", async () => {
+        user = await createLocalUser();
+        const timer = await seedExpiredWorkTimer();
+        const entry = completionEntry(timer);
+        const duration = 0.1 + 0.2;
+        const remote = new SupabaseDataAccess(user.client);
+
+        expect(await remote.completeTimer(user.userId, { ...entry, log: { ...entry.log, duration_minutes: duration } })).toBe(true);
+
+        const logRow = await user.client.from("pomodoro_logs").select("duration_minutes").single();
+        expect(logRow.error).toBeNull();
+        expect(logRow.data!.duration_minutes).toBe(duration);
+    });
+
     it("rolls back the whole completion transaction when a gated write fails", async () => {
         user = await createLocalUser();
         const timer = await seedExpiredWorkTimer();

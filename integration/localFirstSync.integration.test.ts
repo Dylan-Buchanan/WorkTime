@@ -14,6 +14,7 @@ import { createLocalUser, type LocalUser } from "../tests/supabase/localSupabase
 const TASK_A = "00000000-0000-4000-8000-300000000001";
 const TASK_B = "00000000-0000-4000-8000-300000000002";
 const TASK_C = "00000000-0000-4000-8000-300000000003";
+const TASK_D = "00000000-0000-4000-8000-300000000030";
 const LOG_ID = "00000000-0000-4000-8000-300000000004";
 const LOG_ID_OLD = "00000000-0000-4000-8000-300000000005";
 const HABIT_A = "00000000-0000-4000-8000-300000000010";
@@ -223,6 +224,25 @@ describe("local-first staged sync transport", () => {
         expect((await other.client.from("settings").select("owner_id")).data).toHaveLength(0);
         expect((await other.client.from("timer_state").select("owner_id")).data).toHaveLength(0);
         expect((await other.client.from("pm_state").select("owner_id")).data).toHaveLength(0);
+    });
+
+    it("round-trips fractional Work period credit through apply_staged_sync at full precision", async () => {
+        const owner = track(await createLocalUser());
+        const data = remote(owner);
+        const credit = 0.1 + 0.2;
+
+        await data.push(owner.userId, {
+            ...emptyPlan(),
+            taskUpserts: [{
+                value: { ...task(TASK_D, "Fractional credit"), completed_pomodoros: credit },
+                updatedAt: T0,
+            }],
+        });
+
+        const row = await owner.client.from("tasks").select("completed_pomodoros").eq("id", TASK_D).single();
+        expect(row.error).toBeNull();
+        expect(row.data!.completed_pomodoros).toBe(credit);
+        expect((await data.pull(owner.userId)).tasks[TASK_D].value.completed_pomodoros).toBe(credit);
     });
 
     it("rejects stale task and singleton upserts when a newer server row exists", async () => {
