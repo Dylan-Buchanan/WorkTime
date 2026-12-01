@@ -16,6 +16,11 @@ export interface SyncContextValue {
     /** Pre-bootstrap-safe unsynced check; drives Delete Changes availability. */
     hasUnsyncedWork: boolean;
     revision: number;
+    /**
+     * The Delete Changes list, read on demand (never cached or recomputed on
+     * every revision). Empty before the first sync.
+     */
+    pendingItems(): string[];
     /** Named records the last successful sync could not send; empty when clean. */
     unsynced: UnsyncedItem[];
     showUnsyncedBanner: boolean;
@@ -311,6 +316,9 @@ export const SyncProvider: React.FC<{ ownerId: string; children: React.ReactNode
 
     const dismissUnsyncedBanner = useCallback(() => setShowUnsyncedBanner(false), []);
 
+    /** Reads the current Pending items only when a caller asks (dialog open). */
+    const pendingItems = useCallback((): string[] => data.pendingItems(), [data]);
+
     const discardPendingChanges = useCallback(async (): Promise<void> => {
         await data.discardPendingChanges();
         setShowUnsyncedBanner(false);
@@ -331,6 +339,7 @@ export const SyncProvider: React.FC<{ ownerId: string; children: React.ReactNode
         revision,
         unsynced,
         showUnsyncedBanner,
+        pendingItems,
         sync,
         discardPendingChanges,
         dismissUnsyncedBanner,

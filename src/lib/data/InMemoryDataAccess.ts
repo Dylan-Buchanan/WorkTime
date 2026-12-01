@@ -697,6 +697,14 @@ export class InMemoryDataAccess implements DataAccess {
         return keys;
     }
 
+    /**
+     * The fake has no per-record identity, so each synthetic pending key gets a
+     * generic name; the list length always matches `pendingCount`.
+     */
+    pendingItems(): string[] {
+        return [...this.pendingKeys()].map((_key, index) => `Pending change ${index + 1}`);
+    }
+
     hasUnsyncedWork(): boolean {
         return this.pending > 0;
     }

@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { useState } from "react";
 import { act, render, screen, waitFor } from "@testing-library/react";
 import { SyncProvider, useSync } from "./SyncContext";
 import { DataProvider } from "./DataContext";
@@ -601,5 +602,38 @@ describe("SyncContext sync-run review findings", () => {
         await act(async () => { gate.resolve(undefined); });
         await waitFor(() => expect(screen.getByTestId("status")).toHaveTextContent("success"));
         expect(screen.getByTestId("pending")).toHaveTextContent("1");
+    });
+});
+
+/** Reads `pendingItems()` on click so the test can prove it is not cached state. */
+function PendingItemsProbe() {
+    const ctx = useSync();
+    const [items, setItems] = useState<string[]>([]);
+    return (
+        <div>
+            <div data-testid="items">{items.join(" | ") || "none"}</div>
+            <div data-testid="revision">{ctx.revision}</div>
+            <button onClick={() => setItems(ctx.pendingItems())}>read-items</button>
+        </div>
+    );
+}
+
+describe("SyncContext pending items", () => {
+    it("reads the Delete Changes list on demand instead of caching it", async () => {
+        const data = new SteadyDataAccess(makeAppState());
+        render(wrap(data, <PendingItemsProbe />));
+        await waitFor(() => expect(data.syncCalls.some((call) => call.reason === "bootstrap")).toBe(true));
+
+        // A key change without a notification or revision bump: only a fresh
+        // read can see it, so the list must not be provider state.
+        data.setPendingKeys(["task:a"]);
+        const revisionBefore = screen.getByTestId("revision").textContent;
+        act(() => screen.getByText("read-items").click());
+        expect(screen.getByTestId("items")).toHaveTextContent("Pending change 1");
+        expect(screen.getByTestId("revision")).toHaveTextContent(revisionBefore ?? "");
+
+        data.setPendingKeys(["task:a", "task:b", "task:c"]);
+        act(() => screen.getByText("read-items").click());
+        expect(screen.getByTestId("items")).toHaveTextContent("Pending change 1 | Pending change 2 | Pending change 3");
     });
 });
