@@ -297,7 +297,7 @@ export class SyncCoordinator implements SyncExecutor {
         //    entities from this plan, so unrelated settings/PM/task changes can
         //    safely move forward while a completion journal entry is retried.
         const latest = this.store.read(this.ownerId);
-        const plan = buildPushPlan(latest);
+        const plan = buildPushPlan(latest, this.now());
         if (isPlanNonEmpty(plan)) {
             await this.remote.push(this.ownerId, plan);
             await this.store.update(this.ownerId, (current) => {

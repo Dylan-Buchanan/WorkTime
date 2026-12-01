@@ -1345,8 +1345,8 @@ it.each(["switch", "finalize"])("journals an engine-internal expired %s so a sta
     expect(entry.expectedTimer).toEqual(timer);
     expect(completionRpcPayload(entry).p_expected_timer).toEqual(timer);
     expect(entry.resultTimerState).toMatchObject({ active_task: "t1", timer: null, current_cycle_pomodoros: 1 });
-    expect(buildPushPlan(completed).logUpserts).toEqual([]);
-    expect(buildPushPlan(completed).taskUpserts.some(row => row.value.id === "t1")).toBe(false);
+    expect(buildPushPlan(completed, new Date("2026-01-01T00:26:00Z")).logUpserts).toEqual([]);
+    expect(buildPushPlan(completed, new Date("2026-01-01T00:26:00Z")).taskUpserts.some(row => row.value.id === "t1")).toBe(false);
     const resolved = applyCompletionWinner(completed, entry);
     expect(resolved.state).toEqual(completed.state);
     if (command === "finalize") {

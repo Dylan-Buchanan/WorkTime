@@ -434,6 +434,38 @@ describe("SyncCoordinator", () => {
         expect(result.state.tasks.t2).toEqual(T("t2"));
     });
 
+    it("pushes a changed unstamped task once and leaves no pending items", async () => {
+        const baseline = snapshot({ tasks: { t1: { value: T("t1", { name: "Base" }), updatedAt: T1 } } });
+        const { remote, server } = makeRemote(baseline);
+        const store = new LocalStagingStore(makeStorage());
+        await store.update(OWNER, (current) => ({
+            ...current,
+            initialized: true,
+            lastSynced: clone(baseline),
+            state: { ...current.state, tasks: { t1: T("t1", { name: "Local" }) } },
+        }));
+
+        const coordinator = new SyncCoordinator(OWNER, store, remote, { now: () => NOW });
+        const result = await coordinator.sync({ reason: "manual" });
+
+        expect(remote.push).toHaveBeenCalledTimes(1);
+        const plan = remote.push.mock.calls[0][1];
+        // The merge moves the Edit time past the pulled copy so the server's
+        // strict LWW gate accepts the recovered record (ADR-0002).
+        expect(plan.taskUpserts).toEqual([{
+            value: T("t1", { name: "Local" }),
+            updatedAt: new Date(timestampMs(T1) + 1).toISOString(),
+        }]);
+        expect(server.tasks.t1.value.name).toBe("Local");
+        expect(result.pendingCount).toBe(0);
+        expect(store.pendingCount(OWNER)).toBe(0);
+        expect(store.read(OWNER).taskUpdatedAt.t1).toBeUndefined();
+
+        // The acknowledged push is the baseline now, so the next sync is empty.
+        await coordinator.sync({ reason: "manual" });
+        expect(remote.push).toHaveBeenCalledTimes(1);
+    });
+
     it("retries an identical sync without pushing duplicate work", async () => {
         const { remote } = makeRemote(snapshot({ tasks: { t1: { value: T("t1"), updatedAt: T1 } } }));
         const store = new LocalStagingStore(makeStorage());
