@@ -170,6 +170,10 @@ _Avoid_: Objective, target, OKR
 How often a **Goal tracker**'s **Periods** repeat, either every N weeks on a weekday or monthly on a weekday.
 _Avoid_: Frequency, schedule
 
+**Cadence anchor**:
+The date a **Goal tracker** uses to place its recurring **Periods** on the calendar. Its first **Period** starts on the first **Cadence** boundary on or after both the anchor and the **Goal tracker**'s creation date.
+_Avoid_: First period date, start date
+
 **Period**:
 One repeating review span of a **Goal tracker**.
 _Avoid_: Sprint, cycle, interval
