@@ -2,6 +2,8 @@
  * The per-request limit for every Supabase call the app makes — PostgREST
  * pulls and RPCs, plus GoTrue `getSession` / `refreshSession`. A request that
  * runs longer is aborted and reported as `DataAccessNetworkError("timeout")`.
+ * The limit covers the whole exchange: the wait for the response headers *and*
+ * the time it takes to read the response body.
  */
 export const SUPABASE_REQUEST_TIMEOUT_MS = 20_000;
 
@@ -56,25 +58,160 @@ interface RequestDeadline {
  * timer is what makes the limit one mechanism — it can reject a request whose
  * `fetch` ignores the signal it was handed, and it is the same clock the unit
  * tests' fake timers drive.
+ *
+ * The abort's reason is the timeout marker itself, so everything downstream of
+ * the signal — `fetch` and any body read — rejects with the same message the
+ * data access layer maps to `kind: "timeout"`.
  */
 function requestDeadline(timeoutMs: number): RequestDeadline {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    const timer = setTimeout(() => controller.abort(requestTimeoutError(timeoutMs)), timeoutMs);
     return { signal: controller.signal, cancel: () => clearTimeout(timer) };
 }
 
+interface CombinedSignal {
+    signal: AbortSignal;
+    /** Removes every listener this combination added to the source signals. */
+    detach: () => void;
+}
+
 /** Combines the request's deadline with any caller signal (first abort wins). */
-function combineSignals(signals: AbortSignal[]): AbortSignal {
-    if (signals.length === 1) return signals[0];
+function combineSignals(signals: AbortSignal[]): CombinedSignal {
+    if (signals.length === 1) return { signal: signals[0], detach: () => {} };
     const controller = new AbortController();
-    for (const signal of signals) {
-        if (signal.aborted) {
-            controller.abort(signal.reason);
-            return controller.signal;
+    const links = signals.map((signal) => ({
+        signal,
+        forward: () => controller.abort(signal.reason),
+    }));
+    for (const link of links) {
+        if (link.signal.aborted) {
+            controller.abort(link.signal.reason);
+            break;
         }
-        signal.addEventListener("abort", () => controller.abort(signal.reason), { once: true });
+        link.signal.addEventListener("abort", link.forward, { once: true });
     }
-    return controller.signal;
+    return {
+        signal: controller.signal,
+        detach: () => {
+            for (const link of links) link.signal.removeEventListener("abort", link.forward);
+        },
+    };
+}
+
+interface RequestLimit {
+    /** Rejects when the limit or the caller stops the request; never resolves. */
+    failure: Promise<never>;
+    /** Ends the request once, after headers or the body has settled. */
+    settle: () => void;
+}
+
+/**
+ * Ties the deadline, the caller's signal and the request together. `settle` is
+ * idempotent and is the only place the timer and the listeners are released, so
+ * they live exactly as long as the request does.
+ */
+function createRequestLimit(
+    caller: AbortSignal | undefined,
+    combined: CombinedSignal,
+    deadline: RequestDeadline,
+    timeoutMs: number,
+): RequestLimit {
+    let settled = false;
+    let detach = () => {};
+    const failure = new Promise<never>((_resolve, reject) => {
+        const onDeadline = () => reject(deadline.signal.reason ?? requestTimeoutError(timeoutMs));
+        const onCallerAbort = () => {
+            if (caller) reject(callerAbortError(caller));
+        };
+        deadline.signal.addEventListener("abort", onDeadline, { once: true });
+        caller?.addEventListener("abort", onCallerAbort, { once: true });
+        detach = () => {
+            deadline.signal.removeEventListener("abort", onDeadline);
+            caller?.removeEventListener("abort", onCallerAbort);
+        };
+    });
+    // The limit can fire after the body already settled the request; nobody is
+    // racing `failure` by then, and an unhandled rejection would be noise.
+    void failure.catch(() => {});
+
+    return {
+        failure,
+        settle: () => {
+            if (settled) return;
+            settled = true;
+            detach();
+            combined.detach();
+            deadline.cancel();
+        },
+    };
+}
+
+const BODY_READERS = ["text", "json", "arrayBuffer", "blob", "formData"] as const;
+
+/**
+ * Wraps a directly-read body stream so the limit covers it too: the deadline is
+ * released when the stream closes, errors or is cancelled.
+ */
+function limitBodyStream(source: ReadableStream<Uint8Array>, limit: RequestLimit): ReadableStream<Uint8Array> {
+    const reader = source.getReader();
+    return new ReadableStream<Uint8Array>({
+        async pull(controller) {
+            try {
+                const chunk = await Promise.race([reader.read(), limit.failure]);
+                if (chunk.done) {
+                    limit.settle();
+                    controller.close();
+                    return;
+                }
+                controller.enqueue(chunk.value);
+            } catch (error) {
+                limit.settle();
+                controller.error(error);
+            }
+        },
+        cancel(reason) {
+            limit.settle();
+            return reader.cancel(reason);
+        },
+    });
+}
+
+/**
+ * Binds the limit to the response body. Headers alone do not settle a request:
+ * the deadline stays armed until every body reader — `text`, `json`,
+ * `arrayBuffer`, `blob`, `formData`, or the body stream itself — has finished or
+ * failed. A response with no body (204, HEAD) settles immediately.
+ *
+ * The methods are redefined on the `Response` instance so the caller keeps the
+ * exact object `fetch` produced, and reading the body through it races the
+ * limit's failure, which is the same timeout marker a stalled `fetch` gets.
+ */
+function guardResponseBody(response: Response, limit: RequestLimit): Response {
+    const source = response.body;
+    if (!source) {
+        limit.settle();
+        return response;
+    }
+    const guard = <T>(work: Promise<T>): Promise<T> => Promise.race([work, limit.failure]).finally(limit.settle);
+    for (const name of BODY_READERS) {
+        const reader = response[name];
+        if (typeof reader !== "function") continue;
+        Object.defineProperty(response, name, {
+            configurable: true,
+            writable: true,
+            value: (...args: unknown[]) => guard((reader as (...a: unknown[]) => Promise<unknown>).apply(response, args)),
+        });
+    }
+    if (typeof (source as ReadableStream<Uint8Array>).getReader !== "function") return response;
+    let wrapped: ReadableStream<Uint8Array> | null = null;
+    Object.defineProperty(response, "body", {
+        configurable: true,
+        get: () => {
+            if (wrapped === null) wrapped = limitBodyStream(source, limit);
+            return wrapped;
+        },
+    });
+    return response;
 }
 
 /**
@@ -83,43 +220,30 @@ function combineSignals(signals: AbortSignal[]): AbortSignal {
  * too, and the two outcomes stay distinguishable: the caller's abort rethrows
  * the caller's reason, while the limit rethrows the timeout marker. Rejecting
  * from the limit's own abort event (not only from `fetch`) also covers a fetch
- * implementation that ignores the signal it is given.
+ * implementation that ignores the signal it is given, and keeps the body inside
+ * the same deadline.
  */
 export function createSupabaseFetch(baseFetch: Fetch, timeoutMs = SUPABASE_REQUEST_TIMEOUT_MS): Fetch {
     return async (input, init) => {
-        const callerSignal = init?.signal ?? undefined;
+        const caller = init?.signal ?? undefined;
         // An already-cancelled request must fail as a caller abort, not as a
         // deadline the caller never waited for.
-        if (callerSignal?.aborted) return baseFetch(input, init);
+        if (caller?.aborted) return baseFetch(input, init);
 
         const deadline = requestDeadline(timeoutMs);
-        const signal = callerSignal ? combineSignals([callerSignal, deadline.signal]) : deadline.signal;
-        const caller = callerSignal;
-        let stopListening = () => {};
-        const aborted = new Promise<never>((_resolve, reject) => {
-            const onDeadline = () => reject(requestTimeoutError(timeoutMs));
-            const onCallerAbort = () => {
-                if (caller) reject(callerAbortError(caller));
-            };
-            deadline.signal.addEventListener("abort", onDeadline, { once: true });
-            caller?.addEventListener("abort", onCallerAbort, { once: true });
-            stopListening = () => {
-                deadline.signal.removeEventListener("abort", onDeadline);
-                caller?.removeEventListener("abort", onCallerAbort);
-            };
-        });
-
+        const combined = caller ? combineSignals([caller, deadline.signal]) : { signal: deadline.signal, detach: () => {} };
+        const limit = createRequestLimit(caller, combined, deadline, timeoutMs);
         try {
-            return await Promise.race([baseFetch(input, { ...init, signal }), aborted]);
+            const response = await Promise.race([baseFetch(input, { ...init, signal: combined.signal }), limit.failure]);
+            // The request is not over at the headers: the body reader settles it.
+            return guardResponseBody(response, limit);
         } catch (error) {
+            limit.settle();
             // The runtime reports an abort with its own reason (a DOMException
             // named `AbortError`); report the limit through one marker on every
             // path so the data access layer can tell it from the caller's abort.
             if (deadline.signal.aborted && !caller?.aborted) throw requestTimeoutError(timeoutMs);
             throw error;
-        } finally {
-            stopListening();
-            deadline.cancel();
         }
     };
 }

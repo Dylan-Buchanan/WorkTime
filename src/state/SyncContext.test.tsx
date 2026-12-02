@@ -679,11 +679,11 @@ describe("SyncContext pending items", () => {
         data.setPendingKeys(["task:a"]);
         const revisionBefore = screen.getByTestId("revision").textContent;
         act(() => screen.getByText("read-items").click());
-        expect(screen.getByTestId("items")).toHaveTextContent("Pending change 1");
+        expect(screen.getByTestId("items")).toHaveTextContent("Pending item 1");
         expect(screen.getByTestId("revision")).toHaveTextContent(revisionBefore ?? "");
 
         data.setPendingKeys(["task:a", "task:b", "task:c"]);
         act(() => screen.getByText("read-items").click());
-        expect(screen.getByTestId("items")).toHaveTextContent("Pending change 1 | Pending change 2 | Pending change 3");
+        expect(screen.getByTestId("items")).toHaveTextContent("Pending item 1 | Pending item 2 | Pending item 3");
     });
 });

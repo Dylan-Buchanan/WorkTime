@@ -704,7 +704,7 @@ export class InMemoryDataAccess implements DataAccess {
      * generic name; the list length always matches `pendingCount`.
      */
     pendingItems(): string[] {
-        return [...this.pendingKeys()].map((_key, index) => `Pending change ${index + 1}`);
+        return [...this.pendingKeys()].map((_key, index) => `Pending item ${index + 1}`);
     }
 
     hasUnsyncedWork(): boolean {

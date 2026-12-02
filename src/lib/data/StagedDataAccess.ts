@@ -622,6 +622,20 @@ function pendingTypeRank(type: string): number {
 }
 
 /**
+ * The staging record as the label resolver should see it. A journaled
+ * completion carries the only copy of its Work period log when `state.logs` has
+ * not caught up, so the resolver still finds the row (and its `task_id`).
+ */
+function withJournalLog(
+    record: StagedOwnerRecord,
+    completion: PendingTimerCompletion | undefined,
+): StagedOwnerRecord {
+    if (completion === undefined) return record;
+    if (record.state.logs.some((log) => log.id === completion.log.id)) return record;
+    return { ...record, state: { ...record.state, logs: [...record.state.logs, completion.log] } };
+}
+
+/**
  * Local-only `DataAccess` implementation backed by the per-owner staging store.
  * Every command reads the latest persisted record, runs the pure engine command,
  * stamps changed rows, persists once, and returns cloned results. No command
@@ -1173,13 +1187,16 @@ export class StagedDataAccess implements DataAccess {
             if (kind === undefined) {
                 // Every plan key has a type; a future key still keeps its slot
                 // in the count instead of disappearing from the list.
-                return { rank: pendingTypeRank(prefix), label: "Pending change" };
+                return { rank: pendingTypeRank(prefix), label: "Pending item" };
             }
             const completion = prefix === "completion" ? completions.get(key) : undefined;
             return {
                 rank: pendingTypeRank(kind.type),
                 label: describeUnsynced(
-                    record,
+                    // A journaled completion owns the only copy of its log when
+                    // the staged log list has not caught up. Naming it from the
+                    // journal entry keeps the task name off the unnamed fallback.
+                    withJournalLog(record, completion),
                     { entity: kind.entity, id: completion?.log.id ?? id, reason: "" },
                     { unconfirmedCompletion: completion !== undefined },
                 ).label,

@@ -84,7 +84,7 @@ const TYPE_WORDS: Record<AcknowledgedEntity, string> = {
     settings: "Settings",
     timerState: "Timer",
     pmState: "Project Manager",
-    fullWipe: "Settings",
+    fullWipe: "Reset all timer data",
 };
 
 /** An unnamed record of `entity`'s kind, e.g. `Task (unnamed)`. */

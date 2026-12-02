@@ -272,12 +272,17 @@ describe("SyncControls Delete Changes list", () => {
     });
 
     it("shows no list before bootstrap and keeps the count-free wording", async () => {
-        const data = new UninitializedDataAccess(makeAppState());
+        // The fake reports items before the first sync, so only the guard can
+        // keep the count and the list out of the dialog.
+        const data = new UninitializedDataAccess(makeAppState(), { pendingAfterSync: 3 });
         render(wrap(data, <SyncControls />));
         await waitFor(() => expect(screen.getByTestId("sync-status")).toHaveTextContent("Not synced yet"));
         await act(async () => {
             await data.createTask("Pending", 1);
         });
+        expect(data.isInitialized()).toBe(false);
+        expect(data.pendingCount()).toBeGreaterThan(0);
+        expect(screen.queryByTestId("pending-badge")).not.toBeInTheDocument();
 
         act(() => screen.getByRole("button", { name: "Delete Changes" }).click());
 
@@ -286,6 +291,7 @@ describe("SyncControls Delete Changes list", () => {
             "This permanently removes your staged changes from this device and restores the last synced data.",
         );
         expect(dialog).not.toHaveTextContent("1 staged change");
+        expect(dialog).not.toHaveTextContent(/all \d+ staged change/);
         expect(screen.queryByTestId("delete-changes-items")).not.toBeInTheDocument();
         expect(screen.queryByTestId("delete-changes-more")).not.toBeInTheDocument();
     });

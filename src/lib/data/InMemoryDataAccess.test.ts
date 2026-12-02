@@ -69,7 +69,7 @@ describe("InMemoryDataAccess", () => {
         await data.createTask("Two", 1);
 
         expect(data.pendingItems()).toHaveLength(data.pendingKeys().size);
-        expect(data.pendingItems()).toEqual(["Pending change 1", "Pending change 2"]);
+        expect(data.pendingItems()).toEqual(["Pending item 1", "Pending item 2"]);
     });
 
     it.each([false, true])("deferred archive preserves the stored Work owner when paused is %s", async paused => {
