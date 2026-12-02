@@ -4,7 +4,8 @@ import { SyncProvider, useSync } from "./SyncContext";
 import { DataProvider } from "./DataContext";
 import { TauriCloseProvider } from "./TauriCloseContext";
 import { InMemoryDataAccess } from "../lib/data/InMemoryDataAccess";
-import { stagingKey } from "../lib/data/staging/LocalStagingStore";
+import { stagingKey, type StoreChangeOrigin } from "../lib/data/staging/LocalStagingStore";
+import type { SyncOptions, SyncResult } from "../lib/data/DataAccess";
 import { makeAppState } from "../test/mockTauri";
 import { isTauri } from "@tauri-apps/api/core";
 
@@ -37,18 +38,22 @@ function Probe() {
             <div data-testid="unsynced">{ctx.unsynced.map((item) => item.label).join(" | ") || "none"}</div>
             <div data-testid="unsynced-reasons">{ctx.unsynced.map((item) => item.reason).join(" | ") || "none"}</div>
             <div data-testid="banner">{ctx.showUnsyncedBanner ? "yes" : "no"}</div>
-            <button onClick={() => { void ctx.sync({ reason: "manual" }).catch(() => undefined); }}>sync-manual</button>
+            <button disabled={ctx.status === "syncing"} onClick={() => { void ctx.sync({ reason: "manual" }).catch(() => undefined); }}>sync-manual</button>
             <button onClick={ctx.dismissUnsyncedBanner}>dismiss</button>
         </div>
     );
 }
 
-function wrap(data: InMemoryDataAccess, children: React.ReactNode) {
+function wrapFor(ownerId: string, data: InMemoryDataAccess, children: React.ReactNode) {
     return (
         <TauriCloseProvider>
-            <DataProvider dataAccess={data}><SyncProvider ownerId={OWNER}>{children}</SyncProvider></DataProvider>
+            <DataProvider dataAccess={data}><SyncProvider ownerId={ownerId}>{children}</SyncProvider></DataProvider>
         </TauriCloseProvider>
     );
+}
+
+function wrap(data: InMemoryDataAccess, children: React.ReactNode) {
+    return wrapFor(OWNER, data, children);
 }
 
 beforeEach(() => {
@@ -306,5 +311,295 @@ describe("SyncContext unsynced warning", () => {
         await waitFor(() => expect(screen.getByTestId("status")).toHaveTextContent("error"));
         expect(screen.getByTestId("unsynced")).toHaveTextContent("none");
         expect(screen.getByTestId("unsynced-reasons")).toHaveTextContent("none");
+    });
+});
+
+/**
+ * A DataAccess fake that drives origin-tagged notifications and the exact
+ * pending-key set. The plain in-memory fake derives keys from a count, which
+ * cannot express "the sync cleared a key and a local edit added a different
+ * one", so the steady-badge rule needs an explicit key set.
+ */
+class SteadyDataAccess extends InMemoryDataAccess {
+    /** Pending key sets the sync's own (origin "sync") writes install. */
+    syncWrites: string[][] = [];
+    /** Pending key set the sync leaves behind when it ends successfully. */
+    keysAfterSync: string[] = [];
+    gate: Promise<void> | null = null;
+    syncError: Error | null = null;
+    private keys = new Set<string>();
+
+    override pendingKeys(): ReadonlySet<string> {
+        return new Set(this.keys);
+    }
+
+    setPendingKeys(keys: string[]): void {
+        this.keys = new Set(keys);
+        this.pending = keys.length;
+    }
+
+    emit(origin: StoreChangeOrigin): void {
+        this.notify(origin);
+    }
+
+    override async sync(options: SyncOptions): Promise<SyncResult> {
+        this.syncCalls.push(options);
+        for (const keys of this.syncWrites) {
+            this.setPendingKeys(keys);
+            this.emit("sync");
+        }
+        if (this.gate) await this.gate;
+        if (this.syncError) throw this.syncError;
+        this.setPendingKeys(this.keysAfterSync);
+        return {
+            state: this.store.state,
+            pmState: this.store.pmState,
+            pendingCount: this.pending,
+            initialized: true,
+            unsynced: [],
+        };
+    }
+}
+
+interface TracePoint {
+    status: string;
+    pending: number;
+}
+
+function TraceProbe({ trace }: { trace: TracePoint[] }) {
+    const ctx = useSync();
+    trace.push({ status: ctx.status, pending: ctx.pendingCount });
+    return (
+        <div>
+            <div data-testid="status">{ctx.status}</div>
+            <div data-testid="pending">{ctx.pendingCount}</div>
+            <button onClick={() => { void ctx.sync({ reason: "manual" }).catch(() => undefined); }}>sync-manual</button>
+        </div>
+    );
+}
+
+/** Mounts the provider, lets the bootstrap sync finish, and marks one record pending. */
+async function mountWithOnePending(trace: TracePoint[]): Promise<SteadyDataAccess> {
+    const data = new SteadyDataAccess(makeAppState());
+    render(wrap(data, <TraceProbe trace={trace} />));
+    await waitFor(() => expect(screen.getByTestId("status")).toHaveTextContent("success"));
+    data.setPendingKeys(["task:a"]);
+    await act(async () => data.emit("local"));
+    expect(screen.getByTestId("pending")).toHaveTextContent("1");
+    return data;
+}
+
+describe("SyncContext steady pending badge during a sync", () => {
+    it("holds the pre-sync count through the sync's own writes and shows the real count after", async () => {
+        const gate = deferred();
+        const trace: TracePoint[] = [];
+        const data = await mountWithOnePending(trace);
+
+        // Three sync-origin writes that change the count, then the final count.
+        data.syncWrites = [["task:b", "task:c"], ["task:b"], ["task:b", "task:c", "task:d"]];
+        data.keysAfterSync = ["task:e", "task:f"];
+        data.gate = gate.promise;
+        const from = trace.length;
+        act(() => screen.getByText("sync-manual").click());
+
+        await waitFor(() => expect(screen.getByTestId("status")).toHaveTextContent("syncing"));
+        expect(screen.getByTestId("pending")).toHaveTextContent("1");
+
+        await act(async () => { gate.resolve(undefined); });
+        await waitFor(() => expect(screen.getByTestId("status")).toHaveTextContent("success"));
+        expect(screen.getByTestId("pending")).toHaveTextContent("2");
+
+        // Nothing between the click and the final render left the pre-sync count.
+        const during = trace.slice(from);
+        expect(during.slice(0, -1).every((point) => point.pending === 1)).toBe(true);
+        expect(during[during.length - 1].pending).toBe(2);
+    });
+
+    it("raises the badge by one for a local edit to a new record during the sync", async () => {
+        const gate = deferred();
+        const data = await mountWithOnePending([]);
+        data.syncWrites = [[]];
+        data.gate = gate.promise;
+        act(() => screen.getByText("sync-manual").click());
+        await waitFor(() => expect(screen.getByTestId("status")).toHaveTextContent("syncing"));
+        expect(screen.getByTestId("pending")).toHaveTextContent("1");
+
+        // The sync cleared the pre-sync record; the local edit adds a new one.
+        await act(async () => {
+            data.setPendingKeys(["task:new"]);
+            data.emit("local");
+        });
+
+        expect(screen.getByTestId("pending")).toHaveTextContent("2");
+        expect(screen.getByTestId("status")).toHaveTextContent("syncing");
+
+        await act(async () => { gate.resolve(undefined); });
+        await waitFor(() => expect(screen.getByTestId("status")).toHaveTextContent("success"));
+    });
+
+    it("does not raise the badge for a local edit to a record already pending before the sync", async () => {
+        const gate = deferred();
+        const data = await mountWithOnePending([]);
+        data.gate = gate.promise;
+        act(() => screen.getByText("sync-manual").click());
+        await waitFor(() => expect(screen.getByTestId("status")).toHaveTextContent("syncing"));
+
+        await act(async () => {
+            data.setPendingKeys(["task:a"]);
+            data.emit("local");
+        });
+
+        expect(screen.getByTestId("pending")).toHaveTextContent("1");
+
+        await act(async () => { gate.resolve(undefined); });
+        await waitFor(() => expect(screen.getByTestId("status")).toHaveTextContent("success"));
+    });
+
+    it("shows the real count after a sync error", async () => {
+        const gate = deferred();
+        const data = await mountWithOnePending([]);
+        data.syncWrites = [["task:b", "task:c"]];
+        data.syncError = new Error("network down");
+        data.gate = gate.promise;
+        act(() => screen.getByText("sync-manual").click());
+        await waitFor(() => expect(screen.getByTestId("status")).toHaveTextContent("syncing"));
+        expect(screen.getByTestId("pending")).toHaveTextContent("1");
+
+        await act(async () => { gate.resolve(undefined); });
+        await waitFor(() => expect(screen.getByTestId("status")).toHaveTextContent("error"));
+        expect(screen.getByTestId("pending")).toHaveTextContent("2");
+    });
+
+    it("recounts every notification outside a sync", async () => {
+        const data = await mountWithOnePending([]);
+
+        await act(async () => {
+            data.setPendingKeys(["task:a", "task:b", "task:c"]);
+            data.emit("local");
+        });
+        expect(screen.getByTestId("pending")).toHaveTextContent("3");
+
+        await act(async () => {
+            data.setPendingKeys([]);
+            data.emit("sync");
+        });
+        expect(screen.getByTestId("pending")).toHaveTextContent("0");
+    });
+
+    it("keeps syncing on the sync's own write and success after its commit write (R-6)", async () => {
+        const gate = deferred();
+        const data = await mountWithOnePending([]);
+        data.keysAfterSync = ["task:c", "task:d"];
+        data.gate = gate.promise;
+        act(() => screen.getByText("sync-manual").click());
+        await waitFor(() => expect(screen.getByTestId("status")).toHaveTextContent("syncing"));
+        expect(screen.getByTestId("pending")).toHaveTextContent("1");
+
+        // A sync-origin write is never a local edit, so it cannot flip status.
+        await act(async () => data.emit("sync"));
+        expect(screen.getByTestId("status")).toHaveTextContent("syncing");
+        expect(screen.getByTestId("pending")).toHaveTextContent("1");
+
+        await act(async () => { gate.resolve(undefined); });
+        await waitFor(() => expect(screen.getByTestId("status")).toHaveTextContent("success"));
+        expect(screen.getByTestId("pending")).toHaveTextContent("2");
+
+        // A late sync-origin write (the coordinator's commit) must not reset
+        // "Synced" to idle.
+        await act(async () => data.emit("sync"));
+        expect(screen.getByTestId("status")).toHaveTextContent("success");
+        expect(screen.getByTestId("pending")).toHaveTextContent("2");
+    });
+
+    it("recounts a cross-tab storage refresh during a sync as an external write", async () => {
+        const gate = deferred();
+        const data = await mountWithOnePending([]);
+        data.syncWrites = [["task:b"]];
+        data.keysAfterSync = ["task:c"];
+        data.gate = gate.promise;
+        act(() => screen.getByText("sync-manual").click());
+        await waitFor(() => expect(screen.getByTestId("status")).toHaveTextContent("syncing"));
+        expect(screen.getByTestId("pending")).toHaveTextContent("1");
+
+        // Another Surface wrote this owner's staging key mid-sync; the refresh is
+        // an external write, so the badge may recount before the sync settles.
+        await act(async () => {
+            data.setPendingKeys(["task:b", "task:x", "task:y"]);
+            window.dispatchEvent(new StorageEvent("storage", { key: stagingKey(OWNER), newValue: "{}" }));
+        });
+        expect(screen.getByTestId("pending")).toHaveTextContent("3");
+
+        await act(async () => { gate.resolve(undefined); });
+        await waitFor(() => expect(screen.getByTestId("status")).toHaveTextContent("success"));
+        expect(screen.getByTestId("pending")).toHaveTextContent("1");
+    });
+});
+
+/** Throws on the next pending-key read, then reports the keys it switched to. */
+class FlakyKeyDataAccess extends SteadyDataAccess {
+    throwNextKeys = false;
+
+    override pendingKeys(): ReadonlySet<string> {
+        if (this.throwNextKeys) {
+            this.throwNextKeys = false;
+            this.setPendingKeys(["task:after"]);
+            throw new Error("staging key read failed");
+        }
+        return super.pendingKeys();
+    }
+}
+
+describe("SyncContext sync-run review findings", () => {
+    it("settles a failed pre-sync key read as an error and retries normally", async () => {
+        const data = new FlakyKeyDataAccess(makeAppState());
+        render(wrap(data, <Probe />));
+        await waitFor(() => expect(screen.getByTestId("status")).toHaveTextContent("success"));
+
+        data.setPendingKeys(["task:a", "task:b"]);
+        await act(async () => data.emit("local"));
+        expect(screen.getByTestId("pending")).toHaveTextContent("2");
+
+        // The capture read fails once: the run must not strand "syncing".
+        data.throwNextKeys = true;
+        act(() => screen.getByText("sync-manual").click());
+        await waitFor(() => expect(screen.getByTestId("status")).toHaveTextContent("error"));
+        expect(screen.getByTestId("error")).toHaveTextContent("staging key read failed");
+        expect(screen.getByTestId("pending")).toHaveTextContent("1");
+        expect(screen.getByText("sync-manual")).not.toBeDisabled();
+
+        // The next attempt captures and syncs normally.
+        act(() => screen.getByText("sync-manual").click());
+        await waitFor(() => expect(screen.getByTestId("status")).toHaveTextContent("success"));
+        expect(screen.getByTestId("pending")).toHaveTextContent("0");
+    });
+
+    it("keeps the new owner's count when the previous owner's sync finishes", async () => {
+        const gate = deferred();
+        const ownerA = new SteadyDataAccess(makeAppState());
+        const ownerB = new SteadyDataAccess(makeAppState());
+        ownerB.keysAfterSync = ["task:b1"];
+
+        const view = render(wrapFor("owner-a", ownerA, <Probe />));
+        await waitFor(() => expect(screen.getByTestId("status")).toHaveTextContent("success"));
+
+        ownerA.setPendingKeys(["task:a1", "task:a2", "task:a3"]);
+        await act(async () => ownerA.emit("local"));
+        expect(screen.getByTestId("pending")).toHaveTextContent("3");
+
+        // Hold owner A's sync open, then swap the provider onto owner B.
+        ownerA.gate = gate.promise;
+        act(() => screen.getByText("sync-manual").click());
+        await waitFor(() => expect(screen.getByTestId("status")).toHaveTextContent("syncing"));
+        expect(screen.getByTestId("pending")).toHaveTextContent("3");
+
+        ownerB.setPendingKeys(["task:b1"]);
+        view.rerender(wrapFor("owner-b", ownerB, <Probe />));
+        await waitFor(() => expect(ownerB.syncCalls.some((c) => c.reason === "bootstrap")).toBe(true));
+        await waitFor(() => expect(screen.getByTestId("pending")).toHaveTextContent("1"));
+
+        // Owner A's sync ends with an empty count; it must not overwrite B's.
+        await act(async () => { gate.resolve(undefined); });
+        await waitFor(() => expect(screen.getByTestId("status")).toHaveTextContent("success"));
+        expect(screen.getByTestId("pending")).toHaveTextContent("1");
     });
 });

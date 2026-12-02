@@ -5,13 +5,16 @@ import { createTauriCloseAdapter, type TauriCloseAdapter } from "../lib/platform
 /**
  * Authenticated sync capability handed to the close provider. `SyncProvider`
  * registers it while authenticated and unregisters it on sign-out/unmount. On a
- * close request the provider calls `pendingCount()` and, when work is pending,
+ * close request the provider asks `hasUnsyncedWork()` and, when that is true,
  * `syncForClose()` (which must reject on sync/auth failure so the dialog stays
  * open). `syncForClose()` resolves with the pending count AFTER the close sync,
  * so the provider approves closing only when the exit is provably clean; edits
- * made while the sync ran leave that count above zero.
+ * made while the sync ran leave that count above zero. `pendingCount()` is the
+ * dialog's number, accurate whenever a baseline exists; before the first sync
+ * it is zero while `hasUnsyncedWork()` is still true.
  */
 export interface CloseSyncHandler {
+    hasUnsyncedWork(): boolean;
     pendingCount(): number;
     syncForClose(): Promise<number>;
 }
@@ -80,7 +83,7 @@ export const TauriCloseProvider: React.FC<{ children: React.ReactNode }> = ({ ch
                 // open a duplicate dialog or approve unexpectedly.
                 if (dialogRef.current) return;
                 const handler = handlerRef.current;
-                if (!handler || handler.pendingCount() === 0) {
+                if (!handler || !handler.hasUnsyncedWork()) {
                     void adapterRef.current?.approveAndClose();
                     return;
                 }
@@ -220,8 +223,10 @@ export const TauriCloseProvider: React.FC<{ children: React.ReactNode }> = ({ ch
                     <div className="w-96 rounded-lg border border-neutral-800 bg-neutral-900 p-4 text-neutral-200 shadow-xl">
                         <h2 className="text-sm font-semibold">Unsaved changes</h2>
                         <p className="mt-1 text-xs text-neutral-400">
-                            {dialog.pendingCount} change{dialog.pendingCount === 1 ? "" : "s"} not synced to the
-                            cloud. What would you like to do?
+                            {dialog.pendingCount > 0
+                                ? `${dialog.pendingCount} change${dialog.pendingCount === 1 ? "" : "s"} not synced to the cloud.`
+                                : "Your local changes have not been synced to the cloud."}
+                            {" "}What would you like to do?
                         </p>
                         {error && (
                             <p role="alert" className="mt-2 text-xs text-red-300">

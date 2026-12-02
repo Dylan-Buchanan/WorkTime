@@ -54,6 +54,7 @@ The sync bar's badge shows exactly the records the next sync would send: one **P
 - A pending full wipe counts as 1, plus each record that rides with it (habits, to-dos, pets, goals, PM).
 - One timestamp format: UTC `Z` with 6 decimal places (keeps the server's microseconds). Stored data is upgraded once, through a staging schema version bump. This feature needs one; F-001's "no bump" rule was specific to F-001.
 - Before the first sync, the banner and the desktop close warning use a separate "has unsynced work" check instead of the count.
+- During a sync the badge only adds: it shows the records pending when the sync started plus records edited since. A local edit that removes pending work (for example reverting a value to its **Last-synced copy**, or deleting a task, which swaps its key for a tombstone key) can leave the badge one higher until the sync ends, when it shows the real count.
 
 ## Issues
 

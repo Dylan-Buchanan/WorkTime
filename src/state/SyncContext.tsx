@@ -1,9 +1,10 @@
 import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from "react";
 import { isTauri } from "@tauri-apps/api/core";
 import { useData } from "./DataContext";
-import { DataAccessAuthError, type SyncOptions, type SyncResult } from "../lib/data/DataAccess";
+import { DataAccessAuthError, type DataAccess, type SyncOptions, type SyncResult } from "../lib/data/DataAccess";
 import type { UnsyncedItem } from "../lib/data/sync/unsyncedLabels";
 import { stagingOwnerId } from "../lib/data/staging/LocalStagingStore";
+import type { StoreChangeOrigin } from "../lib/data/staging/LocalStagingStore";
 import { useTauriClose, type CloseSyncHandler } from "./TauriCloseContext";
 
 export interface SyncContextValue {
@@ -12,6 +13,8 @@ export interface SyncContextValue {
     errorKind: "auth" | "sync" | null;
     pendingCount: number;
     initialized: boolean;
+    /** Pre-bootstrap-safe unsynced check; drives Delete Changes availability. */
+    hasUnsyncedWork: boolean;
     revision: number;
     /** Named records the last successful sync could not send; empty when clean. */
     unsynced: UnsyncedItem[];
@@ -23,6 +26,20 @@ export interface SyncContextValue {
 
 const SyncContext = createContext<SyncContextValue | undefined>(undefined);
 const SYNC_WATCHDOG_MS = 60_000;
+
+/**
+ * The in-flight sync's steady-badge bookkeeping. `baseKeys` is K0, the pending
+ * keys captured when the sync started; `extraKeys` holds keys that appeared from
+ * local edits since. `depth` counts overlapping `sync()` calls that share the
+ * coordinator's one attempt, so the badge settles only when the last one ends.
+ */
+interface SyncRun {
+    baseKeys: ReadonlySet<string>;
+    extraKeys: Set<string>;
+    depth: number;
+    /** The data layer the sync started on; an owner change replaces it. */
+    data: DataAccess;
+}
 
 /**
  * Authenticated sync state provider. Mounted directly inside `DataProvider` and
@@ -43,12 +60,56 @@ export const SyncProvider: React.FC<{ ownerId: string; children: React.ReactNode
     const [errorKind, setErrorKind] = useState<SyncContextValue["errorKind"]>(null);
     const [pendingCount, setPendingCount] = useState(() => data.pendingCount());
     const [initialized, setInitialized] = useState(() => data.isInitialized());
+    const [hasUnsyncedWork, setHasUnsyncedWork] = useState(() => data.hasUnsyncedWork());
     const [revision, setRevision] = useState(0);
     const [unsynced, setUnsynced] = useState<UnsyncedItem[]>([]);
     const watchdogRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+    const syncRunRef = useRef<SyncRun | null>(null);
+    // Latest data layer, readable from callbacks that outlive their render so a
+    // sync finishing after an owner change can compare against the current one.
+    const dataRef = useRef(data);
+    dataRef.current = data;
     // Captured once at mount: pending work from a previous visit is the backstop
     // banner; edits made during the current visit only drive the button badge.
-    const [showUnsyncedBanner, setShowUnsyncedBanner] = useState(() => data.pendingCount() > 0);
+    // The banner uses the pre-bootstrap-safe check, so a Surface that never
+    // synced still warns about staged local edits.
+    const [showUnsyncedBanner, setShowUnsyncedBanner] = useState(() => data.hasUnsyncedWork());
+
+    /**
+     * Recounts the badge from `current`. A staging read that fails mid-sync must
+     * not strand the badge or mask the sync outcome, so the previous count
+     * survives until the next notification retries it.
+     */
+    const recountPending = useCallback((current: DataAccess) => {
+        let keys: ReadonlySet<string> | null = null;
+        try {
+            keys = current.pendingKeys();
+        } catch {
+            keys = null;
+        }
+        if (keys !== null) {
+            setPendingCount(keys.size);
+            setHasUnsyncedWork(keys.size > 0 || current.hasUnsyncedWork());
+        }
+        setInitialized(current.isInitialized());
+    }, []);
+
+    /**
+     * Settles the steady badge when the last overlapping sync ends: the badge
+     * shows the real pending count again, whatever the outcome was. A run that
+     * started on a previous data layer publishes nothing; the owner-change
+     * effect has already recounted from the new one.
+     */
+    const endSyncRun = useCallback(() => {
+        const run = syncRunRef.current;
+        if (run) {
+            run.depth -= 1;
+            if (run.depth > 0) return;
+            syncRunRef.current = null;
+            if (run.data !== dataRef.current) return;
+        }
+        recountPending(dataRef.current);
+    }, [recountPending]);
 
     const sync = useCallback(async (options?: Partial<SyncOptions>): Promise<SyncResult> => {
         const opts: SyncOptions = {
@@ -64,18 +125,33 @@ export const SyncProvider: React.FC<{ ownerId: string; children: React.ReactNode
         }, SYNC_WATCHDOG_MS);
         watchdogRef.current = watchdog;
         try {
+            // Capture K0 before the sync can write anything: the badge holds
+            // those records plus any local edit made while the sync runs. The
+            // read stays inside the try so a failure settles through the normal
+            // error path instead of stranding "syncing" with a counted run.
+            const inFlight = syncRunRef.current;
+            if (inFlight) {
+                inFlight.depth += 1;
+            } else {
+                const baseKeys = data.pendingKeys();
+                syncRunRef.current = { baseKeys, extraKeys: new Set(), depth: 1, data };
+                setPendingCount(baseKeys.size);
+            }
             const result = await data.sync(opts);
-            setPendingCount(result.pendingCount);
+            endSyncRun();
             setInitialized(result.initialized);
             // Every successful result replaces the warning; a clean one clears it.
             setUnsynced(data.describeUnsynced(result.unsynced));
             // A successful clean sync retires the previous-visit backstop banner.
-            if (result.pendingCount === 0) setShowUnsyncedBanner(false);
+            if (!data.hasUnsyncedWork()) setShowUnsyncedBanner(false);
             setError(null);
             setErrorKind(null);
             setStatus("success");
             return result;
         } catch (err) {
+            // A failed sync leaves the real pending work in place; the steady
+            // badge settles on that count.
+            endSyncRun();
             const authFailure =
                 err instanceof DataAccessAuthError ||
                 (err instanceof Error && err.name === "DataAccessAuthError");
@@ -92,11 +168,20 @@ export const SyncProvider: React.FC<{ ownerId: string; children: React.ReactNode
                 watchdogRef.current = null;
             }
         }
-    }, [data]);
+    }, [data, endSyncRun]);
 
     useEffect(() => () => {
         if (watchdogRef.current !== null) clearTimeout(watchdogRef.current);
     }, []);
+
+    // Owner changes swap the data layer. Drop the in-flight bookkeeping and
+    // recount from the new layer so the previous owner's keys and count can
+    // never reach the badge; the bootstrap effect below then starts its sync.
+    useEffect(() => {
+        dataRef.current = data;
+        syncRunRef.current = null;
+        recountPending(data);
+    }, [data, recountPending]);
 
     // Bootstrap once on authenticated mount. StrictMode effect replay shares the
     // coordinator's in-flight promise, so this never produces overlapping pushes.
@@ -145,6 +230,7 @@ export const SyncProvider: React.FC<{ ownerId: string; children: React.ReactNode
     const tauriClose = useTauriClose();
     useEffect(() => {
         const handler: CloseSyncHandler = {
+            hasUnsyncedWork: () => data.hasUnsyncedWork(),
             pendingCount: () => data.pendingCount(),
             syncForClose: async () => {
                 const result = await sync({ reason: "close" });
@@ -180,12 +266,46 @@ export const SyncProvider: React.FC<{ ownerId: string; children: React.ReactNode
     // Same-tab local writes refresh pending/initialized state, bump the
     // revision for consumer contexts, and let a new edit supersede a stale
     // success display while retaining the new pending count.
+    //
+    // While a sync runs the badge is steady: it shows the keys captured when the
+    // sync started plus keys added by local edits since, and ignores the sync's
+    // own writes. `revision` still bumps on every write so consumer contexts
+    // reread their views, and only a local edit moves the status back to idle.
     useEffect(() => {
-        return data.subscribe(() => {
-            setPendingCount(data.pendingCount());
+        return data.subscribe((event) => {
+            const origin: StoreChangeOrigin = event?.origin ?? "local";
+            const run = syncRunRef.current;
+            if (run) {
+                if (origin === "sync") {
+                    setRevision((value) => value + 1);
+                    return;
+                }
+                const keys = data.pendingKeys();
+                if (origin === "local") {
+                    let added = false;
+                    for (const key of keys) {
+                        if (run.baseKeys.has(key) || run.extraKeys.has(key)) continue;
+                        run.extraKeys.add(key);
+                        added = true;
+                    }
+                    if (added) setPendingCount(run.baseKeys.size + run.extraKeys.size);
+                    setStatus((prev) => (prev === "success" ? "idle" : prev));
+                } else {
+                    // Another Surface's write may recount mid-sync (R-4); the
+                    // badge settles when this sync ends.
+                    setPendingCount(keys.size);
+                }
+                setInitialized(data.isInitialized());
+                setHasUnsyncedWork(keys.size > 0 || data.hasUnsyncedWork());
+                setRevision((value) => value + 1);
+                return;
+            }
+            const keys = data.pendingKeys();
+            setPendingCount(keys.size);
             setInitialized(data.isInitialized());
+            setHasUnsyncedWork(keys.size > 0 || data.hasUnsyncedWork());
             setRevision((value) => value + 1);
-            setStatus((prev) => (prev === "success" ? "idle" : prev));
+            setStatus((prev) => (prev === "success" && origin === "local" ? "idle" : prev));
         });
     }, [data]);
 
@@ -207,6 +327,7 @@ export const SyncProvider: React.FC<{ ownerId: string; children: React.ReactNode
         errorKind,
         pendingCount,
         initialized,
+        hasUnsyncedWork,
         revision,
         unsynced,
         showUnsyncedBanner,

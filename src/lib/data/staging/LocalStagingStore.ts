@@ -1,14 +1,11 @@
 import { defaultAppState } from "../../engine";
-import type { AppStateData } from "../../../state/types";
-import { deepValuesEqual } from "./serialization";
+import { pendingRecordKeys } from "../sync/merge";
 import {
     STAGING_SCHEMA_VERSION,
     MAX_PENDING_COMPLETIONS,
     StagingStorageError,
     parseStagedOwnerRecord,
     type StagedOwnerRecord,
-    type SyncSnapshot,
-    type TimerStateSlice,
 } from "./types";
 
 /** Minimal storage interface compatible with `window.localStorage`. */
@@ -102,268 +99,56 @@ function freshRecord(ownerId: string): StagedOwnerRecord {
     };
 }
 
-function timerSliceOf(state: AppStateData): TimerStateSlice {
-    return {
-        active_task: state.active_task,
-        current_cycle_pomodoros: state.current_cycle_pomodoros,
-        timer: state.timer,
-    };
+/**
+ * True when a record that has never synced carries staged local rows. Before
+ * the first pull there is no baseline, so any staged goal or pet row would be
+ * lost by a refresh; `unbootstrapped` covers the rest of the domains.
+ */
+function hasUninitializedStagedEdits(record: StagedOwnerRecord): boolean {
+    return (
+        Object.keys(record.goalTrackers).length > 0 ||
+        Object.keys(record.goalTrackerTombstones).length > 0 ||
+        Object.keys(record.goals).length > 0 ||
+        Object.keys(record.goalTombstones).length > 0 ||
+        Object.keys(record.goalCheckIns).length > 0 ||
+        Object.keys(record.goalCheckInTombstones).length > 0 ||
+        Object.keys(record.petActivityRecords).length > 0 ||
+        Object.keys(record.petActivityTombstones).length > 0 ||
+        Object.keys(record.petScheduleItems).length > 0 ||
+        Object.keys(record.petScheduleTombstones).length > 0 ||
+        Object.keys(record.petNapRecords).length > 0 ||
+        Object.keys(record.petNapTombstones).length > 0 ||
+        Object.keys(record.energyEntries).length > 0 ||
+        Object.keys(record.petWeightEntries).length > 0 ||
+        Object.keys(record.petWeightTombstones).length > 0 ||
+        Object.keys(record.petTrainingSkills).length > 0 ||
+        Object.keys(record.petTrainingSkillTombstones).length > 0 ||
+        Object.keys(record.petFixations).length > 0 ||
+        Object.keys(record.petFixationTombstones).length > 0 ||
+        Object.keys(record.petNotableEvents).length > 0 ||
+        Object.keys(record.petNotableEventTombstones).length > 0 ||
+        record.petProfile !== null ||
+        record.petProfileTombstone !== null
+    );
 }
 
 /**
- * True when a local singleton differs from its baseline. A non-null local stamp
- * wins (the record stamps every write); a null stamp falls back to a defensive
- * value comparison so an edit that was never stamped is still detected.
+ * Who wrote a staged record: the sync coordinator's own bookkeeping (`"sync"`),
+ * a local command in this tab (`"local"`, the default), or another Surface's
+ * write observed through a storage refresh (`"external"`). The sync bar uses it
+ * to hold its pending badge steady while a sync runs.
  */
-function versionedChanged(
-    localStamp: string | null,
-    baselineStamp: string | null,
-    localValue: unknown,
-    baselineValue: unknown,
-): boolean {
-    if (localStamp !== null) return localStamp !== baselineStamp;
-    return baselineValue !== null && !deepValuesEqual(localValue, baselineValue);
+export type StoreChangeOrigin = "sync" | "local" | "external";
+
+export interface StoreChangeEvent {
+    origin: StoreChangeOrigin;
 }
 
-function pmDiffers(record: StagedOwnerRecord, base: SyncSnapshot): boolean {
-    return versionedChanged(record.pmUpdatedAt, base.pmState.updatedAt, record.pmState, base.pmState.value);
+export interface StoreUpdateOptions {
+    origin?: StoreChangeOrigin;
 }
 
-/**
- * Habit deltas relative to the baseline. Each current habit that differs from
- * `base.habits` and carries a new/different `habitUpdatedAt` stamp counts as
- * one item; each habit tombstone counts only while the baseline still carries
- * that habit, matching the task/task-tombstone comparison used for the plan.
- */
-function countHabitDeltas(record: StagedOwnerRecord, base: SyncSnapshot): number {
-    let count = 0;
-    const habitIds = new Set<string>([...Object.keys(record.habits), ...Object.keys(base.habits)]);
-    for (const id of habitIds) {
-        const current = record.habits[id];
-        if (!current) continue; // local removal is represented by its tombstone below.
-        const baseline = base.habits[id];
-        const localStamp = record.habitUpdatedAt[id];
-        const baselineStamp = baseline?.updatedAt;
-        const valueUnchanged = baseline !== undefined && deepValuesEqual(current, baseline.value);
-        const neverTouchedLocally = baseline !== undefined && localStamp === undefined;
-        const stampUnchanged = baseline !== undefined && localStamp === baselineStamp;
-        if (valueUnchanged && (neverTouchedLocally || stampUnchanged)) continue;
-        count += 1;
-    }
-    for (const id of Object.keys(record.habitTombstones)) {
-        if (base.habits[id]) count += 1;
-    }
-    return count;
-}
-
-/**
- * Habit completion deltas relative to the baseline. Each current completion
- * whose value differs from `base.habitCompletions[id]` counts as one item; each
- * completion tombstone counts only while the baseline still carries it.
- */
-function countHabitCompletionDeltas(record: StagedOwnerRecord, base: SyncSnapshot): number {
-    let count = 0;
-    const completionIds = new Set<string>([
-        ...Object.keys(record.habitCompletions),
-        ...Object.keys(base.habitCompletions),
-    ]);
-    for (const id of completionIds) {
-        const current = record.habitCompletions[id];
-        if (!current) continue;
-        const baseline = base.habitCompletions[id] ?? null;
-        if (baseline !== null && deepValuesEqual(current, baseline)) continue;
-        count += 1;
-    }
-    for (const id of Object.keys(record.habitCompletionTombstones)) {
-        if (base.habitCompletions[id]) count += 1;
-    }
-    return count;
-}
-
-function countTodoDeltas(record: StagedOwnerRecord, base: SyncSnapshot): number {
-    let count = 0;
-    const ids = new Set<string>([...Object.keys(record.todos), ...Object.keys(base.todos)]);
-    for (const id of ids) {
-        const current = record.todos[id];
-        if (!current) continue;
-        const baseline = base.todos[id];
-        const localStamp = record.todoUpdatedAt[id];
-        const valueUnchanged = baseline !== undefined && deepValuesEqual(current, baseline.value);
-        if (valueUnchanged && (localStamp === undefined || localStamp === baseline.updatedAt)) continue;
-        count += 1;
-    }
-    for (const id of Object.keys(record.todoTombstones)) {
-        if (base.todos[id]) count += 1;
-    }
-    return count;
-}
-
-function countTodoCompletionDeltas(record: StagedOwnerRecord, base: SyncSnapshot): number {
-    let count = 0;
-    const ids = new Set([...Object.keys(record.todoCompletions), ...Object.keys(base.todoCompletions)]);
-    for (const id of ids) {
-        const current = record.todoCompletions[id];
-        if (!current) continue;
-        if (base.todoCompletions[id] && deepValuesEqual(current, base.todoCompletions[id])) continue;
-        count += 1;
-    }
-    for (const id of Object.keys(record.todoCompletionTombstones)) {
-        if (base.todoCompletions[id]) count += 1;
-    }
-    return count;
-}
-
-function countVersionedDeltas<T>(
-    current: Record<string, T>, stamps: Record<string, string>,
-    tombstones: Record<string, { id: string; deletedAt: string }>,
-    baseline: Record<string, { value: T; updatedAt: string }>,
-): number {
-    let count = 0;
-    for (const [id, value] of Object.entries(current)) {
-        const row = baseline[id];
-        if (!row || !deepValuesEqual(value, row.value) || (stamps[id] !== undefined && stamps[id] !== row.updatedAt)) count += 1;
-    }
-    for (const id of Object.keys(tombstones)) if (baseline[id]) count += 1;
-    return count;
-}
-
-function countGoalDeltas(record: StagedOwnerRecord, base: SyncSnapshot): number {
-    let count = countVersionedDeltas(record.goalTrackers, record.goalTrackerUpdatedAt, record.goalTrackerTombstones, base.goalTrackers);
-    count += countVersionedDeltas(record.goals, record.goalUpdatedAt, record.goalTombstones, base.goals);
-    count += countVersionedDeltas(record.goalCheckIns, record.goalCheckInUpdatedAt, record.goalCheckInTombstones, base.goalCheckIns);
-    return count;
-}
-
-function countPetDeltas(record: StagedOwnerRecord, base: SyncSnapshot): number {
-    let count = countVersionedDeltas(record.petActivityRecords, record.petActivityUpdatedAt, record.petActivityTombstones, base.petActivityRecords);
-    count += countVersionedDeltas(record.petScheduleItems, record.petScheduleUpdatedAt, record.petScheduleTombstones, base.petScheduleItems);
-    count += countVersionedDeltas(record.petNapRecords, record.petNapUpdatedAt, record.petNapTombstones, base.petNapRecords);
-    count += countVersionedDeltas(record.energyEntries, record.energyUpdatedAt, {}, base.energyEntries);
-    count += countVersionedDeltas(record.petWeightEntries, record.petWeightUpdatedAt, record.petWeightTombstones, base.petWeightEntries);
-    count += countVersionedDeltas(record.petTrainingSkills, record.petTrainingSkillUpdatedAt, record.petTrainingSkillTombstones, base.petTrainingSkills);
-    count += countVersionedDeltas(record.petFixations, record.petFixationUpdatedAt, record.petFixationTombstones, base.petFixations);
-    count += countVersionedDeltas(record.petNotableEvents, record.petNotableEventUpdatedAt, record.petNotableEventTombstones, base.petNotableEvents);
-    if (record.petProfileTombstone ? base.petProfile.value !== null : versionedChanged(
-        record.petProfileUpdatedAt, base.petProfile.updatedAt, record.petProfile, base.petProfile.value,
-    )) count += 1;
-    return count;
-}
-
-function countUninitializedGoalDeltas(record: StagedOwnerRecord): number {
-    return Object.keys(record.goalTrackers).length + Object.keys(record.goalTrackerTombstones).length +
-        Object.keys(record.goals).length + Object.keys(record.goalTombstones).length +
-        Object.keys(record.goalCheckIns).length + Object.keys(record.goalCheckInTombstones).length;
-}
-
-function countUninitializedPetDeltas(record: StagedOwnerRecord): number {
-    return Object.keys(record.petActivityRecords).length + Object.keys(record.petActivityTombstones).length +
-        Object.keys(record.petScheduleItems).length + Object.keys(record.petScheduleTombstones).length +
-        Object.keys(record.petNapRecords).length + Object.keys(record.petNapTombstones).length +
-        Object.keys(record.energyEntries).length +
-        Object.keys(record.petWeightEntries).length + Object.keys(record.petWeightTombstones).length +
-        Object.keys(record.petTrainingSkills).length + Object.keys(record.petTrainingSkillTombstones).length +
-        Object.keys(record.petFixations).length + Object.keys(record.petFixationTombstones).length +
-        Object.keys(record.petNotableEvents).length + Object.keys(record.petNotableEventTombstones).length +
-        (record.petProfile || record.petProfileTombstone ? 1 : 0);
-}
-
-/**
- * Entity-based pending work relative to `lastSynced`. Task upserts, task
- * tombstones, new/changed logs, log tombstones, habit upserts, habit
- * tombstones, new/changed habit completions, completion tombstones, and each
- * changed settings/timer/PM singleton count as one item. A full wipe counts as
- * one scoped change plus one more for PM when it differs plus every
- * habit/completion delta, instead of counting every removed row.
- * Completion-derived entities are part of those entity counts; journal entries
- * are never counted separately. Before the first successful bootstrap there is
- * no baseline to compare against, so any staged edit (`unbootstrapped`) counts
- * as one unsynced item instead of zero.
- */
-function countPending(record: StagedOwnerRecord): number {
-    if (!record.initialized || record.lastSynced === null) {
-        const pets = countUninitializedPetDeltas(record) + countUninitializedGoalDeltas(record);
-        return pets || (record.unbootstrapped ? 1 : 0);
-    }
-    const base = record.lastSynced;
-
-    if (record.fullWipe) {
-        let count = 1;
-        if (pmDiffers(record, base)) count += 1;
-        count += countHabitDeltas(record, base);
-        count += countHabitCompletionDeltas(record, base);
-        count += countTodoDeltas(record, base);
-        count += countTodoCompletionDeltas(record, base);
-        count += countPetDeltas(record, base);
-        count += countGoalDeltas(record, base);
-        return count;
-    }
-
-    let count = 0;
-
-    // Task upserts: current tasks that differ from the baseline snapshot.
-    const taskIds = new Set<string>([...Object.keys(record.state.tasks), ...Object.keys(base.tasks)]);
-    for (const id of taskIds) {
-        const current = record.state.tasks[id];
-        const baseline = base.tasks[id];
-        if (!current) continue; // local removal is represented by its tombstone below.
-        const localStamp = record.taskUpdatedAt[id];
-        const baselineStamp = baseline?.updatedAt;
-        const valueUnchanged = baseline !== undefined && deepValuesEqual(current, baseline.value);
-        const neverTouchedLocally = baseline !== undefined && localStamp === undefined;
-        const stampUnchanged = baseline !== undefined && localStamp === baselineStamp;
-        if (valueUnchanged && (neverTouchedLocally || stampUnchanged)) continue;
-        count += 1;
-    }
-
-    // Task tombstones: pending while the baseline still carries the task.
-    for (const id of Object.keys(record.taskTombstones)) {
-        if (base.tasks[id]) count += 1;
-    }
-
-    // Logs: current logs that differ from the baseline log map. Removals are
-    // represented only by logTombstones below, never double-counted here.
-    const currentLogs = new Map(record.state.logs.map((log) => [log.id, log] as const));
-    const logIds = new Set<string>([...currentLogs.keys(), ...Object.keys(base.logs)]);
-    for (const id of logIds) {
-        const current = currentLogs.get(id);
-        if (!current) continue;
-        const baseline = base.logs[id] ?? null;
-        if (baseline !== null && deepValuesEqual(current, baseline)) continue;
-        count += 1;
-    }
-
-    // Log tombstones: pending while the baseline still carries the log.
-    for (const id of Object.keys(record.logTombstones)) {
-        if (base.logs[id]) count += 1;
-    }
-
-    // Versioned singleton rows.
-    if (versionedChanged(record.settingsUpdatedAt, base.settings.updatedAt, record.state.settings, base.settings.value)) {
-        count += 1;
-    }
-    if (
-        versionedChanged(
-            record.timerUpdatedAt,
-            base.timerState.updatedAt,
-            timerSliceOf(record.state),
-            base.timerState.value,
-        )
-    ) {
-        count += 1;
-    }
-    if (pmDiffers(record, base)) count += 1;
-
-    count += countHabitDeltas(record, base);
-    count += countHabitCompletionDeltas(record, base);
-    count += countTodoDeltas(record, base);
-    count += countTodoCompletionDeltas(record, base);
-    count += countPetDeltas(record, base);
-    count += countGoalDeltas(record, base);
-
-    return count;
-}
-
-type Listener = () => void;
+type Listener = (event: StoreChangeEvent) => void;
 
 /**
  * Per-owner localStorage staging store. The persisted record is the only source
@@ -389,8 +174,9 @@ export class LocalStagingStore {
 
     /**
      * Re-reads the latest record immediately before applying the mutation,
-     * increments `revision`, persists, then notifies same-tab subscribers.
-     * Write failures surface as `StagingStorageError` and never notify.
+     * increments `revision`, persists, then notifies same-tab subscribers with
+     * the write's origin. Write failures surface as `StagingStorageError` and
+     * never notify.
      *
      * The per-owner record is shared by every PWA tab, so the whole
      * read-modify-write runs inside a cross-context lock scoped to the owner.
@@ -398,8 +184,15 @@ export class LocalStagingStore {
      * concurrent tab can never overwrite a newer record with a stale snapshot.
      * When the Web Locks API is unavailable (older webviews, tests) the write
      * falls back to the single-context path.
+     *
+     * `origin` defaults to `"local"`; the sync coordinator passes `"sync"` for
+     * its own merge/commit writes so the pending badge can ignore them.
      */
-    async update(ownerId: string, mutate: (current: StagedOwnerRecord) => StagedOwnerRecord): Promise<StagedOwnerRecord> {
+    async update(
+        ownerId: string,
+        mutate: (current: StagedOwnerRecord) => StagedOwnerRecord,
+        options?: StoreUpdateOptions,
+    ): Promise<StagedOwnerRecord> {
         const persisted = await this.withOwnerLock(ownerId, () => {
             const current = this.read(ownerId);
             const next = mutate(current);
@@ -434,7 +227,7 @@ export class LocalStagingStore {
             }
             return stored;
         });
-        this.notify(ownerId);
+        this.notify(ownerId, options?.origin ?? "local");
         return persisted;
     }
 
@@ -521,7 +314,7 @@ export class LocalStagingStore {
             }
             return stored;
         });
-        this.notify(ownerId);
+        this.notify(ownerId, "local");
         return persisted;
     }
 
@@ -542,12 +335,12 @@ export class LocalStagingStore {
     /** Re-reads after an external change and refreshes same-tab subscribers. */
     replaceFromExternal(ownerId: string): StagedOwnerRecord {
         const record = this.read(ownerId);
-        this.notify(ownerId);
+        this.notify(ownerId, "external");
         return record;
     }
 
     /** Subscribes a same-tab listener; returns an unsubscribe function. */
-    subscribe(ownerId: string, listener: () => void): () => void {
+    subscribe(ownerId: string, listener: Listener): () => void {
         let set = this.listeners.get(ownerId);
         if (!set) {
             set = new Set();
@@ -561,21 +354,45 @@ export class LocalStagingStore {
         };
     }
 
-    /** Number of staged entities that differ from the last synced baseline. */
+    /**
+     * The one pending rule's size: exactly the records the next sync would send.
+     * Zero before the first sync by design; use `hasUnsyncedWork` for the
+     * recovery banner and the native close warning there.
+     */
     pendingCount(ownerId: string): number {
-        return countPending(this.read(ownerId));
+        return this.pendingKeys(ownerId).size;
+    }
+
+    /** The one pending rule's records, one key each (see `pendingCount`). */
+    pendingKeys(ownerId: string): ReadonlySet<string> {
+        return pendingRecordKeys(this.read(ownerId));
     }
 
     hasPending(ownerId: string): boolean {
-        return this.pendingCount(ownerId) > 0;
+        return this.pendingKeys(ownerId).size > 0;
     }
 
-    private notify(ownerId: string): void {
+    /**
+     * True when a refresh would lose staged local work: there are pending
+     * records, or the record has never synced and carries staged edits (the
+     * `unbootstrapped` flag or uninitialized goal/pet rows). Before the first
+     * sync the pending rule is empty by construction, so it is never computed.
+     */
+    hasUnsyncedWork(ownerId: string): boolean {
+        const record = this.read(ownerId);
+        if (!record.initialized || record.lastSynced === null) {
+            return record.unbootstrapped || hasUninitializedStagedEdits(record);
+        }
+        return pendingRecordKeys(record).size > 0;
+    }
+
+    private notify(ownerId: string, origin: StoreChangeOrigin): void {
         const set = this.listeners.get(ownerId);
         if (!set) return;
+        const event: StoreChangeEvent = { origin };
         for (const listener of [...set]) {
             try {
-                listener();
+                listener(event);
             } catch {
                 // A subscriber failure must not break persistence or other listeners.
             }

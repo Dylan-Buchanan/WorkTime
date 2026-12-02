@@ -8,18 +8,19 @@ import { LocalStagingStore, stagingKey } from "./staging/LocalStagingStore";
 import type { SyncSnapshot } from "./staging/types";
 import { StagedDataAccess } from "./StagedDataAccess";
 import { InMemoryDataAccess } from "./InMemoryDataAccess";
-import { buildPushPlan, commitAcknowledgedPush, mergePulledSnapshot } from "./sync/merge";
+import { buildPushPlan, commitAcknowledgedPush, mergePulledSnapshot, pendingRecordKeys } from "./sync/merge";
 import { isPlanNonEmpty, pushedSnapshotFromPlan } from "./sync/SyncCoordinator";
 import type { SyncExecutor } from "./DataAccess";
+import { canonicalTimestamp, canonicalizeTimestampFields, VALUE_TIMESTAMP_FIELDS } from "./sync/timestamps";
 
 const OWNER = "goals-owner";
-const T0 = "2026-10-01T12:00:00.000Z";
-const T1 = "2026-10-02T12:00:00.000Z";
-const T2 = "2026-10-03T12:00:00.000Z";
+const T0 = canonicalTimestamp("2026-10-01T12:00:00.000Z");
+const T1 = canonicalTimestamp("2026-10-02T12:00:00.000Z");
+const T2 = canonicalTimestamp("2026-10-03T12:00:00.000Z");
 const now = new Date(T1);
-const tracker = createGoalTracker({ name: "Work", cadence: { kind: "every-n-weeks", weekday: 0, intervalWeeks: 2 }, cadenceAnchorAt: "2026-10-04" }, new Date(T0), "tracker");
-const goal = createGoal({ trackerId: tracker.id, title: "Ship", metric: { label: "Steps", current: 1, target: 5, unit: "", source: "manual", overridePinned: false } }, new Date(T0), "goal");
-const check = createGoalCheckIn({ goalId: goal.id, periodStart: "2026-10-04", planned: [{ text: "Review", dueDate: "2026-10-05" }] }, new Date(T0), "check");
+const tracker = canonicalizeTimestampFields(createGoalTracker({ name: "Work", cadence: { kind: "every-n-weeks", weekday: 0, intervalWeeks: 2 }, cadenceAnchorAt: "2026-10-04" }, new Date(T0), "tracker"), VALUE_TIMESTAMP_FIELDS.goalTracker);
+const goal = canonicalizeTimestampFields(createGoal({ trackerId: tracker.id, title: "Ship", metric: { label: "Steps", current: 1, target: 5, unit: "", source: "manual", overridePinned: false } }, new Date(T0), "goal"), VALUE_TIMESTAMP_FIELDS.goal);
+const check = canonicalizeTimestampFields(createGoalCheckIn({ goalId: goal.id, periodStart: "2026-10-04", planned: [{ text: "Review", dueDate: "2026-10-05" }] }, new Date(T0), "check"), VALUE_TIMESTAMP_FIELDS.goalCheckIn);
 const emptyGoals = { goalTrackers: {}, goalTrackerUpdatedAt: {}, goalTrackerTombstones: {}, goals: {}, goalUpdatedAt: {}, goalTombstones: {}, goalCheckIns: {}, goalCheckInUpdatedAt: {}, goalCheckInTombstones: {} };
 const legacySnapshot = {
     tasks: {}, logs: {}, habits: {}, habitCompletions: {}, todos: {}, todoCompletions: {},
@@ -69,18 +70,21 @@ describe("goals staged sync foundation", () => {
         }
         render(<DataProvider dataAccess={data}><Consumer /></DataProvider>);
         await waitFor(() => expect(loaded).toHaveBeenCalledWith({ trackers: [], goals: [], checkIns: [] }));
-        const expected = { ...v8, ...emptyGoals, schemaVersion: 12, lastSynced: { ...snapshot, ...emptyGoals } };
+        const expected = { ...v8, ...emptyGoals, schemaVersion: 13, lastSynced: { ...snapshot, ...emptyGoals } };
         expect(store.read(OWNER)).toEqual(expected);
         // Persist by the ordinary full-set writer, then load from a new store instance.
         await data.saveGoals([], [], []);
         expect(new LocalStagingStore(window.localStorage).read(OWNER)).toEqual({ ...expected, revision: 18 });
-        expect(JSON.parse(window.localStorage.getItem(stagingKey(OWNER))!).schemaVersion).toBe(12);
+        expect(JSON.parse(window.localStorage.getItem(stagingKey(OWNER))!).schemaVersion).toBe(13);
     });
 
     it("stamps changed rows only, clones inputs, isolates owners and rejects backwards built keys atomically", async () => {
         const { store, data } = setup();
         await data.saveGoals([tracker], [goal], [check]);
-        expect(data.pendingCount()).toBe(3);
+        // No baseline yet, so the pending rule is empty; the staged goal rows are
+        // still unsynced work and stay visible to the recovery banner/close dialog.
+        expect(data.pendingCount()).toBe(0);
+        expect(data.hasUnsyncedWork()).toBe(true);
         expect(store.read(OWNER).goalTrackerUpdatedAt).toEqual({ tracker: T1 });
         await bootstrap(store);
         const plan = buildPushPlan(store.read(OWNER), now);
@@ -111,8 +115,9 @@ describe("goals staged sync foundation", () => {
         await data.saveGoals([tracker], [goal], [check]);
         expect(store.read(OWNER).goalTombstones).toEqual({});
         await data.saveGoals([{ ...tracker, name: "Changed" }], [goal], [check]);
-        // Re-adding the goal is an explicit write, as its omission may be in flight.
-        expect(data.pendingCount()).toBe(2);
+        // The re-added goal equals its Last-synced copy, so only the changed
+        // tracker is a record the next sync would send.
+        expect(data.pendingCount()).toBe(1);
         await data.discardPendingChanges();
         expect(await data.loadGoals()).toEqual({ trackers: [tracker], goals: [goal], checkIns: [check] });
         expect(data.pendingCount()).toBe(0);
@@ -238,7 +243,7 @@ describe("goals staged sync foundation", () => {
         const merged = mergePulledSnapshot(store.read(OWNER), remote, now);
         expect(Object.keys(merged.record.goalCheckIns)).toEqual(["server"]);
         expect(merged.record.goalCheckInUpdatedAt).toEqual({}); expect(merged.record.goalCheckInTombstones).toEqual({});
-        expect(merged.pendingCount).toBe(0); expect(isPlanNonEmpty(buildPushPlan(merged.record, now))).toBe(false);
+        expect(pendingRecordKeys(merged.record).size).toBe(0); expect(isPlanNonEmpty(buildPushPlan(merged.record, now))).toBe(false);
         expect(mergePulledSnapshot(merged.record, remote, now).record.goalCheckIns).toEqual(merged.record.goalCheckIns);
     });
 
@@ -288,7 +293,7 @@ describe("goals staged sync foundation", () => {
             const pulled = structuredClone(remote); pulled[collection][id].updatedAt = stamp;
             const merged = mergePulledSnapshot(local, pulled, now);
             expect(merged.record[collection][id] !== undefined).toBe(stamp > T1);
-            expect(merged.pendingCount).toBe(stamp > T1 ? 0 : 1);
+            expect(pendingRecordKeys(merged.record).size).toBe(stamp > T1 ? 0 : 1);
             const plan = buildPushPlan(merged.record, now);
             const committed = commitAcknowledgedPush(merged.record, plan, pushedSnapshotFromPlan(merged.record, plan));
             expect(committed[tombstones]).toEqual({});

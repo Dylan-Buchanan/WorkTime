@@ -1,11 +1,14 @@
 import { composeEnergyEntry } from "../../energy";
 import { describe, expect, it } from "vitest";
-import type { ActiveTimer, Goal, Habit, HabitCompletion, PetActivityRecord, PetProfile, PomodoroLogEntry, Task } from "../../../state/types";
+import type { ActiveTimer, Goal, Habit, HabitCompletion, PetActivityRecord, PetFixation, PetNapRecord, PetNotableEvent, PetProfile, PetScheduleItem, PetTrainingSkill, PetWeightEntry, PomodoroLogEntry, Task } from "../../../state/types";
 import { defaultAppState } from "../../engine";
 import { createGoal } from "../../goals/factories";
+import { buildGoalCheckInFixture, buildGoalFixture, buildGoalTrackerFixture } from "../../goals/testFixtures";
 import { LocalStagingStore } from "../staging/LocalStagingStore";
-import type { StagedOwnerRecord, SyncSnapshot, TimerStateSlice } from "../staging/types";
-import { buildPushPlan, commitAcknowledgedPush, isLiveTimer, mergePulledSnapshot, MergeError, timestampMs, withoutRejected } from "./merge";
+import type { StagedOwnerRecord, SyncSnapshot, TimerStateSlice, PendingTimerCompletion } from "../staging/types";
+import type { PushPlan } from "./types";
+import { buildPushPlan, commitAcknowledgedPush, isLiveTimer, mergePulledSnapshot, MergeError, pendingRecordKeys, withoutRejected } from "./merge";
+import { canonicalTimestamp, canonicalizeTimestampFields, compareTimestamps, nowTimestamp, strictlyAfter, VALUE_TIMESTAMP_FIELDS } from "./timestamps";
 import { isPlanNonEmpty, pushedSnapshotFromPlan } from "./SyncCoordinator";
 import type { Todo, TodoCompletion } from "../../todos";
 
@@ -13,7 +16,9 @@ const NOW = new Date("2026-01-10T00:00:00.000Z");
 const T1 = "2026-01-01T00:00:00.000Z";
 const T2 = "2026-01-02T00:00:00.000Z";
 const T3 = "2026-01-03T00:00:00.000Z";
-const T3_LATER = "2026-01-03T00:00:00.001Z";
+const T3_LATER = strictlyAfter(T3);
+const C2 = canonicalTimestamp(T2);
+const C3 = canonicalTimestamp(T3);
 
 function T(id: string, overrides: Partial<Task> = {}): Task {
     return {
@@ -120,7 +125,7 @@ function snapshot(overrides: Partial<SyncSnapshot> = {}): SyncSnapshot {
 function recordFromBaseline(baseline: SyncSnapshot, overrides: Partial<StagedOwnerRecord> = {}): StagedOwnerRecord {
     const slice = baseline.timerState.value ?? { active_task: null, current_cycle_pomodoros: 0, timer: null };
     return {
-        schemaVersion: 12,
+        schemaVersion: 13,
         ownerId: "owner-a",
         revision: 1,
         initialized: true,
@@ -188,7 +193,7 @@ function recordFromBaseline(baseline: SyncSnapshot, overrides: Partial<StagedOwn
 
 function uninitializedRecord(overrides: Partial<StagedOwnerRecord> = {}): StagedOwnerRecord {
     return {
-        schemaVersion: 12,
+        schemaVersion: 13,
         ownerId: "owner-a",
         revision: 0,
         initialized: false,
@@ -274,14 +279,14 @@ describe("mergePulledSnapshot task matrix", () => {
 
         const merged = mergePulledSnapshot(record, remote, NOW);
         expect(merged.record.state.tasks.t1.name).toBe("Local");
-        expect(merged.record.taskUpdatedAt.t1).toBe(T2);
+        expect(merged.record.taskUpdatedAt.t1).toBe(C2);
         expect(merged.record.lastSynced).toBe(remote);
         expect(merged.remoteBaseline).toBe(remote);
-        expect(merged.pendingCount).toBe(1);
+        expect(pendingRecordKeys(merged.record).size).toBe(1);
 
         const plan = buildPushPlan(merged.record, NOW);
-        expect(plan.taskUpserts).toEqual([{ value: T("t1", { name: "Local" }), updatedAt: T2 }]);
-        expect(plan.acknowledged.taskUpserts.t1).toEqual({ value: T("t1", { name: "Local" }), updatedAt: T2 });
+        expect(plan.taskUpserts).toEqual([{ value: T("t1", { name: "Local" }), updatedAt: C2 }]);
+        expect(plan.acknowledged.taskUpserts.t1).toEqual({ value: T("t1", { name: "Local" }), updatedAt: C2 });
 
         const pushed = { ...remote, tasks: { t1: { value: T("t1", { name: "Local" }), updatedAt: T2 } } };
         const committed = commitAcknowledgedPush(merged.record, plan, pushed);
@@ -298,10 +303,10 @@ describe("mergePulledSnapshot task matrix", () => {
 
         const merged = mergePulledSnapshot(record, remote, NOW);
         expect(merged.record.state.tasks.t1.name).toBe("Local");
-        expect(merged.record.taskUpdatedAt.t1).toBe(T2);
-        expect(merged.pendingCount).toBe(1);
+        expect(merged.record.taskUpdatedAt.t1).toBe(C2);
+        expect(pendingRecordKeys(merged.record).size).toBe(1);
         expect(buildPushPlan(merged.record, NOW).taskUpserts).toEqual([
-            { value: T("t1", { name: "Local" }), updatedAt: T2 },
+            { value: T("t1", { name: "Local" }), updatedAt: C2 },
         ]);
     });
 
@@ -314,7 +319,7 @@ describe("mergePulledSnapshot task matrix", () => {
         const merged = mergePulledSnapshot(record, remote, NOW);
         expect(merged.record.state.tasks.t1.name).toBe("Remote");
         expect(merged.record.taskUpdatedAt.t1).toBeUndefined();
-        expect(merged.pendingCount).toBe(0);
+        expect(pendingRecordKeys(merged.record).size).toBe(0);
 
         const plan = buildPushPlan(merged.record, NOW);
         expect(plan.taskUpserts).toEqual([]);
@@ -332,7 +337,7 @@ describe("mergePulledSnapshot task matrix", () => {
 
         const merged = mergePulledSnapshot(record, remote, NOW);
         expect(merged.record.state.tasks.t1.name).toBe("Remote");
-        expect(merged.pendingCount).toBe(0);
+        expect(pendingRecordKeys(merged.record).size).toBe(0);
     });
 
     it("keeps local when the local updated_at is newer in a same-field conflict", () => {
@@ -346,11 +351,11 @@ describe("mergePulledSnapshot task matrix", () => {
 
         const merged = mergePulledSnapshot(record, remote, NOW);
         expect(merged.record.state.tasks.t1.name).toBe("Local");
-        expect(merged.record.taskUpdatedAt.t1).toBe(T3);
-        expect(merged.pendingCount).toBe(1);
+        expect(merged.record.taskUpdatedAt.t1).toBe(C3);
+        expect(pendingRecordKeys(merged.record).size).toBe(1);
 
         const plan = buildPushPlan(merged.record, NOW);
-        expect(plan.taskUpserts).toEqual([{ value: T("t1", { name: "Local" }), updatedAt: T3 }]);
+        expect(plan.taskUpserts).toEqual([{ value: T("t1", { name: "Local" }), updatedAt: C3 }]);
     });
 
     it("preserves different-field changes from both branches", () => {
@@ -368,7 +373,7 @@ describe("mergePulledSnapshot task matrix", () => {
         // must move strictly past the remote's or the server's LWW gate would
         // drop the re-push (issue #240 R-5).
         expect(merged.record.taskUpdatedAt.t1).toBe(T3_LATER);
-        expect(merged.pendingCount).toBe(1);
+        expect(pendingRecordKeys(merged.record).size).toBe(1);
 
         const plan = buildPushPlan(merged.record, NOW);
         expect(plan.taskUpserts).toEqual([
@@ -388,7 +393,7 @@ describe("mergePulledSnapshot task matrix", () => {
         const merged = mergePulledSnapshot(record, remote, NOW);
         expect(merged.record.state.tasks.t1.name).toBe("Remote");
         expect(merged.record.taskUpdatedAt.t1).toBeUndefined();
-        expect(merged.pendingCount).toBe(0);
+        expect(pendingRecordKeys(merged.record).size).toBe(0);
     });
 
     it("treats remote absence of a baseline row as a remote deletion", () => {
@@ -398,7 +403,7 @@ describe("mergePulledSnapshot task matrix", () => {
         const merged = mergePulledSnapshot(record, remote, NOW);
         expect(merged.record.state.tasks.t1).toBeUndefined();
         expect(merged.record.taskTombstones.t1).toBeUndefined();
-        expect(merged.pendingCount).toBe(0);
+        expect(pendingRecordKeys(merged.record).size).toBe(0);
     });
 
     it("does not delete a task independently created locally after the baseline", () => {
@@ -413,10 +418,10 @@ describe("mergePulledSnapshot task matrix", () => {
 
         const merged = mergePulledSnapshot(record, remote, NOW);
         expect(merged.record.state.tasks.t2).toEqual(T("t2", { name: "New" }));
-        expect(merged.pendingCount).toBe(1);
+        expect(pendingRecordKeys(merged.record).size).toBe(1);
 
         const plan = buildPushPlan(merged.record, NOW);
-        expect(plan.taskUpserts).toEqual([{ value: T("t2", { name: "New" }), updatedAt: T2 }]);
+        expect(plan.taskUpserts).toEqual([{ value: T("t2", { name: "New" }), updatedAt: C2 }]);
     });
 
     it("keeps a newer local tombstone pending against a still-present remote row", () => {
@@ -431,11 +436,11 @@ describe("mergePulledSnapshot task matrix", () => {
 
         const merged = mergePulledSnapshot(record, remote, NOW);
         expect(merged.record.state.tasks.t1).toBeUndefined();
-        expect(merged.record.taskTombstones.t1).toEqual({ id: "t1", deletedAt: T2 });
-        expect(merged.pendingCount).toBe(1);
+        expect(merged.record.taskTombstones.t1).toEqual({ id: "t1", deletedAt: C2 });
+        expect(pendingRecordKeys(merged.record).size).toBe(1);
 
         const plan = buildPushPlan(merged.record, NOW);
-        expect(plan.taskTombstones).toEqual([{ id: "t1", deletedAt: T2 }]);
+        expect(plan.taskTombstones).toEqual([{ id: "t1", deletedAt: C2 }]);
     });
 
     it("revives a task when a newer remote update beats the local tombstone", () => {
@@ -454,7 +459,7 @@ describe("mergePulledSnapshot task matrix", () => {
         expect(merged.record.state.tasks.t1.name).toBe("Revived");
         expect(merged.record.taskTombstones.t1).toBeUndefined();
         expect(merged.record.taskUpdatedAt.t1).toBeUndefined();
-        expect(merged.pendingCount).toBe(0);
+        expect(pendingRecordKeys(merged.record).size).toBe(0);
     });
 
     it("drops the tombstone when the remote already deleted the row", () => {
@@ -470,7 +475,7 @@ describe("mergePulledSnapshot task matrix", () => {
         const merged = mergePulledSnapshot(record, remote, NOW);
         expect(merged.record.state.tasks.t1).toBeUndefined();
         expect(merged.record.taskTombstones.t1).toBeUndefined();
-        expect(merged.pendingCount).toBe(0);
+        expect(pendingRecordKeys(merged.record).size).toBe(0);
     });
 
     it("treats an unreadable local timestamp as missing instead of ordering NaN", () => {
@@ -485,8 +490,8 @@ describe("mergePulledSnapshot task matrix", () => {
         // copy instead of ordering an invalid date.
         const merged = mergePulledSnapshot(record, remote, NOW);
         expect(merged.record.state.tasks.t1.name).toBe("Local");
-        expect(merged.pendingCount).toBe(1);
-        expect(timestampMs(merged.record.taskUpdatedAt.t1)).toBeGreaterThan(timestampMs(T1));
+        expect(pendingRecordKeys(merged.record).size).toBe(1);
+        expect(compareTimestamps(merged.record.taskUpdatedAt.t1, T1)).toBe(1);
     });
 
     it("merges created_at divergence under the same field rule", () => {
@@ -521,7 +526,7 @@ describe("fractional Work period credit comparison", () => {
         // Neither side counts as changed, so no stamp survives and nothing is pushed.
         expect(merged.record.state.tasks.t1.completed_pomodoros).toBe(0.1 + 0.2);
         expect(merged.record.taskUpdatedAt.t1).toBeUndefined();
-        expect(merged.pendingCount).toBe(0);
+        expect(pendingRecordKeys(merged.record).size).toBe(0);
         expect(buildPushPlan(merged.record, NOW).taskUpserts).toEqual([]);
     });
 
@@ -537,7 +542,7 @@ describe("fractional Work period credit comparison", () => {
         const merged = mergePulledSnapshot(local, remote, NOW);
 
         expect(merged.record.taskUpdatedAt.t1).toBeUndefined();
-        expect(merged.pendingCount).toBe(0);
+        expect(pendingRecordKeys(merged.record).size).toBe(0);
         expect(buildPushPlan(merged.record, NOW).taskUpserts).toEqual([]);
     });
 
@@ -552,9 +557,9 @@ describe("fractional Work period credit comparison", () => {
 
         const merged = mergePulledSnapshot(local, base, NOW);
 
-        expect(merged.pendingCount).toBe(1);
+        expect(pendingRecordKeys(merged.record).size).toBe(1);
         expect(buildPushPlan(merged.record, NOW).taskUpserts).toEqual([
-            { value: T("t1", { completed_pomodoros: 1.5 }), updatedAt: T2 },
+            { value: T("t1", { completed_pomodoros: 1.5 }), updatedAt: C2 },
         ]);
     });
 
@@ -588,7 +593,7 @@ describe("task merge boundary", () => {
         const merged = mergePulledSnapshot(record, base, NOW);
         expect(merged.record.state.tasks).toEqual({ live, archived, completed });
         expect(merged.record).not.toHaveProperty("inProgress" + "Pomodoros");
-        expect(merged.pendingCount).toBe(0);
+        expect(pendingRecordKeys(merged.record).size).toBe(0);
         const plan = buildPushPlan(merged.record, NOW);
         expect(plan).not.toHaveProperty("inProgress" + "Pomodoros");
 
@@ -619,7 +624,7 @@ describe("mergePulledSnapshot habit matrix", () => {
         // RPC LWW gate to accept the re-push; the domain updatedAt mirrors it.
         expect(merged.record.habits.h1.updatedAt).toBe(T3_LATER);
         expect(merged.record.habitUpdatedAt.h1).toBe(T3_LATER);
-        expect(merged.pendingCount).toBe(1);
+        expect(pendingRecordKeys(merged.record).size).toBe(1);
 
         const plan = buildPushPlan(merged.record, NOW);
         expect(plan.habitUpserts).toEqual([
@@ -642,7 +647,7 @@ describe("mergePulledSnapshot habit matrix", () => {
 
         const merged = mergePulledSnapshot(record, remote, NOW);
         expect(merged.record.habits.h1.name).toBe("Remote");
-        expect(merged.pendingCount).toBe(0);
+        expect(pendingRecordKeys(merged.record).size).toBe(0);
 
         // A local stamp newer than the remote keeps local and stays pending.
         const localNewer = recordFromBaseline(base, {
@@ -654,20 +659,20 @@ describe("mergePulledSnapshot habit matrix", () => {
         });
         const merged2 = mergePulledSnapshot(localNewer, remoteOlder, NOW);
         expect(merged2.record.habits.h1.name).toBe("Local");
-        expect(merged2.record.habitUpdatedAt.h1).toBe(T3);
-        expect(merged2.pendingCount).toBe(1);
+        expect(merged2.record.habitUpdatedAt.h1).toBe(C3);
+        expect(pendingRecordKeys(merged2.record).size).toBe(1);
         expect(buildPushPlan(merged2.record, NOW).habitUpserts).toEqual([
-            { value: H("h1", { name: "Local", updatedAt: T3 }), updatedAt: T3 },
+            { value: H("h1", { name: "Local", updatedAt: C3 }), updatedAt: C3 },
         ]);
 
         // An exact timestamp tie chooses the remote value.
         const tied = snapshot({
-            habits: { h1: HROW(H("h1", { name: "Remote" }), T2) },
+            habits: { h1: HROW(H("h1", { name: "Remote" }), C2) },
         });
         const merged3 = mergePulledSnapshot(record, tied, NOW);
         expect(merged3.record.habits.h1.name).toBe("Remote");
         expect(merged3.record.habitUpdatedAt.h1).toBeUndefined();
-        expect(merged3.pendingCount).toBe(0);
+        expect(pendingRecordKeys(merged3.record).size).toBe(0);
     });
 
     it("keeps a locally created habit and adopts a remote-only habit", () => {
@@ -685,10 +690,10 @@ describe("mergePulledSnapshot habit matrix", () => {
         const merged = mergePulledSnapshot(record, remote, NOW);
         expect(merged.record.habits.h2.name).toBe("Local");
         expect(merged.record.habits.h3.name).toBe("Remote");
-        expect(merged.record.habitUpdatedAt.h2).toBe(T2);
-        expect(merged.pendingCount).toBe(1);
+        expect(merged.record.habitUpdatedAt.h2).toBe(C2);
+        expect(pendingRecordKeys(merged.record).size).toBe(1);
         expect(buildPushPlan(merged.record, NOW).habitUpserts).toEqual([
-            { value: H("h2", { name: "Local" }), updatedAt: T2 },
+            { value: H("h2", { name: "Local" }), updatedAt: C2 },
         ]);
     });
 
@@ -697,7 +702,7 @@ describe("mergePulledSnapshot habit matrix", () => {
         const merged = mergePulledSnapshot(record, snapshot(), NOW);
         expect(merged.record.habits.h1).toBeUndefined();
         expect(merged.record.habitTombstones.h1).toBeUndefined();
-        expect(merged.pendingCount).toBe(0);
+        expect(pendingRecordKeys(merged.record).size).toBe(0);
     });
 
     it("keeps a newer local habit tombstone pending and revives on a newer remote row", () => {
@@ -708,9 +713,9 @@ describe("mergePulledSnapshot habit matrix", () => {
 
         const merged = mergePulledSnapshot(record, base, NOW);
         expect(merged.record.habits.h1).toBeUndefined();
-        expect(merged.record.habitTombstones.h1).toEqual({ id: "h1", deletedAt: T2 });
-        expect(merged.pendingCount).toBe(1);
-        expect(buildPushPlan(merged.record, NOW).habitTombstones).toEqual([{ id: "h1", deletedAt: T2 }]);
+        expect(merged.record.habitTombstones.h1).toEqual({ id: "h1", deletedAt: C2 });
+        expect(pendingRecordKeys(merged.record).size).toBe(1);
+        expect(buildPushPlan(merged.record, NOW).habitTombstones).toEqual([{ id: "h1", deletedAt: C2 }]);
 
         const revived = mergePulledSnapshot(
             record,
@@ -720,7 +725,7 @@ describe("mergePulledSnapshot habit matrix", () => {
         expect(revived.record.habits.h1.name).toBe("Revived");
         expect(revived.record.habitTombstones.h1).toBeUndefined();
         expect(revived.record.habitUpdatedAt.h1).toBeUndefined();
-        expect(revived.pendingCount).toBe(0);
+        expect(pendingRecordKeys(revived.record).size).toBe(0);
     });
 
     it("preserves a local habit edit when the remote deletes the baseline habit", () => {
@@ -730,10 +735,10 @@ describe("mergePulledSnapshot habit matrix", () => {
         });
         const merged = mergePulledSnapshot(record, snapshot(), NOW);
         expect(merged.record.habits.h1.name).toBe("Local");
-        expect(merged.record.habitUpdatedAt.h1).toBe(T2);
-        expect(merged.pendingCount).toBe(1);
+        expect(merged.record.habitUpdatedAt.h1).toBe(C2);
+        expect(pendingRecordKeys(merged.record).size).toBe(1);
         expect(buildPushPlan(merged.record, NOW).habitUpserts).toEqual([
-            { value: H("h1", { name: "Local" }), updatedAt: T2 },
+            { value: H("h1", { name: "Local" }), updatedAt: C2 },
         ]);
     });
 
@@ -744,8 +749,8 @@ describe("mergePulledSnapshot habit matrix", () => {
         });
         const merged = mergePulledSnapshot(record, base, NOW);
         expect(merged.record.habits.h1.name).toBe("Local");
-        expect(merged.pendingCount).toBe(1);
-        expect(timestampMs(merged.record.habitUpdatedAt.h1)).toBeGreaterThan(timestampMs(T1));
+        expect(pendingRecordKeys(merged.record).size).toBe(1);
+        expect(compareTimestamps(merged.record.habitUpdatedAt.h1, T1)).toBe(1);
     });
 
     it("sends a changed unstamped habit with a recovered Edit time when building the push plan", () => {
@@ -754,11 +759,11 @@ describe("mergePulledSnapshot habit matrix", () => {
         });
         const plan = buildPushPlan(record, NOW);
         expect(plan.habitUpserts).toEqual([
-            { value: H("h1", { name: "Changed but unstamped" }), updatedAt: NOW.toISOString() },
+            { value: H("h1", { name: "Changed but unstamped" }), updatedAt: nowTimestamp(NOW) },
         ]);
         expect(plan.acknowledged.habitUpserts.h1).toEqual({
             value: H("h1", { name: "Changed but unstamped" }),
-            updatedAt: NOW.toISOString(),
+            updatedAt: nowTimestamp(NOW),
         });
     });
 });
@@ -782,7 +787,7 @@ describe("habit completion union", () => {
         const merged = mergePulledSnapshot(record, remote, NOW);
         expect(Object.keys(merged.record.habitCompletions).sort()).toEqual(["c0", "c1", "c2"]);
         expect(merged.record.habitCompletions.c0.updatedAt).toBe(T3); // remote same-id wins
-        expect(merged.pendingCount).toBe(1); // only the locally-new c1 stays pending
+        expect(pendingRecordKeys(merged.record).size).toBe(1); // only the locally-new c1 stays pending
 
         const plan = buildPushPlan(merged.record, NOW);
         expect(plan.habitCompletionUpserts).toEqual([HC("c1", "h1", { bucket: "2026-01-02" })]);
@@ -800,7 +805,7 @@ describe("habit completion union", () => {
         expect(Object.keys(merged.record.habitCompletions)).toEqual(["cA"]);
         expect(merged.record.habitCompletions.cA.id).toBe("cA");
         expect(merged.record.habitCompletions.cB).toBeUndefined();
-        expect(merged.pendingCount).toBe(0);
+        expect(pendingRecordKeys(merged.record).size).toBe(0);
         expect(buildPushPlan(merged.record, NOW).habitCompletionUpserts).toEqual([]);
     });
 
@@ -814,7 +819,7 @@ describe("habit completion union", () => {
         const merged = mergePulledSnapshot(record, base, NOW);
         expect(merged.record.habitCompletions.c1).toBeUndefined();
         expect(merged.record.habitCompletionTombstones.c1).toEqual({ id: "c1", deletedAt: T2 });
-        expect(merged.pendingCount).toBe(1);
+        expect(pendingRecordKeys(merged.record).size).toBe(1);
         expect(buildPushPlan(merged.record, NOW).habitCompletionTombstones).toEqual([{ id: "c1", deletedAt: T2 }]);
     });
 
@@ -827,7 +832,7 @@ describe("habit completion union", () => {
 
         const merged = mergePulledSnapshot(record, snapshot(), NOW);
         expect(merged.record.habitCompletionTombstones.c1).toBeUndefined();
-        expect(merged.pendingCount).toBe(0);
+        expect(pendingRecordKeys(merged.record).size).toBe(0);
         expect(buildPushPlan(merged.record, NOW).habitCompletionTombstones).toEqual([]);
     });
 
@@ -859,7 +864,7 @@ describe("habit completion union", () => {
         expect(merged.record.habitCompletions.c1.id).toBe("c1");
         expect(merged.record.habitCompletions.c2.id).toBe("c2");
         expect(merged.record.habitCompletionTombstones).toEqual({});
-        expect(merged.pendingCount).toBe(0);
+        expect(pendingRecordKeys(merged.record).size).toBe(0);
 
         const plan = buildPushPlan(merged.record, NOW);
         expect(plan.habitTombstones).toEqual([]);
@@ -881,14 +886,14 @@ describe("habit completion union", () => {
 
         const merged = mergePulledSnapshot(record, remote, NOW);
         expect(merged.record.habits.h1).toBeUndefined();
-        expect(merged.record.habitTombstones.h1).toEqual({ id: "h1", deletedAt: T2 });
+        expect(merged.record.habitTombstones.h1).toEqual({ id: "h1", deletedAt: C2 });
         // The cascade provenance survives the merge so the RPC can gate the
         // identity delete against the parent habit.
         expect(merged.record.habitCompletionTombstones.c1).toEqual({ id: "c1", deletedAt: T2, habitId: "h1" });
-        expect(merged.pendingCount).toBe(2); // habit tombstone + completion tombstone
+        expect(pendingRecordKeys(merged.record).size).toBe(2); // habit tombstone + completion tombstone
 
         const plan = buildPushPlan(merged.record, NOW);
-        expect(plan.habitTombstones).toEqual([{ id: "h1", deletedAt: T2 }]);
+        expect(plan.habitTombstones).toEqual([{ id: "h1", deletedAt: C2 }]);
         expect(plan.habitCompletionTombstones).toEqual([{ id: "c1", deletedAt: T2, habitId: "h1" }]);
         expect(plan.acknowledged.habitCompletionTombstones.c1).toEqual({ deletedAt: T2, habitId: "h1" });
     });
@@ -915,7 +920,7 @@ describe("habit completion union", () => {
         // pending even though the habit survived.
         expect(merged.record.habitCompletionTombstones.c1).toEqual({ id: "c1", deletedAt: T2 });
         expect(merged.record.habitCompletions.c1).toBeUndefined();
-        expect(merged.pendingCount).toBe(1);
+        expect(pendingRecordKeys(merged.record).size).toBe(1);
         expect(buildPushPlan(merged.record, NOW).habitCompletionTombstones).toEqual([{ id: "c1", deletedAt: T2 }]);
     });
 });
@@ -937,7 +942,7 @@ describe("singleton whole-row merges", () => {
         expect(merged.record.state.settings.work_minutes).toBe(30);
         expect(merged.record.state.settings.start_of_day).toBe("06:30");
         expect(merged.record.settingsUpdatedAt).toBeNull();
-        expect(merged.pendingCount).toBe(0);
+        expect(pendingRecordKeys(merged.record).size).toBe(0);
         expect(buildPushPlan(merged.record, NOW).settings).toBeNull();
     });
 
@@ -950,11 +955,11 @@ describe("singleton whole-row merges", () => {
 
         const merged = mergePulledSnapshot(record, remote, NOW);
         expect(merged.record.state.settings).toEqual(localSettings);
-        expect(merged.record.settingsUpdatedAt).toBe(T2);
-        expect(merged.pendingCount).toBe(1);
+        expect(merged.record.settingsUpdatedAt).toBe(C2);
+        expect(pendingRecordKeys(merged.record).size).toBe(1);
 
         const plan = buildPushPlan(merged.record, NOW);
-        expect(plan.settings).toEqual({ value: localSettings, updatedAt: T2 });
+        expect(plan.settings).toEqual({ value: localSettings, updatedAt: C2 });
     });
 
     it("resolves a settings conflict by updated_at with remote winning ties", () => {
@@ -969,7 +974,7 @@ describe("singleton whole-row merges", () => {
         const merged = mergePulledSnapshot(local, remoteNewer, NOW);
         expect(merged.record.state.settings.work_minutes).toBe(30);
         expect(merged.record.settingsUpdatedAt).toBeNull();
-        expect(merged.pendingCount).toBe(0);
+        expect(pendingRecordKeys(merged.record).size).toBe(0);
 
         // Local stamp newer than remote wins.
         const localNewer = recordFromBaseline(base, {
@@ -981,9 +986,9 @@ describe("singleton whole-row merges", () => {
         });
         const merged2 = mergePulledSnapshot(localNewer, remoteOlder, NOW);
         expect(merged2.record.state.settings).toEqual(localSettings);
-        expect(merged2.record.settingsUpdatedAt).toBe(T3);
-        expect(merged2.pendingCount).toBe(1);
-        expect(buildPushPlan(merged2.record, NOW).settings).toEqual({ value: localSettings, updatedAt: T3 });
+        expect(merged2.record.settingsUpdatedAt).toBe(C3);
+        expect(pendingRecordKeys(merged2.record).size).toBe(1);
+        expect(buildPushPlan(merged2.record, NOW).settings).toEqual({ value: localSettings, updatedAt: C3 });
 
         // Exact tie chooses remote.
         const tied = snapshot({
@@ -1004,7 +1009,7 @@ describe("singleton whole-row merges", () => {
         const merged = mergePulledSnapshot(record, absent, NOW);
         expect(merged.record.state.settings).toEqual(defaultAppState().settings);
         expect(merged.record.settingsUpdatedAt).toBeNull();
-        expect(merged.pendingCount).toBe(0);
+        expect(pendingRecordKeys(merged.record).size).toBe(0);
         expect(buildPushPlan(merged.record, NOW).settings).toBeNull();
     });
 
@@ -1021,9 +1026,9 @@ describe("singleton whole-row merges", () => {
 
         const merged = mergePulledSnapshot(record, absent, NOW);
         expect(merged.record.state.settings).toEqual(localSettings);
-        expect(merged.record.settingsUpdatedAt).toBe(T2);
-        expect(merged.pendingCount).toBe(1);
-        expect(buildPushPlan(merged.record, NOW).settings).toEqual({ value: localSettings, updatedAt: T2 });
+        expect(merged.record.settingsUpdatedAt).toBe(C2);
+        expect(pendingRecordKeys(merged.record).size).toBe(1);
+        expect(buildPushPlan(merged.record, NOW).settings).toEqual({ value: localSettings, updatedAt: C2 });
     });
 
     it("merges PM as a whole-row singleton and keeps its timestamp", () => {
@@ -1041,7 +1046,7 @@ describe("singleton whole-row merges", () => {
         const merged = mergePulledSnapshot(record, remotePm, NOW);
         expect(merged.record.pmState).toEqual({ ...pm });
         expect(merged.record.pmUpdatedAt).toBeNull();
-        expect(merged.pendingCount).toBe(0);
+        expect(pendingRecordKeys(merged.record).size).toBe(0);
         expect(buildPushPlan(merged.record, NOW).pmState).toBeNull();
     });
 });
@@ -1066,7 +1071,7 @@ describe("log union, ordering, and tombstones", () => {
 
         const merged = mergePulledSnapshot(record, remote, NOW);
         expect(merged.record.state.logs.map((log) => log.id)).toEqual(["log-1", "log-0", "log-2"]);
-        expect(merged.pendingCount).toBe(1);
+        expect(pendingRecordKeys(merged.record).size).toBe(1);
 
         const plan = buildPushPlan(merged.record, NOW);
         // Only the locally-new log is pushed; the remote-adopted log is already in the baseline.
@@ -1085,7 +1090,7 @@ describe("log union, ordering, and tombstones", () => {
         const merged = mergePulledSnapshot(record, remote, NOW);
         expect(merged.record.state.logs).toHaveLength(0);
         expect(merged.record.logTombstones["log-0"]).toEqual({ id: "log-0", deletedAt: T2 });
-        expect(merged.pendingCount).toBe(1);
+        expect(pendingRecordKeys(merged.record).size).toBe(1);
         expect(buildPushPlan(merged.record, NOW).logTombstones).toEqual([{ id: "log-0", deletedAt: T2 }]);
     });
 
@@ -1099,7 +1104,7 @@ describe("log union, ordering, and tombstones", () => {
 
         const merged = mergePulledSnapshot(record, remote, NOW);
         expect(merged.record.logTombstones["log-0"]).toBeUndefined();
-        expect(merged.pendingCount).toBe(0);
+        expect(pendingRecordKeys(merged.record).size).toBe(0);
         expect(buildPushPlan(merged.record, NOW).logTombstones).toEqual([]);
     });
 
@@ -1114,7 +1119,7 @@ describe("log union, ordering, and tombstones", () => {
         const merged = mergePulledSnapshot(record, remote, NOW);
         expect(merged.record.state.logs).toHaveLength(0);
         expect(merged.record.logTombstones["log-remote"]).toEqual({ id: "log-remote", deletedAt: T2 });
-        expect(merged.pendingCount).toBe(1);
+        expect(pendingRecordKeys(merged.record).size).toBe(1);
     });
 });
 
@@ -1149,8 +1154,8 @@ describe("full wipe", () => {
         expect(merged.record.lastSynced).toBe(remote);
         // PM merges normally and survives the wipe.
         expect(merged.record.pmState).toEqual({ ...pm });
-        expect(merged.record.pmUpdatedAt).toBe("2026-01-04T00:00:00.000Z");
-        expect(merged.pendingCount).toBe(2); // wipe + PM
+        expect(merged.record.pmUpdatedAt).toBe("2026-01-04T00:00:00.000000Z");
+        expect(pendingRecordKeys(merged.record).size).toBe(2); // wipe + PM
 
         const plan = buildPushPlan(merged.record, NOW);
         expect(plan.fullWipe).toBe(true);
@@ -1163,7 +1168,7 @@ describe("full wipe", () => {
             updatedAt: W,
             newGeneration: true,
         });
-        expect(plan.pmState).toEqual({ value: { ...pm }, updatedAt: "2026-01-04T00:00:00.000Z" });
+        expect(plan.pmState).toEqual({ value: { ...pm }, updatedAt: "2026-01-04T00:00:00.000000Z" });
         expect(plan.acknowledged.fullWipe).toEqual({ createdAt: W });
 
         // After a successful wipe push the marker and default stamps clear.
@@ -1189,7 +1194,7 @@ describe("full wipe", () => {
         });
         const merged = mergePulledSnapshot(record, snapshot(), NOW);
         expect(merged.record.pmState).toBeNull();
-        expect(merged.pendingCount).toBe(1);
+        expect(pendingRecordKeys(merged.record).size).toBe(1);
         expect(buildPushPlan(merged.record, NOW).pmState).toBeNull();
     });
 
@@ -1221,18 +1226,18 @@ describe("full wipe", () => {
         expect(merged.record.habits.h2.name).toBe("New");
         expect(merged.record.habitCompletions.c2.bucket).toBe("2026-01-02");
         // wipe (1) + h1 rename + h2 creation (2) + new completion c2 (1).
-        expect(merged.pendingCount).toBe(4);
+        expect(pendingRecordKeys(merged.record).size).toBe(4);
 
         const plan = buildPushPlan(merged.record, NOW);
         expect(plan.fullWipe).toBe(true);
         expect(plan.habitUpserts).toEqual([
-            { value: H("h1", { name: "Renamed", updatedAt: T2 }), updatedAt: T2 },
-            { value: H("h2", { name: "New" }), updatedAt: T2 },
+            { value: H("h1", { name: "Renamed", updatedAt: C2 }), updatedAt: C2 },
+            { value: H("h2", { name: "New" }), updatedAt: C2 },
         ]);
         expect(plan.habitCompletionUpserts).toEqual([HC("c2", "h1", { bucket: "2026-01-02" })]);
         expect(plan.acknowledged.habitUpserts.h1).toEqual({
-            value: H("h1", { name: "Renamed", updatedAt: T2 }),
-            updatedAt: T2,
+            value: H("h1", { name: "Renamed", updatedAt: C2 }),
+            updatedAt: C2,
         });
 
         // The pushed wipe baseline keeps habits/completions and clears only
@@ -1286,14 +1291,14 @@ describe("live-timer protection", () => {
 
         const merged = mergePulledSnapshot(record, remote, NOW);
         expect(merged.record.state.timer).toEqual(runningTimer);
-        expect(merged.record.timerUpdatedAt).toBe(T2);
+        expect(merged.record.timerUpdatedAt).toBe(C2);
         expect(merged.record.timerCompleted).toBe(false);
         // Tasks still merge while the timer is protected.
         expect(merged.record.state.tasks.t1.name).toBe("Remote");
-        expect(merged.pendingCount).toBe(1); // only the protected timer
+        expect(pendingRecordKeys(merged.record).size).toBe(1); // only the protected timer
 
         const plan = buildPushPlan(merged.record, NOW);
-        expect(plan.timerState).toEqual({ value: timerSlice(runningTimer), updatedAt: T2, newGeneration: true });
+        expect(plan.timerState).toEqual({ value: timerSlice(runningTimer), updatedAt: C2, newGeneration: true });
         expect(plan.taskUpserts).toEqual([]);
     });
 
@@ -1307,7 +1312,7 @@ describe("live-timer protection", () => {
         const merged = mergePulledSnapshot(record, remote, NOW);
         expect(merged.record.state.timer).toEqual(remoteTimer);
         expect(merged.record.timerUpdatedAt).toBeNull();
-        expect(merged.pendingCount).toBe(0);
+        expect(pendingRecordKeys(merged.record).size).toBe(0);
     });
 
     it("does not protect an expired timer against a newer remote row", () => {
@@ -1320,7 +1325,7 @@ describe("live-timer protection", () => {
         const merged = mergePulledSnapshot(record, remote, NOW);
         expect(merged.record.state.timer).toEqual(remoteTimer);
         expect(merged.record.timerUpdatedAt).toBeNull();
-        expect(merged.pendingCount).toBe(0);
+        expect(pendingRecordKeys(merged.record).size).toBe(0);
     });
 
     it("does not retain an expired timer when the remote timer row was removed", () => {
@@ -1344,8 +1349,8 @@ describe("live-timer protection", () => {
 
         const merged = mergePulledSnapshot(record, remote, NOW);
         expect(merged.record.state.timer).toEqual(runningTimer);
-        expect(merged.record.timerUpdatedAt).toBe(T2);
-        expect(merged.pendingCount).toBe(1);
+        expect(merged.record.timerUpdatedAt).toBe(C2);
+        expect(pendingRecordKeys(merged.record).size).toBe(1);
     });
 
     it("does not report a live local timer as pending when the pull only reorders JSON keys", () => {
@@ -1377,7 +1382,7 @@ describe("live-timer protection", () => {
         const merged = mergePulledSnapshot(record, remote, NOW);
         expect(merged.record.state.timer).toEqual(runningTimer);
         expect(merged.record.timerUpdatedAt).toBeNull();
-        expect(merged.pendingCount).toBe(0);
+        expect(pendingRecordKeys(merged.record).size).toBe(0);
         expect(() => buildPushPlan(merged.record, NOW)).not.toThrow();
     });
 });
@@ -1387,6 +1392,16 @@ describe("buildPushPlan and commit", () => {
         expect(() => buildPushPlan(uninitializedRecord(), NOW)).toThrow(MergeError);
         expect(() => buildPushPlan(uninitializedRecord(), NOW)).toThrow(/bootstrap/);
         expect(() => buildPushPlan(uninitializedRecord({ initialized: true, lastSynced: null }), NOW)).toThrow(/bootstrap/);
+
+        // The badge rule never throws and is empty before bootstrap, even with
+        // staged edits and a journal entry.
+        const staged = uninitializedRecord({
+            state: { ...defaultAppState(), tasks: { t1: T("t1") } },
+            taskUpdatedAt: { t1: T2 },
+            pendingCompletions: [completionFixture()],
+        });
+        expect(pendingRecordKeys(staged).size).toBe(0);
+        expect(pendingRecordKeys(uninitializedRecord({ initialized: true, lastSynced: null })).size).toBe(0);
     });
 
     it("produces identical retry plans and idempotent commits", () => {
@@ -1413,7 +1428,7 @@ describe("buildPushPlan and commit", () => {
         expect(plan1.logUpserts).toHaveLength(1);
         expect(plan1.settings).toEqual({
             value: { work_minutes: 50, short_break_minutes: 5, long_break_minutes: 20, segment_length: 4, start_of_day: "00:00", end_of_day: "22:00" },
-            updatedAt: T2,
+            updatedAt: C2,
         });
 
         const pushed = snapshot({
@@ -1469,7 +1484,7 @@ describe("buildPushPlan and commit", () => {
 
         const committed = commitAcknowledgedPush(record, accepted, pushedSnapshotFromPlan(record, accepted));
         // Accepted: t2 is uploaded and its Edit time cleared.
-        expect(committed.lastSynced!.tasks.t2).toEqual({ value: T("t2", { name: "New" }), updatedAt: T2 });
+        expect(committed.lastSynced!.tasks.t2).toEqual({ value: T("t2", { name: "New" }), updatedAt: C2 });
         // Excluded: old Last-synced copies and Edit times/tombstones survive.
         expect(committed.lastSynced!.tasks.t1).toEqual(base.tasks.t1);
         expect(committed.lastSynced!.habits.h1).toEqual(base.habits.h1);
@@ -1486,11 +1501,11 @@ describe("buildPushPlan and commit", () => {
         await store.update("owner-a", () => committed);
         expect(store.pendingCount("owner-a")).toBe(5);
         const retry = buildPushPlan(committed, NOW);
-        expect(retry.taskUpserts).toEqual([{ value: T("t1", { name: "Local" }), updatedAt: T2 }]);
-        expect(retry.habitUpserts).toEqual([{ value: H("h1", { name: "Local" }), updatedAt: T2 }]);
+        expect(retry.taskUpserts).toEqual([{ value: T("t1", { name: "Local" }), updatedAt: C2 }]);
+        expect(retry.habitUpserts).toEqual([{ value: H("h1", { name: "Local" }), updatedAt: C2 }]);
         expect(retry.logUpserts).toEqual([LOG("log-1")]);
         expect(retry.todoTombstones).toEqual([{ id: "td1", deletedAt: T2 }]);
-        expect(retry.settings?.updatedAt).toBe(T2);
+        expect(retry.settings?.updatedAt).toBe(C2);
     });
 
     it("returns the plan unchanged when the server accepted everything", () => {
@@ -1501,6 +1516,25 @@ describe("buildPushPlan and commit", () => {
         });
         const plan = buildPushPlan(record, NOW);
         expect(withoutRejected(plan, { rejectedOlder: [], failed: [] })).toBe(plan);
+    });
+
+    it("acknowledges a task upsert and the settings row through independent copies", () => {
+        const base = snapshot();
+        const record = recordFromBaseline(base, {
+            state: {
+                ...recordFromBaseline(base).state,
+                tasks: { t1: T("t1", { name: "Local" }) },
+                settings: { work_minutes: 50, short_break_minutes: 5, long_break_minutes: 20, segment_length: 4, start_of_day: "00:00", end_of_day: "22:00" },
+            },
+            taskUpdatedAt: { t1: T2 },
+            settingsUpdatedAt: T2,
+        });
+
+        const plan = buildPushPlan(record, NOW);
+        expect(plan.acknowledged.taskUpserts.t1).toEqual(plan.taskUpserts[0]);
+        expect(plan.acknowledged.taskUpserts.t1).not.toBe(plan.taskUpserts[0]);
+        expect(plan.acknowledged.settings).toEqual(plan.settings);
+        expect(plan.acknowledged.settings).not.toBe(plan.settings);
     });
 
     it("leaves an edit made after the plan was built pending against the new baseline", () => {
@@ -1559,7 +1593,7 @@ describe("buildPushPlan and commit", () => {
             habitUpdatedAt: { h1: T2 },
         });
         const plan = buildPushPlan(record, NOW);
-        expect(plan.habitUpserts).toEqual([{ value: H("h1", { name: "Local" }), updatedAt: T2 }]);
+        expect(plan.habitUpserts).toEqual([{ value: H("h1", { name: "Local" }), updatedAt: C2 }]);
 
         // A concurrent edit that lands after the plan was built must not be
         // cleared even though the old value was acknowledged.
@@ -1636,21 +1670,21 @@ describe("missing or unreadable Edit-time recovery", () => {
             state: { ...recordFromBaseline(recoveryBase).state, tasks: { t1: T("t1", { name: "Local" }) } },
         });
         expect(buildPushPlan(record, NOW).taskUpserts).toEqual([
-            { value: T("t1", { name: "Local" }), updatedAt: NOW.toISOString() },
+            { value: T("t1", { name: "Local" }), updatedAt: nowTimestamp(NOW) },
         ]);
     });
 
     it("recovers a changed unstamped habit with the sync's Edit time", () => {
         const record = fromRecoveryBase({ habits: { h1: H("h1", { name: "Local" }) } });
         expect(buildPushPlan(record, NOW).habitUpserts).toEqual([
-            { value: H("h1", { name: "Local" }), updatedAt: NOW.toISOString() },
+            { value: H("h1", { name: "Local" }), updatedAt: nowTimestamp(NOW) },
         ]);
     });
 
     it("recovers a changed unstamped to-do with the sync's Edit time", () => {
         const record = fromRecoveryBase({ todos: { td1: TD("td1", { title: "Local" }) } });
         expect(buildPushPlan(record, NOW).todoUpserts).toEqual([
-            { value: TD("td1", { title: "Local" }), updatedAt: NOW.toISOString() },
+            { value: TD("td1", { title: "Local" }), updatedAt: nowTimestamp(NOW) },
         ]);
     });
 
@@ -1658,7 +1692,7 @@ describe("missing or unreadable Edit-time recovery", () => {
         const local = PA("pet-a", T2);
         const record = fromRecoveryBase({ petActivityRecords: { "pet-a": local } });
         expect(buildPushPlan(record, NOW).petActivityUpserts).toEqual([
-            { value: local, updatedAt: NOW.toISOString() },
+            { value: local, updatedAt: nowTimestamp(NOW) },
         ]);
     });
 
@@ -1667,7 +1701,7 @@ describe("missing or unreadable Edit-time recovery", () => {
         const record = recordFromBaseline(withProfile, { petProfile: PP("Mochi") });
         expect(buildPushPlan(record, NOW).petProfile).toEqual({
             value: PP("Mochi"),
-            updatedAt: NOW.toISOString(),
+            updatedAt: nowTimestamp(NOW),
         });
     });
 
@@ -1679,7 +1713,7 @@ describe("missing or unreadable Edit-time recovery", () => {
         });
         expect(buildPushPlan(record, NOW).settings).toEqual({
             value: localSettings,
-            updatedAt: NOW.toISOString(),
+            updatedAt: nowTimestamp(NOW),
         });
     });
 
@@ -1694,7 +1728,7 @@ describe("missing or unreadable Edit-time recovery", () => {
         });
         expect(buildPushPlan(record, NOW).timerState).toEqual({
             value: { active_task: "t1", current_cycle_pomodoros: 1, timer: null },
-            updatedAt: NOW.toISOString(),
+            updatedAt: nowTimestamp(NOW),
             newGeneration: true,
         });
     });
@@ -1704,15 +1738,15 @@ describe("missing or unreadable Edit-time recovery", () => {
         const record = fromRecoveryBase({ pmState: localPm, pmUpdatedAt: null });
         expect(buildPushPlan(record, NOW).pmState).toEqual({
             value: localPm,
-            updatedAt: NOW.toISOString(),
+            updatedAt: nowTimestamp(NOW),
         });
     });
 
-    it("uses one millisecond past the Last-synced copy when the clock is behind it", () => {
+    it("uses one microsecond past the Last-synced copy when the clock is behind it", () => {
         const behind = new Date("2025-12-31T00:00:00.000Z");
         const record = fromRecoveryBase({ habits: { h1: H("h1", { name: "Local" }) } });
         expect(buildPushPlan(record, behind).habitUpserts).toEqual([
-            { value: H("h1", { name: "Local" }), updatedAt: "2026-01-01T00:00:00.001Z" },
+            { value: H("h1", { name: "Local" }), updatedAt: "2026-01-01T00:00:00.000001Z" },
         ]);
     });
 
@@ -1730,7 +1764,7 @@ describe("missing or unreadable Edit-time recovery", () => {
         const plan = buildPushPlan(record, NOW);
         expect(plan.fullWipe).toBe(true);
         expect(plan.habitUpserts).toEqual([
-            { value: H("h1", { name: "Renamed" }), updatedAt: NOW.toISOString() },
+            { value: H("h1", { name: "Renamed" }), updatedAt: nowTimestamp(NOW) },
         ]);
     });
 
@@ -1767,11 +1801,11 @@ describe("missing or unreadable Edit-time recovery", () => {
         expect(merged.record.habits.h9.name).toBe("New habit");
         expect(merged.record.todos.td9.title).toBe("New todo");
         expect(merged.record.petActivityRecords["pet-9"]).toEqual(PA("pet-9", T2));
-        expect(merged.record.taskUpdatedAt.t9).toBe(NOW.toISOString());
-        expect(merged.record.habitUpdatedAt.h9).toBe(NOW.toISOString());
-        expect(merged.record.todoUpdatedAt.td9).toBe(NOW.toISOString());
-        expect(merged.record.petActivityUpdatedAt["pet-9"]).toBe(NOW.toISOString());
-        expect(merged.pendingCount).toBe(4);
+        expect(merged.record.taskUpdatedAt.t9).toBe(nowTimestamp(NOW));
+        expect(merged.record.habitUpdatedAt.h9).toBe(nowTimestamp(NOW));
+        expect(merged.record.todoUpdatedAt.td9).toBe(nowTimestamp(NOW));
+        expect(merged.record.petActivityUpdatedAt["pet-9"]).toBe(nowTimestamp(NOW));
+        expect(pendingRecordKeys(merged.record).size).toBe(4);
     });
 
     it("treats an unreadable stored task stamp as missing when building the push plan", () => {
@@ -1780,7 +1814,7 @@ describe("missing or unreadable Edit-time recovery", () => {
             taskUpdatedAt: { t1: "not-a-date" },
         });
         expect(buildPushPlan(record, NOW).taskUpserts).toEqual([
-            { value: T("t1", { name: "Local" }), updatedAt: NOW.toISOString() },
+            { value: T("t1", { name: "Local" }), updatedAt: nowTimestamp(NOW) },
         ]);
     });
 
@@ -1805,14 +1839,14 @@ describe("missing or unreadable Edit-time recovery", () => {
         });
         const plan = buildPushPlan(record, NOW);
         expect(plan.taskUpserts).toEqual([
-            { value: T("t1", { name: "Local" }), updatedAt: NOW.toISOString() },
+            { value: T("t1", { name: "Local" }), updatedAt: nowTimestamp(NOW) },
         ]);
 
         const committed = commitAcknowledgedPush(record, plan, pushedSnapshotFromPlan(record, plan));
         expect(committed.taskUpdatedAt.t1).toBeUndefined();
         expect(committed.lastSynced?.tasks.t1).toEqual({
             value: T("t1", { name: "Local" }),
-            updatedAt: NOW.toISOString(),
+            updatedAt: nowTimestamp(NOW),
         });
         const second = buildPushPlan(committed, NOW);
         expect(second.taskUpserts).toEqual([]);
@@ -1827,7 +1861,7 @@ describe("missing or unreadable Edit-time recovery", () => {
         const record = fromRecoveryBase({ habits: { h1: H("h1", { name: "Local" }) } });
         const plan = buildPushPlan(record, NOW);
         expect(plan.habitUpserts).toEqual([
-            { value: H("h1", { name: "Local" }), updatedAt: NOW.toISOString() },
+            { value: H("h1", { name: "Local" }), updatedAt: nowTimestamp(NOW) },
         ]);
         // The recovered Edit time rides only the row builder's stamp; the
         // stored value keeps the habit's own updatedAt so the acknowledgement
@@ -1848,12 +1882,12 @@ describe("missing or unreadable Edit-time recovery", () => {
         });
         const plan = buildPushPlan(record, NOW);
         expect(plan.taskUpserts).toEqual([
-            { value: T("t1", { name: "Local" }), updatedAt: NOW.toISOString() },
+            { value: T("t1", { name: "Local" }), updatedAt: nowTimestamp(NOW) },
         ]);
 
         const committed = commitAcknowledgedPush(record, plan, pushedSnapshotFromPlan(record, plan));
         expect(committed.taskUpdatedAt.t1).toBeUndefined();
-        expect(committed.lastSynced?.tasks.t1?.updatedAt).toBe(NOW.toISOString());
+        expect(committed.lastSynced?.tasks.t1?.updatedAt).toBe(nowTimestamp(NOW));
         expect(isPlanNonEmpty(buildPushPlan(committed, NOW))).toBe(false);
     });
 
@@ -1865,11 +1899,11 @@ describe("missing or unreadable Edit-time recovery", () => {
             goalUpdatedAt: { g1: "not-a-date" },
         });
         const plan = buildPushPlan(record, NOW);
-        expect(plan.goalUpserts).toEqual([{ value: local, updatedAt: NOW.toISOString() }]);
+        expect(plan.goalUpserts).toEqual([{ value: local, updatedAt: nowTimestamp(NOW) }]);
 
         const committed = commitAcknowledgedPush(record, plan, pushedSnapshotFromPlan(record, plan));
         expect(committed.goalUpdatedAt.g1).toBeUndefined();
-        expect(committed.lastSynced?.goals.g1?.updatedAt).toBe(NOW.toISOString());
+        expect(committed.lastSynced?.goals.g1?.updatedAt).toBe(nowTimestamp(NOW));
         expect(isPlanNonEmpty(buildPushPlan(committed, NOW))).toBe(false);
     });
 });
@@ -1884,9 +1918,9 @@ describe("unstamped versioned collection edits", () => {
         const merged = mergePulledSnapshot(record, base, NOW);
 
         expect(merged.record.goals.g1).toEqual(local);
-        expect(merged.record.goalUpdatedAt.g1).toBe(NOW.toISOString());
+        expect(merged.record.goalUpdatedAt.g1).toBe(nowTimestamp(NOW));
         expect(buildPushPlan(merged.record, NOW).goalUpserts).toEqual([
-            { value: local, updatedAt: NOW.toISOString() },
+            { value: local, updatedAt: nowTimestamp(NOW) },
         ]);
     });
 
@@ -1898,9 +1932,9 @@ describe("unstamped versioned collection edits", () => {
         const merged = mergePulledSnapshot(record, remote, NOW);
 
         expect(merged.record.goals.g1).toEqual(local);
-        expect(merged.record.goalUpdatedAt.g1).toBe(NOW.toISOString());
+        expect(merged.record.goalUpdatedAt.g1).toBe(nowTimestamp(NOW));
         expect(buildPushPlan(merged.record, NOW).goalUpserts).toEqual([
-            { value: local, updatedAt: NOW.toISOString() },
+            { value: local, updatedAt: nowTimestamp(NOW) },
         ]);
     });
 
@@ -1911,9 +1945,9 @@ describe("unstamped versioned collection edits", () => {
         const merged = mergePulledSnapshot(record, snapshot(), NOW);
 
         expect(merged.record.goals.g1).toEqual(local);
-        expect(merged.record.goalUpdatedAt.g1).toBe(NOW.toISOString());
+        expect(merged.record.goalUpdatedAt.g1).toBe(nowTimestamp(NOW));
         expect(buildPushPlan(merged.record, NOW).goalUpserts).toEqual([
-            { value: local, updatedAt: NOW.toISOString() },
+            { value: local, updatedAt: nowTimestamp(NOW) },
         ]);
     });
 
@@ -1938,9 +1972,9 @@ describe("unreadable local tombstone stamps", () => {
 
         const merged = mergePulledSnapshot(record, base, NOW);
 
-        expect(merged.record.taskTombstones.t1).toEqual({ id: "t1", deletedAt: "garbage" });
+        expect(merged.record.taskTombstones.t1).toEqual({ id: "t1", deletedAt: nowTimestamp(NOW) });
         expect(buildPushPlan(merged.record, NOW).taskTombstones).toEqual([
-            { id: "t1", deletedAt: "garbage" },
+            { id: "t1", deletedAt: nowTimestamp(NOW) },
         ]);
     });
 
@@ -1953,9 +1987,9 @@ describe("unreadable local tombstone stamps", () => {
 
         const merged = mergePulledSnapshot(record, base, NOW);
 
-        expect(merged.record.goalTombstones.g1).toEqual({ id: "g1", deletedAt: "garbage" });
+        expect(merged.record.goalTombstones.g1).toEqual({ id: "g1", deletedAt: nowTimestamp(NOW) });
         expect(buildPushPlan(merged.record, NOW).goalTombstones).toEqual([
-            { id: "g1", deletedAt: "garbage" },
+            { id: "g1", deletedAt: nowTimestamp(NOW) },
         ]);
     });
 });
@@ -1985,13 +2019,13 @@ describe("first-pull bootstrap merge", () => {
         expect(merged.record.state.tasks.t1.name).toBe("Remote");
         expect(merged.record.state.tasks.t2.name).toBe("Local");
         expect(merged.record.state.settings.work_minutes).toBe(50);
-        expect(merged.pendingCount).toBe(2); // local task + local settings
+        expect(pendingRecordKeys(merged.record).size).toBe(2); // local task + local settings
 
         const plan = buildPushPlan(merged.record, NOW);
-        expect(plan.taskUpserts).toEqual([{ value: T("t2", { name: "Local" }), updatedAt: T2 }]);
+        expect(plan.taskUpserts).toEqual([{ value: T("t2", { name: "Local" }), updatedAt: C2 }]);
         expect(plan.settings).toEqual({
             value: { work_minutes: 50, short_break_minutes: 5, long_break_minutes: 20, segment_length: 4, start_of_day: "00:00", end_of_day: "22:00" },
-            updatedAt: T2,
+            updatedAt: C2,
         });
         expect(plan.fullWipe).toBe(false);
     });
@@ -2010,13 +2044,13 @@ describe("pending count parity", () => {
         });
 
         const merged = mergePulledSnapshot(record, base, NOW);
-        expect(merged.pendingCount).toBe(3);
+        expect(pendingRecordKeys(merged.record).size).toBe(3);
 
         // Persisting the exact merged record into a real staging store and
         // re-reading it must report the same entity-based pending count.
         const store = new LocalStagingStore(window.localStorage);
         await store.update("owner-a", () => merged.record);
-        expect(store.pendingCount("owner-a")).toBe(merged.pendingCount);
+        expect(store.pendingCount("owner-a")).toBe(pendingRecordKeys(merged.record).size);
     });
 });
 
@@ -2043,7 +2077,7 @@ describe("to-do staged merge", () => {
             todoUpdatedAt: { td1: T2 },
         });
         const plan = buildPushPlan(record, NOW);
-        expect(plan.todoUpserts).toEqual([{ value: record.todos.td1, updatedAt: T2 }]);
+        expect(plan.todoUpserts).toEqual([{ value: record.todos.td1, updatedAt: C2 }]);
         const pushed = snapshot({ todos: { td1: { value: record.todos.td1, updatedAt: T2 } } });
         const committed = commitAcknowledgedPush(record, plan, pushed);
         expect(committed.todoUpdatedAt).toEqual({});
@@ -2091,13 +2125,13 @@ describe("pet staged merge", () => {
         const merged = mergePulledSnapshot(record, base, NOW);
         const plan = buildPushPlan(merged.record, NOW);
 
-        expect(merged.pendingCount).toBe(2);
-        expect(plan.petActivityUpserts).toEqual([{ value: activity, updatedAt: T2 }]);
-        expect(plan.petProfile).toEqual({ value: record.petProfile, updatedAt: T2 });
+        expect(pendingRecordKeys(merged.record).size).toBe(2);
+        expect(plan.petActivityUpserts).toEqual([{ value: activity, updatedAt: C2 }]);
+        expect(plan.petProfile).toEqual({ value: record.petProfile, updatedAt: C2 });
         expect(isPlanNonEmpty(plan)).toBe(true);
 
         const pushed = pushedSnapshotFromPlan(merged.record, plan);
-        expect(pushed.petActivityRecords[activity.id]).toEqual({ value: activity, updatedAt: T2 });
+        expect(pushed.petActivityRecords[activity.id]).toEqual({ value: activity, updatedAt: C2 });
         expect(pushed.petProfile.value?.name).toBe("Mochi");
         const committed = commitAcknowledgedPush(merged.record, plan, pushed);
         expect(committed.petActivityUpdatedAt).toEqual({});
@@ -2106,7 +2140,7 @@ describe("pet staged merge", () => {
 
         const store = new LocalStagingStore(window.localStorage);
         await store.update("owner-a", () => merged.record);
-        expect(store.pendingCount("owner-a")).toBe(merged.pendingCount);
+        expect(store.pendingCount("owner-a")).toBe(pendingRecordKeys(merged.record).size);
     });
 
     it("applies whole-row LWW and keeps a tombstone until remote deletion is observed", () => {
@@ -2120,7 +2154,7 @@ describe("pet staged merge", () => {
         const localWins = mergePulledSnapshot(local, olderRemote, NOW);
         expect(localWins.record.petActivityRecords["pet-a"]).toEqual(localValue);
         expect(localWins.record.petActivityRecords["pet-a"].skillIds).toEqual(["stay", "unknown"]);
-        expect(buildPushPlan(localWins.record, NOW).petActivityUpserts).toEqual([{ value: localValue, updatedAt: T3 }]);
+        expect(buildPushPlan(localWins.record, NOW).petActivityUpserts).toEqual([{ value: localValue, updatedAt: C3 }]);
 
         const newerRemote = snapshot({ petActivityRecords: { "pet-a": { value: PA("pet-a", T3, { activityType: "training", skillIds: ["down"] }), updatedAt: T3_LATER } } });
         const remoteWins = mergePulledSnapshot(local, newerRemote, NOW);
@@ -2133,8 +2167,8 @@ describe("pet staged merge", () => {
         });
         const suppressed = mergePulledSnapshot(deleted, base, NOW);
         expect(suppressed.record.petActivityRecords).toEqual({});
-        expect(suppressed.record.petActivityTombstones["pet-a"]).toEqual({ id: "pet-a", deletedAt: T2 });
-        expect(buildPushPlan(suppressed.record, NOW).petActivityTombstones).toEqual([{ id: "pet-a", deletedAt: T2 }]);
+        expect(suppressed.record.petActivityTombstones["pet-a"]).toEqual({ id: "pet-a", deletedAt: C2 });
+        expect(buildPushPlan(suppressed.record, NOW).petActivityTombstones).toEqual([{ id: "pet-a", deletedAt: C2 }]);
         expect(mergePulledSnapshot(suppressed.record, snapshot(), NOW).record.petActivityTombstones).toEqual({});
     });
 
@@ -2205,7 +2239,7 @@ describe("work-window log identity merge", () => {
         const merged = mergePulledSnapshot(record, snapshot({ logs: { remote: remoteLog } }), NOW);
         expect(merged.record.state.logs).toEqual([local, remoteLog]);
         expect(merged.record.lastSynced?.logs.remote).toEqual(remoteLog);
-        expect(merged.pendingCount).toBe(1);
+        expect(pendingRecordKeys(merged.record).size).toBe(1);
         expect(buildPushPlan(merged.record, NOW).logUpserts).toEqual([local]);
     });
 
@@ -2217,7 +2251,7 @@ describe("work-window log identity merge", () => {
         const merged = mergePulledSnapshot(record, snapshot({ logs: { shared: remoteLog } }), NOW);
         expect(merged.record.state.logs).toEqual([remoteLog]);
         expect(merged.record.lastSynced?.logs.shared).toEqual(remoteLog);
-        expect(merged.pendingCount).toBe(0);
+        expect(pendingRecordKeys(merged.record).size).toBe(0);
         expect(buildPushPlan(merged.record, NOW).logUpserts).toEqual([]);
     });
 });
@@ -2242,7 +2276,7 @@ describe("PM waiting whole-blob merge", () => {
         const expected = winner === "local" ? localPm : remotePm;
         expect(merged.record.pmState).toEqual(expected);
         expect(merged.record.pmState?.tasks.waiting.waiting).toEqual(expected.tasks.waiting.waiting);
-        expect(merged.pendingCount).toBe(winner === "local" ? 1 : 0);
+        expect(pendingRecordKeys(merged.record).size).toBe(winner === "local" ? 1 : 0);
         expect(buildPushPlan(merged.record, NOW).pmState?.value ?? null).toEqual(winner === "local" ? localPm : null);
     });
 });
@@ -2255,7 +2289,7 @@ describe("energy sync domain", () => {
         const row = energy(T2);
         const record = recordFromBaseline(base, { energyEntries: { [T1]: row }, energyUpdatedAt: { [T1]: T2 } });
         const plan = buildPushPlan(record, NOW);
-        expect(plan.energyUpserts).toEqual([{ value: row, updatedAt: T2 }]);
+        expect(plan.energyUpserts).toEqual([{ value: row, updatedAt: C2 }]);
         expect(isPlanNonEmpty(plan)).toBe(true);
         expect(plan.taskUpserts).toEqual([]); expect(plan.logUpserts).toEqual([]);
         const pushed = pushedSnapshotFromPlan(record, plan);
@@ -2338,7 +2372,7 @@ describe("unreadable server Edit times", () => {
             { entity: "goalUpserts", id: "g1", reason: "unreadable_server_edit_time" },
         ]);
         expect(merged.record.goals.g1).toEqual(local);
-        expect(buildPushPlan(merged.record, NOW).goalUpserts).toEqual([{ value: local, updatedAt: T2 }]);
+        expect(buildPushPlan(merged.record, NOW).goalUpserts).toEqual([{ value: local, updatedAt: C2 }]);
     });
 
     it("keeps a locally created unstamped row with no Last-synced copy", () => {
@@ -2349,9 +2383,9 @@ describe("unreadable server Edit times", () => {
         const merged = mergePulledSnapshot(record, remote, NOW);
 
         expect(merged.record.goals.g1).toEqual(local);
-        expect(merged.record.goalUpdatedAt.g1).toBe(NOW.toISOString());
+        expect(merged.record.goalUpdatedAt.g1).toBe(nowTimestamp(NOW));
         expect(buildPushPlan(merged.record, NOW).goalUpserts).toEqual([
-            { value: local, updatedAt: NOW.toISOString() },
+            { value: local, updatedAt: nowTimestamp(NOW) },
         ]);
     });
 
@@ -2366,9 +2400,9 @@ describe("unreadable server Edit times", () => {
         expect(merged.skipped).toEqual([
             { entity: "goalUpserts", id: "g1", reason: "unreadable_server_edit_time" },
         ]);
-        expect(merged.record.goalTombstones.g1).toEqual({ id: "g1", deletedAt: T2 });
+        expect(merged.record.goalTombstones.g1).toEqual({ id: "g1", deletedAt: C2 });
         expect(buildPushPlan(merged.record, NOW).goalTombstones).toEqual([
-            { id: "g1", deletedAt: T2 },
+            { id: "g1", deletedAt: C2 },
         ]);
     });
 
@@ -2391,7 +2425,523 @@ describe("unreadable server Edit times", () => {
         expect(merged.record.state.settings).toEqual(localSettings);
         expect(buildPushPlan(merged.record, NOW).settings).toEqual({
             value: localSettings,
-            updatedAt: NOW.toISOString(),
+            updatedAt: nowTimestamp(NOW),
         });
+    });
+});
+
+/**
+ * Mimics SupabaseDataAccess's pull boundary: the row wrapper and every value
+ * timestamp come back canonical after transport canonicalization, even when the
+ * server wrote the moment with a `+00:00` two-digit fraction.
+ */
+function transportHabit(row: { value: Habit; updatedAt: string }) {
+    return {
+        value: canonicalizeTimestampFields(row.value, VALUE_TIMESTAMP_FIELDS.habit),
+        updatedAt: canonicalTimestamp(row.updatedAt),
+    };
+}
+function transportTodo(row: { value: Todo; updatedAt: string }) {
+    return {
+        value: canonicalizeTimestampFields(row.value, VALUE_TIMESTAMP_FIELDS.todo),
+        updatedAt: canonicalTimestamp(row.updatedAt),
+    };
+}
+
+describe("canonical microsecond timestamps (AC-1, AC-3)", () => {
+    it("does not re-push a habit or to-do this Surface uploaded", () => {
+        const serverHabit = "2026-01-02T03:04:05.12+00:00";
+        const serverTodo = "2026-01-02T03:04:05.12+00:00";
+        const changed = canonicalTimestamp(serverHabit);
+        const baseHabit = H("h1", { name: "Base habit", createdAt: T1 });
+        const baseTodo = TD("td1", { title: "Base to-do", createdAt: T1 });
+        const baseline = snapshot({
+            habits: { h1: { value: baseHabit, updatedAt: T1 } },
+            todos: { td1: { value: baseTodo, updatedAt: T1 } },
+        });
+        const localHabit = canonicalizeTimestampFields(
+            H("h1", { name: "Edited habit", createdAt: T1, updatedAt: changed }),
+            VALUE_TIMESTAMP_FIELDS.habit,
+        );
+        const localTodo = canonicalizeTimestampFields(
+            TD("td1", { title: "Edited to-do", createdAt: T1, updatedAt: changed }),
+            VALUE_TIMESTAMP_FIELDS.todo,
+        );
+        const record = recordFromBaseline(baseline, {
+            habits: { h1: localHabit },
+            habitUpdatedAt: { h1: changed },
+            todos: { td1: localTodo },
+            todoUpdatedAt: { td1: changed },
+        });
+
+        const plan = buildPushPlan(record, NOW);
+        expect(plan.habitUpserts).toEqual([{ value: localHabit, updatedAt: changed }]);
+        expect(plan.todoUpserts).toEqual([{ value: localTodo, updatedAt: changed }]);
+
+        const committed = commitAcknowledgedPush(record, plan, pushedSnapshotFromPlan(record, plan));
+        expect(committed.habitUpdatedAt.h1).toBeUndefined();
+        expect(committed.todoUpdatedAt.td1).toBeUndefined();
+
+        // The next pull returns the same moment in `+00:00` form; the transport
+        // canonicalizes it before the merge, so nothing looks changed.
+        const pulled = snapshot({
+            habits: { h1: transportHabit({ value: { ...localHabit, updatedAt: serverHabit }, updatedAt: serverHabit }) },
+            todos: { td1: transportTodo({ value: { ...localTodo, updatedAt: serverTodo }, updatedAt: serverTodo }) },
+        });
+        const merged = mergePulledSnapshot(committed, pulled, new Date("2026-01-02T03:04:06.000Z"));
+
+        expect(merged.record.habitUpdatedAt.h1).toBeUndefined();
+        expect(merged.record.todoUpdatedAt.td1).toBeUndefined();
+        expect(merged.record.habits.h1.updatedAt).toBe(changed);
+        expect(merged.record.todos.td1.updatedAt).toBe(changed);
+        const retry = buildPushPlan(merged.record, NOW);
+        expect(retry.habitUpserts).toEqual([]);
+        expect(retry.todoUpserts).toEqual([]);
+    });
+
+    it("orders two stamps one microsecond apart in the same millisecond", () => {
+        const baseStamp = "2026-01-02T00:00:00.000000Z";
+        const localStamp = "2026-01-02T00:00:00.000001Z";
+        const base = snapshot({
+            habits: { h1: { value: H("h1", { name: "Base" }), updatedAt: baseStamp } },
+        });
+        const record = recordFromBaseline(base, {
+            habits: { h1: H("h1", { name: "Local" }) },
+            habitUpdatedAt: { h1: localStamp },
+        });
+        const remote = snapshot({
+            habits: { h1: { value: H("h1", { name: "Remote", updatedAt: baseStamp }), updatedAt: baseStamp } },
+        });
+
+        const merged = mergePulledSnapshot(record, remote, NOW);
+
+        // Both stamps share a millisecond; only the microsecond separates them.
+        expect(merged.record.habits.h1.name).toBe("Local");
+        expect(merged.record.habitUpdatedAt.h1).toBe(localStamp);
+        expect(pendingRecordKeys(merged.record).size).toBe(1);
+    });
+
+    it("compares value timestamp fields by moment for tasks, habits and to-dos", () => {
+        const legacy = "2026-01-01T00:00:00.123Z";
+        const canonical = canonicalTimestamp(legacy);
+        const baseline = snapshot({
+            tasks: { t1: { value: T("t1", { created_at: canonical }), updatedAt: T1 } },
+            habits: { h1: { value: H("h1", { createdAt: canonical }), updatedAt: T1 } },
+            todos: { td1: { value: TD("td1", { createdAt: canonical }), updatedAt: T1 } },
+        });
+        const initial = recordFromBaseline(baseline);
+        const record = recordFromBaseline(baseline, {
+            state: { ...initial.state, tasks: { t1: T("t1", { created_at: legacy }) } },
+            taskUpdatedAt: { t1: T2 },
+            habits: { h1: H("h1", { createdAt: legacy }) },
+            habitUpdatedAt: { h1: T2 },
+            todos: { td1: TD("td1", { createdAt: legacy }) },
+            todoUpdatedAt: { td1: T2 },
+        });
+
+        const plan = buildPushPlan(record, NOW);
+        expect(plan.taskUpserts).toEqual([]);
+        expect(plan.habitUpserts).toEqual([]);
+        expect(plan.todoUpserts).toEqual([]);
+        // The stored Edit times are not re-stamped by the comparison.
+        expect(record.taskUpdatedAt.t1).toBe(T2);
+        expect(record.habitUpdatedAt.h1).toBe(T2);
+        expect(record.todoUpdatedAt.td1).toBe(T2);
+    });
+
+    it("does not re-push a habit or to-do when the pulled row is re-stamped later", () => {
+        const pushedStamp = "2026-01-02T03:04:05.120000Z";
+        const serverStamp = "2026-01-02T03:04:09.000000Z";
+        const baseHabit = H("h1", { name: "Base habit", createdAt: T1 });
+        const baseTodo = TD("td1", { title: "Base to-do", createdAt: T1 });
+        const baseline = snapshot({
+            habits: { h1: { value: baseHabit, updatedAt: T1 } },
+            todos: { td1: { value: baseTodo, updatedAt: T1 } },
+        });
+        const localHabit = H("h1", { name: "Edited habit", createdAt: T1, updatedAt: pushedStamp });
+        const localTodo = TD("td1", { title: "Edited to-do", createdAt: T1, updatedAt: pushedStamp });
+        const record = recordFromBaseline(baseline, {
+            habits: { h1: localHabit },
+            habitUpdatedAt: { h1: pushedStamp },
+            todos: { td1: localTodo },
+            todoUpdatedAt: { td1: pushedStamp },
+        });
+
+        const plan = buildPushPlan(record, NOW);
+        expect(plan.habitUpserts).toEqual([{ value: localHabit, updatedAt: pushedStamp }]);
+        expect(plan.todoUpserts).toEqual([{ value: localTodo, updatedAt: pushedStamp }]);
+        const committed = commitAcknowledgedPush(record, plan, pushedSnapshotFromPlan(record, plan));
+        expect(committed.habitUpdatedAt.h1).toBeUndefined();
+        expect(committed.todoUpdatedAt.td1).toBeUndefined();
+
+        // The server re-stamps the stored row later than the Edit time we pushed.
+        const pulled = snapshot({
+            habits: { h1: { value: { ...localHabit, updatedAt: serverStamp }, updatedAt: serverStamp } },
+            todos: { td1: { value: { ...localTodo, updatedAt: serverStamp }, updatedAt: serverStamp } },
+        });
+        const merged = mergePulledSnapshot(committed, pulled, new Date("2026-01-02T03:04:10.000Z"));
+
+        expect(merged.record.habitUpdatedAt.h1).toBeUndefined();
+        expect(merged.record.todoUpdatedAt.td1).toBeUndefined();
+        expect(merged.record.habits.h1.updatedAt).toBe(serverStamp);
+        expect(merged.record.todos.td1.updatedAt).toBe(serverStamp);
+        expect(pendingRecordKeys(merged.record).size).toBe(0);
+        const retry = buildPushPlan(merged.record, NOW);
+        expect(retry.habitUpserts).toEqual([]);
+        expect(retry.todoUpserts).toEqual([]);
+
+        // A second pull of the same server state also converges.
+        const again = mergePulledSnapshot(merged.record, pulled, new Date("2026-01-02T03:04:11.000Z"));
+        expect(pendingRecordKeys(again.record).size).toBe(0);
+        expect(buildPushPlan(again.record, NOW).habitUpserts).toEqual([]);
+        expect(buildPushPlan(again.record, NOW).todoUpserts).toEqual([]);
+    });
+});
+
+/**
+ * Derives the record keys a plan would send, one per list entry. A full wipe
+ * owns its default settings/timer payloads, so those are part of its key.
+ */
+function planKeys(plan: PushPlan): Set<string> {
+    const keys = new Set<string>();
+    if (plan.fullWipe) keys.add("fullWipe");
+    for (const row of plan.taskUpserts) keys.add(`task:${row.value.id}`);
+    for (const row of plan.taskTombstones) keys.add(`taskTombstone:${row.id}`);
+    for (const row of plan.logUpserts) keys.add(`log:${row.id}`);
+    for (const row of plan.logTombstones) keys.add(`logTombstone:${row.id}`);
+    for (const row of plan.habitUpserts) keys.add(`habit:${row.value.id}`);
+    for (const row of plan.habitTombstones) keys.add(`habitTombstone:${row.id}`);
+    for (const row of plan.habitCompletionUpserts) keys.add(`habitCompletion:${row.id}`);
+    for (const row of plan.habitCompletionTombstones) keys.add(`habitCompletionTombstone:${row.id}`);
+    for (const row of plan.todoUpserts) keys.add(`todo:${row.value.id}`);
+    for (const row of plan.todoTombstones) keys.add(`todoTombstone:${row.id}`);
+    for (const row of plan.todoCompletionUpserts) keys.add(`todoCompletion:${row.id}`);
+    for (const row of plan.todoCompletionTombstones) keys.add(`todoCompletionTombstone:${row.id}`);
+    for (const row of plan.petActivityUpserts ?? []) keys.add(`petActivity:${row.value.id}`);
+    for (const row of plan.petActivityTombstones ?? []) keys.add(`petActivityTombstone:${row.id}`);
+    if (plan.petProfile) keys.add("petProfile");
+    if (plan.petProfileTombstone) keys.add("petProfileTombstone");
+    for (const row of plan.petScheduleUpserts ?? []) keys.add(`petSchedule:${row.value.id}`);
+    for (const row of plan.petScheduleTombstones ?? []) keys.add(`petScheduleTombstone:${row.id}`);
+    for (const row of plan.petNapUpserts ?? []) keys.add(`petNap:${row.value.id}`);
+    for (const row of plan.petNapTombstones ?? []) keys.add(`petNapTombstone:${row.id}`);
+    for (const row of plan.energyUpserts ?? []) keys.add(`energy:${row.value.work_window_id}`);
+    for (const row of plan.petWeightUpserts ?? []) keys.add(`petWeight:${row.value.id}`);
+    for (const row of plan.petWeightTombstones ?? []) keys.add(`petWeightTombstone:${row.id}`);
+    for (const row of plan.petTrainingSkillUpserts ?? []) keys.add(`petTrainingSkill:${row.value.id}`);
+    for (const row of plan.petTrainingSkillTombstones ?? []) keys.add(`petTrainingSkillTombstone:${row.id}`);
+    for (const row of plan.petFixationUpserts ?? []) keys.add(`petFixation:${row.value.id}`);
+    for (const row of plan.petFixationTombstones ?? []) keys.add(`petFixationTombstone:${row.id}`);
+    for (const row of plan.petNotableEventUpserts ?? []) keys.add(`petNotableEvent:${row.value.id}`);
+    for (const row of plan.petNotableEventTombstones ?? []) keys.add(`petNotableEventTombstone:${row.id}`);
+    for (const row of plan.goalTrackerUpserts ?? []) keys.add(`goalTracker:${row.value.id}`);
+    for (const row of plan.goalTrackerTombstones ?? []) keys.add(`goalTrackerTombstone:${row.id}`);
+    for (const row of plan.goalUpserts ?? []) keys.add(`goal:${row.value.id}`);
+    for (const row of plan.goalTombstones ?? []) keys.add(`goalTombstone:${row.id}`);
+    for (const row of plan.goalCheckInUpserts ?? []) keys.add(`goalCheckIn:${row.value.id}`);
+    for (const row of plan.goalCheckInTombstones ?? []) keys.add(`goalCheckInTombstone:${row.id}`);
+    if (plan.settings && !plan.fullWipe) keys.add("settings");
+    if (plan.timerState && !plan.fullWipe) keys.add("timer");
+    if (plan.pmState) keys.add("pm");
+    return keys;
+}
+
+/** The plan's records and `pendingRecordKeys` must agree one-to-one. */
+function expectPlanMatchesKeys(record: StagedOwnerRecord): void {
+    const fromPlan = [...planKeys(buildPushPlan(record, NOW))].sort();
+    const keys = [...pendingRecordKeys(record)].filter((key) => !key.startsWith("completion:")).sort();
+    expect(fromPlan).toEqual(keys);
+}
+
+function completionFixture(sequence = 1): PendingTimerCompletion {
+    const expectedTimer: ActiveTimer = {
+        task_id: "t1", started_at: T1, ends_at: "2026-01-01T00:25:00.000Z", kind: "Work",
+    };
+    return {
+        generationKey: "generation-1",
+        sequence,
+        expectedTimer,
+        expectedTimerState: { active_task: "t1", current_cycle_pomodoros: 0, timer: expectedTimer },
+        resultTimerState: { active_task: "t1", current_cycle_pomodoros: 1, timer: null },
+        taskBefore: T("t1", { completed_pomodoros: 0 }),
+        taskAfter: T("t1", { completed_pomodoros: 1 }),
+        log: LOG("log-1"),
+        localOnlyGeneration: false,
+        completedAt: T2,
+    };
+}
+
+describe("pendingRecordKeys and the push plan share one rule", () => {
+    it("maps plan entries one-to-one onto record keys across existing and new fixtures", () => {
+        // Changed task plus a task tombstone.
+        const taskBaseline = snapshot({
+            tasks: { t1: { value: T("t1"), updatedAt: T1 }, t2: { value: T("t2"), updatedAt: T1 } },
+        });
+        const changedTask = recordFromBaseline(taskBaseline, {
+            state: { ...recordFromBaseline(taskBaseline).state, tasks: { t1: T("t1", { name: "Local" }) } },
+            taskUpdatedAt: { t1: T2 },
+            taskTombstones: { t2: { id: "t2", deletedAt: T2 } },
+        });
+        expect([...pendingRecordKeys(changedTask)].sort()).toEqual(["task:t1", "taskTombstone:t2"]);
+        expectPlanMatchesKeys(changedTask);
+
+        // A value equal to the Last-synced copy is not pending, whatever its stamp.
+        const stampOnlyTask = recordFromBaseline(taskBaseline, { taskUpdatedAt: { t1: T2 } });
+        expect(pendingRecordKeys(stampOnlyTask).size).toBe(0);
+        expectPlanMatchesKeys(stampOnlyTask);
+
+        // A masked completion counts once: its task, log and timer rows travel
+        // through the timer RPC and are not counted again.
+        const completion = completionFixture();
+        const completionRecord = recordFromBaseline(snapshot(), {
+            state: {
+                ...recordFromBaseline(snapshot()).state,
+                tasks: { t1: T("t1", { completed_pomodoros: 1 }) },
+                logs: [LOG("log-1")],
+                active_task: "t1",
+                current_cycle_pomodoros: 1,
+                timer: null,
+            },
+            taskUpdatedAt: { t1: T2 },
+            timerUpdatedAt: T2,
+            pendingCompletions: [completion],
+        });
+        expect([...pendingRecordKeys(completionRecord)]).toEqual([`completion:${completion.generationKey}:${completion.sequence}`]);
+        expectPlanMatchesKeys(completionRecord);
+
+        // A full wipe counts once, plus the habit and PM record riding with it.
+        const wipeBaseline = snapshot({
+            habits: { h1: { value: H("h1"), updatedAt: T1 } },
+            pmState: { value: { projects: {}, tasks: {}, meta: { initializedAt: T1 } }, updatedAt: T1 },
+        });
+        const wipe = recordFromBaseline(wipeBaseline, {
+            fullWipe: { createdAt: T2 },
+            habits: { h1: H("h1", { name: "Staged during wipe" }) },
+            habitUpdatedAt: { h1: T2 },
+            pmState: { projects: {}, tasks: {}, meta: { initializedAt: T2 } },
+            pmUpdatedAt: T2,
+        });
+        expect([...pendingRecordKeys(wipe)].sort()).toEqual(["fullWipe", "habit:h1", "pm"]);
+        expectPlanMatchesKeys(wipe);
+
+        // A null PM document is never pending.
+        const nullPm = recordFromBaseline(snapshot());
+        expect(pendingRecordKeys(nullPm).size).toBe(0);
+        expectPlanMatchesKeys(nullPm);
+
+        // A pet profile whose value matches but whose stamp moved is not pending.
+        const petBaseline = snapshot({ petProfile: { value: PP("Mochi"), updatedAt: T1 } });
+        const stampOnlyProfile = recordFromBaseline(petBaseline, {
+            petProfile: PP("Mochi"),
+            petProfileUpdatedAt: T2,
+        });
+        expect(pendingRecordKeys(stampOnlyProfile).size).toBe(0);
+        expectPlanMatchesKeys(stampOnlyProfile);
+
+        // A broad mixed fixture keeps every collection's key in step with its plan.
+        const mixedBaseline = snapshot({
+            tasks: { t1: { value: T("t1"), updatedAt: T1 } },
+            habits: { h1: { value: H("h1"), updatedAt: T1 } },
+            habitCompletions: { c1: HC("c1", "h1") },
+            todos: { td1: { value: TD("td1"), updatedAt: T1 } },
+            petActivityRecords: { pa1: { value: PA("pa1"), updatedAt: T1 } },
+            petProfile: { value: PP("Mochi"), updatedAt: T1 },
+        });
+        const mixedBaseRecord = recordFromBaseline(mixedBaseline);
+        const mixed = recordFromBaseline(mixedBaseline, {
+            state: {
+                ...mixedBaseRecord.state,
+                settings: { ...mixedBaseRecord.state.settings, work_minutes: 50 },
+            },
+            settingsUpdatedAt: T2,
+            habits: { h1: H("h1", { name: "Local habit", updatedAt: T2 }) },
+            habitUpdatedAt: { h1: T2 },
+            habitCompletions: { c1: HC("c1", "h1"), c2: HC("c2", "h1", { bucket: "2026-01-02" }) },
+            habitCompletionTombstones: { c1: { id: "c1", deletedAt: T2 } },
+            todos: {},
+            todoTombstones: { td1: { id: "td1", deletedAt: T2 } },
+            petActivityRecords: { pa1: PA("pa1", T2) },
+            petActivityUpdatedAt: { pa1: T2 },
+            petProfile: PP("Mochi II"),
+            petProfileUpdatedAt: T2,
+            petProfileTombstone: { id: "profile-1", deletedAt: T2 },
+        });
+        expectPlanMatchesKeys(mixed);
+    });
+
+    it("keeps one fixture per entity family in step with its plan entries", () => {
+        const baseState = recordFromBaseline(snapshot()).state;
+        const timer = makeTimer();
+        const energy = composeEnergyEntry({
+            workWindowId: "2026-01-02T00:00:00.000000Z",
+            prefill: { energy: 4, clarity: 3 },
+            explicit: {},
+            now: "2026-01-02T00:00:00.000000Z",
+        });
+        const scheduleItem: PetScheduleItem = {
+            id: "ps1", activityType: "potty", label: "Morning", flexibility: "fixed", priority: 0,
+            recurrence: { mode: "fixed-time", time: "08:00", startMinutes: 480, endMinutes: 510 },
+            isActive: true, createdAt: T1, updatedAt: T1,
+        };
+        const nap: PetNapRecord = { id: "nap1", start: T1, end: T2, createdAt: T1, updatedAt: T1 };
+        const weight: PetWeightEntry = { id: "w1", timestamp: T1, weight: 12.5, createdAt: T1, updatedAt: T1 };
+        const skill: PetTrainingSkill = {
+            id: "sk1", label: "Sit", notes: "", status: "introduced", resolvedAt: null,
+            createdAt: T1, updatedAt: T1,
+        };
+        const fixation: PetFixation = {
+            id: "fx1", label: "Vacuums", notes: "", resolvedAt: null, resolutionNote: "",
+            createdAt: T1, updatedAt: T1,
+        };
+        const notable: PetNotableEvent = {
+            id: "ne1", title: "First sit", notes: "", timestamp: T1, createdAt: T1, updatedAt: T1,
+        };
+        const tracker = buildGoalTrackerFixture({ id: "tracker-1" });
+        const goal = buildGoalFixture({ id: "goal-1", trackerId: "tracker-1" });
+        const checkIn = buildGoalCheckInFixture({ id: "check-1", goalId: "goal-1" });
+
+        const cases: Array<[string, StagedOwnerRecord]> = [
+            ["taskTombstone", recordFromBaseline(snapshot({ tasks: { t1: { value: T("t1"), updatedAt: T1 } } }), {
+                state: { ...baseState, tasks: {} },
+                taskTombstones: { t1: { id: "t1", deletedAt: T2 } },
+            })],
+            ["log", recordFromBaseline(snapshot(), {
+                state: { ...baseState, logs: [LOG("log-1")] },
+            })],
+            ["logTombstone", recordFromBaseline(snapshot({ logs: { "log-1": LOG("log-1") } }), {
+                state: { ...baseState, logs: [] },
+                logTombstones: { "log-1": { id: "log-1", deletedAt: T2 } },
+            })],
+            ["timer", recordFromBaseline(snapshot(), {
+                state: { ...baseState, active_task: "t1", timer },
+                timerUpdatedAt: T2,
+            })],
+            ["habitTombstone", recordFromBaseline(snapshot({ habits: { h1: { value: H("h1"), updatedAt: T1 } } }), {
+                habits: {},
+                habitTombstones: { h1: { id: "h1", deletedAt: T2 } },
+            })],
+            ["todo", recordFromBaseline(snapshot(), {
+                todos: { td1: TD("td1") },
+                todoUpdatedAt: { td1: T2 },
+            })],
+            ["todoTombstone", recordFromBaseline(snapshot({ todos: { td1: { value: TD("td1"), updatedAt: T1 } } }), {
+                todos: {},
+                todoTombstones: { td1: { id: "td1", deletedAt: T2 } },
+            })],
+            ["todoCompletion", recordFromBaseline(snapshot(), {
+                todoCompletions: { c1: TC("c1", "td1") },
+            })],
+            ["todoCompletionTombstone", recordFromBaseline(snapshot({ todoCompletions: { c1: TC("c1", "td1") } }), {
+                todoCompletions: {},
+                todoCompletionTombstones: { c1: { id: "c1", deletedAt: T2 } },
+            })],
+            ["energy", recordFromBaseline(snapshot(), {
+                energyEntries: { [energy.work_window_id]: energy },
+                energyUpdatedAt: { [energy.work_window_id]: T2 },
+            })],
+            ["petSchedule", recordFromBaseline(snapshot({ petScheduleItems: { ps1: { value: { ...scheduleItem }, updatedAt: T1 } } }), {
+                petScheduleItems: { ps1: { ...scheduleItem, label: "Evening" } },
+                petScheduleUpdatedAt: { ps1: T2 },
+            })],
+            ["petScheduleTombstone", recordFromBaseline(snapshot({ petScheduleItems: { ps1: { value: { ...scheduleItem }, updatedAt: T1 } } }), {
+                petScheduleItems: {},
+                petScheduleTombstones: { ps1: { id: "ps1", deletedAt: T2 } },
+            })],
+            ["petNap", recordFromBaseline(snapshot({ petNapRecords: { nap1: { value: { ...nap }, updatedAt: T1 } } }), {
+                petNapRecords: { nap1: { ...nap, end: null } },
+                petNapUpdatedAt: { nap1: T2 },
+            })],
+            ["petNapTombstone", recordFromBaseline(snapshot({ petNapRecords: { nap1: { value: { ...nap }, updatedAt: T1 } } }), {
+                petNapRecords: {},
+                petNapTombstones: { nap1: { id: "nap1", deletedAt: T2 } },
+            })],
+            ["petWeight", recordFromBaseline(snapshot({ petWeightEntries: { w1: { value: { ...weight }, updatedAt: T1 } } }), {
+                petWeightEntries: { w1: { ...weight, weight: 13 } },
+                petWeightUpdatedAt: { w1: T2 },
+            })],
+            ["petWeightTombstone", recordFromBaseline(snapshot({ petWeightEntries: { w1: { value: { ...weight }, updatedAt: T1 } } }), {
+                petWeightEntries: {},
+                petWeightTombstones: { w1: { id: "w1", deletedAt: T2 } },
+            })],
+            ["petTrainingSkill", recordFromBaseline(snapshot({ petTrainingSkills: { sk1: { value: { ...skill }, updatedAt: T1 } } }), {
+                petTrainingSkills: { sk1: { ...skill, status: "progressing" } },
+                petTrainingSkillUpdatedAt: { sk1: T2 },
+            })],
+            ["petTrainingSkillTombstone", recordFromBaseline(snapshot({ petTrainingSkills: { sk1: { value: { ...skill }, updatedAt: T1 } } }), {
+                petTrainingSkills: {},
+                petTrainingSkillTombstones: { sk1: { id: "sk1", deletedAt: T2 } },
+            })],
+            ["petFixation", recordFromBaseline(snapshot({ petFixations: { fx1: { value: { ...fixation }, updatedAt: T1 } } }), {
+                petFixations: { fx1: { ...fixation, resolvedAt: T2 } },
+                petFixationUpdatedAt: { fx1: T2 },
+            })],
+            ["petFixationTombstone", recordFromBaseline(snapshot({ petFixations: { fx1: { value: { ...fixation }, updatedAt: T1 } } }), {
+                petFixations: {},
+                petFixationTombstones: { fx1: { id: "fx1", deletedAt: T2 } },
+            })],
+            ["petNotableEvent", recordFromBaseline(snapshot({ petNotableEvents: { ne1: { value: { ...notable }, updatedAt: T1 } } }), {
+                petNotableEvents: { ne1: { ...notable, title: "First hike" } },
+                petNotableEventUpdatedAt: { ne1: T2 },
+            })],
+            ["petNotableEventTombstone", recordFromBaseline(snapshot({ petNotableEvents: { ne1: { value: { ...notable }, updatedAt: T1 } } }), {
+                petNotableEvents: {},
+                petNotableEventTombstones: { ne1: { id: "ne1", deletedAt: T2 } },
+            })],
+            ["goalTracker", recordFromBaseline(snapshot({ goalTrackers: { "tracker-1": { value: tracker, updatedAt: T1 } } }), {
+                goalTrackers: { "tracker-1": { ...tracker, name: "Renamed" } },
+                goalTrackerUpdatedAt: { "tracker-1": T2 },
+            })],
+            ["goalTrackerTombstone", recordFromBaseline(snapshot({ goalTrackers: { "tracker-1": { value: tracker, updatedAt: T1 } } }), {
+                goalTrackers: {},
+                goalTrackerTombstones: { "tracker-1": { id: "tracker-1", deletedAt: T2 } },
+            })],
+            ["goal", recordFromBaseline(snapshot({ goals: { "goal-1": { value: goal, updatedAt: T1 } } }), {
+                goals: { "goal-1": { ...goal, title: "Renamed" } },
+                goalUpdatedAt: { "goal-1": T2 },
+            })],
+            ["goalTombstone", recordFromBaseline(snapshot({ goals: { "goal-1": { value: goal, updatedAt: T1 } } }), {
+                goals: {},
+                goalTombstones: { "goal-1": { id: "goal-1", deletedAt: T2 } },
+            })],
+            ["goalCheckIn", recordFromBaseline(snapshot({ goalCheckIns: { "check-1": { value: checkIn, updatedAt: T1 } } }), {
+                goalCheckIns: { "check-1": { ...checkIn, did: "Shipped" } },
+                goalCheckInUpdatedAt: { "check-1": T2 },
+            })],
+            ["goalCheckInTombstone", recordFromBaseline(snapshot({ goalCheckIns: { "check-1": { value: checkIn, updatedAt: T1 } } }), {
+                goalCheckIns: {},
+                goalCheckInTombstones: { "check-1": { id: "check-1", deletedAt: T2 } },
+            })],
+        ];
+
+        for (const [label, record] of cases) {
+            // Each fixture must actually be pending, so no case passes vacuously.
+            expect({ label, pending: pendingRecordKeys(record).size > 0 }).toEqual({ label, pending: true });
+            expectPlanMatchesKeys(record);
+        }
+    });
+
+    it("counts a record edited during a sync and also sent by that sync once", () => {
+        const baseline = snapshot({ tasks: { t1: { value: T("t1", { name: "Base" }), updatedAt: T1 } } });
+        const record = recordFromBaseline(baseline, {
+            state: { ...recordFromBaseline(baseline).state, tasks: { t1: T("t1", { name: "Local" }) } },
+            taskUpdatedAt: { t1: T2 },
+        });
+        const plan = buildPushPlan(record, NOW);
+        expect(plan.taskUpserts).toHaveLength(1);
+
+        // A later edit lands on the same record while the push is in flight. The
+        // key set holds one entry for it, not one per edit or per send.
+        const editedDuringSync = {
+            ...record,
+            state: { ...record.state, tasks: { t1: T("t1", { name: "Later" }) } },
+            taskUpdatedAt: { t1: T3 },
+        };
+        expect([...pendingRecordKeys(editedDuringSync)]).toEqual(["task:t1"]);
+
+        // The acknowledged push does not clear the newer value, so the record is
+        // still exactly one Pending item afterwards.
+        const committed = commitAcknowledgedPush(editedDuringSync, plan, pushedSnapshotFromPlan(record, plan));
+        expect([...pendingRecordKeys(committed)]).toEqual(["task:t1"]);
+        expectPlanMatchesKeys(committed);
     });
 });

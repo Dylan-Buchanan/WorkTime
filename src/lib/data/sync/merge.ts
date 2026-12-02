@@ -1,6 +1,6 @@
 import type {
     ActiveTimer, AppStateData, Habit, HabitCompletion, PetActivityRecord, PetFixation,
-    PetNapRecord, PetNotableEvent, PetProfile, PetScheduleItem, PetTrainingSkill,
+    PetNapRecord, PetNotableEvent, PetScheduleItem, PetTrainingSkill,
     PetWeightEntry, PomodoroLogEntry, Settings, Task,
 } from "../../../state/types";
 import type { SyncedPMState } from "../DataAccess";
@@ -10,6 +10,7 @@ import type { StagedOwnerRecord, SyncSnapshot, TimerStateSlice, VersionedValue, 
 import type { AcknowledgedChanges, AcknowledgedEntity, MergeResult, PushOutcome, PushPlan, UnsyncedRecord } from "./types";
 import { UNREADABLE_SERVER_EDIT_TIME } from "./unsyncedLabels";
 import { completionMask } from "./timerCompletions";
+import { canonicalTimestamp, canonicalizeTimestampFields, compareTimestamps, nowTimestamp, sameTimestamp, strictlyAfter, VALUE_TIMESTAMP_FIELDS } from "./timestamps";
 import type { Todo, TodoCompletion } from "../../todos";
 
 /**
@@ -107,6 +108,21 @@ function valuesEqual(a: unknown, b: unknown): boolean {
 }
 
 /**
+ * Compares two entity values while treating each of that entity's timestamp
+ * fields as a moment, never as text. A legacy writer's 3-digit `Z` copy and the
+ * canonical form of the same moment must not look like a difference; nothing
+ * stored is changed.
+ */
+function valuesEqualByMoment<T>(
+    entity: keyof typeof VALUE_TIMESTAMP_FIELDS,
+    a: T,
+    b: T,
+): boolean {
+    const fields = VALUE_TIMESTAMP_FIELDS[entity];
+    return valuesEqual(canonicalizeTimestampFields(a, fields), canonicalizeTimestampFields(b, fields));
+}
+
+/**
  * Per-field task comparison. Fractional Work period credit compares at single
  * precision so a row that the retired `real` column already rounded does not
  * look locally or remotely edited (ADR-0001); every other field keeps exact
@@ -127,7 +143,7 @@ function versionedChanged(
     localValue: unknown,
     baseValue: unknown,
 ): boolean {
-    if (localStamp !== null) return localStamp !== baseStamp;
+    if (localStamp !== null) return !sameTimestamp(localStamp, baseStamp);
     return baseValue !== null && !deepValuesEqual(localValue, baseValue);
 }
 
@@ -143,34 +159,29 @@ function pmDiffers(record: StagedOwnerRecord, base: SyncSnapshot): boolean {
     return versionedChanged(record.pmUpdatedAt, base.pmState.updatedAt, record.pmState, base.pmState.value);
 }
 
-/** Parses a timestamp or fails safely instead of silently ordering `NaN` dates. */
-export function timestampMs(value: string): number {
-    const ms = Date.parse(value);
-    if (Number.isNaN(ms)) {
-        throw new MergeError(`Invalid timestamp "${value}" cannot be ordered safely`);
-    }
-    return ms;
-}
-
 /**
- * Returns `value` when it reads as a timestamp and `undefined` otherwise. Apply
- * this to LOCAL **Edit times** only: an unreadable local stamp is treated as
- * missing so ADR-0002 recovery applies instead of the merge failing. An
- * unreadable server stamp keeps going through `timestampMs` and fails safely.
+ * Returns `value` in canonical form when it reads as a timestamp and
+ * `undefined` otherwise. Apply this to LOCAL **Edit times** only: an unreadable
+ * local stamp is treated as missing so ADR-0002 recovery applies instead of the
+ * merge failing. An unreadable server stamp keeps its own safety handling.
  */
 export function readableStamp(value: string | undefined): string | undefined {
     if (value === undefined) return undefined;
-    return Number.isNaN(Date.parse(value)) ? undefined : value;
+    try {
+        return canonicalTimestamp(value);
+    } catch {
+        return undefined;
+    }
 }
 
 /**
  * The **Edit time** used for a changed record whose local stamp is missing or
- * unreadable: its readable local stamp when it has one, otherwise the later of
- * the sync's own time and one millisecond after the **Last-synced copy**'s Edit
- * time. Taking the later value keeps a device clock that is behind the server
- * from producing a stamp the server rejects as older (ADR-0002). The recovery is
- * applied to the push plan and its acknowledgement only; the stored value keeps
- * its own local value untouched.
+ * unreadable: its readable local stamp (canonical) when it has one, otherwise
+ * the later of the sync's own time and one microsecond after the
+ * **Last-synced copy**'s Edit time. Taking the later value keeps a device clock
+ * that is behind the server from producing a stamp the server rejects as older
+ * (ADR-0002). The recovery is applied to the push plan and its acknowledgement
+ * only; the stored value keeps its own local value untouched.
  */
 export function recoveredEditTime(
     localStamp: string | undefined,
@@ -179,23 +190,11 @@ export function recoveredEditTime(
 ): string {
     const readable = readableStamp(localStamp);
     if (readable !== undefined) return readable;
-    const nowStamp = now.toISOString();
+    const nowStamp = nowTimestamp(now);
     const baseline = readableStamp(baselineUpdatedAt);
     if (baseline === undefined) return nowStamp;
     const bumped = strictlyAfter(baseline);
-    return timestampMs(bumped) > timestampMs(nowStamp) ? bumped : nowStamp;
-}
-
-/**
- * The smallest deterministic timestamp strictly later than `value`. ISO
- * timestamps carry millisecond precision, so one millisecond is enough to
- * satisfy the RPC's strict `excluded.updated_at > stored.updated_at` LWW gate
- * without depending on the wall clock. Used when a synthesized habit row that
- * must be re-pushed would otherwise carry a stamp equal to the pulled remote
- * row's timestamp, which the server would reject as a no-op.
- */
-function strictlyAfter(value: string): string {
-    return new Date(timestampMs(value) + 1).toISOString();
+    return compareTimestamps(bumped, nowStamp) > 0 ? bumped : nowStamp;
 }
 
 /** The later of two stamps that can be read; unreadable values are ignored. */
@@ -204,7 +203,7 @@ function laterReadableStamp(a: string | undefined, b: string | undefined): strin
     const readableB = readableStamp(b);
     if (readableA === undefined) return readableB;
     if (readableB === undefined) return readableA;
-    return timestampMs(readableB) >= timestampMs(readableA) ? readableB : readableA;
+    return compareTimestamps(readableB, readableA) >= 0 ? readableB : readableA;
 }
 
 /**
@@ -242,13 +241,16 @@ function mergeTaskRow(
 
     // Task fields have mixed types, so build the merged row through a loose
     // record and cast back once all field decisions have been applied.
+    const comparingLocal = canonicalizeTimestampFields(localTask, VALUE_TIMESTAMP_FIELDS.task);
+    const comparingBase = base === undefined ? undefined : canonicalizeTimestampFields(base, VALUE_TIMESTAMP_FIELDS.task);
+    const comparingRemote = canonicalizeTimestampFields(remoteRow.value, VALUE_TIMESTAMP_FIELDS.task);
     const merged: Record<string, unknown> = { ...localTask };
     for (const field of TASK_FIELDS) {
-        const localChanged = base === undefined || !taskFieldEqual(field, localTask[field], base[field]);
-        const remoteChanged = base === undefined || !taskFieldEqual(field, remoteRow.value[field], base[field]);
+        const localChanged = comparingBase === undefined || !taskFieldEqual(field, comparingLocal[field], comparingBase[field]);
+        const remoteChanged = comparingBase === undefined || !taskFieldEqual(field, comparingRemote[field], comparingBase[field]);
         if (remoteChanged && localChanged) {
             // Both branches changed this field: later updated_at wins, remote wins ties.
-            if (remoteTs !== undefined && (localTs === undefined || timestampMs(remoteTs) >= timestampMs(localTs))) {
+            if (remoteTs !== undefined && (localTs === undefined || compareTimestamps(remoteTs, localTs) >= 0)) {
                 merged[field] = remoteRow.value[field];
             }
         } else if (remoteChanged) {
@@ -260,11 +262,11 @@ function mergeTaskRow(
     const mergedTask = merged as unknown as Task;
     const updatedAt =
         localTs !== undefined && remoteTs !== undefined
-            ? timestampMs(localTs) >= timestampMs(remoteTs)
+            ? compareTimestamps(localTs, remoteTs) >= 0
                 ? localTs
                 : remoteTs
-            : (localTs ?? remoteTs ?? now.toISOString());
-    if (!valuesEqual(mergedTask, remoteRow.value) && timestampMs(updatedAt) <= timestampMs(remoteTs)) {
+            : (localTs ?? remoteTs ?? nowTimestamp(now));
+    if (!valuesEqualByMoment("task", mergedTask, comparingRemote) && compareTimestamps(updatedAt, remoteTs) <= 0) {
         return { value: mergedTask, updatedAt: strictlyAfter(remoteTs) };
     }
     return { value: mergedTask, updatedAt };
@@ -310,13 +312,16 @@ function mergeTasks(
         const remoteRow = remote.tasks[id];
 
         if (localTombstone) {
-            const deletedAt = readableStamp(localTombstone.deletedAt) ?? now.toISOString();
-            if (remoteRow && timestampMs(remoteRow.updatedAt) > timestampMs(deletedAt)) {
+            // An unreadable `deletedAt` is replaced with the sync time because
+            // the server casts `deleted_at` to timestamptz; an unreadable value
+            // would fail the whole push.
+            const deletedAt = readableStamp(localTombstone.deletedAt) ?? nowTimestamp(now);
+            if (remoteRow && compareTimestamps(remoteRow.updatedAt, deletedAt) > 0) {
                 // A newer remote update revives the task and clears the tombstone.
                 tasks[id] = { ...remoteRow.value };
             } else if (remoteRow) {
                 // The newer deletion wins and remains pending against the pull.
-                tombstones[id] = { id, deletedAt: localTombstone.deletedAt };
+                tombstones[id] = { ...localTombstone, deletedAt };
             }
             // No remote row: the remote already deleted it (or never had it),
             // so the tombstone is no longer pending work.
@@ -338,7 +343,7 @@ function mergeTasks(
                 // missing or unreadable local Edit time recovers with the
                 // merge's own time instead of failing the merge (ADR-0002).
                 tasks[id] = { ...localTask };
-                stamps[id] = readableStamp(taskUpdatedAt[id]) ?? now.toISOString();
+                stamps[id] = readableStamp(taskUpdatedAt[id]) ?? nowTimestamp(now);
             } else {
                 // A remote deletion only wins over the unchanged baseline. If
                 // this device edited the task after that baseline, preserve the
@@ -346,7 +351,7 @@ function mergeTasks(
                 const localStamp = readableStamp(taskUpdatedAt[id]);
                 if (
                     localStamp !== undefined &&
-                    timestampMs(localStamp) > timestampMs(baseRow.updatedAt) &&
+                    compareTimestamps(localStamp, baseRow.updatedAt) > 0 &&
                     !valuesEqual(localTask, baseRow.value)
                 ) {
                     tasks[id] = { ...localTask };
@@ -398,7 +403,11 @@ function mergeLogs(
     }
 
     const logs = [...mergedLogs.values()].sort((a, b) => {
-        const byFinished = a.finished_at.localeCompare(b.finished_at);
+        const readableA = readableStamp(a.finished_at);
+        const readableB = readableStamp(b.finished_at);
+        const byFinished = readableA !== undefined && readableB !== undefined
+            ? compareTimestamps(readableA, readableB)
+            : a.finished_at.localeCompare(b.finished_at);
         return byFinished !== 0 ? byFinished : a.id.localeCompare(b.id);
     });
     return { logs, tombstones };
@@ -436,12 +445,15 @@ function mergeHabitRow(
     const remoteTs = remoteRow.updatedAt;
 
     const merged: Record<string, unknown> = { ...localHabit };
+    const comparingLocal = canonicalizeTimestampFields(localHabit, VALUE_TIMESTAMP_FIELDS.habit);
+    const comparingBase = base === undefined ? undefined : canonicalizeTimestampFields(base, VALUE_TIMESTAMP_FIELDS.habit);
+    const comparingRemote = canonicalizeTimestampFields(remoteRow.value, VALUE_TIMESTAMP_FIELDS.habit);
     for (const field of HABIT_FIELDS) {
-        const localChanged = base === undefined || localHabit[field] !== base[field];
-        const remoteChanged = base === undefined || remoteRow.value[field] !== base[field];
+        const localChanged = comparingBase === undefined || comparingLocal[field] !== comparingBase[field];
+        const remoteChanged = comparingBase === undefined || comparingRemote[field] !== comparingBase[field];
         if (remoteChanged && localChanged) {
             // Both branches changed this field: later updated_at wins, remote wins ties.
-            if (remoteTs !== undefined && (localTs === undefined || timestampMs(remoteTs) >= timestampMs(localTs))) {
+            if (remoteTs !== undefined && (localTs === undefined || compareTimestamps(remoteTs, localTs) >= 0)) {
                 merged[field] = remoteRow.value[field];
             }
         } else if (remoteChanged) {
@@ -452,16 +464,16 @@ function mergeHabitRow(
 
     let updatedAt =
         localTs !== undefined && remoteTs !== undefined
-            ? timestampMs(localTs) >= timestampMs(remoteTs)
+            ? compareTimestamps(localTs, remoteTs) >= 0
                 ? localTs
                 : remoteTs
-            : (localTs ?? remoteTs ?? now.toISOString());
+            : (localTs ?? remoteTs ?? nowTimestamp(now));
     merged.updatedAt = updatedAt;
     const mergedHabit = merged as unknown as Habit;
 
     // Compare against the remote row while `mergedHabit.updatedAt` still equals
     // the un-bumped value so only genuine field divergence re-pushes.
-    if (!valuesEqual(mergedHabit, remoteRow.value) && timestampMs(updatedAt) <= timestampMs(remoteTs)) {
+    if (!valuesEqualByMoment("habit", mergedHabit, comparingRemote) && compareTimestamps(updatedAt, remoteTs) <= 0) {
         updatedAt = strictlyAfter(remoteTs);
         mergedHabit.updatedAt = updatedAt;
     }
@@ -502,13 +514,14 @@ function mergeHabits(
         const remoteRow = remote.habits[id];
 
         if (localTombstone) {
-            const deletedAt = readableStamp(localTombstone.deletedAt) ?? now.toISOString();
-            if (remoteRow && timestampMs(remoteRow.updatedAt) > timestampMs(deletedAt)) {
+            // Same unreadable-`deletedAt` fallback as `mergeTasks`.
+            const deletedAt = readableStamp(localTombstone.deletedAt) ?? nowTimestamp(now);
+            if (remoteRow && compareTimestamps(remoteRow.updatedAt, deletedAt) > 0) {
                 // A newer remote update revives the habit and clears the tombstone.
                 habits[id] = { ...remoteRow.value };
             } else if (remoteRow) {
                 // The newer deletion wins and remains pending against the pull.
-                tombstones[id] = { id, deletedAt: localTombstone.deletedAt };
+                tombstones[id] = { ...localTombstone, deletedAt };
             }
             // No remote row: the remote already deleted it (or never had it),
             // so the tombstone is no longer pending work.
@@ -528,7 +541,7 @@ function mergeHabits(
                 // missing or unreadable local Edit time recovers with the
                 // merge's own time instead of failing the merge (ADR-0002).
                 habits[id] = { ...localHabit };
-                stamps[id] = readableStamp(habitUpdatedAt[id]) ?? now.toISOString();
+                stamps[id] = readableStamp(habitUpdatedAt[id]) ?? nowTimestamp(now);
             } else {
                 // A remote deletion only wins over the unchanged baseline. If
                 // this device edited the habit after that baseline, preserve the
@@ -536,7 +549,7 @@ function mergeHabits(
                 const localStamp = readableStamp(habitUpdatedAt[id]);
                 if (
                     localStamp !== undefined &&
-                    timestampMs(localStamp) > timestampMs(baseRow.updatedAt) &&
+                    compareTimestamps(localStamp, baseRow.updatedAt) > 0 &&
                     !valuesEqual(localHabit, baseRow.value)
                 ) {
                     habits[id] = { ...localHabit };
@@ -575,20 +588,23 @@ function mergeTodoRow(
     const localTs = readableStamp(localStamp) ?? baseRow?.updatedAt;
     const remoteTs = remoteRow.updatedAt;
     const merged: Record<string, unknown> = { ...localTodo };
+    const comparingLocal = canonicalizeTimestampFields(localTodo, VALUE_TIMESTAMP_FIELDS.todo);
+    const comparingBase = base === undefined ? undefined : canonicalizeTimestampFields(base, VALUE_TIMESTAMP_FIELDS.todo);
+    const comparingRemote = canonicalizeTimestampFields(remoteRow.value, VALUE_TIMESTAMP_FIELDS.todo);
     for (const field of TODO_FIELDS) {
-        const localChanged = base === undefined || !valuesEqual(localTodo[field], base[field]);
-        const remoteChanged = base === undefined || !valuesEqual(remoteRow.value[field], base[field]);
+        const localChanged = comparingBase === undefined || !valuesEqual(comparingLocal[field], comparingBase[field]);
+        const remoteChanged = comparingBase === undefined || !valuesEqual(comparingRemote[field], comparingBase[field]);
         if (remoteChanged && localChanged) {
-            if (localTs === undefined || timestampMs(remoteTs) >= timestampMs(localTs)) merged[field] = remoteRow.value[field];
+            if (localTs === undefined || compareTimestamps(remoteTs, localTs) >= 0) merged[field] = remoteRow.value[field];
         } else if (remoteChanged) {
             merged[field] = remoteRow.value[field];
         }
     }
     let updatedAt =
-        localTs !== undefined && timestampMs(localTs) >= timestampMs(remoteTs) ? localTs : (remoteTs ?? now.toISOString());
+        localTs !== undefined && compareTimestamps(localTs, remoteTs) >= 0 ? localTs : (remoteTs ?? nowTimestamp(now));
     merged.updatedAt = updatedAt;
     const mergedTodo = merged as unknown as Todo;
-    if (!valuesEqual(mergedTodo, remoteRow.value) && timestampMs(updatedAt) <= timestampMs(remoteTs)) {
+    if (!valuesEqualByMoment("todo", mergedTodo, comparingRemote) && compareTimestamps(updatedAt, remoteTs) <= 0) {
         updatedAt = strictlyAfter(remoteTs);
         mergedTodo.updatedAt = updatedAt;
     }
@@ -615,9 +631,10 @@ function mergeTodos(
         const tombstone = todoTombstones[id];
         const remoteRow = remote.todos[id];
         if (tombstone) {
-            const deletedAt = readableStamp(tombstone.deletedAt) ?? now.toISOString();
-            if (remoteRow && timestampMs(remoteRow.updatedAt) > timestampMs(deletedAt)) todos[id] = { ...remoteRow.value };
-            else if (remoteRow) tombstones[id] = { ...tombstone };
+            // Same unreadable-`deletedAt` fallback as `mergeTasks`.
+            const deletedAt = readableStamp(tombstone.deletedAt) ?? nowTimestamp(now);
+            if (remoteRow && compareTimestamps(remoteRow.updatedAt, deletedAt) > 0) todos[id] = { ...remoteRow.value };
+            else if (remoteRow) tombstones[id] = { ...tombstone, deletedAt };
             continue;
         }
         if (!local) {
@@ -629,10 +646,10 @@ function mergeTodos(
                 // A missing or unreadable local Edit time recovers with the
                 // merge's own time instead of failing the merge (ADR-0002).
                 todos[id] = { ...local };
-                stamps[id] = readableStamp(todoUpdatedAt[id]) ?? now.toISOString();
+                stamps[id] = readableStamp(todoUpdatedAt[id]) ?? nowTimestamp(now);
             } else {
                 const stamp = readableStamp(todoUpdatedAt[id]);
-                if (stamp !== undefined && timestampMs(stamp) > timestampMs(baseRow.updatedAt) && !valuesEqual(local, baseRow.value)) {
+                if (stamp !== undefined && compareTimestamps(stamp, baseRow.updatedAt) > 0 && !valuesEqual(local, baseRow.value)) {
                     todos[id] = { ...local };
                     stamps[id] = stamp;
                 }
@@ -779,7 +796,7 @@ function mergeSingletonValue<T>(
         // Only synthesize a stamp for a genuinely divergent unstamped value.
         if (readableLocal === null) {
             const changed = base.value !== null && !valuesEqual(localValue, base.value);
-            return { value: localValue, stamp: changed ? now.toISOString() : null, changed };
+            return { value: localValue, stamp: changed ? nowTimestamp(now) : null, changed };
         }
         return { value: localValue, stamp: readableLocal, changed: true };
     }
@@ -788,21 +805,22 @@ function mergeSingletonValue<T>(
     const baseStamp = base.updatedAt;
     const localChanged =
         localStamp !== null
-            ? localStamp !== baseStamp
+            ? !sameTimestamp(localStamp, baseStamp)
             : (baseStamp !== null || baseValue !== null) && !valuesEqual(localValue, baseValue);
     const remoteChanged = !valuesEqual(remote.value ?? null, baseValue);
 
     if (localChanged && remoteChanged) {
         // True conflict: later updated_at wins, remote wins exact ties.
-        const localTs = readableLocal !== null ? timestampMs(readableLocal) : Number.NEGATIVE_INFINITY;
-        const remoteTs = remote.updatedAt !== null ? timestampMs(remote.updatedAt) : Number.NEGATIVE_INFINITY;
-        if (localTs > remoteTs) {
-            return { value: localValue, stamp: readableLocal ?? now.toISOString(), changed: true };
+        const remoteReadable = readableStamp(remote.updatedAt ?? undefined);
+        const localWins = readableLocal !== null &&
+            (remoteReadable === undefined || compareTimestamps(readableLocal, remoteReadable) > 0);
+        if (localWins) {
+            return { value: localValue, stamp: readableLocal ?? nowTimestamp(now), changed: true };
         }
         return { value: remote.value ?? null, stamp: null, changed: false };
     }
     if (localChanged) {
-        return { value: localValue, stamp: readableLocal ?? now.toISOString(), changed: true };
+        return { value: localValue, stamp: readableLocal ?? nowTimestamp(now), changed: true };
     }
     if (remoteChanged) {
         return { value: remote.value ?? null, stamp: null, changed: false };
@@ -838,11 +856,12 @@ function mergeVersionedCollection<T>(
         const baseRow = base[id];
         const remoteRow = remote[id];
         if (tombstone) {
-            const deletedAt = readableStamp(tombstone.deletedAt) ?? now.toISOString();
-            if (remoteRow && timestampMs(remoteRow.updatedAt) > timestampMs(deletedAt)) {
+            // Same unreadable-`deletedAt` fallback as `mergeTasks`.
+            const deletedAt = readableStamp(tombstone.deletedAt) ?? nowTimestamp(now);
+            if (remoteRow && compareTimestamps(remoteRow.updatedAt, deletedAt) > 0) {
                 values[id] = { ...remoteRow.value };
             } else if (remoteRow) {
-                tombstones[id] = { ...tombstone };
+                tombstones[id] = { ...tombstone, deletedAt };
             }
             continue;
         }
@@ -862,9 +881,9 @@ function mergeVersionedCollection<T>(
         if (!remoteRow) {
             if (!baseRow) {
                 values[id] = { ...localValue };
-                stamps[id] = editTime ?? now.toISOString();
+                stamps[id] = editTime ?? nowTimestamp(now);
             } else if (
-                editTime && timestampMs(editTime) > timestampMs(baseRow.updatedAt) &&
+                editTime && compareTimestamps(editTime, baseRow.updatedAt) > 0 &&
                 !valuesEqual(localValue, baseRow.value)
             ) {
                 values[id] = { ...localValue };
@@ -872,7 +891,7 @@ function mergeVersionedCollection<T>(
             }
             continue;
         }
-        if (editTime && timestampMs(editTime) > timestampMs(remoteRow.updatedAt) && !valuesEqual(localValue, remoteRow.value)) {
+        if (editTime && compareTimestamps(editTime, remoteRow.updatedAt) > 0 && !valuesEqual(localValue, remoteRow.value)) {
             values[id] = { ...localValue };
             stamps[id] = editTime;
         } else {
@@ -885,52 +904,17 @@ function mergeVersionedCollection<T>(
 function mergePetProfile(record: StagedOwnerRecord, base: SyncSnapshot, remote: SyncSnapshot, now: Date) {
     const tombstone = record.petProfileTombstone;
     if (tombstone) {
-        const deletedAt = readableStamp(tombstone.deletedAt) ?? now.toISOString();
+        // Same unreadable-`deletedAt` fallback as `mergeTasks`.
+        const deletedAt = readableStamp(tombstone.deletedAt) ?? nowTimestamp(now);
         if (remote.petProfile.value && remote.petProfile.updatedAt &&
-            timestampMs(remote.petProfile.updatedAt) > timestampMs(deletedAt)) {
+            compareTimestamps(remote.petProfile.updatedAt, deletedAt) > 0) {
             return { value: remote.petProfile.value, stamp: null, tombstone: null };
         }
-        if (remote.petProfile.value) return { value: null, stamp: null, tombstone };
+        if (remote.petProfile.value) return { value: null, stamp: null, tombstone: { ...tombstone, deletedAt } };
         return { value: null, stamp: null, tombstone: null };
     }
     const merged = mergeSingletonValue(record.petProfile, record.petProfileUpdatedAt, remote.petProfile, base.petProfile, now);
     return { value: merged.value, stamp: merged.stamp, tombstone: null };
-}
-
-function countVersionedDeltas<T>(
-    local: Record<string, T>, stamps: Record<string, string>,
-    tombstones: Record<string, { id: string; deletedAt: string }>,
-    base: Record<string, { value: T; updatedAt: string }>,
-): number {
-    let count = 0;
-    for (const [id, value] of Object.entries(local)) {
-        const baseline = base[id];
-        if (!baseline || !valuesEqual(value, baseline.value) || (stamps[id] !== undefined && stamps[id] !== baseline.updatedAt)) count += 1;
-    }
-    for (const id of Object.keys(tombstones)) if (base[id]) count += 1;
-    return count;
-}
-
-function countGoalDeltas(record: StagedOwnerRecord, base: SyncSnapshot): number {
-    let count = countVersionedDeltas(record.goalTrackers, record.goalTrackerUpdatedAt, record.goalTrackerTombstones, base.goalTrackers);
-    count += countVersionedDeltas(record.goals, record.goalUpdatedAt, record.goalTombstones, base.goals);
-    count += countVersionedDeltas(record.goalCheckIns, record.goalCheckInUpdatedAt, record.goalCheckInTombstones, base.goalCheckIns);
-    return count;
-}
-
-function countPetDeltas(record: StagedOwnerRecord, base: SyncSnapshot): number {
-    let count = countVersionedDeltas(record.petActivityRecords, record.petActivityUpdatedAt, record.petActivityTombstones, base.petActivityRecords);
-    count += countVersionedDeltas(record.petScheduleItems, record.petScheduleUpdatedAt, record.petScheduleTombstones, base.petScheduleItems);
-    count += countVersionedDeltas(record.petNapRecords, record.petNapUpdatedAt, record.petNapTombstones, base.petNapRecords);
-    count += countVersionedDeltas(record.energyEntries, record.energyUpdatedAt, {}, base.energyEntries);
-    count += countVersionedDeltas(record.petWeightEntries, record.petWeightUpdatedAt, record.petWeightTombstones, base.petWeightEntries);
-    count += countVersionedDeltas(record.petTrainingSkills, record.petTrainingSkillUpdatedAt, record.petTrainingSkillTombstones, base.petTrainingSkills);
-    count += countVersionedDeltas(record.petFixations, record.petFixationUpdatedAt, record.petFixationTombstones, base.petFixations);
-    count += countVersionedDeltas(record.petNotableEvents, record.petNotableEventUpdatedAt, record.petNotableEventTombstones, base.petNotableEvents);
-    if (record.petProfileTombstone ? base.petProfile.value !== null : versionedChanged(
-        record.petProfileUpdatedAt, base.petProfile.updatedAt, record.petProfile, base.petProfile.value,
-    )) count += 1;
-    return count;
 }
 
 function mergeGoalPatch(record: StagedOwnerRecord, base: SyncSnapshot, remote: SyncSnapshot, now: Date): Partial<StagedOwnerRecord> {
@@ -944,11 +928,16 @@ function mergeGoalPatch(record: StagedOwnerRecord, base: SyncSnapshot, remote: S
         for (const key of [localKey, remoteKey]) if (key && (!latest || key > latest)) latest = key;
         if (latest !== tracker.lastBuiltPeriodStart) {
             goalTrackers.values[id] = { ...tracker, lastBuiltPeriodStart: latest };
-            goalTrackers.stamps[id] = new Date(Math.max(
-                now.getTime(),
-                timestampMs(remote.goalTrackers[id]?.updatedAt ?? tracker.updatedAt) + 1,
-                timestampMs(readableStamp(record.goalTrackerUpdatedAt[id]) ?? tracker.updatedAt),
-            )).toISOString();
+            let stamp = nowTimestamp(now);
+            try {
+                const bumped = strictlyAfter(remote.goalTrackers[id]?.updatedAt ?? tracker.updatedAt);
+                if (compareTimestamps(bumped, stamp) > 0) stamp = bumped;
+            } catch {
+                // An unreadable remote stamp cannot order; the local/now choice stands.
+            }
+            const localStamp = readableStamp(record.goalTrackerUpdatedAt[id]) ?? readableStamp(tracker.updatedAt);
+            if (localStamp !== undefined && compareTimestamps(localStamp, stamp) > 0) stamp = localStamp;
+            goalTrackers.stamps[id] = stamp;
         }
     }
     // A server id owns the natural key, regardless of the losing local row's stamp.
@@ -992,170 +981,11 @@ function mergePetPatch(record: StagedOwnerRecord, base: SyncSnapshot, remote: Sy
 }
 
 /**
- * Habit deltas relative to the baseline, mirroring the staging store's counter:
- * each current habit that differs from `base.habits` and carries a new/different
- * `habitUpdatedAt` stamp counts as one item; each habit tombstone counts only
- * while the baseline still carries that habit.
- */
-function countHabitDeltas(record: StagedOwnerRecord, base: SyncSnapshot): number {
-    let count = 0;
-    const habitIds = new Set<string>([...Object.keys(record.habits), ...Object.keys(base.habits)]);
-    for (const id of habitIds) {
-        const current = record.habits[id];
-        if (!current) continue; // local removal is represented by its tombstone below.
-        const baseline = base.habits[id];
-        const localStamp = record.habitUpdatedAt[id];
-        const baselineStamp = baseline?.updatedAt;
-        const valueUnchanged = baseline !== undefined && deepValuesEqual(current, baseline.value);
-        const neverTouchedLocally = baseline !== undefined && localStamp === undefined;
-        const stampUnchanged = baseline !== undefined && localStamp === baselineStamp;
-        if (valueUnchanged && (neverTouchedLocally || stampUnchanged)) continue;
-        count += 1;
-    }
-    for (const id of Object.keys(record.habitTombstones)) {
-        if (base.habits[id]) count += 1;
-    }
-    return count;
-}
-
-/**
- * Habit completion deltas relative to the baseline, mirroring the staging
- * store's counter: each current completion whose value differs from
- * `base.habitCompletions[id]` counts as one item; each completion tombstone
- * counts only while the baseline still carries it.
- */
-function countHabitCompletionDeltas(record: StagedOwnerRecord, base: SyncSnapshot): number {
-    let count = 0;
-    const completionIds = new Set<string>([
-        ...Object.keys(record.habitCompletions),
-        ...Object.keys(base.habitCompletions),
-    ]);
-    for (const id of completionIds) {
-        const current = record.habitCompletions[id];
-        if (!current) continue;
-        const baseline = base.habitCompletions[id] ?? null;
-        if (baseline !== null && deepValuesEqual(current, baseline)) continue;
-        count += 1;
-    }
-    for (const id of Object.keys(record.habitCompletionTombstones)) {
-        if (base.habitCompletions[id]) count += 1;
-    }
-    return count;
-}
-
-function countTodoDeltas(record: StagedOwnerRecord, base: SyncSnapshot): number {
-    let count = 0;
-    const ids = new Set([...Object.keys(record.todos), ...Object.keys(base.todos)]);
-    for (const id of ids) {
-        const current = record.todos[id];
-        if (!current) continue;
-        const baseline = base.todos[id];
-        const stamp = record.todoUpdatedAt[id];
-        if (baseline && valuesEqual(current, baseline.value) && (stamp === undefined || stamp === baseline.updatedAt)) continue;
-        count += 1;
-    }
-    for (const id of Object.keys(record.todoTombstones)) if (base.todos[id]) count += 1;
-    return count;
-}
-
-function countTodoCompletionDeltas(record: StagedOwnerRecord, base: SyncSnapshot): number {
-    let count = 0;
-    const ids = new Set([...Object.keys(record.todoCompletions), ...Object.keys(base.todoCompletions)]);
-    for (const id of ids) {
-        const current = record.todoCompletions[id];
-        if (!current) continue;
-        if (base.todoCompletions[id] && valuesEqual(current, base.todoCompletions[id])) continue;
-        count += 1;
-    }
-    for (const id of Object.keys(record.todoCompletionTombstones)) if (base.todoCompletions[id]) count += 1;
-    return count;
-}
-
-/**
- * Pending work in a record relative to `base`, mirroring the staging store's
- * entity-based counting so `MergeResult.pendingCount` matches the persisted
- * record's `pendingCount()`. A full wipe counts as one scoped change plus one
- * more for PM when it differs plus every habit/completion delta, instead of
- * counting every removed row.
- */
-function countPending(record: StagedOwnerRecord, base: SyncSnapshot): number {
-    if (!record.initialized) return 0;
-    if (record.fullWipe) {
-        let count = 1;
-        if (pmDiffers(record, base)) count += 1;
-        count += countHabitDeltas(record, base);
-        count += countHabitCompletionDeltas(record, base);
-        count += countTodoDeltas(record, base);
-        count += countTodoCompletionDeltas(record, base);
-        count += countPetDeltas(record, base);
-        count += countGoalDeltas(record, base);
-        return count;
-    }
-
-    let count = 0;
-
-    const taskIds = new Set<string>([...Object.keys(record.state.tasks), ...Object.keys(base.tasks)]);
-    for (const id of taskIds) {
-        const current = record.state.tasks[id];
-        if (!current) continue;
-        const baseline = base.tasks[id];
-        const localStamp = record.taskUpdatedAt[id];
-        const baselineStamp = baseline?.updatedAt;
-        const valueUnchanged = baseline !== undefined && deepValuesEqual(current, baseline.value);
-        const neverTouchedLocally = baseline !== undefined && localStamp === undefined;
-        const stampUnchanged = baseline !== undefined && localStamp === baselineStamp;
-        if (valueUnchanged && (neverTouchedLocally || stampUnchanged)) continue;
-        count += 1;
-    }
-    for (const id of Object.keys(record.taskTombstones)) {
-        if (base.tasks[id]) count += 1;
-    }
-
-    const currentLogs = new Map(record.state.logs.map((log) => [log.id, log] as const));
-    const logIds = new Set<string>([...currentLogs.keys(), ...Object.keys(base.logs)]);
-    for (const id of logIds) {
-        const current = currentLogs.get(id);
-        if (!current) continue;
-        const baseline = base.logs[id] ?? null;
-        if (baseline !== null && deepValuesEqual(current, baseline)) continue;
-        count += 1;
-    }
-    for (const id of Object.keys(record.logTombstones)) {
-        if (base.logs[id]) count += 1;
-    }
-
-    if (versionedChanged(record.settingsUpdatedAt, base.settings.updatedAt, record.state.settings, base.settings.value)) {
-        count += 1;
-    }
-    if (
-        versionedChanged(
-            record.timerUpdatedAt,
-            base.timerState.updatedAt,
-            timerSliceOf(record.state),
-            base.timerState.value,
-        )
-    ) {
-        count += 1;
-    }
-    if (pmDiffers(record, base)) count += 1;
-
-    count += countHabitDeltas(record, base);
-    count += countHabitCompletionDeltas(record, base);
-    count += countTodoDeltas(record, base);
-    count += countTodoCompletionDeltas(record, base);
-    count += countPetDeltas(record, base);
-    count += countGoalDeltas(record, base);
-
-    return count;
-}
-
-/**
  * True when a stored timestamp string can be ordered. Used only to inspect
- * server **Edit times** before the merge touches them; `timestampMs` keeps
- * throwing for internal misuse.
+ * server **Edit times** before the merge touches them.
  */
 function stampIsReadable(stamp: string): boolean {
-    return !Number.isNaN(Date.parse(stamp));
+    return readableStamp(stamp) !== undefined;
 }
 
 interface SanitizedRemote {
@@ -1192,7 +1022,7 @@ function sanitizeRemoteRows<T>(
         else if (tombstone) {
             next[id] = {
                 value: row.value,
-                updatedAt: readableStamp(tombstone.deletedAt) ?? now.toISOString(),
+                updatedAt: readableStamp(tombstone.deletedAt) ?? nowTimestamp(now),
             };
         } else delete next[id];
     }
@@ -1354,7 +1184,7 @@ export function mergePulledSnapshot(record: StagedOwnerRecord, pulledRemote: Syn
             ...mergeGoalPatch(record, base, remote, now),
             unbootstrapped: false,
         };
-        return { record: merged, remoteBaseline: remote, pendingCount: countPending(merged, remote), skipped };
+        return { record: merged, remoteBaseline: remote, skipped };
     }
 
     const tasks = mergeTasks(record.state, record.taskUpdatedAt, record.taskTombstones, base, remote, now);
@@ -1431,85 +1261,179 @@ export function mergePulledSnapshot(record: StagedOwnerRecord, pulledRemote: Syn
         unbootstrapped: false,
     };
 
-    return { record: merged, remoteBaseline: remote, pendingCount: countPending(merged, remote), skipped };
+    return { record: merged, remoteBaseline: remote, skipped };
 }
 
-interface HabitDeltas {
-    upserts: PushPlan["habitUpserts"];
-    upsertAcks: AcknowledgedChanges["habitUpserts"];
-    tombstones: PushPlan["habitTombstones"];
-    tombstoneAcks: AcknowledgedChanges["habitTombstones"];
+/** Mutable collections `buildPushPlan` fills; every list exists. */
+interface PlanParts {
+    taskUpserts: NonNullable<PushPlan["taskUpserts"]>;
+    taskTombstones: NonNullable<PushPlan["taskTombstones"]>;
+    logUpserts: NonNullable<PushPlan["logUpserts"]>;
+    logTombstones: NonNullable<PushPlan["logTombstones"]>;
+    habitUpserts: NonNullable<PushPlan["habitUpserts"]>;
+    habitTombstones: NonNullable<PushPlan["habitTombstones"]>;
+    habitCompletionUpserts: NonNullable<PushPlan["habitCompletionUpserts"]>;
+    habitCompletionTombstones: NonNullable<PushPlan["habitCompletionTombstones"]>;
+    todoUpserts: NonNullable<PushPlan["todoUpserts"]>;
+    todoTombstones: NonNullable<PushPlan["todoTombstones"]>;
+    todoCompletionUpserts: NonNullable<PushPlan["todoCompletionUpserts"]>;
+    todoCompletionTombstones: NonNullable<PushPlan["todoCompletionTombstones"]>;
+    petActivityUpserts: NonNullable<PushPlan["petActivityUpserts"]>;
+    petActivityTombstones: NonNullable<PushPlan["petActivityTombstones"]>;
+    petProfile: NonNullable<PushPlan["petProfile"]> | null;
+    petProfileTombstone: NonNullable<PushPlan["petProfileTombstone"]> | null;
+    petScheduleUpserts: NonNullable<PushPlan["petScheduleUpserts"]>;
+    petScheduleTombstones: NonNullable<PushPlan["petScheduleTombstones"]>;
+    petNapUpserts: NonNullable<PushPlan["petNapUpserts"]>;
+    petNapTombstones: NonNullable<PushPlan["petNapTombstones"]>;
+    energyUpserts: NonNullable<PushPlan["energyUpserts"]>;
+    petWeightUpserts: NonNullable<PushPlan["petWeightUpserts"]>;
+    petWeightTombstones: NonNullable<PushPlan["petWeightTombstones"]>;
+    petTrainingSkillUpserts: NonNullable<PushPlan["petTrainingSkillUpserts"]>;
+    petTrainingSkillTombstones: NonNullable<PushPlan["petTrainingSkillTombstones"]>;
+    petFixationUpserts: NonNullable<PushPlan["petFixationUpserts"]>;
+    petFixationTombstones: NonNullable<PushPlan["petFixationTombstones"]>;
+    petNotableEventUpserts: NonNullable<PushPlan["petNotableEventUpserts"]>;
+    petNotableEventTombstones: NonNullable<PushPlan["petNotableEventTombstones"]>;
+    goalTrackerUpserts: NonNullable<PushPlan["goalTrackerUpserts"]>;
+    goalTrackerTombstones: NonNullable<PushPlan["goalTrackerTombstones"]>;
+    goalUpserts: NonNullable<PushPlan["goalUpserts"]>;
+    goalTombstones: NonNullable<PushPlan["goalTombstones"]>;
+    goalCheckInUpserts: NonNullable<PushPlan["goalCheckInUpserts"]>;
+    goalCheckInTombstones: NonNullable<PushPlan["goalCheckInTombstones"]>;
+    settings: PushPlan["settings"];
+    timerState: PushPlan["timerState"];
+    pmState: PushPlan["pmState"];
+    fullWipe: boolean;
+    acknowledged: Required<AcknowledgedChanges>;
+}
+
+/** Empty plan scaffolding; the acknowledged maps exist so entries can fill them. */
+function emptyPlanParts(): PlanParts {
+    return {
+        taskUpserts: [], taskTombstones: [], logUpserts: [], logTombstones: [],
+        habitUpserts: [], habitTombstones: [], habitCompletionUpserts: [], habitCompletionTombstones: [],
+        todoUpserts: [], todoTombstones: [], todoCompletionUpserts: [], todoCompletionTombstones: [],
+        petActivityUpserts: [], petActivityTombstones: [], petProfile: null, petProfileTombstone: null,
+        petScheduleUpserts: [], petScheduleTombstones: [], petNapUpserts: [], petNapTombstones: [],
+        energyUpserts: [],
+        petWeightUpserts: [], petWeightTombstones: [],
+        petTrainingSkillUpserts: [], petTrainingSkillTombstones: [],
+        petFixationUpserts: [], petFixationTombstones: [],
+        petNotableEventUpserts: [], petNotableEventTombstones: [],
+        goalTrackerUpserts: [], goalTrackerTombstones: [], goalUpserts: [], goalTombstones: [],
+        goalCheckInUpserts: [], goalCheckInTombstones: [],
+        settings: null,
+        timerState: null,
+        pmState: null,
+        fullWipe: false,
+        acknowledged: {
+            taskUpserts: {}, taskTombstones: {}, logUpserts: {}, logTombstones: {},
+            habitUpserts: {}, habitTombstones: {}, habitCompletionUpserts: {}, habitCompletionTombstones: {},
+            todoUpserts: {}, todoTombstones: {}, todoCompletionUpserts: {}, todoCompletionTombstones: {},
+            petActivityUpserts: {}, petActivityTombstones: {}, petProfile: null, petProfileTombstone: null,
+            petScheduleUpserts: {}, petScheduleTombstones: {}, petNapUpserts: {}, petNapTombstones: {},
+            energyUpserts: {},
+            petWeightUpserts: {}, petWeightTombstones: {},
+            petTrainingSkillUpserts: {}, petTrainingSkillTombstones: {},
+            petFixationUpserts: {}, petFixationTombstones: {},
+            petNotableEventUpserts: {}, petNotableEventTombstones: {},
+            goalTrackerUpserts: {}, goalTrackerTombstones: {},
+            goalUpserts: {}, goalTombstones: {},
+            goalCheckInUpserts: {}, goalCheckInTombstones: {},
+            settings: null, timerState: null, pmState: null, fullWipe: null,
+        },
+    };
 }
 
 /**
- * Habit deltas relative to `base`. An upsert is emitted only when the current
- * value differs from the baseline row. A changed habit with a missing or
- * unreadable `habitUpdatedAt` stamp is a **Staged change** from sync's own
- * bookkeeping, not a corruption error: it keeps its local value and takes a
- * recovered **Edit time** for the push and its acknowledgement only (ADR-0002).
- * Tombstones are emitted only while the baseline still carries the habit. These
- * deltas are independent of `completionMask` and of any full-wipe scope.
+ * One record the next sync would send: the identity the badge counts and the
+ * writer that puts its payload and acknowledgement into the plan. The presence
+ * decision lives here only, so `pendingRecordKeys` and `buildPushPlan` can never
+ * disagree; `write` is the only part that needs the sync's clock.
  */
-function habitDeltasOf(record: StagedOwnerRecord, base: SyncSnapshot, now: Date): HabitDeltas {
-    const upserts: PushPlan["habitUpserts"] = [];
-    const upsertAcks: AcknowledgedChanges["habitUpserts"] = {};
+interface PlanEntry {
+    key: string;
+    write(now: Date): void;
+}
+
+/**
+ * Pending habit upserts/tombstones. An upsert is emitted only when the current
+ * value differs from the baseline row, whatever its Edit time. A changed habit
+ * with a missing or unreadable `habitUpdatedAt` stamp keeps its local value and
+ * takes a recovered **Edit time** for the push and its acknowledgement only
+ * (ADR-0002). Tombstones are emitted only while the baseline still carries the
+ * habit. These deltas are independent of `completionMask` and of any full-wipe
+ * scope.
+ */
+function habitEntries(record: StagedOwnerRecord, base: SyncSnapshot, parts: PlanParts): PlanEntry[] {
+    const entries: PlanEntry[] = [];
     const habitIds = new Set<string>([...Object.keys(record.habits), ...Object.keys(base.habits)]);
     for (const id of habitIds) {
         const current = record.habits[id];
         if (!current) continue;
         const baseline = base.habits[id];
-        if (baseline !== undefined && valuesEqual(current, baseline.value)) continue;
-        const updatedAt = recoveredEditTime(record.habitUpdatedAt[id], baseline?.updatedAt, now);
-        upserts.push({ value: { ...current }, updatedAt });
-        upsertAcks[id] = { value: { ...current }, updatedAt };
+        if (baseline !== undefined && valuesEqualByMoment("habit", current, baseline.value)) continue;
+        entries.push({
+            key: `habit:${id}`,
+            write(now) {
+                const row = {
+                    value: { ...current },
+                    updatedAt: recoveredEditTime(record.habitUpdatedAt[id], baseline?.updatedAt, now),
+                };
+                parts.habitUpserts.push(row);
+                // The acknowledged row is an independent copy so a later
+                // mutation of the sent row cannot rewrite the acknowledgement.
+                parts.acknowledged.habitUpserts[id] = { ...row };
+            },
+        });
     }
 
-    const tombstones: PushPlan["habitTombstones"] = [];
-    const tombstoneAcks: AcknowledgedChanges["habitTombstones"] = {};
     for (const [id, tombstone] of Object.entries(record.habitTombstones)) {
         if (!base.habits[id]) continue; // redundant tombstone: nothing to delete on the server
-        tombstones.push({ id, deletedAt: tombstone.deletedAt });
-        tombstoneAcks[id] = { deletedAt: tombstone.deletedAt };
+        entries.push({
+            key: `habitTombstone:${id}`,
+            write() {
+                parts.habitTombstones.push({ id, deletedAt: tombstone.deletedAt });
+                parts.acknowledged.habitTombstones[id] = { deletedAt: tombstone.deletedAt };
+            },
+        });
     }
-
-    return { upserts, upsertAcks, tombstones, tombstoneAcks };
+    return entries;
 }
 
-interface TodoDeltas {
-    upserts: PushPlan["todoUpserts"];
-    upsertAcks: AcknowledgedChanges["todoUpserts"];
-    tombstones: PushPlan["todoTombstones"];
-    tombstoneAcks: AcknowledgedChanges["todoTombstones"];
-}
-
-function todoDeltasOf(record: StagedOwnerRecord, base: SyncSnapshot, now: Date): TodoDeltas {
-    const upserts: PushPlan["todoUpserts"] = [];
-    const upsertAcks: AcknowledgedChanges["todoUpserts"] = {};
+function todoEntries(record: StagedOwnerRecord, base: SyncSnapshot, parts: PlanParts): PlanEntry[] {
+    const entries: PlanEntry[] = [];
     for (const [id, current] of Object.entries(record.todos)) {
         const baseline = base.todos[id];
-        if (baseline && valuesEqual(current, baseline.value)) continue;
-        // A missing or unreadable local Edit time recovers with the sync's time
-        // (or just past the Last-synced copy's) instead of failing the plan
-        // (ADR-0002).
-        const updatedAt = recoveredEditTime(record.todoUpdatedAt[id], baseline?.updatedAt, now);
-        upserts.push({ value: { ...current }, updatedAt });
-        upsertAcks[id] = { value: { ...current }, updatedAt };
+        if (baseline && valuesEqualByMoment("todo", current, baseline.value)) continue;
+        entries.push({
+            key: `todo:${id}`,
+            write(now) {
+                // A missing or unreadable local Edit time recovers with the sync's
+                // time (or just past the Last-synced copy's) instead of failing the
+                // plan (ADR-0002).
+                const row = {
+                    value: { ...current },
+                    updatedAt: recoveredEditTime(record.todoUpdatedAt[id], baseline?.updatedAt, now),
+                };
+                parts.todoUpserts.push(row);
+                // Independent copies: see the habit upsert above.
+                parts.acknowledged.todoUpserts[id] = { ...row };
+            },
+        });
     }
-    const tombstones: PushPlan["todoTombstones"] = [];
-    const tombstoneAcks: AcknowledgedChanges["todoTombstones"] = {};
     for (const [id, tombstone] of Object.entries(record.todoTombstones)) {
         if (!base.todos[id]) continue;
-        tombstones.push({ id, deletedAt: tombstone.deletedAt });
-        tombstoneAcks[id] = { deletedAt: tombstone.deletedAt };
+        entries.push({
+            key: `todoTombstone:${id}`,
+            write() {
+                parts.todoTombstones.push({ id, deletedAt: tombstone.deletedAt });
+                parts.acknowledged.todoTombstones[id] = { deletedAt: tombstone.deletedAt };
+            },
+        });
     }
-    return { upserts, upsertAcks, tombstones, tombstoneAcks };
-}
-
-interface CompletionDeltas {
-    upserts: PushPlan["habitCompletionUpserts"];
-    upsertAcks: AcknowledgedChanges["habitCompletionUpserts"];
-    tombstones: PushPlan["habitCompletionTombstones"];
-    tombstoneAcks: AcknowledgedChanges["habitCompletionTombstones"];
+    return entries;
 }
 
 /**
@@ -1519,155 +1443,418 @@ interface CompletionDeltas {
  * the completion id. These deltas are independent of `completionMask` and of
  * any full-wipe scope.
  */
-function completionDeltasOf(record: StagedOwnerRecord, base: SyncSnapshot): CompletionDeltas {
-    const upserts: PushPlan["habitCompletionUpserts"] = [];
-    const upsertAcks: AcknowledgedChanges["habitCompletionUpserts"] = {};
+function habitCompletionEntries(record: StagedOwnerRecord, base: SyncSnapshot, parts: PlanParts): PlanEntry[] {
+    const entries: PlanEntry[] = [];
     for (const [id, completion] of Object.entries(record.habitCompletions)) {
         const baseline = base.habitCompletions[id];
         if (baseline !== undefined && valuesEqual(completion, baseline)) continue;
-        upserts.push({ ...completion });
-        upsertAcks[id] = { ...completion };
+        entries.push({
+            key: `habitCompletion:${id}`,
+            write() {
+                parts.habitCompletionUpserts.push({ ...completion });
+                parts.acknowledged.habitCompletionUpserts[id] = { ...completion };
+            },
+        });
     }
 
-    const tombstones: PushPlan["habitCompletionTombstones"] = [];
-    const tombstoneAcks: AcknowledgedChanges["habitCompletionTombstones"] = {};
     for (const [id, tombstone] of Object.entries(record.habitCompletionTombstones)) {
         if (!base.habitCompletions[id]) continue;
-        tombstones.push({ ...tombstone });
-        tombstoneAcks[id] =
-            tombstone.habitId === undefined
-                ? { deletedAt: tombstone.deletedAt }
-                : { deletedAt: tombstone.deletedAt, habitId: tombstone.habitId };
+        entries.push({
+            key: `habitCompletionTombstone:${id}`,
+            write() {
+                parts.habitCompletionTombstones.push({ ...tombstone });
+                parts.acknowledged.habitCompletionTombstones[id] =
+                    tombstone.habitId === undefined
+                        ? { deletedAt: tombstone.deletedAt }
+                        : { deletedAt: tombstone.deletedAt, habitId: tombstone.habitId };
+            },
+        });
     }
-
-    return { upserts, upsertAcks, tombstones, tombstoneAcks };
+    return entries;
 }
 
-function todoCompletionDeltasOf(record: StagedOwnerRecord, base: SyncSnapshot) {
-    const upserts: PushPlan["todoCompletionUpserts"] = [];
-    const upsertAcks: AcknowledgedChanges["todoCompletionUpserts"] = {};
+function todoCompletionEntries(record: StagedOwnerRecord, base: SyncSnapshot, parts: PlanParts): PlanEntry[] {
+    const entries: PlanEntry[] = [];
     for (const [id, completion] of Object.entries(record.todoCompletions)) {
         if (base.todoCompletions[id] && valuesEqual(completion, base.todoCompletions[id])) continue;
-        upserts.push({ ...completion });
-        upsertAcks[id] = { ...completion };
+        entries.push({
+            key: `todoCompletion:${id}`,
+            write() {
+                parts.todoCompletionUpserts.push({ ...completion });
+                parts.acknowledged.todoCompletionUpserts[id] = { ...completion };
+            },
+        });
     }
-    const tombstones: PushPlan["todoCompletionTombstones"] = [];
-    const tombstoneAcks: AcknowledgedChanges["todoCompletionTombstones"] = {};
     for (const [id, tombstone] of Object.entries(record.todoCompletionTombstones)) {
         if (!base.todoCompletions[id]) continue;
-        tombstones.push({ ...tombstone });
-        tombstoneAcks[id] = tombstone.todoId === undefined
-            ? { deletedAt: tombstone.deletedAt }
-            : { deletedAt: tombstone.deletedAt, todoId: tombstone.todoId };
+        entries.push({
+            key: `todoCompletionTombstone:${id}`,
+            write() {
+                parts.todoCompletionTombstones.push({ ...tombstone });
+                parts.acknowledged.todoCompletionTombstones[id] =
+                    tombstone.todoId === undefined
+                        ? { deletedAt: tombstone.deletedAt }
+                        : { deletedAt: tombstone.deletedAt, todoId: tombstone.todoId };
+            },
+        });
     }
-    return { upserts, upsertAcks, tombstones, tombstoneAcks };
+    return entries;
 }
 
-function versionedCollectionDeltas<T>(
+/**
+ * Pending whole-row deltas for one versioned collection. An upsert is emitted
+ * only when the current value differs from the baseline row; its Edit time is
+ * recovered at write time (ADR-0002). Tombstones are emitted only while the
+ * baseline still carries the row.
+ */
+function versionedCollectionEntries<T extends object>(
+    entityKey: string,
     local: Record<string, T>,
     stamps: Record<string, string>,
     tombstonesById: Record<string, { id: string; deletedAt: string }>,
     base: Record<string, { value: T; updatedAt: string }>,
-    now: Date,
-) {
-    const upserts: Array<{ value: T; updatedAt: string }> = [];
-    const upsertAcks: Record<string, { value: T; updatedAt: string }> = {};
+    upserts: Array<{ value: T; updatedAt: string }>,
+    upsertAcks: Record<string, { value: T; updatedAt: string }>,
+    tombstones: Array<{ id: string; deletedAt: string }>,
+    tombstoneAcks: Record<string, { deletedAt: string }>,
+): PlanEntry[] {
+    const entries: PlanEntry[] = [];
     for (const [id, value] of Object.entries(local)) {
         const baseline = base[id];
         if (baseline && valuesEqual(value, baseline.value)) continue;
-        // A missing or unreadable local Edit time recovers with the sync's time
-        // (or just past the Last-synced copy's) instead of failing the plan
-        // (ADR-0002).
-        const updatedAt = recoveredEditTime(stamps[id], baseline?.updatedAt, now);
-        upserts.push({ value: { ...value }, updatedAt });
-        upsertAcks[id] = { value: { ...value }, updatedAt };
+        entries.push({
+            key: `${entityKey}:${id}`,
+            write(now) {
+                const row = {
+                    value: { ...value },
+                    updatedAt: recoveredEditTime(stamps[id], baseline?.updatedAt, now),
+                };
+                upserts.push(row);
+                // Independent copies: the sent row and the acknowledgement must
+                // never share identity (#246 review).
+                upsertAcks[id] = { ...row };
+            },
+        });
     }
-    const tombstones: Array<{ id: string; deletedAt: string }> = [];
-    const tombstoneAcks: Record<string, { deletedAt: string }> = {};
     for (const [id, tombstone] of Object.entries(tombstonesById)) {
         if (!base[id]) continue;
-        tombstones.push({ ...tombstone });
-        tombstoneAcks[id] = { deletedAt: tombstone.deletedAt };
+        entries.push({
+            key: `${entityKey}Tombstone:${id}`,
+            write() {
+                tombstones.push({ ...tombstone });
+                tombstoneAcks[id] = { deletedAt: tombstone.deletedAt };
+            },
+        });
     }
-    return { upserts, upsertAcks, tombstones, tombstoneAcks };
+    return entries;
 }
 
-function goalDeltasOf(record: StagedOwnerRecord, base: SyncSnapshot, now: Date) {
-    const goalTrackers = versionedCollectionDeltas(record.goalTrackers, record.goalTrackerUpdatedAt, record.goalTrackerTombstones, base.goalTrackers, now);
-    const goals = versionedCollectionDeltas(record.goals, record.goalUpdatedAt, record.goalTombstones, base.goals, now);
-    const goalCheckIns = versionedCollectionDeltas(record.goalCheckIns, record.goalCheckInUpdatedAt, record.goalCheckInTombstones, base.goalCheckIns, now);
-    return { goalTrackers, goals, goalCheckIns };
+function goalEntries(record: StagedOwnerRecord, base: SyncSnapshot, parts: PlanParts): PlanEntry[] {
+    return [
+        ...versionedCollectionEntries(
+            "goalTracker", record.goalTrackers, record.goalTrackerUpdatedAt, record.goalTrackerTombstones,
+            base.goalTrackers, parts.goalTrackerUpserts, parts.acknowledged.goalTrackerUpserts,
+            parts.goalTrackerTombstones, parts.acknowledged.goalTrackerTombstones,
+        ),
+        ...versionedCollectionEntries(
+            "goal", record.goals, record.goalUpdatedAt, record.goalTombstones,
+            base.goals, parts.goalUpserts, parts.acknowledged.goalUpserts,
+            parts.goalTombstones, parts.acknowledged.goalTombstones,
+        ),
+        ...versionedCollectionEntries(
+            "goalCheckIn", record.goalCheckIns, record.goalCheckInUpdatedAt, record.goalCheckInTombstones,
+            base.goalCheckIns, parts.goalCheckInUpserts, parts.acknowledged.goalCheckInUpserts,
+            parts.goalCheckInTombstones, parts.acknowledged.goalCheckInTombstones,
+        ),
+    ];
 }
 
-function goalPlanFields(goals: ReturnType<typeof goalDeltasOf>) {
+function petEntries(record: StagedOwnerRecord, base: SyncSnapshot, parts: PlanParts): PlanEntry[] {
+    const entries: PlanEntry[] = [
+        ...versionedCollectionEntries(
+            "petActivity", record.petActivityRecords, record.petActivityUpdatedAt, record.petActivityTombstones,
+            base.petActivityRecords, parts.petActivityUpserts, parts.acknowledged.petActivityUpserts,
+            parts.petActivityTombstones, parts.acknowledged.petActivityTombstones,
+        ),
+        ...versionedCollectionEntries(
+            "petSchedule", record.petScheduleItems, record.petScheduleUpdatedAt, record.petScheduleTombstones,
+            base.petScheduleItems, parts.petScheduleUpserts, parts.acknowledged.petScheduleUpserts,
+            parts.petScheduleTombstones, parts.acknowledged.petScheduleTombstones,
+        ),
+        ...versionedCollectionEntries(
+            "petNap", record.petNapRecords, record.petNapUpdatedAt, record.petNapTombstones,
+            base.petNapRecords, parts.petNapUpserts, parts.acknowledged.petNapUpserts,
+            parts.petNapTombstones, parts.acknowledged.petNapTombstones,
+        ),
+        ...versionedCollectionEntries(
+            "energy", record.energyEntries, record.energyUpdatedAt, {},
+            base.energyEntries, parts.energyUpserts, parts.acknowledged.energyUpserts,
+            [], {},
+        ),
+        ...versionedCollectionEntries(
+            "petWeight", record.petWeightEntries, record.petWeightUpdatedAt, record.petWeightTombstones,
+            base.petWeightEntries, parts.petWeightUpserts, parts.acknowledged.petWeightUpserts,
+            parts.petWeightTombstones, parts.acknowledged.petWeightTombstones,
+        ),
+        ...versionedCollectionEntries(
+            "petTrainingSkill", record.petTrainingSkills, record.petTrainingSkillUpdatedAt, record.petTrainingSkillTombstones,
+            base.petTrainingSkills, parts.petTrainingSkillUpserts, parts.acknowledged.petTrainingSkillUpserts,
+            parts.petTrainingSkillTombstones, parts.acknowledged.petTrainingSkillTombstones,
+        ),
+        ...versionedCollectionEntries(
+            "petFixation", record.petFixations, record.petFixationUpdatedAt, record.petFixationTombstones,
+            base.petFixations, parts.petFixationUpserts, parts.acknowledged.petFixationUpserts,
+            parts.petFixationTombstones, parts.acknowledged.petFixationTombstones,
+        ),
+        ...versionedCollectionEntries(
+            "petNotableEvent", record.petNotableEvents, record.petNotableEventUpdatedAt, record.petNotableEventTombstones,
+            base.petNotableEvents, parts.petNotableEventUpserts, parts.acknowledged.petNotableEventUpserts,
+            parts.petNotableEventTombstones, parts.acknowledged.petNotableEventTombstones,
+        ),
+    ];
+
+    const profile = record.petProfile;
+    if (profile && !valuesEqual(profile, base.petProfile.value)) {
+        entries.push({
+            key: "petProfile",
+            write(now) {
+                const row = {
+                    value: { ...profile },
+                    updatedAt: recoveredEditTime(
+                        record.petProfileUpdatedAt ?? undefined,
+                        base.petProfile.updatedAt ?? undefined,
+                        now,
+                    ),
+                };
+                parts.petProfile = row;
+                parts.acknowledged.petProfile = { ...row };
+            },
+        });
+    }
+    const profileTombstone = record.petProfileTombstone;
+    if (profileTombstone && base.petProfile.value) {
+        entries.push({
+            key: "petProfileTombstone",
+            write() {
+                parts.petProfileTombstone = { ...profileTombstone };
+                parts.acknowledged.petProfileTombstone = { deletedAt: profileTombstone.deletedAt };
+            },
+        });
+    }
+    return entries;
+}
+
+/** The whole-value PM row, shared by the ordinary and full-wipe plans. */
+function pmEntry(
+    record: StagedOwnerRecord,
+    base: SyncSnapshot,
+    parts: PlanParts,
+    wipeCreatedAt?: string,
+): PlanEntry {
+    const value = record.pmState as SyncedPMState;
     return {
-        goalTrackerUpserts: goals.goalTrackers.upserts, goalTrackerTombstones: goals.goalTrackers.tombstones,
-        goalUpserts: goals.goals.upserts, goalTombstones: goals.goals.tombstones,
-        goalCheckInUpserts: goals.goalCheckIns.upserts, goalCheckInTombstones: goals.goalCheckIns.tombstones,
+        key: "pm",
+        write(now) {
+            const row = {
+                value,
+                updatedAt: wipeCreatedAt === undefined
+                    ? recoveredEditTime(
+                        record.pmUpdatedAt ?? undefined,
+                        base.pmState.updatedAt ?? undefined,
+                        now,
+                    )
+                    // The full-wipe branch falls back to the wipe's own time for
+                    // an unreadable local PM stamp.
+                    : readableStamp(record.pmUpdatedAt ?? undefined) ?? wipeCreatedAt,
+            };
+            parts.pmState = row;
+            parts.acknowledged.pmState = { ...row };
+        },
     };
 }
 
-function goalAckFields(goals: ReturnType<typeof goalDeltasOf>) {
-    return {
-        goalTrackerUpserts: goals.goalTrackers.upsertAcks, goalTrackerTombstones: goals.goalTrackers.tombstoneAcks,
-        goalUpserts: goals.goals.upsertAcks, goalTombstones: goals.goals.tombstoneAcks,
-        goalCheckInUpserts: goals.goalCheckIns.upsertAcks, goalCheckInTombstones: goals.goalCheckIns.tombstoneAcks,
-    };
-}
+/**
+ * The one pending rule: every record the next sync would send, in plan order.
+ * Each entry decides presence here and materializes itself through `write`, so
+ * the keys and the upload cannot drift apart. Completion-masked task/log/timer
+ * rows are omitted; their journal entries are added by `pendingRecordKeys`.
+ */
+function planEntries(record: StagedOwnerRecord, parts: PlanParts): PlanEntry[] {
+    if (!record.initialized || record.lastSynced === null) return [];
+    const base = record.lastSynced;
+    const mask = completionMask(record);
+    const entries: PlanEntry[] = [];
 
-function petDeltasOf(record: StagedOwnerRecord, base: SyncSnapshot, now: Date) {
-    const activity = versionedCollectionDeltas(record.petActivityRecords, record.petActivityUpdatedAt, record.petActivityTombstones, base.petActivityRecords, now);
-    const schedule = versionedCollectionDeltas(record.petScheduleItems, record.petScheduleUpdatedAt, record.petScheduleTombstones, base.petScheduleItems, now);
-    const naps = versionedCollectionDeltas(record.petNapRecords, record.petNapUpdatedAt, record.petNapTombstones, base.petNapRecords, now);
-    const energy = versionedCollectionDeltas(record.energyEntries, record.energyUpdatedAt, {}, base.energyEntries, now);
-    const weights = versionedCollectionDeltas(record.petWeightEntries, record.petWeightUpdatedAt, record.petWeightTombstones, base.petWeightEntries, now);
-    const skills = versionedCollectionDeltas(record.petTrainingSkills, record.petTrainingSkillUpdatedAt, record.petTrainingSkillTombstones, base.petTrainingSkills, now);
-    const fixations = versionedCollectionDeltas(record.petFixations, record.petFixationUpdatedAt, record.petFixationTombstones, base.petFixations, now);
-    const events = versionedCollectionDeltas(record.petNotableEvents, record.petNotableEventUpdatedAt, record.petNotableEventTombstones, base.petNotableEvents, now);
-    let profile: { value: PetProfile; updatedAt: string } | null = null;
-    let profileAck: { value: PetProfile; updatedAt: string } | null = null;
-    if (record.petProfile && !valuesEqual(record.petProfile, base.petProfile.value)) {
-        const updatedAt = recoveredEditTime(
-            record.petProfileUpdatedAt ?? undefined,
-            base.petProfile.updatedAt ?? undefined,
-            now,
+    if (record.fullWipe) {
+        const createdAt = record.fullWipe.createdAt;
+        entries.push({
+            key: "fullWipe",
+            write() {
+                // The transactional RPC requires default singleton payloads even
+                // though the remote rows are deleted by the wipe.
+                const defaults = defaultAppState();
+                const settings: VersionedValue<Settings> = {
+                    value: { ...defaults.settings },
+                    updatedAt: createdAt,
+                };
+                const timerState: VersionedValue<TimerStateSlice> & { newGeneration: boolean } = {
+                    value: timerSliceOf(defaults),
+                    updatedAt: createdAt,
+                    newGeneration: true,
+                };
+                parts.fullWipe = true;
+                parts.settings = settings;
+                parts.timerState = timerState;
+                parts.acknowledged.settings = { ...settings };
+                parts.acknowledged.timerState = { ...timerState };
+                parts.acknowledged.fullWipe = { createdAt };
+            },
+        });
+        if (record.pmState !== null && pmDiffers(record, base)) entries.push(pmEntry(record, base, parts, createdAt));
+        // Habit/completion deltas are outside the wipe scope and still ride the
+        // wipe request so durable habit work is never dropped by a reset.
+        entries.push(
+            ...habitEntries(record, base, parts),
+            ...habitCompletionEntries(record, base, parts),
+            ...todoEntries(record, base, parts),
+            ...todoCompletionEntries(record, base, parts),
+            ...petEntries(record, base, parts),
+            ...goalEntries(record, base, parts),
         );
-        profile = { value: { ...record.petProfile }, updatedAt };
-        profileAck = profile;
+        return entries;
     }
-    const profileTombstone = record.petProfileTombstone && base.petProfile.value
-        ? { ...record.petProfileTombstone }
-        : null;
-    const profileTombstoneAck = profileTombstone ? { deletedAt: profileTombstone.deletedAt } : null;
-    return { activity, schedule, naps, energy, weights, skills, fixations, events, profile, profileAck, profileTombstone, profileTombstoneAck };
+
+    const taskIds = new Set<string>([...Object.keys(record.state.tasks), ...Object.keys(base.tasks)]);
+    for (const id of taskIds) {
+        const current = record.state.tasks[id];
+        if (!current) continue;
+        // Completion-derived task values reach Supabase through complete_timer
+        // only, so they are not ordinary pending records.
+        if (mask.taskIds.has(id)) continue;
+        const baseline = base.tasks[id];
+        if (baseline !== undefined && valuesEqualByMoment("task", current, baseline.value)) continue;
+        entries.push({
+            key: `task:${id}`,
+            write(now) {
+                const row = {
+                    value: { ...current },
+                    updatedAt: recoveredEditTime(record.taskUpdatedAt[id], baseline?.updatedAt, now),
+                };
+                parts.taskUpserts.push(row);
+                // Independent copies: see the habit upsert above.
+                parts.acknowledged.taskUpserts[id] = { ...row };
+            },
+        });
+    }
+    for (const [id, tombstone] of Object.entries(record.taskTombstones)) {
+        if (!base.tasks[id]) continue; // redundant tombstone: nothing to delete on the server
+        entries.push({
+            key: `taskTombstone:${id}`,
+            write() {
+                parts.taskTombstones.push({ id, deletedAt: tombstone.deletedAt });
+                parts.acknowledged.taskTombstones[id] = { deletedAt: tombstone.deletedAt };
+            },
+        });
+    }
+
+    for (const log of record.state.logs) {
+        if (mask.logIds.has(log.id)) continue;
+        const baseline = base.logs[log.id];
+        if (baseline !== undefined && valuesEqual(log, baseline)) continue;
+        entries.push({
+            key: `log:${log.id}`,
+            write() {
+                parts.logUpserts.push({ ...log });
+                parts.acknowledged.logUpserts[log.id] = { ...log };
+            },
+        });
+    }
+    for (const [id, tombstone] of Object.entries(record.logTombstones)) {
+        if (!base.logs[id]) continue;
+        entries.push({
+            key: `logTombstone:${id}`,
+            write() {
+                parts.logTombstones.push({ id, deletedAt: tombstone.deletedAt });
+                parts.acknowledged.logTombstones[id] = { deletedAt: tombstone.deletedAt };
+            },
+        });
+    }
+
+    if (versionedChanged(record.settingsUpdatedAt, base.settings.updatedAt, record.state.settings, base.settings.value)) {
+        entries.push({
+            key: "settings",
+            write(now) {
+                const row = {
+                    value: { ...record.state.settings },
+                    updatedAt: recoveredEditTime(
+                        record.settingsUpdatedAt ?? undefined,
+                        base.settings.updatedAt ?? undefined,
+                        now,
+                    ),
+                };
+                parts.settings = row;
+                parts.acknowledged.settings = { ...row };
+            },
+        });
+    }
+
+    if (
+        !mask.maskTimer &&
+        versionedChanged(
+            record.timerUpdatedAt,
+            base.timerState.updatedAt,
+            timerSliceOf(record.state),
+            base.timerState.value,
+        )
+    ) {
+        entries.push({
+            key: "timer",
+            write(now) {
+                const row = {
+                    value: timerSliceOf(record.state),
+                    updatedAt: recoveredEditTime(
+                        record.timerUpdatedAt ?? undefined,
+                        base.timerState.updatedAt ?? undefined,
+                        now,
+                    ),
+                    newGeneration: !record.timerCompleted,
+                };
+                parts.timerState = row;
+                parts.acknowledged.timerState = { ...row };
+            },
+        });
+    }
+
+    if (record.pmState !== null && pmDiffers(record, base)) entries.push(pmEntry(record, base, parts));
+
+    // Habit/completion deltas never depend on the completion mask, so they are
+    // built outside the masked task/log/timer section.
+    entries.push(
+        ...habitEntries(record, base, parts),
+        ...habitCompletionEntries(record, base, parts),
+        ...todoEntries(record, base, parts),
+        ...todoCompletionEntries(record, base, parts),
+        ...petEntries(record, base, parts),
+        ...goalEntries(record, base, parts),
+    );
+    return entries;
 }
 
-function petPlanFields(pets: ReturnType<typeof petDeltasOf>) {
-    return {
-        petActivityUpserts: pets.activity.upserts, petActivityTombstones: pets.activity.tombstones,
-        petProfile: pets.profile, petProfileTombstone: pets.profileTombstone,
-        petScheduleUpserts: pets.schedule.upserts, petScheduleTombstones: pets.schedule.tombstones,
-        petNapUpserts: pets.naps.upserts, petNapTombstones: pets.naps.tombstones,
-        energyUpserts: pets.energy.upserts,
-        petWeightUpserts: pets.weights.upserts, petWeightTombstones: pets.weights.tombstones,
-        petTrainingSkillUpserts: pets.skills.upserts, petTrainingSkillTombstones: pets.skills.tombstones,
-        petFixationUpserts: pets.fixations.upserts, petFixationTombstones: pets.fixations.tombstones,
-        petNotableEventUpserts: pets.events.upserts, petNotableEventTombstones: pets.events.tombstones,
-    };
-}
-
-function petAckFields(pets: ReturnType<typeof petDeltasOf>) {
-    return {
-        petActivityUpserts: pets.activity.upsertAcks, petActivityTombstones: pets.activity.tombstoneAcks,
-        petProfile: pets.profileAck, petProfileTombstone: pets.profileTombstoneAck,
-        petScheduleUpserts: pets.schedule.upsertAcks, petScheduleTombstones: pets.schedule.tombstoneAcks,
-        petNapUpserts: pets.naps.upsertAcks, petNapTombstones: pets.naps.tombstoneAcks,
-        energyUpserts: pets.energy.upsertAcks,
-        petWeightUpserts: pets.weights.upsertAcks, petWeightTombstones: pets.weights.tombstoneAcks,
-        petTrainingSkillUpserts: pets.skills.upsertAcks, petTrainingSkillTombstones: pets.skills.tombstoneAcks,
-        petFixationUpserts: pets.fixations.upsertAcks, petFixationTombstones: pets.fixations.tombstoneAcks,
-        petNotableEventUpserts: pets.events.upsertAcks, petNotableEventTombstones: pets.events.tombstoneAcks,
-    };
+/**
+ * Exactly the records the next sync would send, one key each, plus one key per
+ * unresolved timer-completion journal entry (its task/log/timer rows travel
+ * through the timer RPCs, so they are not counted separately). The set is empty
+ * before the first sync: there is no baseline to diff against and
+ * `buildPushPlan` refuses to run. Pure, clock-free and non-throwing.
+ */
+export function pendingRecordKeys(record: StagedOwnerRecord): Set<string> {
+    const keys = new Set(planEntries(record, emptyPlanParts()).map((entry) => entry.key));
+    if (record.initialized && record.lastSynced !== null) {
+        for (const entry of record.pendingCompletions) {
+            keys.add(`completion:${entry.generationKey}:${entry.sequence}`);
+        }
+    }
+    return keys;
 }
 
 /**
@@ -1684,236 +1871,9 @@ export function buildPushPlan(record: StagedOwnerRecord, now: Date): PushPlan {
             "Cannot build a push plan before the staging record has synced at least once (bootstrap guard)",
         );
     }
-    const base = record.lastSynced;
-
-    // Completion-derived task/log/timer values may reach Supabase only through
-    // persist_transition (local generation install) and complete_timer (CAS),
-    // never through the ordinary staged-sync push. Exclude them while their
-    // journal entries are unresolved; each winner/loser resolution rebuilds this
-    // plan so resolved generations resume ordinary merge/push handling.
-    const mask = completionMask(record);
-
-    const acknowledged: AcknowledgedChanges = {
-        taskUpserts: {},
-        taskTombstones: {},
-        logUpserts: {},
-        logTombstones: {},
-        habitUpserts: {},
-        habitTombstones: {},
-        habitCompletionUpserts: {},
-        habitCompletionTombstones: {},
-        todoUpserts: {},
-        todoTombstones: {},
-        todoCompletionUpserts: {},
-        todoCompletionTombstones: {},
-        petActivityUpserts: {}, petActivityTombstones: {}, petProfile: null, petProfileTombstone: null,
-        petScheduleUpserts: {}, petScheduleTombstones: {}, petNapUpserts: {}, petNapTombstones: {},
-        petWeightUpserts: {}, petWeightTombstones: {}, petTrainingSkillUpserts: {}, petTrainingSkillTombstones: {},
-        petFixationUpserts: {}, petFixationTombstones: {}, petNotableEventUpserts: {}, petNotableEventTombstones: {},
-        settings: null,
-        timerState: null,
-        pmState: null,
-        fullWipe: null,
-    };
-
-    if (record.fullWipe) {
-        // The transactional RPC requires default singleton payloads even though
-        // the remote rows are deleted by the wipe.
-        const defaults = defaultAppState();
-        const settings: VersionedValue<Settings> = {
-            value: { ...defaults.settings },
-            updatedAt: record.fullWipe.createdAt,
-        };
-        const timerState: VersionedValue<TimerStateSlice> & { newGeneration: boolean } = {
-            value: timerSliceOf(defaults),
-            updatedAt: record.fullWipe.createdAt,
-            newGeneration: true,
-        };
-        let pmState: VersionedValue<SyncedPMState> | null = null;
-        if (record.pmState !== null && pmDiffers(record, base)) {
-            // An unreadable local PM stamp falls back like a missing one.
-            pmState = {
-                value: record.pmState,
-                updatedAt: readableStamp(record.pmUpdatedAt ?? undefined) ?? record.fullWipe.createdAt,
-            };
-        }
-        // Habit/completion deltas are outside the wipe scope and still ride the
-        // wipe request so durable habit work is never dropped by a reset.
-        const habits = habitDeltasOf(record, base, now);
-        const completions = completionDeltasOf(record, base);
-        const todos = todoDeltasOf(record, base, now);
-        const todoCompletions = todoCompletionDeltasOf(record, base);
-        const pets = petDeltasOf(record, base, now);
-        const goals = goalDeltasOf(record, base, now);
-        return {
-            baseRevision: record.revision,
-            taskUpserts: [],
-            taskTombstones: [],
-            logUpserts: [],
-            logTombstones: [],
-            habitUpserts: habits.upserts,
-            habitTombstones: habits.tombstones,
-            habitCompletionUpserts: completions.upserts,
-            habitCompletionTombstones: completions.tombstones,
-            todoUpserts: todos.upserts,
-            todoTombstones: todos.tombstones,
-            todoCompletionUpserts: todoCompletions.upserts,
-            todoCompletionTombstones: todoCompletions.tombstones,
-            ...petPlanFields(pets),
-            ...goalPlanFields(goals),
-            settings,
-            timerState,
-            pmState,
-            fullWipe: true,
-            acknowledged: {
-                ...acknowledged,
-                habitUpserts: habits.upsertAcks,
-                habitTombstones: habits.tombstoneAcks,
-                habitCompletionUpserts: completions.upsertAcks,
-                habitCompletionTombstones: completions.tombstoneAcks,
-                todoUpserts: todos.upsertAcks,
-                todoTombstones: todos.tombstoneAcks,
-                todoCompletionUpserts: todoCompletions.upsertAcks,
-                todoCompletionTombstones: todoCompletions.tombstoneAcks,
-                ...petAckFields(pets),
-                ...goalAckFields(goals),
-                settings,
-                timerState,
-                pmState,
-                fullWipe: { createdAt: record.fullWipe.createdAt },
-            },
-        };
-    }
-
-    const taskUpserts: PushPlan["taskUpserts"] = [];
-    const taskUpsertAcks: AcknowledgedChanges["taskUpserts"] = {};
-    const taskIds = new Set<string>([...Object.keys(record.state.tasks), ...Object.keys(base.tasks)]);
-    for (const id of taskIds) {
-        const current = record.state.tasks[id];
-        if (!current) continue;
-        if (mask.taskIds.has(id)) continue;
-        const baseline = base.tasks[id];
-        if (baseline !== undefined && valuesEqual(current, baseline.value)) continue;
-        const updatedAt = recoveredEditTime(record.taskUpdatedAt[id], baseline?.updatedAt, now);
-        taskUpserts.push({ value: { ...current }, updatedAt });
-        taskUpsertAcks[id] = { value: { ...current }, updatedAt };
-    }
-
-    const taskTombstones: PushPlan["taskTombstones"] = [];
-    const taskTombstoneAcks: AcknowledgedChanges["taskTombstones"] = {};
-    for (const [id, tombstone] of Object.entries(record.taskTombstones)) {
-        if (!base.tasks[id]) continue; // redundant tombstone: nothing to delete on the server
-        taskTombstones.push({ id, deletedAt: tombstone.deletedAt });
-        taskTombstoneAcks[id] = { deletedAt: tombstone.deletedAt };
-    }
-
-    const logUpserts: PushPlan["logUpserts"] = [];
-    const logUpsertAcks: AcknowledgedChanges["logUpserts"] = {};
-    for (const log of record.state.logs) {
-        if (mask.logIds.has(log.id)) continue;
-        const baseline = base.logs[log.id];
-        if (baseline !== undefined && valuesEqual(log, baseline)) continue;
-        logUpserts.push({ ...log });
-        logUpsertAcks[log.id] = { ...log };
-    }
-
-    const logTombstones: PushPlan["logTombstones"] = [];
-    const logTombstoneAcks: AcknowledgedChanges["logTombstones"] = {};
-    for (const [id, tombstone] of Object.entries(record.logTombstones)) {
-        if (!base.logs[id]) continue;
-        logTombstones.push({ id, deletedAt: tombstone.deletedAt });
-        logTombstoneAcks[id] = { deletedAt: tombstone.deletedAt };
-    }
-
-    let settings: VersionedValue<Settings> | null = null;
-    if (versionedChanged(record.settingsUpdatedAt, base.settings.updatedAt, record.state.settings, base.settings.value)) {
-        const updatedAt = recoveredEditTime(
-            record.settingsUpdatedAt ?? undefined,
-            base.settings.updatedAt ?? undefined,
-            now,
-        );
-        settings = { value: { ...record.state.settings }, updatedAt };
-        acknowledged.settings = settings;
-    }
-
-    let timerState: (VersionedValue<TimerStateSlice> & { newGeneration: boolean }) | null = null;
-    if (
-        !mask.maskTimer &&
-        versionedChanged(
-            record.timerUpdatedAt,
-            base.timerState.updatedAt,
-            timerSliceOf(record.state),
-            base.timerState.value,
-        )
-    ) {
-        const updatedAt = recoveredEditTime(
-            record.timerUpdatedAt ?? undefined,
-            base.timerState.updatedAt ?? undefined,
-            now,
-        );
-        timerState = { value: timerSliceOf(record.state), updatedAt, newGeneration: !record.timerCompleted };
-        acknowledged.timerState = timerState;
-    }
-
-    let pmState: VersionedValue<SyncedPMState> | null = null;
-    if (record.pmState !== null && pmDiffers(record, base)) {
-        const updatedAt = recoveredEditTime(
-            record.pmUpdatedAt ?? undefined,
-            base.pmState.updatedAt ?? undefined,
-            now,
-        );
-        pmState = { value: record.pmState, updatedAt };
-        acknowledged.pmState = pmState;
-    }
-
-    // Habit/completion deltas never depend on the completion mask, so they are
-    // built outside the masked task/log/timer section and always travel with the
-    // ordinary plan.
-    const habits = habitDeltasOf(record, base, now);
-    const completions = completionDeltasOf(record, base);
-    const todos = todoDeltasOf(record, base, now);
-    const todoCompletions = todoCompletionDeltasOf(record, base);
-    const pets = petDeltasOf(record, base, now);
-    const goals = goalDeltasOf(record, base, now);
-
-    return {
-        baseRevision: record.revision,
-        taskUpserts,
-        taskTombstones,
-        logUpserts,
-        logTombstones,
-        habitUpserts: habits.upserts,
-        habitTombstones: habits.tombstones,
-        habitCompletionUpserts: completions.upserts,
-        habitCompletionTombstones: completions.tombstones,
-        todoUpserts: todos.upserts,
-        todoTombstones: todos.tombstones,
-        todoCompletionUpserts: todoCompletions.upserts,
-        todoCompletionTombstones: todoCompletions.tombstones,
-        ...petPlanFields(pets),
-        ...goalPlanFields(goals),
-        settings,
-        timerState,
-        pmState,
-        fullWipe: false,
-        acknowledged: {
-            ...acknowledged,
-            taskUpserts: taskUpsertAcks,
-            taskTombstones: taskTombstoneAcks,
-            logUpserts: logUpsertAcks,
-            logTombstones: logTombstoneAcks,
-            habitUpserts: habits.upsertAcks,
-            habitTombstones: habits.tombstoneAcks,
-            habitCompletionUpserts: completions.upsertAcks,
-            habitCompletionTombstones: completions.tombstoneAcks,
-            todoUpserts: todos.upsertAcks,
-            todoTombstones: todos.tombstoneAcks,
-            todoCompletionUpserts: todoCompletions.upsertAcks,
-            todoCompletionTombstones: todoCompletions.tombstoneAcks,
-            ...petAckFields(pets),
-            ...goalAckFields(goals),
-        },
-    };
+    const parts = emptyPlanParts();
+    for (const entry of planEntries(record, parts)) entry.write(now);
+    return { baseRevision: record.revision, ...parts };
 }
 
 function omitStamp(record: Record<string, string>, key: string): Record<string, string> {
@@ -1943,12 +1903,12 @@ function clearAcknowledgedCollection<T>(
     for (const [id, acknowledged] of Object.entries(upserts)) {
         const stamp = nextStamps[id];
         if (values[id] && valuesEqual(values[id], acknowledged.value) &&
-            (stamp === acknowledged.updatedAt || readableStamp(stamp) === undefined)) {
+            (sameTimestamp(stamp, acknowledged.updatedAt) || readableStamp(stamp) === undefined)) {
             nextStamps = omitStamp(nextStamps, id);
         }
     }
     for (const [id, acknowledged] of Object.entries(deleted)) {
-        if (nextTombstones[id]?.deletedAt === acknowledged.deletedAt) nextTombstones = omitTombstone(nextTombstones, id);
+        if (sameTimestamp(nextTombstones[id]?.deletedAt, acknowledged.deletedAt)) nextTombstones = omitTombstone(nextTombstones, id);
     }
     return { stamps: nextStamps, tombstones: nextTombstones };
 }
@@ -2003,7 +1963,7 @@ export function commitAcknowledgedPush(record: StagedOwnerRecord, plan: PushPlan
         const current = next.state.tasks[id];
         const stamp = taskUpdatedAt[id];
         if (current && valuesEqual(current, acknowledged.value) &&
-            (stamp === acknowledged.updatedAt || readableStamp(stamp) === undefined)) {
+            (sameTimestamp(stamp, acknowledged.updatedAt) || readableStamp(stamp) === undefined)) {
             taskUpdatedAt = omitStamp(taskUpdatedAt, id);
         }
     }
@@ -2012,7 +1972,7 @@ export function commitAcknowledgedPush(record: StagedOwnerRecord, plan: PushPlan
     let taskTombstones = next.taskTombstones;
     for (const [id, acknowledged] of Object.entries(ack.taskTombstones)) {
         const current = taskTombstones[id];
-        if (current && current.deletedAt === acknowledged.deletedAt) {
+        if (current && sameTimestamp(current.deletedAt, acknowledged.deletedAt)) {
             taskTombstones = omitTombstone(taskTombstones, id);
         }
     }
@@ -2021,7 +1981,7 @@ export function commitAcknowledgedPush(record: StagedOwnerRecord, plan: PushPlan
     let logTombstones = next.logTombstones;
     for (const [id, acknowledged] of Object.entries(ack.logTombstones)) {
         const current = logTombstones[id];
-        if (current && current.deletedAt === acknowledged.deletedAt) {
+        if (current && sameTimestamp(current.deletedAt, acknowledged.deletedAt)) {
             logTombstones = omitTombstone(logTombstones, id);
         }
     }
@@ -2032,7 +1992,7 @@ export function commitAcknowledgedPush(record: StagedOwnerRecord, plan: PushPlan
         const current = next.habits[id];
         const stamp = habitUpdatedAt[id];
         if (current && valuesEqual(current, acknowledged.value) &&
-            (stamp === acknowledged.updatedAt || readableStamp(stamp) === undefined)) {
+            (sameTimestamp(stamp, acknowledged.updatedAt) || readableStamp(stamp) === undefined)) {
             habitUpdatedAt = omitStamp(habitUpdatedAt, id);
         }
     }
@@ -2041,7 +2001,7 @@ export function commitAcknowledgedPush(record: StagedOwnerRecord, plan: PushPlan
     let habitTombstones = next.habitTombstones;
     for (const [id, acknowledged] of Object.entries(ack.habitTombstones)) {
         const current = habitTombstones[id];
-        if (current && current.deletedAt === acknowledged.deletedAt) {
+        if (current && sameTimestamp(current.deletedAt, acknowledged.deletedAt)) {
             habitTombstones = omitTombstone(habitTombstones, id);
         }
     }
@@ -2050,7 +2010,7 @@ export function commitAcknowledgedPush(record: StagedOwnerRecord, plan: PushPlan
     let habitCompletionTombstones = next.habitCompletionTombstones;
     for (const [id, acknowledged] of Object.entries(ack.habitCompletionTombstones)) {
         const current = habitCompletionTombstones[id];
-        if (current && current.deletedAt === acknowledged.deletedAt) {
+        if (current && sameTimestamp(current.deletedAt, acknowledged.deletedAt)) {
             habitCompletionTombstones = omitTombstone(habitCompletionTombstones, id);
         }
     }
@@ -2061,7 +2021,7 @@ export function commitAcknowledgedPush(record: StagedOwnerRecord, plan: PushPlan
         const current = next.todos[id];
         const stamp = todoUpdatedAt[id];
         if (current && valuesEqual(current, acknowledged.value) &&
-            (stamp === acknowledged.updatedAt || readableStamp(stamp) === undefined)) {
+            (sameTimestamp(stamp, acknowledged.updatedAt) || readableStamp(stamp) === undefined)) {
             todoUpdatedAt = omitStamp(todoUpdatedAt, id);
         }
     }
@@ -2070,14 +2030,14 @@ export function commitAcknowledgedPush(record: StagedOwnerRecord, plan: PushPlan
     let todoTombstones = next.todoTombstones;
     for (const [id, acknowledged] of Object.entries(ack.todoTombstones)) {
         const current = todoTombstones[id];
-        if (current && current.deletedAt === acknowledged.deletedAt) todoTombstones = omitTombstone(todoTombstones, id);
+        if (current && sameTimestamp(current.deletedAt, acknowledged.deletedAt)) todoTombstones = omitTombstone(todoTombstones, id);
     }
     next = { ...next, todoTombstones };
 
     let todoCompletionTombstones = next.todoCompletionTombstones;
     for (const [id, acknowledged] of Object.entries(ack.todoCompletionTombstones)) {
         const current = todoCompletionTombstones[id];
-        if (current && current.deletedAt === acknowledged.deletedAt) {
+        if (current && sameTimestamp(current.deletedAt, acknowledged.deletedAt)) {
             todoCompletionTombstones = omitTombstone(todoCompletionTombstones, id);
         }
     }
@@ -2109,11 +2069,11 @@ export function commitAcknowledgedPush(record: StagedOwnerRecord, plan: PushPlan
         petNotableEventUpdatedAt: petEvents.stamps, petNotableEventTombstones: petEvents.tombstones,
     };
     if (ack.petProfile && next.petProfile && valuesEqual(next.petProfile, ack.petProfile.value) &&
-        (next.petProfileUpdatedAt === ack.petProfile.updatedAt ||
+        (sameTimestamp(next.petProfileUpdatedAt, ack.petProfile.updatedAt) ||
             readableStamp(next.petProfileUpdatedAt ?? undefined) === undefined)) {
         next = { ...next, petProfileUpdatedAt: null };
     }
-    if (ack.petProfileTombstone && next.petProfileTombstone?.deletedAt === ack.petProfileTombstone.deletedAt) {
+    if (ack.petProfileTombstone && sameTimestamp(next.petProfileTombstone?.deletedAt, ack.petProfileTombstone.deletedAt)) {
         next = { ...next, petProfileTombstone: null };
     }
 
@@ -2124,7 +2084,7 @@ export function commitAcknowledgedPush(record: StagedOwnerRecord, plan: PushPlan
     if (ack.settings) {
         if (
             valuesEqual(next.state.settings, ack.settings.value) &&
-            (next.settingsUpdatedAt === ack.settings.updatedAt ||
+            (sameTimestamp(next.settingsUpdatedAt, ack.settings.updatedAt) ||
                 readableStamp(next.settingsUpdatedAt ?? undefined) === undefined)
         ) {
             next = { ...next, settingsUpdatedAt: null };
@@ -2134,7 +2094,7 @@ export function commitAcknowledgedPush(record: StagedOwnerRecord, plan: PushPlan
     if (ack.timerState) {
         if (
             valuesEqual(timerSliceOf(next.state), ack.timerState.value) &&
-            (next.timerUpdatedAt === ack.timerState.updatedAt ||
+            (sameTimestamp(next.timerUpdatedAt, ack.timerState.updatedAt) ||
                 readableStamp(next.timerUpdatedAt ?? undefined) === undefined)
         ) {
             next = { ...next, timerUpdatedAt: null };
@@ -2144,14 +2104,14 @@ export function commitAcknowledgedPush(record: StagedOwnerRecord, plan: PushPlan
     if (ack.pmState) {
         if (
             valuesEqual(next.pmState, ack.pmState.value) &&
-            (next.pmUpdatedAt === ack.pmState.updatedAt ||
+            (sameTimestamp(next.pmUpdatedAt, ack.pmState.updatedAt) ||
                 readableStamp(next.pmUpdatedAt ?? undefined) === undefined)
         ) {
             next = { ...next, pmUpdatedAt: null };
         }
     }
 
-    if (ack.fullWipe && next.fullWipe && next.fullWipe.createdAt === ack.fullWipe.createdAt) {
+    if (ack.fullWipe && next.fullWipe && sameTimestamp(next.fullWipe.createdAt, ack.fullWipe.createdAt)) {
         next = { ...next, fullWipe: null };
     }
 

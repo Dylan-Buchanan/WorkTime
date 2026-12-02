@@ -2,6 +2,7 @@ import type { ActiveTimer, AppStateData, PomodoroLogEntry, Task } from "../../..
 import { cloneAppState } from "../../engine";
 import { creditValuesEqual, deepValuesEqual, isCreditValueKey } from "../staging/serialization";
 import type { PendingTimerCompletion, StagedOwnerRecord, SyncSnapshot, TimerStateSlice } from "../staging/types";
+import { compareTimestamps, nowTimestamp } from "./timestamps";
 import { isLiveTimer, readableStamp } from "./merge";
 
 /**
@@ -70,12 +71,6 @@ const LOSER_TASK_FIELDS: ReadonlyArray<keyof Task> = [
     "break_skips",
     "archived",
 ];
-
-/** Parses a client-authored timestamp, failing safe as "-infinity". */
-function timestampMs(value: string): number {
-    const ms = Date.parse(value);
-    return Number.isNaN(ms) ? Number.NEGATIVE_INFINITY : ms;
-}
 
 /**
  * Per-field task comparison for the loser merge. Fractional Work period credit
@@ -248,8 +243,11 @@ function mergeLoserTask(
 ): Task {
     const merged: Record<string, unknown> = { ...current };
     const readableLocal = readableStamp(localStamp);
-    const localTs = readableLocal !== undefined ? timestampMs(readableLocal) : Number.NEGATIVE_INFINITY;
-    const remoteTs = timestampMs(remoteStamp);
+    const readableRemote = readableStamp(remoteStamp);
+    // Remote wins an exact tie, matching the rest of the merge. An unreadable
+    // local Edit time is -infinity; an unreadable remote stamp cannot win.
+    const remoteWins = readableRemote !== undefined &&
+        (readableLocal === undefined || compareTimestamps(readableRemote, readableLocal) >= 0);
     for (const field of LOSER_TASK_FIELDS) {
         const localDerived = !loserFieldEqual(field, taskAfter[field], taskBefore[field]);
         const localEditedAfter = !loserFieldEqual(field, current[field], taskAfter[field]);
@@ -261,7 +259,7 @@ function mergeLoserTask(
             merged[field] = localEditedAfter ? current[field] : taskBefore[field];
         } else if (localChanged && remoteChanged) {
             merged[field] = localEditedAfter
-                ? remoteTs >= localTs
+                ? remoteWins
                     ? remoteValue[field]
                     : current[field]
                 : remoteValue[field];
@@ -320,7 +318,7 @@ export function applyCompletionLoser(
                 state.tasks[entry.taskAfter.id] = clone(entry.taskBefore);
             }
         }
-        taskUpdatedAt = syncTaskStamp(record, state, entry.taskAfter.id, now.toISOString());
+        taskUpdatedAt = syncTaskStamp(record, state, entry.taskAfter.id, nowTimestamp(now));
     }
 
     let timerCompleted = record.timerCompleted;

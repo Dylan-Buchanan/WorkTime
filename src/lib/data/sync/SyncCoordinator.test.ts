@@ -4,11 +4,13 @@ import { StagedDataAccess } from "../StagedDataAccess";
 import type { ActiveTimer, Habit, HabitCompletion, PomodoroLogEntry, Task } from "../../../state/types";
 import { defaultAppState } from "../../engine";
 import { LocalStagingStore, stagingKey, type StorageLike } from "../staging/LocalStagingStore";
+import type { StoreChangeOrigin } from "../staging/LocalStagingStore";
 import type { PendingTimerCompletion, SyncSnapshot, TimerStateSlice } from "../staging/types";
 import { DataAccessAuthError, DataAccessJwtTimingError } from "../DataAccess";
 import type { PushOutcome, PushPlan, SyncRemote } from "./types";
 import { timerGenerationKey } from "./timerCompletions";
-import { timestampMs, withoutRejected } from "./merge";
+import { withoutRejected } from "./merge";
+import { canonicalTimestamp, canonicalizeTimestampFields, compareTimestamps, strictlyAfter, VALUE_TIMESTAMP_FIELDS } from "./timestamps";
 import { SyncCoordinator } from "./SyncCoordinator";
 
 const OWNER = "owner-a";
@@ -16,6 +18,8 @@ const NOW = new Date("2026-01-10T00:26:00.000Z");
 const T0 = "2026-01-01T00:00:00.000Z";
 const T1 = "2026-01-02T00:00:00.000Z";
 const T2 = "2026-01-03T00:00:00.000Z";
+const C1 = canonicalTimestamp(T1);
+const C2 = canonicalTimestamp(T2);
 const WIPE = "2026-01-05T00:00:00.000Z";
 
 function clone<T>(value: T): T {
@@ -133,7 +137,7 @@ function applyPlanToServer(server: SyncSnapshot, plan: PushPlan): void {
     const ack = plan.acknowledged;
     for (const [id, row] of Object.entries(ack.energyUpserts ?? {})) {
         const previous = server.energyEntries[id];
-        if (!previous || timestampMs(row.updatedAt) > timestampMs(previous.updatedAt)) {
+        if (!previous || compareTimestamps(row.updatedAt, previous.updatedAt) > 0) {
             server.energyEntries[id] = clone(row);
         }
     }
@@ -153,7 +157,7 @@ function applyPlanToServer(server: SyncSnapshot, plan: PushPlan): void {
         // Mirror the RPC's strict `excluded.updated_at > habits.updated_at`
         // LWW gate so the fake can model a rejected stale/equal-stamp upsert.
         const existing = server.habits[id];
-        if (!existing || timestampMs(value.updatedAt) > timestampMs(existing.updatedAt)) {
+        if (!existing || compareTimestamps(value.updatedAt, existing.updatedAt) > 0) {
             server.habits[id] = { value: clone(value.value), updatedAt: value.updatedAt };
         }
     }
@@ -175,7 +179,7 @@ function applyPlanToServer(server: SyncSnapshot, plan: PushPlan): void {
         // so a revived habit keeps its completion history.
         if (tombstone.habitId !== undefined) {
             const habit = server.habits[tombstone.habitId];
-            if (habit && timestampMs(habit.updatedAt) > timestampMs(tombstone.deletedAt)) continue;
+            if (habit && compareTimestamps(habit.updatedAt, tombstone.deletedAt) > 0) continue;
         }
         delete server.habitCompletions[id];
     }
@@ -260,19 +264,19 @@ describe("energy coordinator sync", () => {
         expect(data.pendingCount()).toBe(1);
         await data.sync({ reason: "manual" });
         expect(remote.push).toHaveBeenCalledTimes(1);
-        expect(remote.push.mock.calls[0][1].energyUpserts).toEqual([{ value: row, updatedAt: T1 }]);
+        expect(remote.push.mock.calls[0][1].energyUpserts).toEqual([{ value: canonicalizeTimestampFields(row, VALUE_TIMESTAMP_FIELDS.energyEntry), updatedAt: C1 }]);
         expect(data.pendingCount()).toBe(0);
         expect(store.read(OWNER).energyUpdatedAt).toEqual({});
-        expect(store.read(OWNER).lastSynced!.energyEntries).toEqual({ [T1]: { value: row, updatedAt: T1 } });
+        expect(store.read(OWNER).lastSynced!.energyEntries).toEqual({ [T1]: { value: canonicalizeTimestampFields(row, VALUE_TIMESTAMP_FIELDS.energyEntry), updatedAt: C1 } });
         expect({ ...server, energyEntries: {} }).toEqual(initial);
         const secondStore = new LocalStagingStore(makeStorage());
         const second = new StagedDataAccess(OWNER, secondStore, new SyncCoordinator(OWNER, secondStore, remote, { now: () => NOW }));
         await second.sync({ reason: "manual" });
-        expect(await second.loadEnergyEntries()).toEqual([row]);
+        expect(await second.loadEnergyEntries()).toEqual([canonicalizeTimestampFields(row, VALUE_TIMESTAMP_FIELDS.energyEntry)]);
         expect(second.pendingCount()).toBe(0);
         expect(await second.setEnergyRating(T1, { clarity: 5 }, T2)).toBe(true);
         await secondStore.discardPendingChanges(OWNER);
-        expect(await second.loadEnergyEntries()).toEqual([row]);
+        expect(await second.loadEnergyEntries()).toEqual([canonicalizeTimestampFields(row, VALUE_TIMESTAMP_FIELDS.energyEntry)]);
         expect(secondStore.read(OWNER).energyUpdatedAt).toEqual({});
     });
 });
@@ -429,12 +433,12 @@ describe("SyncCoordinator", () => {
 
         expect(remote.push).toHaveBeenCalledTimes(1);
         const plan = remote.push.mock.calls[0][1];
-        expect(plan.taskUpserts).toEqual([{ value: T("t2"), updatedAt: T1 }]);
+        expect(plan.taskUpserts).toEqual([{ value: T("t2"), updatedAt: C1 }]);
 
         const record = store.read(OWNER);
         expect(record.initialized).toBe(true);
         expect(record.lastSynced?.tasks.t1).toEqual({ value: T("t1"), updatedAt: T1 });
-        expect(record.lastSynced?.tasks.t2).toEqual({ value: T("t2"), updatedAt: T1 });
+        expect(record.lastSynced?.tasks.t2).toEqual({ value: T("t2"), updatedAt: C1 });
         expect(record.state.tasks.t1).toBeDefined();
         expect(result.pendingCount).toBe(0);
         expect(result.state.tasks.t2).toEqual(T("t2"));
@@ -460,7 +464,7 @@ describe("SyncCoordinator", () => {
         // strict LWW gate accepts the recovered record (ADR-0002).
         expect(plan.taskUpserts).toEqual([{
             value: T("t1", { name: "Local" }),
-            updatedAt: new Date(timestampMs(T1) + 1).toISOString(),
+            updatedAt: strictlyAfter(T1),
         }]);
         expect(server.tasks.t1.value.name).toBe("Local");
         expect(result.pendingCount).toBe(0);
@@ -505,7 +509,7 @@ describe("SyncCoordinator", () => {
 
         const record = store.read(OWNER);
         expect(record.initialized).toBe(true); // pulled baseline persisted
-        expect(record.taskUpdatedAt.t1).toBe(T1);
+        expect(record.taskUpdatedAt.t1).toBe(C1);
         expect(store.pendingCount(OWNER)).toBe(1);
     });
 
@@ -550,9 +554,13 @@ describe("SyncCoordinator", () => {
         expect(remote.push).toHaveBeenCalledTimes(1);
         expect(remote.push.mock.calls[0][1].pmState).toEqual({
             value: { projects: {}, tasks: {}, meta: { initializedAt: T2 } },
-            updatedAt: T2,
+            updatedAt: C2,
         });
         expect(store.read(OWNER).pendingCompletions).toHaveLength(1);
+        // The finished, unconfirmed Work period counts once; its masked task,
+        // log and timer rows travel through the timer RPC and are not counted
+        // again. The PM row was pushed and is no longer pending.
+        expect(store.pendingCount(OWNER)).toBe(1);
     });
 
     it("keeps a malformed completion timestamp pending instead of resolving it as a loser", async () => {
@@ -893,13 +901,13 @@ describe("SyncCoordinator", () => {
 
         expect(remote.push).toHaveBeenCalledTimes(1);
         const plan = remote.push.mock.calls[0][1];
-        expect(plan.habitUpserts).toEqual([{ value: H("h1", { name: "New habit" }), updatedAt: T1 }]);
+        expect(plan.habitUpserts).toEqual([{ value: H("h1", { name: "New habit" }), updatedAt: C1 }]);
         expect(plan.habitCompletionUpserts).toEqual([]);
         expect(plan.taskUpserts).toEqual([]);
 
         const record = store.read(OWNER);
         expect(record.initialized).toBe(true);
-        expect(record.lastSynced?.habits.h1).toEqual({ value: H("h1", { name: "New habit" }), updatedAt: T1 });
+        expect(record.lastSynced?.habits.h1).toEqual({ value: H("h1", { name: "New habit" }), updatedAt: C1 });
         expect(record.habitUpdatedAt.h1).toBeUndefined();
         expect(result.pendingCount).toBe(0);
         expect(store.pendingCount(OWNER)).toBe(0);
@@ -1000,7 +1008,7 @@ describe("SyncCoordinator", () => {
         await coordinatorA.sync({ reason: "manual" });
         expect(server.habits.h1.value.name).toBe("From A");
         expect(server.habits.h1.value.color).toBe("#000000");
-        expect(timestampMs(server.habits.h1.updatedAt)).toBeGreaterThan(timestampMs(T2));
+        expect(compareTimestamps(server.habits.h1.updatedAt, T2)).toBe(1);
 
         const recordA = storeA.read(OWNER);
         expect(recordA.habitUpdatedAt.h1).toBeUndefined();
@@ -1274,14 +1282,14 @@ describe("per-record push outcome", () => {
         expect(result.unsynced).toEqual([{ entity: "habitUpserts", id: "h1", reason: "check_violation" }]);
         const record = store.read(OWNER);
         // Accepted records are committed.
-        expect(record.lastSynced!.tasks.t2).toEqual({ value: T("t2", { name: "New" }), updatedAt: T1 });
-        expect(record.lastSynced!.settings).toEqual({ value: LOCAL_SETTINGS, updatedAt: T1 });
+        expect(record.lastSynced!.tasks.t2).toEqual({ value: T("t2", { name: "New" }), updatedAt: C1 });
+        expect(record.lastSynced!.settings).toEqual({ value: LOCAL_SETTINGS, updatedAt: C1 });
         expect(record.taskUpdatedAt.t2).toBeUndefined();
         expect(record.settingsUpdatedAt).toBeNull();
         // The rejected task and the failed habit keep their Edit times and old
         // Last-synced copies, so they stay Pending items.
-        expect(record.taskUpdatedAt.t1).toBe(T1);
-        expect(record.habitUpdatedAt.h1).toBe(T1);
+        expect(record.taskUpdatedAt.t1).toBe(C1);
+        expect(record.habitUpdatedAt.h1).toBe(C1);
         expect(record.lastSynced!.tasks.t1).toEqual(initial.tasks.t1);
         expect(record.lastSynced!.habits.h1).toEqual(initial.habits.h1);
         expect(record.state.tasks.t1.name).toBe("Local");
@@ -1318,10 +1326,10 @@ describe("per-record push outcome", () => {
         const [pushedTask] = retry.taskUpserts;
         // Both edits survive: the local name and the remote target.
         expect(pushedTask.value).toEqual(T("t1", { name: "Local", target_pomodoros: 5 }));
-        expect(timestampMs(pushedTask.updatedAt)).toBeGreaterThan(timestampMs(T2));
+        expect(compareTimestamps(pushedTask.updatedAt, T2)).toBe(1);
         // The failed habit is retried with its own Edit time.
         expect(retry.habitUpserts).toHaveLength(1);
-        expect(retry.habitUpserts[0]).toMatchObject({ value: { id: "h1", name: "Local" }, updatedAt: T1 });
+        expect(retry.habitUpserts[0]).toMatchObject({ value: { id: "h1", name: "Local" }, updatedAt: C1 });
         expect(server.tasks.t1).toEqual({ value: T("t1", { name: "Local", target_pomodoros: 5 }), updatedAt: pushedTask.updatedAt });
         expect(result.unsynced).toEqual([]);
         expect(result.pendingCount).toBe(0);
@@ -1353,8 +1361,8 @@ describe("per-record push outcome", () => {
         await expect(coordinator.sync({ reason: "manual" })).rejects.toThrow(/malformed/);
         const record = store.read(OWNER);
         expect(record.lastSynced!.tasks.t2).toBeUndefined();
-        expect(record.taskUpdatedAt).toEqual({ t1: T1, t2: T1 });
-        expect(record.settingsUpdatedAt).toBe(T1);
+        expect(record.taskUpdatedAt).toEqual({ t1: C1, t2: C1 });
+        expect(record.settingsUpdatedAt).toBe(C1);
     });
 
     it("reports a skipped server row and a failed push record in the same result", async () => {
@@ -1392,8 +1400,50 @@ describe("per-record push outcome", () => {
         const record = store.read(OWNER);
         expect(record.lastSynced!.tasks.t1).toBeUndefined();
         expect(record.habits.h1.name).toBe("Local");
-        expect(record.habitUpdatedAt.h1).toBe(T1);
+        expect(record.habitUpdatedAt.h1).toBe(C1);
         expect(result.pendingCount).toBe(1);
         expect(remote.push).toHaveBeenCalledTimes(1);
+    });
+});
+
+describe("store notification origins", () => {
+    it("notifies every coordinator write with origin sync", async () => {
+        const { remote } = makeRemote(snapshot());
+        const store = new LocalStagingStore(makeStorage());
+        const coordinator = new SyncCoordinator(OWNER, store, remote, { now: () => NOW });
+        const data = new StagedDataAccess(OWNER, store, coordinator);
+        await data.sync({ reason: "manual" });
+
+        const origins: StoreChangeOrigin[] = [];
+        store.subscribe(OWNER, (event) => origins.push(event.origin));
+        await data.createTask("Local edit", 1);
+        expect(origins).toEqual(["local"]);
+
+        origins.length = 0;
+        await data.sync({ reason: "manual" });
+        // The pull merge and the push commit are the sync's own writes.
+        expect(origins.length).toBeGreaterThanOrEqual(2);
+        expect(origins.every((origin) => origin === "sync")).toBe(true);
+        expect(data.pendingCount()).toBe(0);
+    });
+
+    it("notifies the completion pull and replay writes with origin sync", async () => {
+        const entry = completionEntry();
+        const baseline = snapshot({
+            tasks: { t1: { value: entry.taskBefore as Task, updatedAt: T1 } },
+            timerState: { value: entry.expectedTimerState, updatedAt: T1, completed: false },
+        });
+        const { remote } = makeRemote(baseline);
+        const store = new LocalStagingStore(makeStorage());
+        await seedCompletion(store, entry, baseline);
+
+        const origins: StoreChangeOrigin[] = [];
+        store.subscribe(OWNER, (event) => origins.push(event.origin));
+        const coordinator = new SyncCoordinator(OWNER, store, remote, { now: () => NOW });
+        await coordinator.sync({ reason: "manual" });
+
+        // Pull merge, post-CAS pull merge, and the winner/loser replay.
+        expect(origins.length).toBeGreaterThanOrEqual(3);
+        expect(origins.every((origin) => origin === "sync")).toBe(true);
     });
 });

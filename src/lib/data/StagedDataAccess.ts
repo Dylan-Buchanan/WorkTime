@@ -44,9 +44,18 @@ import type {
 } from "../../state/types";
 import type { Todo, TodoCompletion } from "../todos";
 import type { LocalStagingStore } from "./staging/LocalStagingStore";
+import type { StoreChangeEvent } from "./staging/LocalStagingStore";
 import { deepValuesEqual } from "./staging/serialization";
 import type { PendingTimerCompletion, StagedOwnerRecord } from "./staging/types";
 import { timerGenerationKey } from "./sync/timerCompletions";
+import {
+    canonicalizeTimestampFields,
+    compareTimestamps,
+    nowTimestamp,
+    strictlyAfter,
+    tryCanonicalTimestamp,
+    VALUE_TIMESTAMP_FIELDS,
+} from "./sync/timestamps";
 import { describeUnsynced } from "./sync/unsyncedLabels";
 import type { UnsyncedItem } from "./sync/unsyncedLabels";
 import type { UnsyncedRecord } from "./sync/types";
@@ -70,12 +79,50 @@ function equal(a: unknown, b: unknown): boolean {
     return deepValuesEqual(a, b);
 }
 
+/** Timestamp fields for each pet collection written through `savePetCollection`. */
+const PET_COLLECTION_TIMESTAMP_FIELDS = {
+    petScheduleItems: VALUE_TIMESTAMP_FIELDS.petSchedule,
+    petNapRecords: VALUE_TIMESTAMP_FIELDS.petNap,
+    petWeightEntries: VALUE_TIMESTAMP_FIELDS.petWeight,
+    petTrainingSkills: VALUE_TIMESTAMP_FIELDS.petTrainingSkill,
+    petFixations: VALUE_TIMESTAMP_FIELDS.petFixation,
+    petNotableEvents: VALUE_TIMESTAMP_FIELDS.petNotableEvent,
+} as const;
+
 function timerSliceOf(state: AppStateData) {
     return {
         active_task: state.active_task,
         current_cycle_pomodoros: state.current_cycle_pomodoros,
         timer: state.timer,
     };
+}
+
+/**
+ * Canonicalizes every timestamp field inside an app state's task and log
+ * values at the staging write boundary. Timer JSONB and settings carry no
+ * synchronized timestamp fields and are never touched.
+ */
+function canonicalizeStateTimestamps(state: AppStateData): void {
+    for (const [id, task] of Object.entries(state.tasks)) {
+        state.tasks[id] = canonicalizeTimestampFields(task, VALUE_TIMESTAMP_FIELDS.task);
+    }
+    for (let index = 0; index < state.logs.length; index += 1) {
+        state.logs[index] = canonicalizeTimestampFields(state.logs[index], VALUE_TIMESTAMP_FIELDS.log);
+    }
+}
+
+/** Canonicalizes the value an engine command returned alongside its state. */
+function canonicalizeEngineValue(value: unknown): void {
+    if (value === null || typeof value !== "object") return;
+    const record = value as Record<string, unknown>;
+    if (record.tasks !== undefined && Array.isArray(record.logs)) {
+        canonicalizeStateTimestamps(value as AppStateData);
+    } else if (typeof record.created_at === "string" && typeof record.id === "string") {
+        // `createTask` returns its Task value as a copy separate from the state.
+        Object.assign(record, canonicalizeTimestampFields(record, VALUE_TIMESTAMP_FIELDS.task));
+    } else if (typeof record.finished_at === "string") {
+        Object.assign(record, canonicalizeTimestampFields(record, VALUE_TIMESTAMP_FIELDS.log));
+    }
 }
 
 /**
@@ -91,7 +138,7 @@ function stampStagedChanges(
     after: AppStateData,
     now: Date,
 ): StagedOwnerRecord {
-    const stamp = now.toISOString();
+    const stamp = nowTimestamp(now);
     const taskUpdatedAt = { ...next.taskUpdatedAt };
     const taskIds = new Set<string>([...Object.keys(before.tasks), ...Object.keys(after.tasks)]);
     for (const id of taskIds) {
@@ -201,6 +248,8 @@ export class StagedDataAccess implements DataAccess {
         const persisted = await this.store.update(this.ownerId, (current) => {
             const before = cloneAppState(current.state);
             const result = command(before);
+            canonicalizeStateTimestamps(result.state);
+            canonicalizeEngineValue(result.value);
             value = result.value;
             let next: StagedOwnerRecord = {
                 ...current,
@@ -217,6 +266,7 @@ export class StagedDataAccess implements DataAccess {
                 const log = result.state.logs.find(log => !before.logs.some(old => old.id === log.id));
                 if (!log) throw new EngineError("Timer completion must produce exactly one journaled log");
                 const completion = engineCompleteTimer(before, new Date(log.finished_at), log.id);
+                canonicalizeStateTimestamps(completion.state);
                 const changed = changedTaskOf(before, completion.state);
                 const entry: PendingTimerCompletion = {
                     generationKey: timerGenerationKey(before.timer),
@@ -342,6 +392,7 @@ export class StagedDataAccess implements DataAccess {
             const now = this.now();
             const before = cloneAppState(current.state);
             const result = engineCompleteTimer(before, now, this.createLogId());
+            canonicalizeStateTimestamps(result.state);
             const changed = changedTaskOf(before, result.state);
             const newLog = result.state.logs.find((log) => !before.logs.some((existing) => existing.id === log.id));
             if (!newLog) throw new EngineError("Timer completion must produce exactly one journaled log");
@@ -356,7 +407,7 @@ export class StagedDataAccess implements DataAccess {
                 taskAfter: changed ? clone(changed.after) : null,
                 log: clone(newLog),
                 localOnlyGeneration: !sameAsLastSyncedTimer(current, latestTimer!),
-                completedAt: now.toISOString(),
+                completedAt: nowTimestamp(now),
             };
             applied = true;
 
@@ -429,7 +480,7 @@ export class StagedDataAccess implements DataAccess {
             (next) => ({
                 ...next,
                 taskUpdatedAt: omitTaskStamp(next.taskUpdatedAt, taskId),
-                taskTombstones: { ...next.taskTombstones, [taskId]: { id: taskId, deletedAt: now.toISOString() } },
+                taskTombstones: { ...next.taskTombstones, [taskId]: { id: taskId, deletedAt: nowTimestamp(now) } },
             }),
         );
     }
@@ -446,7 +497,7 @@ export class StagedDataAccess implements DataAccess {
             },
             (next) => ({
                 ...next,
-                logTombstones: { ...next.logTombstones, [logId]: { id: logId, deletedAt: now.toISOString() } },
+                logTombstones: { ...next.logTombstones, [logId]: { id: logId, deletedAt: nowTimestamp(now) } },
             }),
         );
     }
@@ -463,7 +514,7 @@ export class StagedDataAccess implements DataAccess {
                 taskTombstones: {},
                 logTombstones: {},
                 pendingCompletions: [],
-                fullWipe: { createdAt: now.toISOString() },
+                fullWipe: { createdAt: nowTimestamp(now) },
                 timerCompleted: false,
             }),
         );
@@ -473,7 +524,7 @@ export class StagedDataAccess implements DataAccess {
         await this.store.update(this.ownerId, (current) => ({
             ...current,
             pmState: clone({ projects: state.projects, tasks: state.tasks, meta: state.meta }),
-            pmUpdatedAt: this.now().toISOString(),
+            pmUpdatedAt: nowTimestamp(this.now()),
         }));
     }
 
@@ -492,14 +543,15 @@ export class StagedDataAccess implements DataAccess {
      * This is a pure local persistence path and never touches the network.
      */
     async saveHabits(habits: Habit[], completions: HabitCompletion[]): Promise<void> {
-        const stamp = this.now().toISOString();
+        const stamp = nowTimestamp(this.now());
         const nextHabits: Record<string, Habit> = {};
         for (const habit of habits) {
-            nextHabits[habit.id] = clone(habit);
+            nextHabits[habit.id] = canonicalizeTimestampFields(clone(habit), VALUE_TIMESTAMP_FIELDS.habit);
         }
         const nextCompletions: Record<string, HabitCompletion> = {};
         for (const completion of completions) {
-            nextCompletions[completion.id] = clone(completion);
+            nextCompletions[completion.id] =
+                canonicalizeTimestampFields(clone(completion), VALUE_TIMESTAMP_FIELDS.habitCompletion);
         }
         await this.store.update(this.ownerId, (current) => {
             const habitUpdatedAt = { ...current.habitUpdatedAt };
@@ -567,9 +619,15 @@ export class StagedDataAccess implements DataAccess {
 
     /** Replaces staged to-dos and immutable occurrence completions atomically. */
     async saveTodos(todos: Todo[], completions: TodoCompletion[]): Promise<void> {
-        const stamp = this.now().toISOString();
-        const nextTodos = Object.fromEntries(todos.map((todo) => [todo.id, clone(todo)]));
-        const nextCompletions = Object.fromEntries(completions.map((completion) => [completion.id, clone(completion)]));
+        const stamp = nowTimestamp(this.now());
+        const nextTodos = Object.fromEntries(todos.map((todo): [string, Todo] => [
+            todo.id,
+            canonicalizeTimestampFields(clone(todo), VALUE_TIMESTAMP_FIELDS.todo),
+        ]));
+        const nextCompletions = Object.fromEntries(completions.map((completion): [string, TodoCompletion] => [
+            completion.id,
+            canonicalizeTimestampFields(clone(completion), VALUE_TIMESTAMP_FIELDS.todoCompletion),
+        ]));
         await this.store.update(this.ownerId, (current) => {
             const todoUpdatedAt = { ...current.todoUpdatedAt };
             const todoTombstones = { ...current.todoTombstones };
@@ -614,10 +672,10 @@ export class StagedDataAccess implements DataAccess {
      * tombstones. Pure local persistence; never touches the network.
      */
     async savePetActivityRecords(records: PetActivityRecord[]): Promise<void> {
-        const stamp = this.now().toISOString();
+        const stamp = nowTimestamp(this.now());
         const nextRecords: Record<string, PetActivityRecord> = {};
         for (const record of records) {
-            nextRecords[record.id] = clone(record);
+            nextRecords[record.id] = canonicalizeTimestampFields(clone(record), VALUE_TIMESTAMP_FIELDS.petActivity);
         }
         await this.store.update(this.ownerId, (current) => {
             const petActivityUpdatedAt = { ...current.petActivityUpdatedAt };
@@ -657,9 +715,11 @@ export class StagedDataAccess implements DataAccess {
      * tombstone. Pure local persistence; never touches the network.
      */
     async savePetProfile(profile: PetProfile | null): Promise<void> {
-        const stamp = this.now().toISOString();
+        const stamp = nowTimestamp(this.now());
         await this.store.update(this.ownerId, (current) => {
-            const petProfile = profile ? clone(profile) : null;
+            const petProfile = profile
+                ? canonicalizeTimestampFields(clone(profile), VALUE_TIMESTAMP_FIELDS.petProfile)
+                : null;
             if (equal(current.petProfile, petProfile)) return current;
             if (petProfile) {
                 return {
@@ -693,8 +753,11 @@ export class StagedDataAccess implements DataAccess {
     /** Full desired set only; omissions use the structural sync tombstone path. */
     async saveGoals(trackers: GoalTracker[], goals: Goal[], checkIns: GoalCheckIn[]): Promise<void> {
         if (!trackers.every(isGoalTracker) || !goals.every(isGoal) || !checkIns.every(isGoalCheckIn)) throw new RangeError("Invalid goals payload");
-        const stamp = this.now().toISOString();
+        const stamp = nowTimestamp(this.now());
         const desired = clone({ trackers, goals, checkIns });
+        desired.trackers = desired.trackers.map((row) => canonicalizeTimestampFields(row, VALUE_TIMESTAMP_FIELDS.goalTracker));
+        desired.goals = desired.goals.map((row) => canonicalizeTimestampFields(row, VALUE_TIMESTAMP_FIELDS.goal));
+        desired.checkIns = desired.checkIns.map((row) => canonicalizeTimestampFields(row, VALUE_TIMESTAMP_FIELDS.goalCheckIn));
         await this.store.update(this.ownerId, (current) => {
             for (const tracker of desired.trackers) {
                 const previous = current.goalTrackers[tracker.id]?.lastBuiltPeriodStart;
@@ -707,9 +770,21 @@ export class StagedDataAccess implements DataAccess {
                     if (!equal(old[id], row)) {
                         // Even a return to the baseline is a new edit: the previous value
                         // may already be in flight. Identical repeated saves keep their stamp.
-                        updatedAt[id] = new Date(Math.max(Date.parse(stamp),
-                            updatedAt[id] ? Date.parse(updatedAt[id]) + 1 : 0,
-                            baseline[id] ? Date.parse(baseline[id].updatedAt) + 1 : 0)).toISOString();
+                        // The stamp is strictly after the sync's own time, its previous
+                        // Edit time and the baseline's, by one microsecond (R-4).
+                        let candidate = stamp;
+                        const consider = (value: string | undefined) => {
+                            if (value === undefined) return;
+                            try {
+                                const bumped = strictlyAfter(value);
+                                if (compareTimestamps(bumped, candidate) > 0) candidate = bumped;
+                            } catch {
+                                // An unreadable stored stamp cannot order.
+                            }
+                        };
+                        consider(updatedAt[id]);
+                        consider(baseline[id]?.updatedAt);
+                        updatedAt[id] = candidate;
                     }
                     delete tombstones[id];
                 }
@@ -754,9 +829,10 @@ export class StagedDataAccess implements DataAccess {
             | "petNotableEventTombstones",
         rows: Array<PetScheduleItem | PetNapRecord | PetWeightEntry | PetTrainingSkill | PetFixation | PetNotableEvent>,
     ): Promise<void> {
-        const stamp = this.now().toISOString();
+        const stamp = nowTimestamp(this.now());
+        const fields = PET_COLLECTION_TIMESTAMP_FIELDS[recordsKey];
         const nextRows: Record<string, PetScheduleItem | PetNapRecord | PetWeightEntry | PetTrainingSkill | PetFixation | PetNotableEvent> = {};
-        for (const row of rows) nextRows[row.id] = clone(row);
+        for (const row of rows) nextRows[row.id] = canonicalizeTimestampFields(clone(row), fields);
         await this.store.update(this.ownerId, (current) => {
             const updatedAt = { ...current[updatedAtKey] };
             const tombstones = { ...current[tombstonesKey] };
@@ -817,12 +893,13 @@ export class StagedDataAccess implements DataAccess {
 
     async createEnergyEntry(entry: EnergyEntry): Promise<boolean> {
         if (this.store.read(this.ownerId).energyEntries[entry.work_window_id]) return false;
+        const value = canonicalizeTimestampFields(clone(entry), VALUE_TIMESTAMP_FIELDS.energyEntry);
         let inserted = false;
         await this.store.update(this.ownerId, current => {
             if (current.energyEntries[entry.work_window_id]) return current;
             inserted = true;
-            return { ...current, energyEntries: { ...current.energyEntries, [entry.work_window_id]: clone(entry) },
-                energyUpdatedAt: { ...current.energyUpdatedAt, [entry.work_window_id]: entry.updated_at } };
+            return { ...current, energyEntries: { ...current.energyEntries, [entry.work_window_id]: value },
+                energyUpdatedAt: { ...current.energyUpdatedAt, [entry.work_window_id]: value.updated_at } };
         });
         return inserted;
     }
@@ -830,14 +907,15 @@ export class StagedDataAccess implements DataAccess {
     async setEnergyRating(workWindowId: string, patch: EnergyRatingPatch, updatedAt: string): Promise<boolean> {
         if (Object.keys(patch).length === 0) return false;
         if (!this.store.read(this.ownerId).energyEntries[workWindowId]) return false;
+        const stamp = tryCanonicalTimestamp(updatedAt);
         let written = false;
         await this.store.update(this.ownerId, current => {
             const entry = current.energyEntries[workWindowId];
             if (!entry) return current;
             written = true;
             return { ...current, energyEntries: { ...current.energyEntries,
-                [workWindowId]: applyEnergyRating(entry, clone(patch), updatedAt) },
-                energyUpdatedAt: { ...current.energyUpdatedAt, [workWindowId]: updatedAt } };
+                [workWindowId]: applyEnergyRating(entry, clone(patch), stamp) },
+                energyUpdatedAt: { ...current.energyUpdatedAt, [workWindowId]: stamp } };
         });
         return written;
     }
@@ -896,6 +974,14 @@ export class StagedDataAccess implements DataAccess {
         return this.store.pendingCount(this.ownerId);
     }
 
+    pendingKeys(): ReadonlySet<string> {
+        return this.store.pendingKeys(this.ownerId);
+    }
+
+    hasUnsyncedWork(): boolean {
+        return this.store.hasUnsyncedWork(this.ownerId);
+    }
+
     isInitialized(): boolean {
         return this.store.read(this.ownerId).initialized;
     }
@@ -904,7 +990,7 @@ export class StagedDataAccess implements DataAccess {
         this.store.replaceFromExternal(this.ownerId);
     }
 
-    subscribe(listener: () => void): () => void {
+    subscribe(listener: (event: StoreChangeEvent) => void): () => void {
         return this.store.subscribe(this.ownerId, listener);
     }
 }

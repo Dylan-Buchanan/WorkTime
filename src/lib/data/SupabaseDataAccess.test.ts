@@ -10,6 +10,7 @@ import { DataAccessJwtTimingError } from "./DataAccess";
 import type { Habit, HabitCompletion } from "../../state/types";
 import type { PushPlan } from "./sync/types";
 import type { Todo, TodoCompletion } from "../todos";
+import { canonicalTimestamp, canonicalizeTimestampFields, VALUE_TIMESTAMP_FIELDS } from "./sync/timestamps";
 
 const OWNER = "00000000-0000-4000-8000-000000000001";
 
@@ -67,11 +68,12 @@ function pullClient(
     settingsData: unknown,
     tableRows: Record<string, unknown[]> = {},
     tableErrors: Record<string, { code: string; message: string }> = {},
+    singletonUpdatedAt = "2026-01-01T00:00:00.000Z",
 ): SupabaseClient {
     const from = vi.fn((table: string) => {
         if (table === "settings" || table === "timer_state" || table === "pm_state") {
             const data = table === "settings"
-                ? { data: settingsData, updated_at: "2026-01-01T00:00:00.000Z" }
+                ? { data: settingsData, updated_at: singletonUpdatedAt }
                 : null;
             return {
                 select: () => ({
@@ -297,7 +299,7 @@ describe("SupabaseDataAccess habit transport mapping", () => {
         expect(snapshot.petProfile.value).toMatchObject({ id: "profile", name: "Mochi" });
         expect(snapshot.petActivityRecords.activity.value).toMatchObject({ activityType: "training", skillIds: ["sit", "unknown"] });
         expect(snapshot.petActivityRecords["legacy-activity"].value).not.toHaveProperty("skillIds");
-        expect(snapshot.petActivityRecords.activity.value).toMatchObject({ scheduleItemId: "schedule", scheduleOccurrenceStart: t });
+        expect(snapshot.petActivityRecords.activity.value).toMatchObject({ scheduleItemId: "schedule", scheduleOccurrenceStart: canonicalTimestamp(t) });
         expect(snapshot.petActivityRecords["legacy-activity"].value).not.toHaveProperty("scheduleItemId");
         expect(snapshot.petScheduleItems.schedule.value.recurrence).toMatchObject({ mode: "fixed-time", startMinutes: 480 });
         expect(snapshot.petNapRecords.nap.value.end).toBeNull();
@@ -306,6 +308,58 @@ describe("SupabaseDataAccess habit transport mapping", () => {
         expect(snapshot.petFixations.fixation.value.label).toBe("Shoes");
         expect(snapshot.petNotableEvents.event.value.title).toBe("First walk");
         expect((client.from as ReturnType<typeof vi.fn>).mock.calls.map(([table]) => table)).toEqual(expect.arrayContaining(Object.keys(rows)));
+    });
+
+    it("canonicalizes every pulled timestamptz and leaves date columns unchanged", async () => {
+        const settings = { work_minutes: 25, short_break_minutes: 5, long_break_minutes: 20, segment_length: 4 };
+        const client = pullClient(settings, {
+            tasks: [{
+                id: "t1", name: "Task", target_pomodoros: 2, completed_pomodoros: 0.5,
+                created_at: "2026-01-01T00:00:00+00:00",
+                completed_at: "2026-01-02T03:04:05.12+00:00",
+                break_skips: 0, archived: false,
+                updated_at: "2026-01-03T04:05:06.123+00:00",
+            }],
+            habits: [{
+                id: "h1", name: "Habit", description: "", color: "#ffffff", frequency: "daily",
+                position: 0, is_archived: false,
+                created_at: "2026-01-01T00:00:00+00:00",
+                updated_at: "2026-01-02T03:04:05.12+00:00",
+            }],
+            todos: [{
+                id: "td1", title: "To-do", description: "", rule: null, due_date: "2026-01-07",
+                estimate: 1, current_task_id: null, position: 0, is_archived: false,
+                created_at: "2026-01-01T00:00:00+00:00",
+                updated_at: "2026-01-02T03:04:05.12+00:00",
+            }],
+        }, {}, "2026-01-04T05:06:07.89+00:00");
+
+        const snapshot = await new SupabaseDataAccess(client).pull(OWNER);
+
+        expect(snapshot.tasks.t1).toEqual({
+            value: {
+                id: "t1", name: "Task", target_pomodoros: 2, completed_pomodoros: 0.5,
+                created_at: "2026-01-01T00:00:00.000000Z",
+                completed_at: "2026-01-02T03:04:05.120000Z",
+                break_skips: 0, archived: false,
+            },
+            updatedAt: "2026-01-03T04:05:06.123000Z",
+        });
+        expect(snapshot.habits.h1).toEqual({
+            value: {
+                id: "h1", name: "Habit", description: "", color: "#ffffff", frequency: "daily",
+                position: 0, isArchived: false,
+                createdAt: "2026-01-01T00:00:00.000000Z",
+                updatedAt: "2026-01-02T03:04:05.120000Z",
+            },
+            updatedAt: "2026-01-02T03:04:05.120000Z",
+        });
+        expect(snapshot.todos.td1.value.createdAt).toBe("2026-01-01T00:00:00.000000Z");
+        expect(snapshot.todos.td1.value.updatedAt).toBe("2026-01-02T03:04:05.120000Z");
+        expect(snapshot.todos.td1.updatedAt).toBe("2026-01-02T03:04:05.120000Z");
+        expect(snapshot.todos.td1.value.dueDate).toBe("2026-01-07");
+        expect(snapshot.settings.updatedAt).toBe("2026-01-04T05:06:07.890000Z");
+        expect(snapshot.settings.value).toEqual({ ...settings, start_of_day: "00:00", end_of_day: "22:00" });
     });
 
     it("rejects malformed rows from every pet table", async () => {
@@ -404,12 +458,12 @@ describe("SupabaseDataAccess habit transport mapping", () => {
 
 
 describe("goal row transport", () => {
-    const t = "2026-10-01T12:00:00.000Z";
-    const tracker = createGoalTracker({ name: "Work", projectId: "tracker-project", cadence: { kind: "monthly-weekday", weekday: 0 }, cadenceAnchorAt: "2026-10-04" }, new Date(t), "tracker");
-    const goal = createGoal({ trackerId: "tracker", title: "Ship", projectLink: { mode: "project", projectId: "goal-project" }, metric: { label: "Count", current: 2, target: 5, unit: "", source: "manual", overridePinned: false } }, new Date(t), "goal");
-    const inherit = createGoal({ trackerId: tracker.id, title: "Inherit" }, new Date(t), "inherit");
-    const none = createGoal({ trackerId: tracker.id, title: "None", projectLink: { mode: "none" } }, new Date(t), "none");
-    const check = createGoalCheckIn({ goalId: "goal", periodStart: "2026-10-04", planned: [{ text: "Review", dueDate: "2026-10-05" }], evidenceTaskIds: ["task"] }, new Date(t), "check");
+    const t = canonicalTimestamp("2026-10-01T12:00:00.000Z");
+    const tracker = canonicalizeTimestampFields(createGoalTracker({ name: "Work", projectId: "tracker-project", cadence: { kind: "monthly-weekday", weekday: 0 }, cadenceAnchorAt: "2026-10-04" }, new Date(t), "tracker"), VALUE_TIMESTAMP_FIELDS.goalTracker);
+    const goal = canonicalizeTimestampFields(createGoal({ trackerId: "tracker", title: "Ship", projectLink: { mode: "project", projectId: "goal-project" }, metric: { label: "Count", current: 2, target: 5, unit: "", source: "manual", overridePinned: false } }, new Date(t), "goal"), VALUE_TIMESTAMP_FIELDS.goal);
+    const inherit = canonicalizeTimestampFields(createGoal({ trackerId: tracker.id, title: "Inherit" }, new Date(t), "inherit"), VALUE_TIMESTAMP_FIELDS.goal);
+    const none = canonicalizeTimestampFields(createGoal({ trackerId: tracker.id, title: "None", projectLink: { mode: "none" } }, new Date(t), "none"), VALUE_TIMESTAMP_FIELDS.goal);
+    const check = canonicalizeTimestampFields(createGoalCheckIn({ goalId: "goal", periodStart: "2026-10-04", planned: [{ text: "Review", dueDate: "2026-10-05" }], evidenceTaskIds: ["task"] }, new Date(t), "check"), VALUE_TIMESTAMP_FIELDS.goalCheckIn);
     const goalRow = { id: goal.id, tracker_id: goal.trackerId, title: goal.title, notes: goal.notes, project_link_mode: "project", project_id: "goal-project", metric: goal.metric, lifecycle: goal.lifecycle, achieved_at: null, dropped_at: null, sort_order: goal.sortOrder, created_at: t, updated_at: t };
     const rows = {
         goal_trackers: [{ id: tracker.id, name: tracker.name, purpose: tracker.purpose, project_id: "tracker-project", cadence: tracker.cadence, cadence_anchor_at: tracker.cadenceAnchorAt, color: tracker.color, sort_order: tracker.sortOrder, is_archived: tracker.isArchived, last_built_period_start: tracker.lastBuiltPeriodStart, created_at: t, updated_at: t }],
@@ -486,8 +540,8 @@ describe("pomodoro log window transport", () => {
 });
 
 describe("energy remote transport", () => {
-    const row = () => composeEnergyEntry({ workWindowId: "2026-11-15T10:00:00.000Z",
-        prefill: { energy: 4, clarity: 3 }, explicit: { caffeine: true }, now: "2026-11-15T10:00:00.000Z" });
+    const row = () => canonicalizeTimestampFields(composeEnergyEntry({ workWindowId: "2026-11-15T10:00:00.000Z",
+        prefill: { energy: 4, clarity: 3 }, explicit: { caffeine: true }, now: "2026-11-15T10:00:00.000Z" }), VALUE_TIMESTAMP_FIELDS.energyEntry);
     it("drops malformed energy siblings without rejecting the pull or changing other domains", async () => {
         const valid = row();
         const habit = H("energy-sibling-habit");
@@ -502,7 +556,10 @@ describe("energy remote transport", () => {
         expect(snapshot.energyEntries).toEqual({
             [valid.work_window_id]: { value: valid, updatedAt: valid.updated_at },
         });
-        expect(snapshot.habits).toEqual({ [habit.id]: { value: habit, updatedAt: habit.updatedAt } });
+        expect(snapshot.habits).toEqual({ [habit.id]: {
+            value: canonicalizeTimestampFields(habit, VALUE_TIMESTAMP_FIELDS.habit),
+            updatedAt: canonicalTimestamp(habit.updatedAt),
+        } });
     });
     it.each([
         { work_window_id: null }, { clarity: 6 }, { caffeine: "false" },

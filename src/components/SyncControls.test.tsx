@@ -5,13 +5,24 @@ import { SyncProvider } from "../state/SyncContext";
 import { DataProvider } from "../state/DataContext";
 import { TauriCloseProvider } from "../state/TauriCloseContext";
 import { InMemoryDataAccess } from "../lib/data/InMemoryDataAccess";
-import { DataAccessAuthError } from "../lib/data/DataAccess";
+import { DataAccessAuthError, type SyncOptions, type SyncResult } from "../lib/data/DataAccess";
 import { makeAppState } from "../test/mockTauri";
 import { isTauri } from "@tauri-apps/api/core";
 
 vi.mock("@tauri-apps/api/core", () => ({ isTauri: vi.fn() }));
 
 const OWNER = "owner-1";
+
+/** A Surface that has never completed its first sync. */
+class UninitializedDataAccess extends InMemoryDataAccess {
+    override isInitialized(): boolean {
+        return false;
+    }
+
+    override async sync(options: SyncOptions): Promise<SyncResult> {
+        return { ...(await super.sync(options)), initialized: false };
+    }
+}
 
 function deferred<T = void>() {
     let resolve!: (value: T) => void;
@@ -44,7 +55,7 @@ describe("SyncControls", () => {
         await waitFor(() => expect(data.syncCalls.some((c) => c.reason === "manual")).toBe(true));
     });
 
-    it("shows a pending badge and disables while syncing", async () => {
+    it("holds the pending badge steady while syncing and adds a local edit (#247)", async () => {
         const gate = deferred();
         const data = new InMemoryDataAccess(makeAppState(), { onSync: () => gate.promise });
         await data.createTask("Pending", 1);
@@ -52,16 +63,42 @@ describe("SyncControls", () => {
         const button = screen.getByRole("button", { name: /sync data/i });
         expect(screen.getByTestId("pending-badge")).toHaveTextContent("1");
         expect(button).toBeDisabled();
+
+        // The badge keeps its pre-sync value and grows only for the new edit.
+        await act(async () => {
+            await data.createTask("During sync", 1);
+        });
+        expect(screen.getByTestId("pending-badge")).toHaveTextContent("2");
+        expect(button).toBeDisabled();
+
         await act(async () => {
             gate.resolve(undefined);
         });
         await waitFor(() => expect(button).not.toBeDisabled());
+        expect(screen.queryByTestId("pending-badge")).not.toBeInTheDocument();
     });
 
     it("shows the success live-region text after a clean sync", async () => {
         const data = new InMemoryDataAccess(makeAppState());
         render(wrap(data, <SyncControls />));
         await waitFor(() => expect(screen.getByTestId("sync-status")).toHaveTextContent("Synced"));
+    });
+
+    it("shows no badge number and 'Not synced yet' before the first sync", async () => {
+        const data = new UninitializedDataAccess(makeAppState());
+        render(wrap(data, <SyncControls />));
+        await waitFor(() => expect(screen.getByTestId("sync-status")).toHaveTextContent("Not synced yet"));
+        expect(screen.queryByTestId("pending-badge")).not.toBeInTheDocument();
+        expect(screen.getByRole("button", { name: "Delete Changes" })).toBeDisabled();
+
+        // Staged local edits are unsynced work even though there is no baseline
+        // to count, so Delete Changes stays usable while the badge stays hidden.
+        await act(async () => {
+            await data.createTask("Pending", 1);
+        });
+        expect(screen.queryByTestId("pending-badge")).not.toBeInTheDocument();
+        expect(screen.getByTestId("sync-status")).toHaveTextContent("Not synced yet");
+        expect(screen.getByRole("button", { name: "Delete Changes" })).toBeEnabled();
     });
 
     it("shows an ordinary sync error without implying data loss", async () => {
