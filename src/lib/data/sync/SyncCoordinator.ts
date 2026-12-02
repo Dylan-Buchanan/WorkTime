@@ -271,7 +271,7 @@ export class SyncCoordinator implements SyncExecutor {
         // the same staging store, so its attempt carries these changes: skip
         // this one without a network call and report the current staged result.
         return manager.request(name, { ifAvailable: true }, async (lock) => {
-            if (lock === null) return this.currentBestEffortResult();
+            if (lock === null) return { ...this.currentBestEffortResult(), skipped: true };
             return this.performSync(options);
         });
     }

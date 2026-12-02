@@ -44,6 +44,7 @@ function Probe() {
             <div data-testid="banner">{ctx.showUnsyncedBanner ? "yes" : "no"}</div>
             <button disabled={ctx.status === "syncing"} onClick={() => { void ctx.sync({ reason: "manual" }).catch(() => undefined); }}>sync-manual</button>
             <button onClick={ctx.dismissUnsyncedBanner}>dismiss</button>
+            <button onClick={() => { void ctx.discardPendingChanges(); }}>discard-changes</button>
         </div>
     );
 }
@@ -411,6 +412,48 @@ class SteadyDataAccess extends InMemoryDataAccess {
             unsynced: [],
             completionPending: false,
         };
+    }
+}
+
+/**
+ * A fake that can replay the coordinator's lock-skipped result: no server
+ * visit happened, so the result carries `skipped: true`.
+ */
+class ScriptedDataAccess extends InMemoryDataAccess {
+    modes: Array<"ok" | "network" | "permanent" | "skip"> = [];
+    completionPendingOnSkip = false;
+
+    override async sync(options: SyncOptions): Promise<SyncResult> {
+        const mode = this.modes.shift() ?? "ok";
+        if (mode === "network") {
+            this.syncCalls.push(options);
+            throw networkFailure("network");
+        }
+        if (mode === "permanent") {
+            this.syncCalls.push(options);
+            throw new Error("server exploded");
+        }
+        if (mode === "skip") {
+            this.syncCalls.push(options);
+            return {
+                state: this.store.state,
+                pmState: this.store.pmState,
+                pendingCount: this.pending,
+                initialized: true,
+                unsynced: [],
+                completionPending: this.completionPendingOnSkip,
+                skipped: true,
+            };
+        }
+        return super.sync(options);
+    }
+}
+
+/** A fake successful sync that also leaves one unconfirmed Work period. */
+class NoticeDataAccess extends SteadyDataAccess {
+    override async sync(options: SyncOptions): Promise<SyncResult> {
+        const result = await super.sync(options);
+        return { ...result, completionPending: true };
     }
 }
 
@@ -922,6 +965,200 @@ describe("SyncContext auto-sync triggers", () => {
             await vi.advanceTimersByTimeAsync(2 * 60_000);
         });
         expect(editCount(data)).toBe(0);
+    });
+});
+
+describe("SyncContext lock-skipped results and timer cleanup", () => {
+    beforeEach(() => {
+        vi.useFakeTimers();
+    });
+
+    afterEach(() => {
+        vi.mocked(createTauriCloseAdapter).mockResolvedValue(null);
+        vi.useRealTimers();
+    });
+
+    async function flushAsync() {
+        await act(async () => {
+            for (let turn = 0; turn < 5; turn += 1) await Promise.resolve();
+        });
+    }
+
+    async function fire(event: "focus" | "online") {
+        await act(async () => {
+            window.dispatchEvent(new Event(event));
+            for (let turn = 0; turn < 5; turn += 1) await Promise.resolve();
+        });
+    }
+
+    function followupCount(data: InMemoryDataAccess) {
+        return data.syncCalls.filter((call) => call.reason === "followup").length;
+    }
+
+    it("keeps a displayed Sync failed and does not raise the notice from a skipped result", async () => {
+        const data = new ScriptedDataAccess(makeAppState());
+        render(wrap(data, <Probe />));
+        await flushAsync();
+        expect(screen.getByTestId("status")).toHaveTextContent("success");
+
+        data.modes = ["permanent"];
+        await fire("focus");
+        expect(screen.getByTestId("status")).toHaveTextContent("error");
+        expect(screen.getByTestId("error")).toHaveTextContent("server exploded");
+
+        // The next automatic attempt finds the lock held by another tab.
+        data.modes = ["skip"];
+        data.completionPendingOnSkip = true;
+        await fire("focus");
+
+        expect(data.syncCalls).toHaveLength(3);
+        expect(screen.getByTestId("status")).toHaveTextContent("error");
+        expect(screen.getByTestId("error-kind")).toHaveTextContent("sync");
+        expect(screen.getByTestId("error")).toHaveTextContent("server exploded");
+        expect(screen.getByTestId("notice")).toHaveTextContent("none");
+    });
+
+    it("does not cancel a waiting retry chain when a later trigger is skipped", async () => {
+        const data = new ScriptedDataAccess(makeAppState());
+        render(wrap(data, <Probe />));
+        await flushAsync();
+        expect(data.syncCalls).toHaveLength(1);
+
+        data.modes = ["network"];
+        await fire("focus");
+        expect(data.syncCalls).toHaveLength(2);
+        expect(screen.getByTestId("status")).toHaveTextContent("success");
+        expect(screen.getByTestId("error")).toHaveTextContent("none");
+
+        // A second trigger gets skipped while the 5 s retry still waits.
+        data.modes = ["skip"];
+        await fire("focus");
+        expect(data.syncCalls).toHaveLength(3);
+
+        await act(async () => {
+            await vi.advanceTimersByTimeAsync(5_000);
+        });
+        expect(data.syncCalls).toHaveLength(4);
+        expect(data.syncCalls[3].reason).toBe("focus");
+        expect(screen.getByTestId("status")).toHaveTextContent("success");
+    });
+
+    it("restores the prior settled status for a skipped result instead of reporting success", async () => {
+        const data = new ScriptedDataAccess(makeAppState());
+        render(wrap(data, <Probe />));
+        await flushAsync();
+        expect(screen.getByTestId("status")).toHaveTextContent("success");
+
+        await act(async () => {
+            await data.createTask("New", 1);
+        });
+        expect(screen.getByTestId("status")).toHaveTextContent("idle");
+
+        data.modes = ["skip"];
+        await fire("focus");
+
+        expect(screen.getByTestId("status")).toHaveTextContent("idle");
+    });
+
+    it("keeps the partial-success notice when an automatic failure schedules a quiet retry", async () => {
+        const data = new NoticeDataAccess(makeAppState());
+        render(wrap(data, <Probe />));
+        await flushAsync();
+        expect(screen.getByTestId("notice")).toHaveTextContent(PARTIAL_SUCCESS_NOTICE);
+
+        data.syncError = networkFailure("network");
+        await fire("focus");
+
+        expect(screen.getByTestId("status")).toHaveTextContent("success");
+        expect(screen.getByTestId("error")).toHaveTextContent("none");
+        expect(screen.getByTestId("notice")).toHaveTextContent(PARTIAL_SUCCESS_NOTICE);
+    });
+
+    it("clears a pending after-edit timer after a successful sync with no mid-sync write", async () => {
+        const data = new SteadyDataAccess(makeAppState());
+        render(wrap(data, <Probe />));
+        await flushAsync();
+
+        await act(async () => data.emit("local"));
+        act(() => screen.getByText("sync-manual").click());
+        await flushAsync();
+        expect(screen.getByTestId("status")).toHaveTextContent("success");
+
+        await act(async () => {
+            await vi.advanceTimersByTimeAsync(30_000);
+        });
+        expect(data.syncCalls.filter((call) => call.reason === "edit")).toHaveLength(0);
+    });
+
+    it("clears the after-edit timer armed by Delete Changes", async () => {
+        const data = new SteadyDataAccess(makeAppState());
+        render(wrap(data, <Probe />));
+        await flushAsync();
+
+        data.setPendingKeys(["task:a"]);
+        await act(async () => {
+            screen.getByText("discard-changes").click();
+        });
+        await flushAsync();
+
+        await act(async () => {
+            await vi.advanceTimersByTimeAsync(30_000);
+        });
+        expect(data.syncCalls.filter((call) => call.reason === "edit")).toHaveLength(0);
+    });
+
+    it("does not start a follow-up after the provider unmounts mid-sync", async () => {
+        const data = new SteadyDataAccess(makeAppState());
+        const view = render(wrap(data, <Probe />));
+        await flushAsync();
+
+        const gate = deferred();
+        data.gate = gate.promise;
+        act(() => screen.getByText("sync-manual").click());
+        expect(screen.getByTestId("status")).toHaveTextContent("syncing");
+        await act(async () => data.emit("local"));
+
+        view.unmount();
+        await act(async () => {
+            gate.resolve(undefined);
+        });
+        await flushAsync();
+
+        expect(followupCount(data)).toBe(0);
+    });
+
+    it("keeps a follow-up across a cancelled close dialog and runs it exactly once on Cancel", async () => {
+        const fake = createFakeCloseAdapter();
+        vi.mocked(createTauriCloseAdapter).mockResolvedValue(fake.adapter);
+        const data = new SteadyDataAccess(makeAppState());
+        render(wrap(data, <Probe />));
+        await flushAsync();
+        for (let attempt = 0; attempt < 10 && !fake.isListening(); attempt += 1) {
+            await flushAsync();
+        }
+        expect(fake.isListening()).toBe(true);
+        data.setPendingKeys(["task:a"]);
+
+        const gate = deferred();
+        data.gate = gate.promise;
+        act(() => screen.getByText("sync-manual").click());
+        expect(screen.getByTestId("status")).toHaveTextContent("syncing");
+        await act(async () => data.emit("local"));
+
+        await act(async () => fake.fire());
+        expect(screen.getByRole("dialog")).toBeInTheDocument();
+
+        await act(async () => {
+            gate.resolve(undefined);
+        });
+        await flushAsync();
+        expect(followupCount(data)).toBe(0);
+
+        await act(async () => {
+            screen.getByText("Cancel").click();
+        });
+        await flushAsync();
+        expect(followupCount(data)).toBe(1);
     });
 });
 

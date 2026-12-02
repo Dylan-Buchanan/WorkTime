@@ -1407,6 +1407,7 @@ describe("SyncCoordinator cross-tab lock", () => {
         expect(remote.push).not.toHaveBeenCalled();
         expect(result.initialized).toBe(false);
         expect(result.pendingCount).toBe(0);
+        expect(result.skipped).toBe(true);
     });
 
     it("performs an automatic sync when the lock is free", async () => {
@@ -1424,6 +1425,7 @@ describe("SyncCoordinator cross-tab lock", () => {
         );
         expect(remote.pull).toHaveBeenCalledTimes(1);
         expect(result.initialized).toBe(true);
+        expect(result.skipped).toBeUndefined();
     });
 
     it("skips another tab's interval sync while a manual sync holds the lock, then runs it after release", async () => {
@@ -1449,6 +1451,7 @@ describe("SyncCoordinator cross-tab lock", () => {
         expect(remote.push).not.toHaveBeenCalled();
         expect(skipped.initialized).toBe(false);
         expect(skipped.pendingCount).toBe(0);
+        expect(skipped.skipped).toBe(true);
 
         releasePull();
         await manual;
