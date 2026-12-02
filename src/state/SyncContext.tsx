@@ -37,6 +37,12 @@ export interface SyncContextValue {
 
 const SyncContext = createContext<SyncContextValue | undefined>(undefined);
 const SYNC_WATCHDOG_MS = 60_000;
+/** Wait after the last local write before an automatic edit sync. */
+const EDIT_SYNC_DELAY_MS = 30_000;
+/** Longest an unbroken run of local edits can defer a sync. */
+const EDIT_SYNC_CEILING_MS = 2 * 60_000;
+/** Periodic automatic sync while the page is visible. */
+const VISIBLE_SYNC_INTERVAL_MS = 10 * 60_000;
 
 /** Shown when the upload succeeded but the timer-completion step still failed. */
 export const PARTIAL_SUCCESS_NOTICE =
@@ -81,6 +87,21 @@ export const SyncProvider: React.FC<{ ownerId: string; children: React.ReactNode
     const [unsynced, setUnsynced] = useState<UnsyncedItem[]>([]);
     const watchdogRef = useRef<ReturnType<typeof setTimeout> | null>(null);
     const syncRunRef = useRef<SyncRun | null>(null);
+    // Auto-sync scheduling. The edit timers are restarted only by a local
+    // write; the ceiling timer is set by the first edit of a run and never
+    // restarted. The interval runs only while the document is visible.
+    const editTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+    const ceilingTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+    const intervalTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+    // Overlapping same-tab `sync()` calls share one attempt; the follow-up flag
+    // is set by a local write while any of them is in flight and consumed once
+    // when the last one settles.
+    const syncingCountRef = useRef(0);
+    const followupPendingRef = useRef(false);
+    const syncRef = useRef<((options?: Partial<SyncOptions>) => Promise<SyncResult>) | null>(null);
+    const tauriClose = useTauriClose();
+    const closeDialogOpenRef = useRef(tauriClose.closeDialogOpen);
+    closeDialogOpenRef.current = tauriClose.closeDialogOpen;
     // Latest data layer, readable from callbacks that outlive their render so a
     // sync finishing after an owner change can compare against the current one.
     const dataRef = useRef(data);
@@ -127,11 +148,24 @@ export const SyncProvider: React.FC<{ ownerId: string; children: React.ReactNode
         recountPending(dataRef.current);
     }, [recountPending]);
 
+    /** Clears the after-edit wait and the run ceiling. */
+    const clearEditTimers = useCallback(() => {
+        if (editTimerRef.current !== null) {
+            clearTimeout(editTimerRef.current);
+            editTimerRef.current = null;
+        }
+        if (ceilingTimerRef.current !== null) {
+            clearTimeout(ceilingTimerRef.current);
+            ceilingTimerRef.current = null;
+        }
+    }, []);
+
     const sync = useCallback(async (options?: Partial<SyncOptions>): Promise<SyncResult> => {
         const opts: SyncOptions = {
             reason: options?.reason ?? "manual",
             ...(options?.bestEffort !== undefined ? { bestEffort: options.bestEffort } : {}),
         };
+        syncingCountRef.current += 1;
         setStatus("syncing");
         if (watchdogRef.current !== null) clearTimeout(watchdogRef.current);
         const watchdog = setTimeout(() => {
@@ -190,22 +224,69 @@ export const SyncProvider: React.FC<{ ownerId: string; children: React.ReactNode
                 clearTimeout(watchdog);
                 watchdogRef.current = null;
             }
+            syncingCountRef.current = Math.max(0, syncingCountRef.current - 1);
+            // One follow-up carries every local edit made during the run. It
+            // replaces the pending after-edit/ceiling timers rather than
+            // waiting for them. A run that started on a previous owner's data
+            // layer never starts a sync for the new owner.
+            if (dataRef.current === data && syncingCountRef.current === 0 && followupPendingRef.current) {
+                followupPendingRef.current = false;
+                clearEditTimers();
+                if (!closeDialogOpenRef.current) {
+                    const follow = syncRef.current;
+                    if (follow) void follow({ reason: "followup" }).catch(() => undefined);
+                }
+            }
         }
-    }, [data, endSyncRun]);
+    }, [clearEditTimers, data, endSyncRun]);
+    syncRef.current = sync;
+
+    /** Called by either edit timer: both clear, then one edit sync runs. */
+    const runEditSync = useCallback(() => {
+        clearEditTimers();
+        if (closeDialogOpenRef.current) return;
+        const run = syncRef.current;
+        if (run) void run({ reason: "edit" }).catch(() => undefined);
+    }, [clearEditTimers]);
+
+    /**
+     * A local write restarts the 30 s wait. The first write of a run also arms
+     * the 2 min ceiling, which later writes never restart.
+     */
+    const scheduleEditSync = useCallback(() => {
+        if (closeDialogOpenRef.current) return;
+        if (editTimerRef.current !== null) clearTimeout(editTimerRef.current);
+        editTimerRef.current = setTimeout(runEditSync, EDIT_SYNC_DELAY_MS);
+        if (ceilingTimerRef.current === null) {
+            ceilingTimerRef.current = setTimeout(runEditSync, EDIT_SYNC_CEILING_MS);
+        }
+    }, [runEditSync]);
 
     useEffect(() => () => {
         if (watchdogRef.current !== null) clearTimeout(watchdogRef.current);
-    }, []);
+        clearEditTimers();
+    }, [clearEditTimers]);
 
     // Owner changes swap the data layer. Drop the in-flight bookkeeping and
     // recount from the new layer so the previous owner's keys and count can
     // never reach the badge; the bootstrap effect below then starts its sync.
+    // Any pending auto-sync belongs to the previous owner and is discarded.
     useEffect(() => {
         dataRef.current = data;
         syncRunRef.current = null;
+        followupPendingRef.current = false;
+        clearEditTimers();
         setNotice(null);
         recountPending(data);
-    }, [data, recountPending]);
+    }, [clearEditTimers, data, recountPending]);
+
+    // The desktop close dialog owns the exit from here: clear any waiting
+    // auto-sync so it can never race the close sync or keep a dead window alive.
+    useEffect(() => {
+        if (!tauriClose.closeDialogOpen) return;
+        followupPendingRef.current = false;
+        clearEditTimers();
+    }, [clearEditTimers, tauriClose.closeDialogOpen]);
 
     // Bootstrap once on authenticated mount. StrictMode effect replay shares the
     // coordinator's in-flight promise, so this never produces overlapping pushes.
@@ -232,6 +313,49 @@ export const SyncProvider: React.FC<{ ownerId: string; children: React.ReactNode
         };
     }, [sync]);
 
+    // Periodic sync every 10 min while the page is visible. Hiding stops the
+    // interval; becoming visible restarts it, while the visibility trigger
+    // above already performs the immediate sync for the return.
+    useEffect(() => {
+        const stop = () => {
+            if (intervalTimerRef.current !== null) {
+                clearInterval(intervalTimerRef.current);
+                intervalTimerRef.current = null;
+            }
+        };
+        const start = () => {
+            if (intervalTimerRef.current !== null) return;
+            if (document.visibilityState !== "visible") return;
+            intervalTimerRef.current = setInterval(() => {
+                if (closeDialogOpenRef.current) return;
+                const run = syncRef.current;
+                if (run) void run({ reason: "interval" }).catch(() => undefined);
+            }, VISIBLE_SYNC_INTERVAL_MS);
+        };
+        const onVisibility = () => {
+            if (document.visibilityState === "visible") start();
+            else stop();
+        };
+        if (!tauriClose.closeDialogOpen) start();
+        document.addEventListener("visibilitychange", onVisibility);
+        return () => {
+            stop();
+            document.removeEventListener("visibilitychange", onVisibility);
+        };
+    }, [data, tauriClose.closeDialogOpen]);
+
+    // Reconnecting runs an automatic sync; #257 owns any retry/offline policy.
+    useEffect(() => {
+        const onOnline = () => {
+            const run = syncRef.current;
+            if (run) void run({ reason: "online" }).catch(() => undefined);
+        };
+        window.addEventListener("online", onOnline);
+        return () => {
+            window.removeEventListener("online", onOnline);
+        };
+    }, []);
+
     // Web-only best-effort pagehide. No service workers, Background Sync,
     // beforeunload blocking, or delivery guarantee; the persisted pending state
     // and the next-visit banner are the recovery path.
@@ -251,7 +375,6 @@ export const SyncProvider: React.FC<{ ownerId: string; children: React.ReactNode
     // so a close action can never touch the previous owner's store. The close
     // sync returns the resulting pending count so the provider can prove the
     // exit is actually clean (edits made while the sync ran stay pending).
-    const tauriClose = useTauriClose();
     useEffect(() => {
         const handler: CloseSyncHandler = {
             hasUnsyncedWork: () => data.hasUnsyncedWork(),
@@ -298,6 +421,12 @@ export const SyncProvider: React.FC<{ ownerId: string; children: React.ReactNode
     useEffect(() => {
         return data.subscribe((event) => {
             const origin: StoreChangeOrigin = event?.origin ?? "local";
+            // Only a local write schedules an auto-sync. A write made while a
+            // sync is running is carried by exactly one follow-up instead.
+            if (origin === "local") {
+                if (syncingCountRef.current > 0) followupPendingRef.current = true;
+                scheduleEditSync();
+            }
             const run = syncRunRef.current;
             if (run) {
                 if (origin === "sync") {
@@ -331,7 +460,7 @@ export const SyncProvider: React.FC<{ ownerId: string; children: React.ReactNode
             setRevision((value) => value + 1);
             setStatus((prev) => (prev === "success" && origin === "local" ? "idle" : prev));
         });
-    }, [data]);
+    }, [data, scheduleEditSync]);
 
     const dismissUnsyncedBanner = useCallback(() => setShowUnsyncedBanner(false), []);
 

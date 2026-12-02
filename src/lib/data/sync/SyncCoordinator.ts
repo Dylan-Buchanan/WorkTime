@@ -14,6 +14,12 @@ function clone<T>(value: T): T {
 const JWT_TIMING_RETRY_DELAYS_MS = [2_000, 5_000] as const;
 const wait = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 
+/**
+ * Cross-tab sync lock. Distinct from the staging store's `<staging key>:lock`,
+ * which `store.update` takes inside this sync; sharing it would deadlock.
+ */
+const SYNC_LOCK_PREFIX = "worktime:sync:";
+
 /** Keeps the first occurrence of each `entity`/`id` pair. */
 function dedupeUnsynced(records: UnsyncedRecord[]): UnsyncedRecord[] {
     const seen = new Set<string>();
@@ -230,7 +236,7 @@ export class SyncCoordinator implements SyncExecutor {
             return shared;
         }
 
-        const attempt = this.performSync(options);
+        const attempt = this.runWithSyncLock(options);
         this.inFlight = attempt;
         attempt.then(
             () => {
@@ -244,6 +250,29 @@ export class SyncCoordinator implements SyncExecutor {
             return attempt.catch(() => this.currentBestEffortResult());
         }
         return attempt;
+    }
+
+    /**
+     * Cross-tab serialization around the pull/merge/push cycle. Same-tab calls
+     * already share `inFlight`, so this lock only coordinates tabs. Automatic
+     * triggers skip when another tab holds it and report the current staged
+     * result without a network call; manual, close, and bootstrap trigger wait.
+     * Without a lock manager the attempt runs unlocked, like the staging store.
+     */
+    private async runWithSyncLock(options: SyncOptions): Promise<SyncResult> {
+        const manager = typeof navigator !== "undefined" ? navigator.locks : undefined;
+        if (!manager || typeof manager.request !== "function") return this.performSync(options);
+        const name = `${SYNC_LOCK_PREFIX}${this.ownerId}`;
+        const run = () => this.performSync(options);
+        const waitsForLock =
+            options.reason === "manual" || options.reason === "close" || options.reason === "bootstrap";
+        if (waitsForLock) return manager.request(name, run);
+        const result = (await manager.request(name, { ifAvailable: true }, run)) as
+            | SyncResult
+            | undefined;
+        // The lock callback never ran: another tab is syncing and shares the
+        // same staging store, so its attempt carries these changes.
+        return result ?? this.currentBestEffortResult();
     }
 
     /**

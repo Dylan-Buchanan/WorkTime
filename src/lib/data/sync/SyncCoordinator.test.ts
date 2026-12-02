@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it, vi, afterEach } from "vitest";
 import { composeEnergyEntry } from "../../energy";
 import { StagedDataAccess } from "../StagedDataAccess";
 import type { ActiveTimer, Habit, HabitCompletion, PomodoroLogEntry, Task } from "../../../state/types";
@@ -1318,6 +1318,63 @@ describe("SyncCoordinator", () => {
         expect(record.taskUpdatedAt).toEqual({});
         expect(Object.keys(record.state.tasks)).toHaveLength(0);
         expect(result.initialized).toBe(false);
+    });
+});
+
+describe("SyncCoordinator cross-tab lock", () => {
+    afterEach(() => {
+        delete (navigator as unknown as { locks?: unknown }).locks;
+    });
+
+    it("skips an automatic sync when another tab holds the lock, without a network call", async () => {
+        const { remote } = makeRemote(snapshot());
+        const request = vi.fn(async () => undefined);
+        Object.defineProperty(navigator, "locks", { value: { request }, configurable: true });
+        const coordinator = new SyncCoordinator(OWNER, new LocalStagingStore(makeStorage()), remote, { now: () => NOW });
+
+        const result = await coordinator.sync({ reason: "edit" });
+
+        expect(request).toHaveBeenCalledWith(
+            "worktime:sync:owner-a",
+            { ifAvailable: true },
+            expect.any(Function),
+        );
+        expect(remote.pull).not.toHaveBeenCalled();
+        expect(remote.push).not.toHaveBeenCalled();
+        expect(result.initialized).toBe(false);
+        expect(result.pendingCount).toBe(0);
+    });
+
+    it.each(["manual", "close", "bootstrap"] as const)("waits for the lock on a %s sync", async (reason) => {
+        const { remote } = makeRemote(snapshot());
+        const request = vi.fn(async (
+            _name: string,
+            optionsOrCallback: unknown,
+            maybeCallback?: unknown,
+        ) => {
+            const callback = (typeof optionsOrCallback === "function"
+                ? optionsOrCallback
+                : maybeCallback) as () => Promise<unknown>;
+            return callback();
+        });
+        Object.defineProperty(navigator, "locks", { value: { request }, configurable: true });
+        const coordinator = new SyncCoordinator(OWNER, new LocalStagingStore(makeStorage()), remote, { now: () => NOW });
+
+        await coordinator.sync({ reason });
+
+        expect(request).toHaveBeenCalledWith("worktime:sync:owner-a", expect.any(Function));
+        expect(remote.pull).toHaveBeenCalledTimes(1);
+    });
+
+    it("runs unlocked when the runtime has no Web Locks API", async () => {
+        delete (navigator as unknown as { locks?: unknown }).locks;
+        const { remote } = makeRemote(snapshot());
+        const coordinator = new SyncCoordinator(OWNER, new LocalStagingStore(makeStorage()), remote, { now: () => NOW });
+
+        const result = await coordinator.sync({ reason: "interval" });
+
+        expect(remote.pull).toHaveBeenCalledTimes(1);
+        expect(result.initialized).toBe(true);
     });
 });
 
