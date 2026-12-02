@@ -18,6 +18,7 @@ import {
     buildMetricGoalFixture,
 } from "../../lib/goals/testFixtures";
 import type { Goal, GoalTracker, Project } from "../../state/types";
+import { seedCollections } from "../../test/seedCollections";
 
 const calls = vi.hoisted(() => ({
     deliver: vi.fn(),
@@ -98,7 +99,7 @@ function tree(data: InMemoryDataAccess, trackerId: string, onImported: (newTrack
 
 async function seeded(tracker: GoalTracker, goals: Goal[]) {
     const data = new InMemoryDataAccess(makeAppState());
-    await data.saveGoals([tracker], goals, []);
+    await seedCollections(data, { goalTrackers: [tracker], goals: goals });
     return data;
 }
 
@@ -242,6 +243,10 @@ describe("GoalSetActions", () => {
             buildGoalFixture({ id: "goal-inherited", trackerId: tracker.id, title: "Inherit the project", sortOrder: 2 }),
         ];
         const data = await seeded(tracker, goals);
+        // The source rows as the batch write boundary stored them.
+        const storedSource = await data.loadGoals();
+        const sourceTracker = storedSource.trackers.find(row => row.id === tracker.id);
+        const sourceGoals = storedSource.goals;
         await seedProjects(data, [
             { ...project("local-tracker-project", 0), name: "STUDIO", isArchived: true },
             { ...project("local-goal-project", 1), name: "Release", isArchived: true },
@@ -254,9 +259,18 @@ describe("GoalSetActions", () => {
 
         const review = await screen.findByRole("region", { name: "Import review" });
         expect(within(review).queryByText(/no unique local match/)).not.toBeInTheDocument();
+        const apply = vi.spyOn(data, "applyGoalChanges");
         await user.click(within(review).getByRole("button", { name: "Create tracker" }));
 
         await waitFor(() => expect(onImported).toHaveBeenCalledTimes(1));
+        // The whole import is one batch of creates; nothing stored is patched or deleted.
+        expect(apply).toHaveBeenCalledTimes(1);
+        const [batch] = apply.mock.calls[0];
+        expect(batch.trackers?.create).toHaveLength(1);
+        expect(batch.goals?.create).toHaveLength(3);
+        expect(batch.trackers?.patch ?? []).toEqual([]);
+        expect(batch.goals?.patch ?? []).toEqual([]);
+        expect(batch.checkIns).toEqual({ create: [], patch: [], delete: [] });
         const newTrackerId = onImported.mock.calls[0][0] as string;
         expect(newTrackerId).not.toBe(tracker.id);
 
@@ -275,7 +289,7 @@ describe("GoalSetActions", () => {
         expect(calls.createGoal[1].metric).toEqual({ label: "Sessions", target: 8, current: 0, unit: "", source: "manual", overridePinned: false });
         const saved = await data.loadGoals();
         expect(saved.trackers.find(row => row.id === newTrackerId)?.projectId).toBe("local-tracker-project");
-        expect(saved.trackers.find(row => row.id === tracker.id)).toEqual(tracker);
+        expect(saved.trackers.find(row => row.id === tracker.id)).toEqual(sourceTracker);
         const importedGoals = saved.goals.filter(row => row.trackerId === newTrackerId).sort((a, b) => a.sortOrder - b.sortOrder);
         expect(importedGoals.map(row => row.projectLink)).toEqual([
             { mode: "project", projectId: "local-goal-project" }, { mode: "none" }, { mode: "inherit" },
@@ -283,7 +297,7 @@ describe("GoalSetActions", () => {
         const sourceIds = new Set(goals.map(row => row.id));
         expect(importedGoals.every(row => !sourceIds.has(row.id))).toBe(true);
         expect(saved.goals.filter(row => row.trackerId === tracker.id)).toHaveLength(goals.length);
-        for (const goal of goals) expect(saved.goals.find(row => row.id === goal.id)).toEqual(goal);
+        for (const goal of sourceGoals) expect(saved.goals.find(row => row.id === goal.id)).toEqual(goal);
         expect(calls.selected).toHaveLength(0);
         expect(screen.queryByRole("region", { name: "Import review" })).not.toBeInTheDocument();
         expect(calls.updateTracker).not.toHaveBeenCalled();

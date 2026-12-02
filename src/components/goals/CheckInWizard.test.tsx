@@ -11,6 +11,7 @@ import { DataProvider } from "../../state/DataContext";
 import { SyncProvider } from "../../state/SyncContext";
 import { TauriCloseProvider } from "../../state/TauriCloseContext";
 import { InMemoryDataAccess } from "../../lib/data/InMemoryDataAccess";
+import { canonicalTimestamp } from "../../lib/data/sync/timestamps";
 import { makeAppState } from "../../test/mockTauri";
 import { goalGrid, periodAt, type GoalPeriod } from "../../lib/goals/periods";
 import {
@@ -22,6 +23,7 @@ import {
 import type { GoalTracker, GoalMetric, Habit, HabitCompletion, PMTask, PomodoroLogEntry, Project, Task } from "../../state/types";
 import type { LocalDateKey } from "../../lib/todos/types";
 import { unmetPlannedItems } from "../../lib/goals/slips";
+import { seedCollections } from "../../test/seedCollections";
 
 function WizardHarness(props: CheckInWizardProps) {
     const { hydrated } = useGoals();
@@ -175,7 +177,7 @@ describe("CheckInWizard", () => {
         const tracker = buildGoalTrackerFixture();
         const goal = buildGoalFixture({ id: "goal-ship", trackerId: tracker.id, title: "Ship the release", sortOrder: 0 });
         const achieved = buildGoalFixture({ id: "goal-done", trackerId: tracker.id, title: "Finished earlier", lifecycle: "achieved", sortOrder: 1 });
-        await data.saveGoals([tracker], [goal, achieved], []);
+        await seedCollections(data, { goalTrackers: [tracker], goals: [goal, achieved] });
         const period = periodFor(tracker, "2026-10-20");
         const onClose = vi.fn();
         const { user } = await mountWizard(data, tracker.id, period, onClose);
@@ -203,8 +205,17 @@ describe("CheckInWizard", () => {
         expect(screen.getByLabelText(`Focus for ${goal.title}`)).not.toBeChecked();
         await user.click(screen.getByLabelText(`Focus for ${goal.title}`));
 
+        const apply = vi.spyOn(data, "applyGoalChanges");
         await user.click(screen.getByRole("button", { name: "Save check-ins" }));
         await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
+        // The wizard's whole desired set is sent as one batch of only its rows.
+        expect(apply).toHaveBeenCalledTimes(1);
+        const [batch] = apply.mock.calls[0];
+        expect(batch.checkIns?.create?.map(row => row.goalId)).toEqual([goal.id]);
+        expect(batch.checkIns?.patch ?? []).toEqual([]);
+        expect(batch.checkIns?.delete ?? []).toEqual([]);
+        expect(batch.trackers).toEqual({ create: [], patch: [], delete: [] });
+        expect(batch.goals).toEqual({ create: [], patch: [], delete: [] });
 
         const saved = (await data.loadGoals()).checkIns;
         expect(saved).toHaveLength(1);
@@ -230,7 +241,7 @@ describe("CheckInWizard", () => {
         const tracker = buildGoalTrackerFixture();
         const first = buildGoalFixture({ id: "goal-a", trackerId: tracker.id, title: "Ship the release", sortOrder: 0 });
         const second = buildGoalFixture({ id: "goal-b", trackerId: tracker.id, title: "Grow the team", sortOrder: 1 });
-        await data.saveGoals([tracker], [first, second], []);
+        await seedCollections(data, { goalTrackers: [tracker], goals: [first, second] });
         const period = periodFor(tracker, "2026-10-20");
         const onClose = vi.fn();
         const { user } = await mountWizard(data, tracker.id, period, onClose);
@@ -282,7 +293,7 @@ describe("CheckInWizard", () => {
                 { text: "Write the retro", dueDate: null },
             ],
         });
-        await data.saveGoals([tracker], [goal], [previous]);
+        await seedCollections(data, { goalTrackers: [tracker], goals: [goal], goalCheckIns: [previous] });
         const period = periodFor(tracker, "2026-10-20");
         const onClose = vi.fn();
         const { user } = await mountWizard(data, tracker.id, period, onClose);
@@ -325,7 +336,7 @@ describe("CheckInWizard", () => {
         const data = new InMemoryDataAccess(makeAppState());
         const tracker = buildGoalTrackerFixture();
         const goal = buildGoalFixture({ id: "goal-ship", trackerId: tracker.id, title: "Ship the release" });
-        await data.saveGoals([tracker], [goal], []);
+        await seedCollections(data, { goalTrackers: [tracker], goals: [goal] });
         const period = periodFor(tracker, "2026-10-20");
         await mountWizard(data, tracker.id, period, vi.fn());
 
@@ -339,7 +350,7 @@ describe("CheckInWizard", () => {
         const data = new InMemoryDataAccess(makeAppState());
         const tracker = buildGoalTrackerFixture();
         const goal = buildGoalFixture({ id: "goal-ship", trackerId: tracker.id, title: "Ship the release" });
-        await data.saveGoals([tracker], [goal], []);
+        await seedCollections(data, { goalTrackers: [tracker], goals: [goal] });
         const period = periodFor(tracker, "2026-10-20");
         const { user } = await mountWizard(data, tracker.id, period, vi.fn());
 
@@ -376,7 +387,7 @@ describe("CheckInWizard", () => {
             createdAt: "2026-10-06T12:00:00.000Z",
             updatedAt: "2026-10-06T12:00:00.000Z",
         });
-        await data.saveGoals([tracker], [goal], [existing]);
+        await seedCollections(data, { goalTrackers: [tracker], goals: [goal], goalCheckIns: [existing] });
         const onClose = vi.fn();
         const { user } = await mountWizard(data, tracker.id, period, onClose);
 
@@ -398,15 +409,16 @@ describe("CheckInWizard", () => {
             did: "New did",
             isFocus: false,
             evidenceTaskIds: ["task-1"],
-            createdAt: "2026-10-06T12:00:00.000Z",
         });
+        // The staging boundary canonicalizes timestamps; the creation instant is kept.
+        expect(saved[0].createdAt).toBe(canonicalTimestamp(existing.createdAt));
     });
 
     it("shows an explanatory empty state when the tracker has no active goals", async () => {
         const data = new InMemoryDataAccess(makeAppState());
         const tracker = buildGoalTrackerFixture();
         const achieved = buildGoalFixture({ id: "goal-done", trackerId: tracker.id, title: "Finished earlier", lifecycle: "achieved" });
-        await data.saveGoals([tracker], [achieved], []);
+        await seedCollections(data, { goalTrackers: [tracker], goals: [achieved] });
         const period = periodFor(tracker, "2026-10-20");
         await mountWizard(data, tracker.id, period, vi.fn());
 
@@ -419,7 +431,7 @@ describe("CheckInWizard", () => {
         const data = new InMemoryDataAccess(makeAppState());
         const tracker = buildGoalTrackerFixture();
         const goal = buildGoalFixture({ id: "goal-ship", trackerId: tracker.id, title: "Ship the release" });
-        await data.saveGoals([tracker], [goal], buildCheckInHistoryFixture(goal.id));
+        await seedCollections(data, { goalTrackers: [tracker], goals: [goal], goalCheckIns: buildCheckInHistoryFixture(goal.id) });
         const period = periodFor(tracker, "2026-11-02");
         await mountWizard(data, tracker.id, period, vi.fn());
 
@@ -437,7 +449,7 @@ describe("CheckInWizard", () => {
         const previousA = buildGoalCheckInFixture({ id: "a-prev", goalId: first.id, periodStart: "2026-10-18", did: "Previous A" });
         const previousB = buildGoalCheckInFixture({ id: "b-prev", goalId: second.id, periodStart: "2026-10-18", did: "Previous B" });
         const offGrid = buildGoalCheckInFixture({ id: "a-off", goalId: first.id, periodStart: "2026-01-15", did: "Historical" });
-        await data.saveGoals([tracker], [first, second], [old, previousA, previousB, offGrid]);
+        await seedCollections(data, { goalTrackers: [tracker], goals: [first, second], goalCheckIns: [old, previousA, previousB, offGrid] });
         const period = periodFor(tracker, "2026-11-02");
         const onClose = vi.fn();
         const { user } = await mountWizard(data, tracker.id, period, onClose);
@@ -466,7 +478,7 @@ describe("CheckInWizard", () => {
         const data = new InMemoryDataAccess(makeAppState());
         const tracker = buildGoalTrackerFixture();
         const goal = buildGoalFixture({ id: "goal-ship", trackerId: tracker.id, title: "Ship the release" });
-        await data.saveGoals([tracker], [goal], []);
+        await seedCollections(data, { goalTrackers: [tracker], goals: [goal] });
         const period = periodFor(tracker, "2026-10-20");
         const onClose = vi.fn();
         const { user } = await mountWizard(data, tracker.id, period, onClose);
@@ -475,11 +487,7 @@ describe("CheckInWizard", () => {
         const did = screen.getByLabelText(`Did for ${goal.title}`);
         await user.type(did, "Kept editing the pinned period");
         const staged = await data.loadGoals();
-        await data.saveGoals(
-            [{ ...staged.trackers[0], lastBuiltPeriodStart: "2026-10-18", updatedAt: new Date().toISOString() }],
-            staged.goals,
-            staged.checkIns,
-        );
+        await seedCollections(data, { goalTrackers: [{ ...staged.trackers[0], lastBuiltPeriodStart: "2026-10-18", updatedAt: new Date().toISOString() }], goals: staged.goals, goalCheckIns: staged.checkIns });
 
         const warning = await screen.findByRole("alert");
         expect(warning).toHaveTextContent("This period’s deck was exported. Rebuild and export the deck again to include your check-in changes.");
@@ -504,7 +512,7 @@ describe("CheckInWizard", () => {
         const data = new InMemoryDataAccess(makeAppState());
         const tracker = buildGoalTrackerFixture();
         const goal = buildGoalFixture({ id: "goal-ship", trackerId: tracker.id, title: "Ship the release" });
-        await data.saveGoals([tracker], [goal], []);
+        await seedCollections(data, { goalTrackers: [tracker], goals: [goal] });
         const period = periodFor(tracker, "2026-10-20");
         const onClose = vi.fn();
         const { user } = await mountWizard(data, tracker.id, period, onClose);
@@ -513,11 +521,7 @@ describe("CheckInWizard", () => {
         expect(screen.getByLabelText("Check-in period")).toHaveValue("2026-10-18");
         vi.setSystemTime(new Date(2026, 10, 2, 12));
         const staged = await data.loadGoals();
-        await data.saveGoals(
-            [{ ...staged.trackers[0], lastBuiltPeriodStart: "2026-10-18", updatedAt: new Date().toISOString() }],
-            staged.goals,
-            staged.checkIns,
-        );
+        await seedCollections(data, { goalTrackers: [{ ...staged.trackers[0], lastBuiltPeriodStart: "2026-10-18", updatedAt: new Date().toISOString() }], goals: staged.goals, goalCheckIns: staged.checkIns });
         const warning = await screen.findByRole("alert");
         expect(warning).toHaveTextContent("This period was already built elsewhere. You can keep editing it or reload the current period.");
         expect(within(warning).getByRole("button", { name: "Continue editing" })).toBeEnabled();
@@ -551,7 +555,7 @@ describe("CheckInWizard", () => {
             sortOrder: 1,
             createdAt: "2026-10-25T12:00:00.000Z",
         });
-        await data.saveGoals([tracker], [earlier, later], []);
+        await seedCollections(data, { goalTrackers: [tracker], goals: [earlier, later] });
         const period = periodFor(tracker, "2026-10-31");
         const onClose = vi.fn();
         const { user } = await mountWizard(data, tracker.id, period, onClose);
@@ -586,7 +590,7 @@ describe("CheckInWizard", () => {
             title: "Created this period",
             createdAt: "2026-10-25T12:00:00.000Z",
         });
-        await data.saveGoals([tracker], [created], []);
+        await seedCollections(data, { goalTrackers: [tracker], goals: [created] });
         const period = periodFor(tracker, "2026-10-31");
         const onClose = vi.fn();
         const { user } = await mountWizard(data, tracker.id, period, onClose);
@@ -635,7 +639,9 @@ describe("CheckInWizard", () => {
             createdAt: "2026-10-05T12:00:00.000Z",
             updatedAt: "2026-10-05T12:00:00.000Z",
         });
-        await data.saveGoals([tracker], [earlier, later], [legacy]);
+        await seedCollections(data, { goalTrackers: [tracker], goals: [earlier, later], goalCheckIns: [legacy] });
+        // The stored row as the batch write boundary kept it.
+        const storedLegacy = (await data.loadGoals()).checkIns.find(row => row.id === "legacy-row")!;
         const period = periodFor(tracker, "2026-10-31");
         const onClose = vi.fn();
         const { user } = await mountWizard(data, tracker.id, period, onClose);
@@ -651,7 +657,7 @@ describe("CheckInWizard", () => {
 
         const saved = (await data.loadGoals()).checkIns;
         expect(saved).toHaveLength(2);
-        expect(saved.find(row => row.id === "legacy-row")).toEqual(legacy);
+        expect(saved.find(row => row.id === "legacy-row")).toEqual(storedLegacy);
     });
 
     it("shows project evidence for a linked goal and persists an accepted task id", async () => {
@@ -661,7 +667,7 @@ describe("CheckInWizard", () => {
         }));
         const tracker = buildGoalTrackerFixture();
         const goal = buildGoalFixture({ id: "goal-ship", trackerId: tracker.id, title: "Ship the release", projectLink: { mode: "project", projectId: "project-1" } });
-        await data.saveGoals([tracker], [goal], []);
+        await seedCollections(data, { goalTrackers: [tracker], goals: [goal] });
         await data.savePMState({
             projects: { "project-1": project() },
             tasks: { "pm-1": pmTask() },
@@ -697,7 +703,7 @@ describe("CheckInWizard", () => {
         }));
         const tracker = buildGoalTrackerFixture({ projectId: "project-1" });
         const goal = buildGoalFixture({ id: "goal-ship", trackerId: tracker.id, title: "Ship the release", projectLink: { mode: "inherit" } });
-        await data.saveGoals([tracker], [goal], []);
+        await seedCollections(data, { goalTrackers: [tracker], goals: [goal] });
         await data.savePMState({
             projects: { "project-1": project() },
             tasks: { "pm-1": pmTask() },
@@ -715,7 +721,7 @@ describe("CheckInWizard", () => {
         const data = new InMemoryDataAccess(makeAppState({ tasks: { "app-1": backendTask() } }));
         const tracker = buildGoalTrackerFixture({ projectId: null });
         const goal = buildGoalFixture({ id: "goal-life", trackerId: tracker.id, title: "Life goal", projectLink: { mode: "inherit" } });
-        await data.saveGoals([tracker], [goal], []);
+        await seedCollections(data, { goalTrackers: [tracker], goals: [goal] });
         await data.savePMState({
             projects: { "project-1": project() },
             tasks: { "pm-1": pmTask() },
@@ -734,7 +740,7 @@ describe("CheckInWizard", () => {
         const data = new InMemoryDataAccess(makeAppState({ tasks: { "app-1": backendTask() } }));
         const tracker = buildGoalTrackerFixture({ projectId: "project-1" });
         const goal = buildGoalFixture({ id: "goal-life", trackerId: tracker.id, title: "Life goal", projectLink: { mode: "none" } });
-        await data.saveGoals([tracker], [goal], []);
+        await seedCollections(data, { goalTrackers: [tracker], goals: [goal] });
         await data.savePMState({
             projects: { "project-1": project() },
             tasks: { "pm-1": pmTask() },
@@ -752,7 +758,7 @@ describe("CheckInWizard", () => {
         const data = new InMemoryDataAccess(makeAppState());
         const tracker = buildGoalTrackerFixture();
         const goal = buildGoalFixture({ id: "goal-ship", trackerId: tracker.id, title: "Ship the release", projectLink: { mode: "project", projectId: "project-1" } });
-        await data.saveGoals([tracker], [goal], []);
+        await seedCollections(data, { goalTrackers: [tracker], goals: [goal] });
         await data.savePMState({
             projects: { "project-1": project() },
             tasks: {
@@ -778,7 +784,7 @@ describe("CheckInWizard", () => {
         const data = new InMemoryDataAccess(makeAppState());
         const tracker = buildGoalTrackerFixture();
         const goal = buildGoalFixture({ id: "goal-ship", trackerId: tracker.id, title: "Ship the release", projectLink: { mode: "project", projectId: "project-1" } });
-        await data.saveGoals([tracker], [goal], []);
+        await seedCollections(data, { goalTrackers: [tracker], goals: [goal] });
         await data.savePMState({
             projects: { "project-1": project() },
             tasks: {
@@ -804,7 +810,7 @@ describe("CheckInWizard", () => {
         const data = new InMemoryDataAccess(makeAppState());
         const tracker = buildGoalTrackerFixture();
         const goal = buildGoalFixture({ id: "goal-ship", trackerId: tracker.id, title: "Ship the release", projectLink: { mode: "project", projectId: "project-1" } });
-        await data.saveGoals([tracker], [goal], []);
+        await seedCollections(data, { goalTrackers: [tracker], goals: [goal] });
         await data.savePMState({
             projects: { "project-1": project() },
             tasks: {
@@ -829,7 +835,7 @@ describe("CheckInWizard", () => {
         const data = new InMemoryDataAccess(makeAppState());
         const tracker = buildGoalTrackerFixture({ projectId: null });
         const goal = buildGoalFixture({ id: "goal-life", trackerId: tracker.id, title: "Life goal", projectLink: { mode: "inherit" } });
-        await data.saveGoals([tracker], [goal], []);
+        await seedCollections(data, { goalTrackers: [tracker], goals: [goal] });
         await data.savePMState({
             projects: { "project-1": project() },
             tasks: { "pm-a": pmTask({ id: "pm-a", title: "Alpha", status: "In Progress", appTaskId: undefined }) },
@@ -847,7 +853,7 @@ describe("CheckInWizard", () => {
         const data = new InMemoryDataAccess(makeAppState());
         const tracker = buildGoalTrackerFixture();
         const goal = buildGoalFixture({ id: "goal-ship", trackerId: tracker.id, title: "Ship the release", projectLink: { mode: "project", projectId: "project-1" } });
-        await data.saveGoals([tracker], [goal], []);
+        await seedCollections(data, { goalTrackers: [tracker], goals: [goal] });
         await data.savePMState({
             projects: { "project-1": project() },
             tasks: { "pm-done": pmTask({ id: "pm-done", title: "Already done", status: "Done" }) },
@@ -866,7 +872,7 @@ describe("CheckInWizard", () => {
         const data = new InMemoryDataAccess(makeAppState());
         const tracker = buildGoalTrackerFixture();
         const goal = buildGoalFixture({ id: "goal-ship", trackerId: tracker.id, title: "Ship the release", projectLink: { mode: "project", projectId: "project-1" } });
-        await data.saveGoals([tracker], [goal], []);
+        await seedCollections(data, { goalTrackers: [tracker], goals: [goal] });
         await data.savePMState({
             projects: { "project-1": project() },
             tasks: {
@@ -898,8 +904,8 @@ describe("CheckInWizard", () => {
             metric: { label: "Books", target: 2, current: 1, unit: "books", source: "manual", overridePinned: false },
         });
         const plain = buildGoalFixture({ id: "goal-plain", trackerId: tracker.id, title: "No metric", sortOrder: 2 });
-        await data.saveGoals([tracker], [linked, manual, plain], []);
-        await data.saveHabits([habit("habit-1")], []);
+        await seedCollections(data, { goalTrackers: [tracker], goals: [linked, manual, plain] });
+        await seedCollections(data, { habits: [habit("habit-1")] });
         const period = periodFor(tracker, "2026-10-20");
         await mountWizard(data, tracker.id, period, vi.fn());
 
@@ -915,11 +921,8 @@ describe("CheckInWizard", () => {
         const data = new InMemoryDataAccess(makeAppState());
         const tracker = buildGoalTrackerFixture();
         const goal = buildGoalFixture({ trackerId: tracker.id, title: "Practice", metric: habitMetric("habit-1", 3) });
-        await data.saveGoals([tracker], [goal], []);
-        await data.saveHabits(
-            [habit("habit-1")],
-            ["2026-10-18", "2026-10-19", "2026-10-20"].map(bucket => habitCompletion("habit-1", bucket)),
-        );
+        await seedCollections(data, { goalTrackers: [tracker], goals: [goal] });
+        await seedCollections(data, { habits: [habit("habit-1")], habitCompletions: ["2026-10-18", "2026-10-19", "2026-10-20"].map(bucket => habitCompletion("habit-1", bucket)) });
         const period = periodFor(tracker, "2026-10-20");
         expect(period).toMatchObject({ periodStart: "2026-10-18", periodEnd: "2026-11-01" });
         const { user } = await mountWizard(data, tracker.id, period, vi.fn());
@@ -939,15 +942,12 @@ describe("CheckInWizard", () => {
         const over = buildGoalFixture({ id: "goal-over", trackerId: tracker.id, title: "Over goal", sortOrder: 1, metric: habitMetric("habit-over", 3) });
         const hit = buildGoalFixture({ id: "goal-hit", trackerId: tracker.id, title: "Hit goal", sortOrder: 2, metric: habitMetric("habit-hit", 5) });
         const buckets = ["2026-10-05", "2026-10-06", "2026-10-07", "2026-10-08", "2026-10-09"];
-        await data.saveGoals([tracker], [short, over, hit], []);
-        await data.saveHabits(
-            [habit("habit-short"), habit("habit-over"), habit("habit-hit")],
-            [
+        await seedCollections(data, { goalTrackers: [tracker], goals: [short, over, hit] });
+        await seedCollections(data, { habits: [habit("habit-short"), habit("habit-over"), habit("habit-hit")], habitCompletions: [
                 ...buckets.map(bucket => habitCompletion("habit-short", bucket)),
                 ...buckets.map(bucket => habitCompletion("habit-over", bucket)),
                 ...buckets.map(bucket => habitCompletion("habit-hit", bucket)),
-            ],
-        );
+            ] });
         const period = periodFor(tracker, "2026-10-20");
         const { user } = await mountWizard(data, tracker.id, period, vi.fn());
 
@@ -967,8 +967,8 @@ describe("CheckInWizard", () => {
         const data = new InMemoryDataAccess(makeAppState());
         const tracker = buildGoalTrackerFixture();
         const goal = buildGoalFixture({ id: "goal-habit", trackerId: tracker.id, title: "Practice", metric: habitMetric("habit-1", 3) });
-        await data.saveGoals([tracker], [goal], []);
-        await data.saveHabits([habit("habit-1")], []);
+        await seedCollections(data, { goalTrackers: [tracker], goals: [goal] });
+        await seedCollections(data, { habits: [habit("habit-1")] });
         const period = periodFor(tracker, "2026-10-30");
         await mountWizard(data, tracker.id, period, vi.fn());
 
@@ -983,8 +983,8 @@ describe("CheckInWizard", () => {
         const data = new InMemoryDataAccess(makeAppState());
         const tracker = buildGoalTrackerFixture();
         const goal = buildGoalFixture({ id: "goal-habit", trackerId: tracker.id, title: "Practice", metric: habitMetric("habit-1", 3) });
-        await data.saveGoals([tracker], [goal], []);
-        await data.saveHabits([habit("habit-1")], []);
+        await seedCollections(data, { goalTrackers: [tracker], goals: [goal] });
+        await seedCollections(data, { habits: [habit("habit-1")] });
         const period = periodFor(tracker, "2026-10-31");
         await mountWizard(data, tracker.id, period, vi.fn());
 
@@ -998,8 +998,8 @@ describe("CheckInWizard", () => {
         const data = new InMemoryDataAccess(makeAppState());
         const tracker = buildGoalTrackerFixture();
         const goal = buildGoalFixture({ id: "goal-habit", trackerId: tracker.id, title: "Practice", metric: habitMetric("habit-1", 2) });
-        await data.saveGoals([tracker], [goal], []);
-        await data.saveHabits([habit("habit-1", "monthly")], []);
+        await seedCollections(data, { goalTrackers: [tracker], goals: [goal] });
+        await seedCollections(data, { habits: [habit("habit-1", "monthly")] });
         const period = periodFor(tracker, "2026-10-20");
         await mountWizard(data, tracker.id, period, vi.fn());
 
@@ -1014,8 +1014,8 @@ describe("CheckInWizard", () => {
         const data = new InMemoryDataAccess(makeAppState());
         const tracker = buildGoalTrackerFixture();
         const goal = buildGoalFixture({ id: "goal-habit", trackerId: tracker.id, title: "Practice", metric: habitMetric("habit-missing", 3) });
-        await data.saveGoals([tracker], [goal], []);
-        await data.saveHabits([habit("habit-other")], []);
+        await seedCollections(data, { goalTrackers: [tracker], goals: [goal] });
+        await seedCollections(data, { habits: [habit("habit-other")] });
         const period = periodFor(tracker, "2026-10-20");
         await mountWizard(data, tracker.id, period, vi.fn());
 
@@ -1033,8 +1033,8 @@ describe("CheckInWizard", () => {
         const stored = buildGoalCheckInFixture({
             id: "habit-row", goalId: goal.id, periodStart: "2026-10-18", current: "Typed by hand",
         });
-        await data.saveGoals([tracker], [goal], [stored]);
-        await data.saveHabits([habit("habit-1")], [habitCompletion("habit-1", "2026-10-18")]);
+        await seedCollections(data, { goalTrackers: [tracker], goals: [goal], goalCheckIns: [stored] });
+        await seedCollections(data, { habits: [habit("habit-1")], habitCompletions: [habitCompletion("habit-1", "2026-10-18")] });
         const period = periodFor(tracker, "2026-10-20");
         const { user } = await mountWizard(
             data, tracker.id, period, vi.fn(),
@@ -1059,9 +1059,10 @@ describe("CheckInWizard", () => {
         const goal = buildGoalFixture({ trackerId: tracker.id, title: "Practice", metric: habitMetric("habit-1", 3) });
         const authored = "  Typed by hand.\nKeep this spacing:  α & β.  ";
         const stored = buildGoalCheckInFixture({ goalId: goal.id, periodStart: "2026-10-18", current: authored });
-        await data.saveGoals([tracker], [goal], [stored]);
-        await data.saveHabits([habit("habit-1")], [habitCompletion("habit-1", "2026-10-18")]);
-        const save = vi.spyOn(data, "saveGoals");
+        await seedCollections(data, { goalTrackers: [tracker], goals: [goal], goalCheckIns: [stored] });
+        const storedRow = (await data.loadGoals()).checkIns[0];
+        await seedCollections(data, { habits: [habit("habit-1")], habitCompletions: [habitCompletion("habit-1", "2026-10-18")] });
+        const apply = vi.spyOn(data, "applyGoalChanges");
         try {
             const { user } = await mountWizard(data, tracker.id, periodFor(tracker, "2026-10-20"), vi.fn());
             const current = () => screen.getByLabelText(`Current for ${goal.title}`);
@@ -1076,10 +1077,10 @@ describe("CheckInWizard", () => {
             await user.selectOptions(screen.getByLabelText("Check-in period"), "2026-10-18");
             await waitFor(() => expect(strip()).toHaveTextContent("1 of 3 sessions so far · 11 days left"));
             expect(current()).toHaveValue(authored);
-            expect((await data.loadGoals()).checkIns).toEqual([stored]);
-            expect(save).not.toHaveBeenCalled();
+            expect((await data.loadGoals()).checkIns).toEqual([storedRow]);
+            expect(apply).not.toHaveBeenCalled();
         } finally {
-            save.mockRestore();
+            apply.mockRestore();
         }
     });
 
@@ -1090,8 +1091,8 @@ describe("CheckInWizard", () => {
             id: "goal-habit", trackerId: tracker.id, title: "Practice",
             projectLink: { mode: "project", projectId: "project-1" }, metric: habitMetric("habit-1", 3),
         });
-        await data.saveGoals([tracker], [goal], []);
-        await data.saveHabits([habit("habit-1")], [habitCompletion("habit-1", "2026-10-18")]);
+        await seedCollections(data, { goalTrackers: [tracker], goals: [goal] });
+        await seedCollections(data, { habits: [habit("habit-1")], habitCompletions: [habitCompletion("habit-1", "2026-10-18")] });
         await data.savePMState({
             projects: { "project-1": project() },
             tasks: {
@@ -1127,11 +1128,8 @@ describe("CheckInWizard", () => {
             id: "previous-row", goalId: goal.id, periodStart: "2026-10-04",
             planned: [{ text: "Ship the migration", dueDate: null }],
         });
-        await data.saveGoals([tracker], [goal], [previousRow]);
-        await data.saveHabits(
-            [habit("habit-1")],
-            ["2026-10-18", "2026-10-19", "2026-10-20"].map(bucket => habitCompletion("habit-1", bucket)),
-        );
+        await seedCollections(data, { goalTrackers: [tracker], goals: [goal], goalCheckIns: [previousRow] });
+        await seedCollections(data, { habits: [habit("habit-1")], habitCompletions: ["2026-10-18", "2026-10-19", "2026-10-20"].map(bucket => habitCompletion("habit-1", bucket)) });
         const period = periodFor(tracker, "2026-10-20");
         const onClose = vi.fn();
         const { user } = await mountWizard(data, tracker.id, period, onClose);
@@ -1170,11 +1168,8 @@ describe("CheckInWizard", () => {
         const stored = buildGoalCheckInFixture({
             id: "habit-row", goalId: goal.id, periodStart: "2026-10-18", current: "Typed by hand",
         });
-        await data.saveGoals([tracker], [goal], [stored]);
-        await data.saveHabits(
-            [habit("habit-1")],
-            ["2026-10-18", "2026-10-19", "2026-10-20"].map(bucket => habitCompletion("habit-1", bucket)),
-        );
+        await seedCollections(data, { goalTrackers: [tracker], goals: [goal], goalCheckIns: [stored] });
+        await seedCollections(data, { habits: [habit("habit-1")], habitCompletions: ["2026-10-18", "2026-10-19", "2026-10-20"].map(bucket => habitCompletion("habit-1", bucket)) });
         const period = periodFor(tracker, "2026-10-20");
         const { user } = await mountWizard(data, tracker.id, period, vi.fn());
 
@@ -1195,11 +1190,8 @@ describe("CheckInWizard", () => {
         const data = new InMemoryDataAccess(makeAppState());
         const tracker = buildGoalTrackerFixture();
         const goal = buildGoalFixture({ id: "goal-habit", trackerId: tracker.id, title: "Practice", metric: habitMetric("habit-1", 3) });
-        await data.saveGoals([tracker], [goal], []);
-        await data.saveHabits(
-            [habit("habit-1")],
-            ["2026-10-05", "2026-10-06", "2026-10-07", "2026-10-18", "2026-10-19"].map(bucket => habitCompletion("habit-1", bucket)),
-        );
+        await seedCollections(data, { goalTrackers: [tracker], goals: [goal] });
+        await seedCollections(data, { habits: [habit("habit-1")], habitCompletions: ["2026-10-05", "2026-10-06", "2026-10-07", "2026-10-18", "2026-10-19"].map(bucket => habitCompletion("habit-1", bucket)) });
         const period = periodFor(tracker, "2026-10-20");
         const { user } = await mountWizard(
             data, tracker.id, period, vi.fn(),

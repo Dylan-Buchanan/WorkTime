@@ -28,6 +28,7 @@ import { resetQuickAddSession } from "../lib/pm/quickAddSession";
 import { afterEach } from "vitest";
 import { useResumeMemo } from "../state/ResumeMemoContext";
 import type { TimerEnterReason } from "../state/timerTransitions";
+import { seedCollections } from "../test/seedCollections";
 
 vi.mock("../hooks/useSounds", () => ({
     useSounds: () => ({ play: () => {} }),
@@ -529,11 +530,11 @@ describe("TimerPanel completed occupant", () => {
         await data.savePMState({ projects: {}, tasks: {
             pa: makePMTask({ id: "pa", title: "Task A", appTaskId: "a", status: "Done" }),
         }, meta: { initializedAt: "2026-01-01T00:00:00Z" } });
-        await data.saveTodos([{
+        await seedCollections(data, { todos: [{
             id: "todo-a", title: "Task A", rule: null, dueDate: null, estimate: 1,
             currentTaskId: "a", position: 0, isArchived: false,
             createdAt: "2026-01-01T00:00:00.000Z", updatedAt: "2026-01-01T00:00:00.000Z",
-        }], []);
+        }] });
         render(wrap(data, undefined, <TodoLinkProbe />, false, true));
         await waitFor(() => expect(screen.getByTestId("todo-link")).toHaveTextContent("a"));
         expect(screen.queryByText("Completed")).toBeNull();
@@ -1073,7 +1074,7 @@ describe("TimerPanel panel visibility", () => {
                 },
                 meta: { initializedAt: "2026-01-01T00:00:00.000Z" },
             });
-            await data.saveTodos([makeAgingTodo("todo-1", { title: "Stale item" })], []);
+            await seedCollections(data, { todos: [makeAgingTodo("todo-1", { title: "Stale item" })] });
             render(wrap(data, undefined, <TodoHydrationProbe />, false, true));
             await waitFor(() => expect(screen.getByTestId("todo-hydrated")).toHaveTextContent("yes"));
             await waitFor(() => expect(screen.getByText("Daily projected finish")).toBeInTheDocument());
@@ -1980,7 +1981,7 @@ function makeAgingTodo(id: string, overrides: Partial<Todo> = {}): Todo {
 
 async function renderAgingTodos(todos: Todo[]) {
     const data = new InMemoryDataAccess(makeAppState({}));
-    await data.saveTodos(todos, []);
+    await seedCollections(data, { todos: todos });
     const view = render(wrap(data, undefined, <TodoHydrationProbe />, false, true));
     await waitFor(() => expect(screen.getByTestId("todo-hydrated")).toHaveTextContent("yes"));
     return { data, ...view };
@@ -2051,7 +2052,7 @@ describe("TimerPanel aging undated to-do banner", () => {
 
     it("renders nothing when no to-do provider is mounted", async () => {
         const data = new InMemoryDataAccess(makeAppState({}));
-        await data.saveTodos([makeAgingTodo("todo-1")], []);
+        await seedCollections(data, { todos: [makeAgingTodo("todo-1")] });
 
         render(wrap(data));
         await screen.findByRole("button", { name: "Quick add" });

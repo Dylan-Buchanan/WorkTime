@@ -145,6 +145,18 @@ describe("buildDeckPlan slide inventory", () => {
         }
     });
 
+    it("orders equal goal positions by creation time before title and id", () => {
+        const goals = [
+            goal("goal-later", { title: "Alpha", sortOrder: 0, createdAt: "2026-10-20T12:00:00.000Z" }),
+            goal("goal-earlier-z", { title: "Zulu", sortOrder: 0, createdAt: "2026-10-18T12:00:00.000Z" }),
+            goal("goal-earlier-a", { title: "Bravo", sortOrder: 0, createdAt: "2026-10-18T12:00:00.000Z" }),
+        ];
+        const plan = buildPlan({ goals, checkIns: focusCheckIns(goals) });
+
+        expect(recaps(plan).map(item => item.goalId))
+            .toEqual(["goal-earlier-a", "goal-earlier-z", "goal-later"]);
+    });
+
     it("creates an appendix iff a goal is non-focus and places each goal once across body recaps and appendix", () => {
         const goals = [
             goal("g1", { title: "Alpha", sortOrder: 0 }),

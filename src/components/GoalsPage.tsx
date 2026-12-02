@@ -44,7 +44,7 @@ const primary = "rounded bg-indigo-600 px-3 py-2 text-xs text-white hover:bg-ind
 const primaryLarge = "rounded bg-indigo-600 px-5 py-2.5 text-sm font-medium text-white hover:bg-indigo-500 disabled:opacity-50";
 const achieveButton = "rounded border border-emerald-700 bg-emerald-950/40 px-3 py-2 text-xs font-medium text-emerald-200 hover:bg-emerald-900/50";
 const dropButton = "rounded border border-rose-800 bg-rose-950/30 px-3 py-2 text-xs font-medium text-rose-200 hover:bg-rose-900/40";
-const ordered = <T extends { sortOrder: number; id: string },>(rows: T[]) => rows.sort((a, b) => a.sortOrder - b.sortOrder || a.id.localeCompare(b.id));
+const ordered = <T extends { sortOrder: number; createdAt: string; id: string },>(rows: T[]) => rows.sort((a, b) => a.sortOrder - b.sortOrder || a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id));
 const GOALS_INTRO_ID = "goals-page-intro";
 const GOALS_INTRO = "Goal trackers group the goals you are working toward. A tracker can hold one or more goals and lets you know when it’s time to check in on them.";
 const errorMessage = (error: unknown) => error instanceof Error ? error.message : "Unable to save. Please try again.";

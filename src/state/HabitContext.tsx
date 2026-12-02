@@ -1,6 +1,8 @@
 import React, { createContext, useCallback, useContext, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createHabit as makeHabit, createHabitCompletion } from "../lib/habits";
 import type { NewHabitInput } from "../lib/habits";
+import { diffRecords } from "../lib/data/recordChanges";
+import type { RecordChanges } from "../lib/data/recordChanges";
 import { useData } from "./DataContext";
 import { useSync } from "./SyncContext";
 import type { Habit, HabitCompletion, HabitFrequency } from "./types";
@@ -114,15 +116,15 @@ function normalizeLocalUI(input: unknown): HabitState["ui"] {
     };
 }
 
-function serverSlice(state: HabitState): { habits: Habit[]; completions: HabitCompletion[] } {
-    return {
+function serializeServerSlice(state: HabitState): string {
+    return JSON.stringify({
         habits: Object.values(state.habits),
         completions: Object.values(state.completions),
-    };
+    });
 }
 
-function serializeServerSlice(state: HabitState): string {
-    return JSON.stringify(serverSlice(state));
+function isEmptyChanges(changes: RecordChanges<{ id: string }>): boolean {
+    return !changes.create?.length && !changes.patch?.length && !changes.delete?.length;
 }
 
 function applyLoadedState(
@@ -179,10 +181,17 @@ export const HabitProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     })();
     const [state, setState] = useState<HabitState>(() => buildDefaultState());
     const [hydrated, setHydrated] = useState(false);
-    const lastServerSerializedRef = useRef<string | null>(null);
-    const pendingServerSerializedRef = useRef<string | null>(null);
-    const suppressServerSaveRef = useRef(false);
-    const lastReloadedHabitsRef = useRef<string | null>(null);
+    // The habits/completions slice the data layer is known to hold. Diffed
+    // against the screen's state so a save sends only what the user changed.
+    const lastSavedRef = useRef<{ habits: Record<string, Habit>; completions: Record<string, HabitCompletion> } | null>(null);
+    const batchInFlightRef = useRef(false);
+    // Blocks new flushes while a failed batch's recovery reload runs. The
+    // failed edit was already dropped from the screen, so nothing may leave it
+    // staged for the next flush, even when that recovery read fails.
+    const recoveringRef = useRef(false);
+    const reloadQueuedRef = useRef(false);
+    const reloadInFlightRef = useRef(false);
+    const hydratedRef = useRef(false);
     const uiRef = useRef(state.ui);
     const stateRef = useRef(state);
 
@@ -220,8 +229,8 @@ export const HabitProvider: React.FC<{ children: React.ReactNode }> = ({ childre
             const next = applyLoadedState(loaded, localUI);
             setState(next);
             setHydrated(true);
-            lastServerSerializedRef.current = serializeServerSlice(next);
-            suppressServerSaveRef.current = true;
+            hydratedRef.current = true;
+            lastSavedRef.current = { habits: next.habits, completions: next.completions };
             if (hasLocalStorage) {
                 try { window.localStorage.setItem(LS_KEY, JSON.stringify({ ui: next.ui })); } catch { /* UI is best effort. */ }
             }
@@ -229,57 +238,120 @@ export const HabitProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         return () => { cancelled = true; };
     }, [hasLocalStorage, loadStagedHabits, readLocalUI]);
 
-    useEffect(() => {
-        if (!hydrated || !initialized) return;
-        const serialized = serializeServerSlice(state);
-        if (suppressServerSaveRef.current && serialized === lastServerSerializedRef.current) {
-            suppressServerSaveRef.current = false;
+    const reloadStagedHabits = useCallback(async (): Promise<void> => {
+        // A batch in flight is the only reason to defer: its own reload runs
+        // as soon as it settles, and a concurrent read could drop its result.
+        if (batchInFlightRef.current || reloadInFlightRef.current) {
+            reloadQueuedRef.current = true;
             return;
         }
-        if (serialized === lastServerSerializedRef.current) return;
-        if (pendingServerSerializedRef.current === serialized) return;
-        pendingServerSerializedRef.current = serialized;
-        const slice = serverSlice(state);
-        void data.saveHabits(slice.habits, slice.completions).then(() => {
-            if (pendingServerSerializedRef.current === serialized) {
-                lastServerSerializedRef.current = serialized;
-                pendingServerSerializedRef.current = null;
+        reloadInFlightRef.current = true;
+        try {
+            do {
+                reloadQueuedRef.current = false;
+                // A batch that started during an earlier pass owns the data and
+                // will run the queued reload itself when it settles.
+                if (batchInFlightRef.current) {
+                    reloadQueuedRef.current = true;
+                    break;
+                }
+                const stateBeforeLoad = serializeServerSlice(stateRef.current);
+                const loaded = await loadStagedHabits();
+                if (batchInFlightRef.current) {
+                    reloadQueuedRef.current = true;
+                    break;
+                }
+                if (loaded === null) return;
+                // The snapshot is stale if the local slice changed during the
+                // read. Queue the reload instead of dropping the merged data.
+                if (serializeServerSlice(stateRef.current) !== stateBeforeLoad) {
+                    reloadQueuedRef.current = true;
+                    continue;
+                }
+                const next = applyLoadedState(loaded, uiRef.current);
+                lastSavedRef.current = { habits: next.habits, completions: next.completions };
+                // Identical data needs no new state object; a stale local slice
+                // (a failed edit) always differs and is replaced here.
+                if (serializeServerSlice(next) === serializeServerSlice(stateRef.current)) continue;
+                setState(next);
+            } while (reloadQueuedRef.current);
+        } finally {
+            reloadInFlightRef.current = false;
+        }
+    }, [loadStagedHabits]);
+
+    /**
+     * Sends every difference between `lastSaved` and the screen's state as one
+     * batch, then advances `lastSaved` to the slice the batch was computed from.
+     * A rejection discards the failed edit: the local slice is rolled back to
+     * the last saved copy immediately, and flushes stay blocked until the
+     * recovery reload settles, so an unrelated edit or revision bump can never
+     * resend it even when that reload fails.
+     */
+    const flushHabitChanges = useCallback(async (): Promise<void> => {
+        if (!hydratedRef.current || recoveringRef.current) return;
+        if (batchInFlightRef.current) return;
+        batchInFlightRef.current = true;
+        let savedSomething = false;
+        try {
+            for (;;) {
+                const baseline = lastSavedRef.current;
+                if (baseline === null) break;
+                const current = stateRef.current;
+                const habits = diffRecords(baseline.habits, current.habits);
+                const completions = diffRecords(baseline.completions, current.completions);
+                if (isEmptyChanges(habits) && isEmptyChanges(completions)) break;
+                const snapshot = { habits: current.habits, completions: current.completions };
+                try {
+                    await data.applyHabitChanges({ habits, completions });
+                } catch (err) {
+                    console.warn("[Habit] failed to persist habits", err);
+                    // Drop the failed edit from the screen synchronously; the
+                    // recovery read may fail or return nothing.
+                    if (baseline !== null) {
+                        const rolledBack: HabitState = { ...stateRef.current, habits: baseline.habits, completions: baseline.completions };
+                        stateRef.current = rolledBack;
+                        setState(rolledBack);
+                    }
+                    batchInFlightRef.current = false;
+                    recoveringRef.current = true;
+                    try {
+                        await reloadStagedHabits();
+                    } finally {
+                        recoveringRef.current = false;
+                    }
+                    return;
+                }
+                lastSavedRef.current = snapshot;
+                savedSomething = true;
             }
-        }).catch((err) => {
-            if (pendingServerSerializedRef.current === serialized) pendingServerSerializedRef.current = null;
-            console.warn("[Habit] failed to persist habits", err);
-        });
-    }, [data, hydrated, initialized, revision, state]);
+        } finally {
+            batchInFlightRef.current = false;
+        }
+        if (savedSomething || reloadQueuedRef.current) {
+            reloadQueuedRef.current = false;
+            await reloadStagedHabits();
+        }
+    }, [data, reloadStagedHabits]);
+
+    useEffect(() => {
+        if (!hydrated || !initialized) return;
+        void flushHabitChanges();
+    }, [data, flushHabitChanges, hydrated, initialized, revision, state]);
 
     useEffect(() => {
         if (!hydrated || !hasLocalStorage) return;
         try { window.localStorage.setItem(LS_KEY, JSON.stringify({ ui: state.ui })); } catch (err) { console.warn("[Habit] failed to save local UI state", err); }
     }, [hasLocalStorage, hydrated, state.ui]);
 
-    const reloadStagedHabits = useCallback(async () => {
-        const stateBeforeLoad = serializeServerSlice(stateRef.current);
-        const loaded = await loadStagedHabits();
-        const serialized = JSON.stringify(loaded);
-        const currentSerialized = serializeServerSlice(stateRef.current);
-        // The staged snapshot is stale if the local slice changed during the read.
-        if (currentSerialized !== stateBeforeLoad) return;
-        if (lastServerSerializedRef.current !== null && currentSerialized !== lastServerSerializedRef.current) return;
-        if (serialized === currentSerialized) {
-            lastReloadedHabitsRef.current = serialized;
-            return;
-        }
-        if (serialized === lastReloadedHabitsRef.current) return;
-        const next = applyLoadedState(loaded, uiRef.current);
-        lastReloadedHabitsRef.current = serialized;
-        lastServerSerializedRef.current = serializeServerSlice(next);
-        suppressServerSaveRef.current = true;
-        setState(next);
-    }, [loadStagedHabits]);
-
     useEffect(() => {
-        if (!hydrated) return;
+        // Before bootstrap initialization the staged view is not comparable with
+        // the store, and a reload would discard unsaved local edits. The flush
+        // effect above runs first when initialization lands, so the pending diff
+        // is saved before the first reload replaces the view.
+        if (!hydrated || !initialized) return;
         void reloadStagedHabits();
-    }, [hydrated, reloadStagedHabits, revision]);
+    }, [initialized, hydrated, reloadStagedHabits, revision]);
 
     const persist = useCallback((next: HabitState | ((previous: HabitState) => HabitState)) => {
         setState((previous) => typeof next === "function" ? next(previous) : next);
@@ -339,7 +411,8 @@ export const HabitProvider: React.FC<{ children: React.ReactNode }> = ({ childre
             const habits = { ...previous.habits };
             idsInOrder.forEach((id, index) => {
                 const habit = habits[id];
-                if (!habit) return;
+                // Only records whose number changed are a Staged change.
+                if (!habit || habit.position === index) return;
                 habits[id] = { ...habit, position: index, updatedAt: now() };
             });
             return { ...previous, habits };

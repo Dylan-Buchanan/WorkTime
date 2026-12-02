@@ -13,6 +13,7 @@ import { InMemoryDataAccess } from "../lib/data/InMemoryDataAccess";
 import type { Habit, HabitCompletion } from "../state/types";
 import { makeAppState } from "../test/mockTauri";
 import { buildGoalFixture, buildGoalTrackerFixture } from "../lib/goals/testFixtures";
+import { seedCollections } from "../test/seedCollections";
 
 const OWNER = "habit-page-owner";
 
@@ -62,7 +63,7 @@ beforeEach(() => localStorage.clear());
 describe("HabitsPage", () => {
     it("renders period windows and toggles a current completion cell", async () => {
         const data = new InMemoryDataAccess(makeAppState());
-        await data.saveHabits([habit("morning", { name: "Morning walk", description: "Start the day outside" })], []);
+        await seedCollections(data, { habits: [habit("morning", { name: "Morning walk", description: "Start the day outside" })] });
         const user = userEvent.setup();
 
         render(wrap(data));
@@ -93,7 +94,7 @@ describe("HabitsPage", () => {
 
     it("creates, edits, archives, restores, and hard-confirms deletion", async () => {
         const data = new InMemoryDataAccess(makeAppState());
-        await data.saveHabits([habit("morning", { name: "Morning walk" })], []);
+        await seedCollections(data, { habits: [habit("morning", { name: "Morning walk" })] });
         const user = userEvent.setup();
         const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
 
@@ -129,11 +130,11 @@ describe("HabitsPage", () => {
 
     it("expands daily and weekly year history into engine-derived seven-column grids", async () => {
         const data = new InMemoryDataAccess(makeAppState());
-        await data.saveHabits([
+        await seedCollections(data, { habits: [
             habit("daily", { name: "Daily", frequency: "daily" }),
             habit("weekly", { name: "Weekly", frequency: "weekly", position: 1 }),
             habit("monthly", { name: "Monthly", frequency: "monthly", position: 2 }),
-        ], []);
+        ] });
         const user = userEvent.setup();
 
         render(wrap(data));
@@ -164,14 +165,14 @@ describe("HabitsPage", () => {
     it("names a linked goal in the delete confirmation and only deletes once confirmed", async () => {
         const data = new InMemoryDataAccess(makeAppState());
         const tracker = buildGoalTrackerFixture();
-        await data.saveGoals([tracker], [
+        await seedCollections(data, { goalTrackers: [tracker], goals: [
             buildGoalFixture({
                 trackerId: tracker.id,
                 title: "Ship the release",
                 metric: { label: "Walks", current: 0, target: 5, unit: "days", source: "habit", habitId: "morning", overridePinned: false },
             }),
-        ], []);
-        await data.saveHabits([habit("morning", { name: "Morning walk" })], [completion("completion-1", "morning", "2026-10-31")]);
+        ] });
+        await seedCollections(data, { habits: [habit("morning", { name: "Morning walk" })], habitCompletions: [completion("completion-1", "morning", "2026-10-31")] });
         const user = userEvent.setup();
         const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
 
@@ -201,7 +202,7 @@ describe("HabitsPage", () => {
         const data = new InMemoryDataAccess(makeAppState());
         const tracker = buildGoalTrackerFixture();
         const metric = { label: "Walks", current: 0, target: 5, unit: "days", source: "habit" as const, habitId: "morning", overridePinned: false };
-        await data.saveGoals([tracker], [
+        await seedCollections(data, { goalTrackers: [tracker], goals: [
             buildGoalFixture({ id: "goal-active", trackerId: tracker.id, title: "Alpha walk", metric, sortOrder: 0 }),
             buildGoalFixture({
                 id: "goal-achieved", trackerId: tracker.id, title: "Zulu walk", metric, sortOrder: 1,
@@ -211,8 +212,8 @@ describe("HabitsPage", () => {
                 id: "goal-dropped", trackerId: tracker.id, title: "Middle walk", metric, sortOrder: 2,
                 lifecycle: "dropped", droppedAt: "2026-10-20T12:00:00.000Z",
             }),
-        ], []);
-        await data.saveHabits([habit("morning", { name: "Morning walk" })], []);
+        ] });
+        await seedCollections(data, { habits: [habit("morning", { name: "Morning walk" })] });
         const user = userEvent.setup();
         const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
 
@@ -242,16 +243,16 @@ describe("HabitsPage", () => {
         const morningMetric = { label: "Walks", current: 0, target: 5, unit: "days", source: "habit" as const, habitId: "morning", overridePinned: false };
         const eveningMetric = { label: "Walks", current: 0, target: 5, unit: "days", source: "habit" as const, habitId: "evening", overridePinned: false };
         const otherMetric = { label: "Walks", current: 0, target: 5, unit: "days", source: "habit" as const, habitId: "reading", overridePinned: false };
-        await data.saveGoals([tracker], [
+        await seedCollections(data, { goalTrackers: [tracker], goals: [
             buildGoalFixture({ id: "goal-morning", trackerId: tracker.id, title: "Morning goal", metric: morningMetric, sortOrder: 0 }),
             buildGoalFixture({ id: "goal-evening", trackerId: tracker.id, title: "Evening goal", metric: eveningMetric, sortOrder: 1 }),
             buildGoalFixture({ id: "goal-other", trackerId: tracker.id, title: "Other goal", metric: otherMetric, sortOrder: 2 }),
-        ], []);
-        await data.saveHabits([
+        ] });
+        await seedCollections(data, { habits: [
             habit("morning", { name: "Morning walk" }),
             habit("evening", { name: "Evening walk", position: 1 }),
             habit("reading", { name: "Read", position: 2 }),
-        ], []);
+        ] });
         const user = userEvent.setup();
         const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
 
@@ -285,9 +286,23 @@ describe("HabitsPage", () => {
         confirm.mockRestore();
     });
 
+    it("orders habits with equal positions and creation times by id", async () => {
+        const data = new InMemoryDataAccess(makeAppState());
+        // Seeded out of id order: ties from two Surfaces must still be stable.
+        await seedCollections(data, { habits: [
+            habit("zulu", { name: "Zulu", position: 0 }),
+            habit("alpha", { name: "Alpha", position: 0 }),
+        ] });
+
+        render(wrap(data));
+        await screen.findByText("Zulu");
+        const headings = screen.getAllByRole("article").map((card) => within(card).getByRole("heading").textContent);
+        expect(headings).toEqual(["Alpha", "Zulu"]);
+    });
+
     it("keeps the existing delete confirmation wording when no goal links the habit", async () => {
         const data = new InMemoryDataAccess(makeAppState());
-        await data.saveHabits([habit("morning", { name: "Morning walk" })], []);
+        await seedCollections(data, { habits: [habit("morning", { name: "Morning walk" })] });
         const user = userEvent.setup();
         const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
 

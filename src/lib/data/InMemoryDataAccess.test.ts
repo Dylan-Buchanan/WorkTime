@@ -1,10 +1,19 @@
 import { composeEnergyEntry } from "../energy";
 import { describe, expect, it, vi } from "vitest";
-import { InMemoryDataAccess } from "./InMemoryDataAccess";
+import { InMemoryDataAccess, type InMemoryDataStore } from "./InMemoryDataAccess";
 import { defaultSettings, makeAppState, makeActiveTimer } from "../../test/mockTauri";
+import { createGoal, createGoalCheckIn, createGoalTracker } from "../goals/factories";
+import type { RecordChanges } from "./recordChanges";
+import { canonicalizeTimestampFields, strictlyAfter, VALUE_TIMESTAMP_FIELDS } from "./sync/timestamps";
+import type { Todo, TodoCompletion } from "../todos";
+import { seedCollections } from "../../test/seedCollections";
 import type {
+    Goal,
+    GoalCheckIn,
+    GoalTracker,
     Habit,
     HabitCompletion,
+    PetActivityRecord,
     PetFixation,
     PetNapRecord,
     PetNotableEvent,
@@ -38,6 +47,17 @@ function HC(id: string, habitId: string, overrides: Partial<HabitCompletion> = {
         updatedAt: "2026-01-01T00:00:00.000Z",
         ...overrides,
     };
+}
+
+/**
+ * The batch write boundary canonicalizes a row's timestamp fields and owns its
+ * value-carried `updatedAt`, so a stored row compares in that canonical form
+ * with the batch's write stamp.
+ */
+function stored<T>(row: T, fields: readonly string[], stamp?: string): T {
+    const canonical = canonicalizeTimestampFields(row, fields);
+    if (stamp === undefined || typeof (canonical as { updatedAt?: unknown }).updatedAt !== "string") return canonical;
+    return { ...canonical, updatedAt: stamp };
 }
 
 describe("InMemoryDataAccess", () => {
@@ -213,39 +233,40 @@ describe("InMemoryDataAccess", () => {
     });
 
     it("round-trips habits and completions as clones with one pending item and one notification", async () => {
-        const data = new InMemoryDataAccess(makeAppState());
+        const data = new InMemoryDataAccess(makeAppState(), { now: () => new Date("2026-01-02T00:00:00.000Z") });
         const listener = vi.fn();
         const unsubscribe = data.subscribe(listener);
 
-        await data.saveHabits(
-            [H("h1", { name: "Morning" })],
-            [HC("c1", "h1", { bucket: "2026-01-02" })],
-        );
+        await seedCollections(data, { habits: [H("h1", { name: "Morning" })], habitCompletions: [HC("c1", "h1", { bucket: "2026-01-02" })] });
         expect(listener).toHaveBeenCalledTimes(1);
         expect(data.pendingCount()).toBe(1);
 
         const loaded = await data.loadHabits();
-        expect(loaded.habits).toEqual([H("h1", { name: "Morning" })]);
-        expect(loaded.completions).toEqual([HC("c1", "h1", { bucket: "2026-01-02" })]);
+        expect(loaded.habits).toEqual([stored(H("h1", { name: "Morning" }), VALUE_TIMESTAMP_FIELDS.habit, "2026-01-02T00:00:00.000000Z")]);
+        expect(loaded.completions).toEqual([stored(HC("c1", "h1", { bucket: "2026-01-02" }), VALUE_TIMESTAMP_FIELDS.habitCompletion, "2026-01-02T00:00:00.000000Z")]);
         // Fresh clones: mutating the loaded arrays cannot mutate the store.
         loaded.habits[0].name = "mutated";
         loaded.completions[0].bucket = "mutated";
         expect(await data.loadHabits()).toEqual({
-            habits: [H("h1", { name: "Morning" })],
-            completions: [HC("c1", "h1", { bucket: "2026-01-02" })],
+            habits: [stored(H("h1", { name: "Morning" }), VALUE_TIMESTAMP_FIELDS.habit, "2026-01-02T00:00:00.000000Z")],
+            completions: [stored(HC("c1", "h1", { bucket: "2026-01-02" }), VALUE_TIMESTAMP_FIELDS.habitCompletion, "2026-01-02T00:00:00.000000Z")],
         });
 
-        // A second save replaces the arrays and notifies exactly once.
-        await data.saveHabits([], [HC("c2", "h1", { bucket: "2026-01-03" })]);
+        // A second batch deletes the old completion and adds a new one, and
+        // notifies exactly once. A completion cannot outlive its habit, so the
+        // habit stays while its history moves on.
+        await data.applyHabitChanges({
+            completions: { delete: ["c1"], create: [HC("c2", "h1", { bucket: "2026-01-03" })] },
+        });
         expect(listener).toHaveBeenCalledTimes(2);
         expect(data.pendingCount()).toBe(2);
         expect(await data.loadHabits()).toEqual({
-            habits: [],
-            completions: [HC("c2", "h1", { bucket: "2026-01-03" })],
+            habits: [stored(H("h1", { name: "Morning" }), VALUE_TIMESTAMP_FIELDS.habit, "2026-01-02T00:00:00.000000Z")],
+            completions: [stored(HC("c2", "h1", { bucket: "2026-01-03" }), VALUE_TIMESTAMP_FIELDS.habitCompletion, "2026-01-02T00:00:00.000000Z")],
         });
 
         unsubscribe();
-        await data.saveHabits([], []);
+        await data.applyHabitChanges({});
         expect(listener).toHaveBeenCalledTimes(2);
     });
 
@@ -260,16 +281,16 @@ describe("InMemoryDataAccess", () => {
             createdAt: "2026-01-01T10:00:00.000Z",
         };
 
-        await data.savePetActivityRecords([petRecord]);
+        await seedCollections(data, { petActivity: [petRecord] });
         expect(listener).toHaveBeenCalledTimes(1);
         expect(data.pendingCount()).toBe(1);
-        expect(await data.loadPetActivityRecords()).toEqual([petRecord]);
+        expect(await data.loadPetActivityRecords()).toEqual([stored(petRecord, VALUE_TIMESTAMP_FIELDS.petActivity)]);
 
         const loaded = await data.loadPetActivityRecords();
         loaded[0].activityType = "feeding";
         expect((await data.loadPetActivityRecords())[0].activityType).toBe("potty");
 
-        await data.savePetActivityRecords([]);
+        await data.applyPetActivityChanges({ delete: ["pa1"] });
         expect(await data.loadPetActivityRecords()).toEqual([]);
     });
 
@@ -314,9 +335,9 @@ describe("InMemoryDataAccess", () => {
         };
 
         await data.savePetProfile(profile);
-        await data.savePetScheduleItems([item]);
-        await data.savePetNapRecords([nap]);
-        await data.savePetWeightEntries([weight]);
+        await seedCollections(data, { petSchedule: [item] });
+        await seedCollections(data, { petNaps: [nap] });
+        await seedCollections(data, { petWeights: [weight] });
 
         const loadedProfile = await data.loadPetProfile();
         loadedProfile!.name = "Mutated";
@@ -334,10 +355,10 @@ describe("InMemoryDataAccess", () => {
         loadedWeights[0].weight = 99;
         expect((await data.loadPetWeightEntries())[0].weight).toBe(4.2);
 
-        // Full-set saves replace; null clears the profile.
-        await data.savePetScheduleItems([]);
-        await data.savePetNapRecords([]);
-        await data.savePetWeightEntries([]);
+        // Explicit deletes empty the collections; null clears the profile.
+        await data.applyPetCollectionChanges("schedule", { delete: ["s1"] });
+        await data.applyPetCollectionChanges("nap", { delete: ["n1"] });
+        await data.applyPetCollectionChanges("weight", { delete: ["w1"] });
         await data.savePetProfile(null);
         expect(await data.loadPetScheduleItems()).toEqual([]);
         expect(await data.loadPetNapRecords()).toEqual([]);
@@ -369,8 +390,8 @@ describe("InMemoryDataAccess", () => {
             updatedAt: "2026-01-01T10:00:00.000Z",
         };
 
-        await data.savePetTrainingSkills([skill]);
-        await data.savePetFixations([fixation]);
+        await seedCollections(data, { petTrainingSkills: [skill] });
+        await seedCollections(data, { petFixations: [fixation] });
 
         const loadedSkills = await data.loadPetTrainingSkills();
         loadedSkills[0].status = "reliable";
@@ -380,14 +401,14 @@ describe("InMemoryDataAccess", () => {
         loadedFixations[0].label = "Mutated";
         expect((await data.loadPetFixations())[0].label).toBe("Chasing the vacuum");
 
-        await data.savePetTrainingSkills([]);
-        await data.savePetFixations([]);
+        await data.applyPetCollectionChanges("trainingSkill", { delete: ["k1"] });
+        await data.applyPetCollectionChanges("fixation", { delete: ["f1"] });
         expect(await data.loadPetTrainingSkills()).toEqual([]);
         expect(await data.loadPetFixations()).toEqual([]);
     });
 
     it("round-trips pet notable events as clones", async () => {
-        const data = new InMemoryDataAccess(makeAppState());
+        const data = new InMemoryDataAccess(makeAppState(), { now: () => new Date("2026-01-02T00:00:00.000Z") });
         expect(await data.loadPetNotableEvents()).toEqual([]);
 
         const event: PetNotableEvent = {
@@ -398,16 +419,583 @@ describe("InMemoryDataAccess", () => {
             createdAt: "2026-09-17T10:00:00.000Z",
             updatedAt: "2026-09-17T10:00:00.000Z",
         };
-        await data.savePetNotableEvents([event]);
+        await seedCollections(data, { petNotableEvents: [event] });
         expect(data.pendingCount()).toBe(1);
-        expect(await data.loadPetNotableEvents()).toEqual([event]);
+        expect(await data.loadPetNotableEvents()).toEqual([stored(event, VALUE_TIMESTAMP_FIELDS.petNotableEvent, "2026-01-02T00:00:00.000000Z")]);
 
         const loaded = await data.loadPetNotableEvents();
         loaded[0].title = "Mutated";
         expect((await data.loadPetNotableEvents())[0].title).toBe("First reliable sit");
 
-        await data.savePetNotableEvents([]);
+        await data.applyPetCollectionChanges("notableEvent", { delete: ["e1"] });
         expect(await data.loadPetNotableEvents()).toEqual([]);
+    });
+});
+
+type BatchRow = { id: string } & Record<string, unknown>;
+
+interface MemoryBatchSpec {
+    label: string;
+    read: (store: InMemoryDataStore) => BatchRow[];
+    seed: (store: InMemoryDataStore, rows: BatchRow[]) => void;
+    make: (id: string, overrides?: Record<string, unknown>) => BatchRow;
+    apply: (data: InMemoryDataAccess, changes: RecordChanges<BatchRow>) => Promise<void>;
+    patchField: string;
+    patchValue: unknown;
+    concurrentField: string;
+    concurrentValue: unknown;
+    valueCarriesUpdatedAt: boolean;
+}
+
+const MEM_T0 = "2026-01-01T00:00:00.000000Z";
+const MEM_NOW = "2026-01-02T00:00:00.000000Z";
+const MEM_T0_DATE = new Date("2026-01-01T00:00:00.000Z");
+const MEM_IDS = ["r1", "r2", "r3", "r4", "r5"];
+
+function TD(id: string, overrides: Partial<Todo> = {}): Todo {
+    return {
+        id,
+        title: `Todo ${id}`,
+        rule: null,
+        dueDate: null,
+        estimate: 1,
+        currentTaskId: null,
+        position: 0,
+        isArchived: false,
+        createdAt: MEM_T0,
+        updatedAt: MEM_T0,
+        ...overrides,
+    };
+}
+
+function TC(id: string, todoId: string): TodoCompletion {
+    return { id, todoId, bucket: "2026-01-03", createdAt: MEM_T0, updatedAt: MEM_T0 };
+}
+
+function PA(id: string, overrides: Partial<PetActivityRecord> = {}): PetActivityRecord {
+    return {
+        id,
+        activityType: "potty",
+        timestamp: "2026-01-01T10:00:00.000000Z",
+        createdAt: "2026-01-01T10:00:00.000000Z",
+        ...overrides,
+    };
+}
+
+function PSI(id: string, overrides: Partial<PetScheduleItem> = {}): PetScheduleItem {
+    return {
+        id,
+        activityType: "potty",
+        label: `Item ${id}`,
+        flexibility: "flexible",
+        priority: 0,
+        recurrence: { mode: "interval", minMinutes: 60, maxMinutes: 90 },
+        isActive: true,
+        createdAt: "2026-01-01T10:00:00.000000Z",
+        updatedAt: "2026-01-01T10:00:00.000000Z",
+        ...overrides,
+    };
+}
+
+function PN(id: string, overrides: Partial<PetNapRecord> = {}): PetNapRecord {
+    return {
+        id,
+        start: "2026-01-01T13:00:00.000000Z",
+        end: null,
+        createdAt: "2026-01-01T13:00:00.000000Z",
+        updatedAt: "2026-01-01T13:00:00.000000Z",
+        ...overrides,
+    };
+}
+
+function PW(id: string, overrides: Partial<PetWeightEntry> = {}): PetWeightEntry {
+    return {
+        id,
+        timestamp: "2026-01-01T10:00:00.000000Z",
+        weight: 4.2,
+        createdAt: "2026-01-01T10:00:00.000000Z",
+        updatedAt: "2026-01-01T10:00:00.000000Z",
+        ...overrides,
+    };
+}
+
+function PK(id: string, overrides: Partial<PetTrainingSkill> = {}): PetTrainingSkill {
+    return {
+        id,
+        label: `Skill ${id}`,
+        notes: "",
+        status: "introduced",
+        resolvedAt: null,
+        createdAt: "2026-01-01T10:00:00.000000Z",
+        updatedAt: "2026-01-01T10:00:00.000000Z",
+        ...overrides,
+    };
+}
+
+function PF(id: string, overrides: Partial<PetFixation> = {}): PetFixation {
+    return {
+        id,
+        label: `Fixation ${id}`,
+        notes: "",
+        resolvedAt: null,
+        resolutionNote: "",
+        createdAt: "2026-01-01T10:00:00.000000Z",
+        updatedAt: "2026-01-01T10:00:00.000000Z",
+        ...overrides,
+    };
+}
+
+function PE(id: string, overrides: Partial<PetNotableEvent> = {}): PetNotableEvent {
+    return {
+        id,
+        title: `Event ${id}`,
+        notes: "",
+        timestamp: "2026-01-01T12:00:00.000000Z",
+        createdAt: "2026-01-01T10:00:00.000000Z",
+        updatedAt: "2026-01-01T10:00:00.000000Z",
+        ...overrides,
+    };
+}
+
+function asBatchRow(value: unknown): BatchRow {
+    return value as BatchRow;
+}
+
+function memoryTracker(id: string): GoalTracker {
+    return canonicalizeTimestampFields(createGoalTracker({
+        name: `Tracker ${id}`,
+        cadence: { kind: "every-n-weeks", weekday: 0, intervalWeeks: 2 },
+        cadenceAnchorAt: "2026-10-04",
+    }, MEM_T0_DATE, id), VALUE_TIMESTAMP_FIELDS.goalTracker);
+}
+
+function memoryBatchSpecs(): MemoryBatchSpec[] {
+    const habits = {
+        label: "habits",
+        read: (store: InMemoryDataStore) => store.habits as unknown as BatchRow[],
+        seed: (store: InMemoryDataStore, rows: BatchRow[]) => { store.habits = rows as unknown as Habit[]; },
+    };
+    const todos = {
+        label: "to-dos",
+        read: (store: InMemoryDataStore) => store.todos as unknown as BatchRow[],
+        seed: (store: InMemoryDataStore, rows: BatchRow[]) => { store.todos = rows as unknown as Todo[]; },
+    };
+    const trackers = {
+        label: "goal trackers",
+        read: (store: InMemoryDataStore) => store.goalTrackers as unknown as BatchRow[],
+        seed: (store: InMemoryDataStore, rows: BatchRow[]) => { store.goalTrackers = rows as unknown as GoalTracker[]; },
+    };
+    const goals = {
+        label: "goals",
+        read: (store: InMemoryDataStore) => store.goals as unknown as BatchRow[],
+        seed: (store: InMemoryDataStore, rows: BatchRow[]) => { store.goals = rows as unknown as Goal[]; },
+    };
+    const checkIns = {
+        label: "goal check-ins",
+        read: (store: InMemoryDataStore) => store.goalCheckIns as unknown as BatchRow[],
+        seed: (store: InMemoryDataStore, rows: BatchRow[]) => { store.goalCheckIns = rows as unknown as GoalCheckIn[]; },
+    };
+    const activity = {
+        label: "pet activity",
+        read: (store: InMemoryDataStore) => store.petActivityRecords as unknown as BatchRow[],
+        seed: (store: InMemoryDataStore, rows: BatchRow[]) => { store.petActivityRecords = rows as unknown as PetActivityRecord[]; },
+    };
+    const schedule = {
+        label: "pet schedule items",
+        read: (store: InMemoryDataStore) => store.petScheduleItems as unknown as BatchRow[],
+        seed: (store: InMemoryDataStore, rows: BatchRow[]) => { store.petScheduleItems = rows as unknown as PetScheduleItem[]; },
+    };
+    const naps = {
+        label: "pet naps",
+        read: (store: InMemoryDataStore) => store.petNapRecords as unknown as BatchRow[],
+        seed: (store: InMemoryDataStore, rows: BatchRow[]) => { store.petNapRecords = rows as unknown as PetNapRecord[]; },
+    };
+    const weights = {
+        label: "pet weight entries",
+        read: (store: InMemoryDataStore) => store.petWeightEntries as unknown as BatchRow[],
+        seed: (store: InMemoryDataStore, rows: BatchRow[]) => { store.petWeightEntries = rows as unknown as PetWeightEntry[]; },
+    };
+    const skills = {
+        label: "pet training skills",
+        read: (store: InMemoryDataStore) => store.petTrainingSkills as unknown as BatchRow[],
+        seed: (store: InMemoryDataStore, rows: BatchRow[]) => { store.petTrainingSkills = rows as unknown as PetTrainingSkill[]; },
+    };
+    const fixations = {
+        label: "pet fixations",
+        read: (store: InMemoryDataStore) => store.petFixations as unknown as BatchRow[],
+        seed: (store: InMemoryDataStore, rows: BatchRow[]) => { store.petFixations = rows as unknown as PetFixation[]; },
+    };
+    const events = {
+        label: "pet notable events",
+        read: (store: InMemoryDataStore) => store.petNotableEvents as unknown as BatchRow[],
+        seed: (store: InMemoryDataStore, rows: BatchRow[]) => { store.petNotableEvents = rows as unknown as PetNotableEvent[]; },
+    };
+    return [
+        {
+            ...habits,
+            make: (id, overrides = {}) => asBatchRow(canonicalizeTimestampFields(
+                H(id, overrides as Partial<Habit>),
+                VALUE_TIMESTAMP_FIELDS.habit,
+            )),
+            apply: (data, changes) => data.applyHabitChanges({ habits: changes as unknown as RecordChanges<Habit> }),
+            patchField: "name",
+            patchValue: "Patched habit",
+            concurrentField: "description",
+            concurrentValue: "From another surface",
+            valueCarriesUpdatedAt: true,
+        },
+        {
+            ...todos,
+            make: (id, overrides = {}) => asBatchRow(TD(id, overrides as Partial<Todo>)),
+            apply: (data, changes) => data.applyTodoChanges({ todos: changes as unknown as RecordChanges<Todo> }),
+            patchField: "title",
+            patchValue: "Patched todo",
+            concurrentField: "dueDate",
+            concurrentValue: "2026-02-01",
+            valueCarriesUpdatedAt: true,
+        },
+        {
+            ...trackers,
+            make: (id, overrides = {}) => asBatchRow(canonicalizeTimestampFields(createGoalTracker({
+                name: `Tracker ${id}`,
+                cadence: { kind: "every-n-weeks", weekday: 0, intervalWeeks: 2 },
+                cadenceAnchorAt: "2026-10-04",
+                ...(overrides as Partial<GoalTracker>),
+            }, MEM_T0_DATE, id), VALUE_TIMESTAMP_FIELDS.goalTracker)),
+            apply: (data, changes) =>
+                data.applyGoalChanges({ trackers: changes as unknown as RecordChanges<GoalTracker> }),
+            patchField: "name",
+            patchValue: "Patched tracker",
+            concurrentField: "purpose",
+            concurrentValue: "From another surface",
+            valueCarriesUpdatedAt: true,
+        },
+        {
+            ...goals,
+            make: (id, overrides = {}) => asBatchRow(canonicalizeTimestampFields(createGoal({
+                trackerId: "tracker-base",
+                title: `Goal ${id}`,
+                ...(overrides as Partial<Goal>),
+            }, MEM_T0_DATE, id), VALUE_TIMESTAMP_FIELDS.goal)),
+            apply: (data, changes) => data.applyGoalChanges({ goals: changes as unknown as RecordChanges<Goal> }),
+            patchField: "title",
+            patchValue: "Patched goal",
+            concurrentField: "notes",
+            concurrentValue: "From another surface",
+            valueCarriesUpdatedAt: true,
+        },
+        {
+            ...checkIns,
+            make: (id, overrides = {}) => asBatchRow(canonicalizeTimestampFields(createGoalCheckIn({
+                goalId: "goal-base",
+                periodStart: "2026-10-04",
+                ...(overrides as Partial<GoalCheckIn>),
+            }, MEM_T0_DATE, id), VALUE_TIMESTAMP_FIELDS.goalCheckIn)),
+            apply: (data, changes) =>
+                data.applyGoalChanges({ checkIns: changes as unknown as RecordChanges<GoalCheckIn> }),
+            patchField: "did",
+            patchValue: "Patched progress",
+            concurrentField: "current",
+            concurrentValue: "From another surface",
+            valueCarriesUpdatedAt: true,
+        },
+        {
+            ...activity,
+            make: (id, overrides = {}) => asBatchRow(PA(id, overrides as Partial<PetActivityRecord>)),
+            apply: (data, changes) =>
+                data.applyPetActivityChanges(changes as unknown as RecordChanges<PetActivityRecord>),
+            patchField: "durationMinutes",
+            patchValue: 15,
+            concurrentField: "timestamp",
+            concurrentValue: "2026-01-01T09:30:00.000000Z",
+            valueCarriesUpdatedAt: false,
+        },
+        {
+            ...schedule,
+            make: (id, overrides = {}) => asBatchRow(PSI(id, overrides as Partial<PetScheduleItem>)),
+            apply: (data, changes) =>
+                data.applyPetCollectionChanges("schedule", changes as unknown as RecordChanges<PetScheduleItem>),
+            patchField: "label",
+            patchValue: "Patched schedule",
+            concurrentField: "priority",
+            concurrentValue: 9,
+            valueCarriesUpdatedAt: true,
+        },
+        {
+            ...naps,
+            make: (id, overrides = {}) => asBatchRow(PN(id, overrides as Partial<PetNapRecord>)),
+            apply: (data, changes) =>
+                data.applyPetCollectionChanges("nap", changes as unknown as RecordChanges<PetNapRecord>),
+            patchField: "end",
+            patchValue: "2026-01-01T13:45:00.000000Z",
+            concurrentField: "start",
+            concurrentValue: "2026-01-01T12:30:00.000000Z",
+            valueCarriesUpdatedAt: true,
+        },
+        {
+            ...weights,
+            make: (id, overrides = {}) => asBatchRow(PW(id, overrides as Partial<PetWeightEntry>)),
+            apply: (data, changes) =>
+                data.applyPetCollectionChanges("weight", changes as unknown as RecordChanges<PetWeightEntry>),
+            patchField: "weight",
+            patchValue: 5.5,
+            concurrentField: "timestamp",
+            concurrentValue: "2026-01-01T09:30:00.000000Z",
+            valueCarriesUpdatedAt: true,
+        },
+        {
+            ...skills,
+            make: (id, overrides = {}) => asBatchRow(PK(id, overrides as Partial<PetTrainingSkill>)),
+            apply: (data, changes) =>
+                data.applyPetCollectionChanges("trainingSkill", changes as unknown as RecordChanges<PetTrainingSkill>),
+            patchField: "label",
+            patchValue: "Patched skill",
+            concurrentField: "notes",
+            concurrentValue: "From another surface",
+            valueCarriesUpdatedAt: true,
+        },
+        {
+            ...fixations,
+            make: (id, overrides = {}) => asBatchRow(PF(id, overrides as Partial<PetFixation>)),
+            apply: (data, changes) =>
+                data.applyPetCollectionChanges("fixation", changes as unknown as RecordChanges<PetFixation>),
+            patchField: "label",
+            patchValue: "Patched fixation",
+            concurrentField: "notes",
+            concurrentValue: "From another surface",
+            valueCarriesUpdatedAt: true,
+        },
+        {
+            ...events,
+            make: (id, overrides = {}) => asBatchRow(PE(id, overrides as Partial<PetNotableEvent>)),
+            apply: (data, changes) =>
+                data.applyPetCollectionChanges("notableEvent", changes as unknown as RecordChanges<PetNotableEvent>),
+            patchField: "title",
+            patchValue: "Patched event",
+            concurrentField: "notes",
+            concurrentValue: "From another surface",
+            valueCarriesUpdatedAt: true,
+        },
+    ];
+}
+
+function memoryPatched(spec: MemoryBatchSpec, base: BatchRow): BatchRow {
+    return {
+        ...base,
+        [spec.patchField]: spec.patchValue,
+        ...(spec.valueCarriesUpdatedAt ? { updatedAt: MEM_NOW } : {}),
+    };
+}
+
+describe("batch record changes", () => {
+    it.each(memoryBatchSpecs())(
+        "$label: patches only the listed fields and keeps a concurrent field",
+        async (spec) => {
+            const data = new InMemoryDataAccess(undefined, { now: () => new Date(MEM_NOW) });
+            spec.seed(data.store, MEM_IDS.map((id) => spec.make(id)));
+            spec.seed(data.store, spec.read(data.store).map((row) =>
+                row.id === "r1" ? { ...row, [spec.concurrentField]: spec.concurrentValue } : row));
+
+            await spec.apply(data, {
+                patch: [{ id: "r1", fields: { [spec.patchField]: spec.patchValue }, base: spec.make("r1") }],
+            });
+
+            const r1 = spec.read(data.store).find((row) => row.id === "r1");
+            expect(r1).toEqual({
+                ...memoryPatched(spec, spec.make("r1")),
+                [spec.concurrentField]: spec.concurrentValue,
+            });
+        },
+    );
+
+    it.each(memoryBatchSpecs())("$label: untouched records stay unchanged", async (spec) => {
+        const data = new InMemoryDataAccess(undefined, { now: () => new Date(MEM_NOW) });
+        spec.seed(data.store, MEM_IDS.map((id) => spec.make(id)));
+
+        await spec.apply(data, {
+            patch: [{ id: "r1", fields: { [spec.patchField]: spec.patchValue }, base: spec.make("r1") }],
+        });
+
+        const rows = spec.read(data.store);
+        for (const id of ["r2", "r3", "r4", "r5"]) {
+            expect(rows.find((row) => row.id === id)).toEqual(spec.make(id));
+        }
+    });
+
+    it.each(memoryBatchSpecs())("$label: a patch on a missing record recreates it", async (spec) => {
+        const data = new InMemoryDataAccess(undefined, { now: () => new Date(MEM_NOW) });
+        spec.seed(data.store, MEM_IDS.filter((id) => id !== "r1").map((id) => spec.make(id)));
+
+        await spec.apply(data, {
+            patch: [{ id: "r1", fields: { [spec.patchField]: spec.patchValue }, base: spec.make("r1") }],
+        });
+
+        expect(spec.read(data.store).find((row) => row.id === "r1")).toEqual(memoryPatched(spec, spec.make("r1")));
+    });
+
+    it.each(memoryBatchSpecs())("$label: deletes stored ids and ignores unknown ones", async (spec) => {
+        const data = new InMemoryDataAccess(undefined, { now: () => new Date(MEM_NOW) });
+        spec.seed(data.store, MEM_IDS.map((id) => spec.make(id)));
+
+        await spec.apply(data, { delete: ["r3", "not-stored"] });
+
+        expect(spec.read(data.store).map((row) => row.id).sort()).toEqual(["r1", "r2", "r4", "r5"]);
+    });
+
+    it.each(memoryBatchSpecs())("$label: creates a record with the batch stamp", async (spec) => {
+        const data = new InMemoryDataAccess(undefined, { now: () => new Date(MEM_NOW) });
+        spec.seed(data.store, MEM_IDS.map((id) => spec.make(id)));
+
+        await spec.apply(data, { create: [spec.make("r6")] });
+
+        expect(spec.read(data.store).find((row) => row.id === "r6")).toEqual({
+            ...spec.make("r6"),
+            ...(spec.valueCarriesUpdatedAt ? { updatedAt: MEM_NOW } : {}),
+        });
+    });
+
+    it.each(memoryBatchSpecs())("$label: an empty batch is a no-op with no notification", async (spec) => {
+        const data = new InMemoryDataAccess(undefined, { now: () => new Date(MEM_NOW) });
+        spec.seed(data.store, MEM_IDS.map((id) => spec.make(id)));
+        const pending = data.pendingCount();
+        const listener = vi.fn();
+        const unsubscribe = data.subscribe(listener);
+
+        await spec.apply(data, {});
+        await spec.apply(data, { create: [], patch: [], delete: [] });
+        await spec.apply(data, { delete: ["not-stored"] });
+
+        expect(data.pendingCount()).toBe(pending);
+        expect(listener).not.toHaveBeenCalled();
+        expect(spec.read(data.store)).toEqual(MEM_IDS.map((id) => spec.make(id)));
+        unsubscribe();
+    });
+
+    it("counts one Pending item and one notification per non-empty batch", async () => {
+        const data = new InMemoryDataAccess(undefined, { now: () => new Date(MEM_NOW) });
+        data.store.habits = [H("h1"), H("h2")];
+        const listener = vi.fn();
+        data.subscribe(listener);
+
+        await data.applyHabitChanges({
+            habits: {
+                patch: [{ id: "h1", fields: { name: "Renamed" }, base: H("h1") }],
+                create: [H("h3")],
+            },
+        });
+
+        expect(data.pendingCount()).toBe(1);
+        expect(listener).toHaveBeenCalledTimes(1);
+        expect(data.store.habits.map((habit) => habit.name)).toEqual(["Renamed", "Habit h2", "Habit h3"]);
+    });
+
+    it("deleting a habit removes its completions", async () => {
+        const data = new InMemoryDataAccess(undefined, { now: () => new Date(MEM_NOW) });
+        data.store.habits = [H("h1"), H("h2")];
+        data.store.habitCompletions = [HC("c1", "h1"), HC("c2", "h2")];
+
+        await data.applyHabitChanges({ habits: { delete: ["h1"] } });
+
+        expect(data.store.habits.map((habit) => habit.id)).toEqual(["h2"]);
+        expect(data.store.habitCompletions.map((completion) => completion.id)).toEqual(["c2"]);
+    });
+
+    it("deleting a to-do removes its completions", async () => {
+        const data = new InMemoryDataAccess(undefined, { now: () => new Date(MEM_NOW) });
+        data.store.todos = [TD("d1"), TD("d2")];
+        data.store.todoCompletions = [TC("q1", "d1"), TC("q2", "d2")];
+
+        await data.applyTodoChanges({ todos: { delete: ["d1"] } });
+
+        expect(data.store.todos.map((todo) => todo.id)).toEqual(["d2"]);
+        expect(data.store.todoCompletions.map((completion) => completion.id)).toEqual(["q2"]);
+    });
+
+    it("drops an orphan completion create without writing or notifying", async () => {
+        const data = new InMemoryDataAccess(undefined, { now: () => new Date(MEM_NOW) });
+        data.store.habits = [H("h1")];
+        const pending = data.pendingCount();
+        const listener = vi.fn();
+        const unsubscribe = data.subscribe(listener);
+
+        await data.applyHabitChanges({ completions: { create: [HC("c-orphan", "missing")] } });
+
+        expect(data.store.habitCompletions).toEqual([]);
+        expect(data.pendingCount()).toBe(pending);
+        expect(listener).not.toHaveBeenCalled();
+        unsubscribe();
+    });
+
+    it("keeps a completion create whose habit is created in the same batch", async () => {
+        const data = new InMemoryDataAccess(undefined, { now: () => new Date(MEM_NOW) });
+
+        await data.applyHabitChanges({
+            habits: { create: [H("h9")] },
+            completions: { create: [HC("c9", "h9")] },
+        });
+
+        expect(data.store.habits.map((habit) => habit.id)).toEqual(["h9"]);
+        expect(data.store.habitCompletions).toEqual([
+            { ...HC("c9", "h9", { updatedAt: MEM_NOW }), createdAt: MEM_T0 },
+        ]);
+    });
+
+    it("stamps a goal row strictly after a future stored Edit time", async () => {
+        const data = new InMemoryDataAccess(undefined, { now: () => new Date(MEM_NOW) });
+        const future = "2027-01-01T00:00:00.000000Z";
+        const goal = {
+            ...canonicalizeTimestampFields(createGoal({
+                trackerId: "tracker-base",
+                title: "Ship",
+            }, MEM_T0_DATE, "g1"), VALUE_TIMESTAMP_FIELDS.goal),
+            updatedAt: future,
+        };
+        data.store.goals = [goal];
+
+        await data.applyGoalChanges({
+            goals: { patch: [{ id: "g1", fields: { title: "Ship v2" }, base: goal }] },
+        });
+
+        expect(data.store.goals[0].title).toBe("Ship v2");
+        expect(data.store.goals[0].updatedAt).toBe(strictlyAfter(future));
+        expect(data.store.goals[0].updatedAt! > future).toBe(true);
+    });
+
+    it("rejects a goal tracker build key that moves backwards without writing", async () => {
+        const data = new InMemoryDataAccess(undefined, { now: () => new Date(MEM_NOW) });
+        const tracker: GoalTracker = { ...memoryTracker("t1"), lastBuiltPeriodStart: "2026-10-11" };
+        data.store.goalTrackers = [tracker];
+
+        await expect(data.applyGoalChanges({
+            trackers: { patch: [{
+                id: "t1",
+                fields: { lastBuiltPeriodStart: "2026-10-04" },
+                base: { ...memoryTracker("t1"), lastBuiltPeriodStart: "2026-10-04" },
+            }] },
+        })).rejects.toThrow("cannot move backwards");
+
+        expect(data.store.goalTrackers).toEqual([tracker]);
+        expect(data.pendingCount()).toBe(0);
+    });
+
+    it("rejects an invalid tracker, goal and check-in payload without writing", async () => {
+        const data = new InMemoryDataAccess(undefined, { now: () => new Date(MEM_NOW) });
+        data.store.habits = [H("h1")];
+
+        await expect(data.applyGoalChanges({
+            trackers: { create: [{ id: "t1" } as unknown as GoalTracker] },
+        })).rejects.toThrow("Invalid goals payload");
+        await expect(data.applyGoalChanges({
+            goals: { create: [{ id: "g1" } as unknown as Goal] },
+        })).rejects.toThrow("Invalid goals payload");
+        await expect(data.applyGoalChanges({
+            checkIns: { create: [{ id: "c1" } as unknown as GoalCheckIn] },
+        })).rejects.toThrow("Invalid goals payload");
+
+        expect(data.store.goalTrackers).toEqual([]);
+        expect(data.store.goals).toEqual([]);
+        expect(data.store.goalCheckIns).toEqual([]);
+        expect(data.pendingCount()).toBe(0);
     });
 });
 

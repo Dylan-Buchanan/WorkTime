@@ -106,7 +106,7 @@ export const CheckInWizard: React.FC<CheckInWizardProps> = ({ trackerId, period,
                 row.trackerId === trackerId &&
                 row.lifecycle === "active" &&
                 isGoalIncludedInPeriod(row, activePeriod))
-            .sort((a, b) => a.sortOrder - b.sortOrder || a.id.localeCompare(b.id))
+            .sort((a, b) => a.sortOrder - b.sortOrder || a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id))
         : [];
     const [drafts, setDrafts] = useState<Record<string, GoalCheckIn>>(() => buildDrafts(period.periodStart, activeGoals, Object.values(state.checkIns)));
     const [dismissedStamp, setDismissedStamp] = useState<LocalDateKey | null>(null);

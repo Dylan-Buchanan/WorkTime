@@ -12,6 +12,7 @@ import { InMemoryDataAccess } from "../../lib/data/InMemoryDataAccess";
 import { makeAppState } from "../../test/mockTauri";
 import type { LocalDateKey } from "../../lib/todos/types";
 import { buildArchivedTrackerFixture, buildGoalTrackerFixture } from "../../lib/goals/testFixtures";
+import { seedCollections } from "../../test/seedCollections";
 
 const { notifySpy } = vi.hoisted(() => ({
     notifySpy: vi.fn(async (_opts: { title: string; body?: string }) => true),
@@ -31,7 +32,7 @@ async function mount(data: InMemoryDataAccess, today: LocalDateKey) {
 }
 const seeded = async (trackers: ReturnType<typeof buildGoalTrackerFixture>[]) => {
     const data = new InMemoryDataAccess(makeAppState());
-    await data.saveGoals(trackers, [], []);
+    await seedCollections(data, { goalTrackers: trackers });
     return data;
 };
 

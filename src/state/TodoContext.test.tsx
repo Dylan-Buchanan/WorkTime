@@ -2,6 +2,11 @@ import { act, render, screen, waitFor } from "@testing-library/react";
 import { useState } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { InMemoryDataAccess } from "../lib/data/InMemoryDataAccess";
+import { StagedDataAccess } from "../lib/data/StagedDataAccess";
+import { LocalStagingStore } from "../lib/data/staging/LocalStagingStore";
+import type { DataAccess, SyncResult } from "../lib/data/DataAccess";
+import { pendingRecordKeys } from "../lib/data/sync/merge";
+import type { SyncSnapshot } from "../lib/data/sync/types";
 import type { Todo } from "../lib/todos";
 import { makeAppState } from "../test/mockTauri";
 import { DataProvider } from "./DataContext";
@@ -9,19 +14,25 @@ import { SyncProvider } from "./SyncContext";
 import { TauriCloseProvider } from "./TauriCloseContext";
 import { TodoProvider, useTodos } from "./TodoContext";
 import { AppStateProvider, useAppState } from "./AppStateContext";
+import { seedCollections } from "../test/seedCollections";
 
 const OWNER = "owner-1";
-function todo(id: string, title = id): Todo {
+function todo(id: string, title = id, overrides: Partial<Todo> = {}): Todo {
     return { id, title, rule: { type: "one-off", date: "2026-08-12" }, dueDate: "2026-08-12", estimate: 1, currentTaskId: null,
-        position: 0, isArchived: false, createdAt: "2026-08-11T00:00:00.000Z", updatedAt: "2026-08-11T00:00:00.000Z" };
+        position: 0, isArchived: false, createdAt: "2026-08-11T00:00:00.000Z", updatedAt: "2026-08-11T00:00:00.000Z", ...overrides };
+}
+function byPosition(todos: Record<string, Todo>): Todo[] {
+    return Object.values(todos).sort((left, right) =>
+        left.position - right.position || left.createdAt.localeCompare(right.createdAt) || left.id.localeCompare(right.id));
 }
 function Probe() {
-    const { state, createTodo, updateTodo, deleteTodo, setSelectedTodo } = useTodos();
+    const { state, createTodo, updateTodo, deleteTodo, setSelectedTodo, reorderTodos } = useTodos();
     const id = Object.keys(state.todos)[0] ?? "";
     return <div>
         <span data-testid="count">{Object.keys(state.todos).length}</span>
         <span data-testid="title">{id ? state.todos[id].title : ""}</span>
         <span data-testid="description">{id ? state.todos[id].description : ""}</span>
+        <span data-testid="positions">{byPosition(state.todos).map((entry) => `${entry.id}:${entry.position}`).join(",")}</span>
         <button onClick={() => createTodo({ title: "Notes", description: "  Context\nDetails  " })}>create-notes</button>
         <button onClick={() => updateTodo(id, { description: " Updated " })}>edit-notes</button>
         <button onClick={() => updateTodo(id, { description: "  \n " })}>clear-notes</button>
@@ -29,11 +40,12 @@ function Probe() {
         <span data-testid="selected">{state.ui.selected ?? ""}</span>
         <button onClick={() => createTodo({ title: "Created" })}>create</button>
         <button onClick={() => id && updateTodo(id, { title: "Updated" })}>update</button>
+        <button onClick={() => reorderTodos(byPosition(state.todos).map((entry) => entry.id))}>reorder</button>
         <button onClick={() => id && setSelectedTodo(id)}>select</button>
         <button onClick={() => id && deleteTodo(id)}>delete</button>
     </div>;
 }
-function wrap(data: InMemoryDataAccess) {
+function wrap(data: DataAccess) {
     return <TauriCloseProvider><DataProvider dataAccess={data}><SyncProvider ownerId={OWNER}>
         <TodoProvider><Probe /></TodoProvider>
     </SyncProvider></DataProvider></TauriCloseProvider>;
@@ -52,16 +64,80 @@ function IntegrationProbe() {
         <span data-testid="action-error">{actionError}</span>
         <button onClick={() => todo && void todos.startPomodoro(todo.id).catch((error) => setActionError(error.message))}>start-todo</button>
         <button onClick={() => todo && void todos.completeTodo(todo.id).catch((error) => setActionError(error.message))}>complete-todo</button>
+        <button onClick={() => todo && todos.updateTodo(todo.id, { title: "Updated" })}>update-todo</button>
+        <button onClick={() => todo && void todos.deleteTodo(todo.id).catch((error) => setActionError(error.message))}>delete-todo</button>
         <button onClick={() => app.state?.active_task && void app.finalizeTask(app.state.active_task)}>finalize-linked</button>
     </div>;
 }
-function wrapIntegration(data: InMemoryDataAccess) {
+function wrapIntegration(data: DataAccess) {
     return <TauriCloseProvider><DataProvider dataAccess={data}><SyncProvider ownerId={OWNER}>
         <AppStateProvider><TodoProvider><IntegrationProbe /></TodoProvider></AppStateProvider>
     </SyncProvider></DataProvider></TauriCloseProvider>;
 }
 
 beforeEach(() => localStorage.clear());
+
+const EMPTY_SYNC_SNAPSHOT: SyncSnapshot = {
+    goalTrackers: {}, goalTrackerUpdatedAt: {}, goalTrackerTombstones: {},
+    goals: {}, goalUpdatedAt: {}, goalTombstones: {},
+    goalCheckIns: {}, goalCheckInUpdatedAt: {}, goalCheckInTombstones: {},
+    tasks: {}, logs: {}, habits: {}, habitCompletions: {}, todos: {}, todoCompletions: {},
+    settings: { value: null, updatedAt: null },
+    timerState: { value: null, updatedAt: null, completed: false },
+    pmState: { value: null, updatedAt: null },
+    petActivityRecords: {}, petProfile: { value: null, updatedAt: null }, petScheduleItems: {},
+    petNapRecords: {}, energyEntries: {}, petWeightEntries: {}, petTrainingSkills: {},
+    petFixations: {}, petNotableEvents: {},
+};
+
+/** A staged data layer over a real localStorage-backed store with a fixed clock. */
+function stagedData(initialNow = new Date("2026-08-12T00:00:00.000Z")) {
+    const store = new LocalStagingStore(window.localStorage);
+    let now = initialNow;
+    const sync = vi.fn(async (): Promise<SyncResult> => ({
+        state: makeAppState(), pmState: null, pendingCount: 0, initialized: true, unsynced: [],
+    }));
+    const data = new StagedDataAccess(OWNER, store, { sync }, { now: () => now });
+    return {
+        data,
+        store,
+        advance: (next: Date) => { now = next; },
+    };
+}
+
+/** Marks the staged record as synced with the given to-dos as its baseline. */
+async function seedBaseline(store: LocalStagingStore, ids: string[]) {
+    const record = store.read(OWNER);
+    const todos = Object.fromEntries(ids.map((id) => [id, { value: record.todos[id], updatedAt: record.todoUpdatedAt[id] }]));
+    await store.update(OWNER, (current) => ({
+        ...current,
+        initialized: true,
+        lastSynced: { ...EMPTY_SYNC_SNAPSHOT, todos },
+    }));
+}
+
+interface Deferred<T> {
+    promise: Promise<T>;
+    resolve(value: T): void;
+}
+
+function deferred<T>(): Deferred<T> {
+    let resolve!: (value: T) => void;
+    const promise = new Promise<T>((res) => { resolve = res; });
+    return { promise, resolve };
+}
+
+/** The read after a failed batch rejects; later reads succeed. */
+class BrokenTodoRecoveryData extends InMemoryDataAccess {
+    failNextLoads = 0;
+    override async loadTodos() {
+        if (this.failNextLoads > 0) {
+            this.failNextLoads -= 1;
+            throw new Error("offline");
+        }
+        return super.loadTodos();
+    }
+}
 
 async function agendaContext(data: InMemoryDataAccess) {
     let currentTodos: ReturnType<typeof useTodos> | undefined;
@@ -93,7 +169,7 @@ describe("TodoContext agenda completion", () => {
             if (kind === "Work") await data.startWorkTimer();
             else await data.startBreakTimer();
             const original = structuredClone(data.store.state.timer!);
-            await data.saveTodos([{ ...todo("td1"), currentTaskId: task.id }], []);
+            await seedCollections(data, { todos: [{ ...todo("td1"), currentTaskId: task.id }] });
             const context = await agendaContext(data);
             const archive = vi.spyOn(data, "archiveTask");
             const deferredArchive = vi.spyOn(data, "archiveDeferredTask");
@@ -129,8 +205,8 @@ describe("TodoContext agenda completion", () => {
             await data.setActiveTask(task.id);
             await data.startWorkTimer();
             const original = structuredClone(data.store.state.timer!);
-            await data.saveTodos([{ ...todo("td1"), currentTaskId: task.id,
-                ...(recurring ? { rule: { type: "weekly" as const, weekdays: [3, 5] } } : {}) }], []);
+            await seedCollections(data, { todos: [{ ...todo("td1"), currentTaskId: task.id,
+                ...(recurring ? { rule: { type: "weekly" as const, weekdays: [3, 5] } } : {}) }] });
             const context = await agendaContext(data);
             await act(async () => expect(await context.todos().completeTodoFromAgenda("td1")).toBe("deferred"));
             const stored = await data.loadTodos();
@@ -155,7 +231,7 @@ describe("TodoContext agenda completion", () => {
 
     it("completes immediately with one completion when no currentTaskId exists", async () => {
         const data = new InMemoryDataAccess(makeAppState());
-        await data.saveTodos([todo("td1")], []);
+        await seedCollections(data, { todos: [todo("td1")] });
         const context = await agendaContext(data);
         await act(async () => expect(await context.todos().completeTodoFromAgenda("td1")).toBe("completed"));
         expect((await data.loadTodos()).completions).toHaveLength(1);
@@ -170,7 +246,7 @@ describe("TodoContext agenda completion", () => {
         await data.setActiveTask(task.id);
         await data.startBreakTimer();
         const original = structuredClone(data.store.state.timer);
-        await data.saveTodos([{ ...todo("td1"), currentTaskId: task.id }], []);
+        await seedCollections(data, { todos: [{ ...todo("td1"), currentTaskId: task.id }] });
         const context = await agendaContext(data);
         await act(async () => expect(await context.todos().completeTodoFromAgenda("td1")).toBe("completed"));
         expect(data.store.state.timer).toEqual(original);
@@ -184,7 +260,7 @@ describe("TodoContext agenda completion", () => {
         const task = (await data.createTask("Running", 2)).value;
         await data.setActiveTask(task.id);
         await data.startWorkTimer();
-        await data.saveTodos([{ ...todo("td1"), currentTaskId: task.id }], []);
+        await seedCollections(data, { todos: [{ ...todo("td1"), currentTaskId: task.id }] });
         const context = await agendaContext(data);
         await act(async () => {
             await expect(context.todos().completeTodo("td1")).rejects.toThrow("Stop or skip the active timer before completing this to-do");
@@ -214,7 +290,7 @@ describe("TodoContext", () => {
 
     it("hydrates staged to-dos and restores only local selection", async () => {
         const data = new InMemoryDataAccess(makeAppState());
-        await data.saveTodos([todo("td1", "Hydrated")], []);
+        await seedCollections(data, { todos: [todo("td1", "Hydrated")] });
         localStorage.setItem("todo_state_v1", JSON.stringify({ selected: "td1" }));
         render(wrap(data));
         await waitFor(() => expect(screen.getByTestId("title")).toHaveTextContent("Hydrated"));
@@ -224,7 +300,7 @@ describe("TodoContext", () => {
 
     it("persists mutations without triggering a sync and reloads revisions without restaging", async () => {
         const data = new InMemoryDataAccess(makeAppState());
-        const save = vi.spyOn(data, "saveTodos");
+        const save = vi.spyOn(data, "applyTodoChanges");
         const load = vi.spyOn(data, "loadTodos");
         render(wrap(data));
         await waitFor(() => expect(load).toHaveBeenCalledTimes(2));
@@ -243,7 +319,7 @@ describe("TodoContext", () => {
 
     it("creates, links, starts, and reverse-completes a to-do pomodoro", async () => {
         const data = new InMemoryDataAccess(makeAppState());
-        await data.saveTodos([todo("td1", "Integrated")], []);
+        await seedCollections(data, { todos: [todo("td1", "Integrated")] });
         render(wrapIntegration(data));
         await waitFor(() => expect(screen.getByTestId("todo-archived")).toHaveTextContent("false"));
 
@@ -267,9 +343,9 @@ describe("TodoContext", () => {
         const data = new InMemoryDataAccess(makeAppState());
         const created = await data.createTask("Interrupted", 1);
         await data.archiveTask(created.value.id);
-        await data.saveTodos([todo("td1", "Interrupted")], []);
+        await seedCollections(data, { todos: [todo("td1", "Interrupted")] });
         const saved = await data.loadTodos();
-        await data.saveTodos([{ ...saved.todos[0], currentTaskId: created.value.id }], []);
+        await seedCollections(data, { todos: [{ ...saved.todos[0], currentTaskId: created.value.id }] });
 
         render(wrapIntegration(data));
         await waitFor(() => expect(screen.getByTestId("todo-archived")).toHaveTextContent("true"));
@@ -279,6 +355,211 @@ describe("TodoContext", () => {
 });
 
 
+describe("TodoContext staged batches", () => {
+    it("does not delete a record another surface merged into the store", async () => {
+        const { data, store } = stagedData();
+        await seedCollections(data, { todos: [todo("td1", "Mine")] });
+        render(wrap(data));
+        await waitFor(() => expect(screen.getByTestId("title")).toHaveTextContent("Mine"));
+
+        // Another surface's sync merges td2 straight into the shared staging record.
+        const otherSurface = new LocalStagingStore(window.localStorage);
+        await otherSurface.update(OWNER, (current) => ({
+            ...current,
+            todos: { ...current.todos, td2: todo("td2", "Synced") },
+        }));
+
+        await act(async () => screen.getByText("edit-notes").click());
+        await waitFor(() => expect(store.read(OWNER).todos.td1.description).toBe("Updated"));
+        expect(store.read(OWNER).todos.td2).toMatchObject({ title: "Synced" });
+        expect(Object.keys(store.read(OWNER).todos).sort()).toEqual(["td1", "td2"]);
+    });
+
+    it("patches only the edited field and keeps a newer stored field", async () => {
+        const { data, store } = stagedData();
+        await seedCollections(data, { todos: [todo("td1", "Original")] });
+        render(wrap(data));
+        await waitFor(() => expect(screen.getByTestId("title")).toHaveTextContent("Original"));
+
+        const otherSurface = new LocalStagingStore(window.localStorage);
+        await otherSurface.update(OWNER, (current) => ({
+            ...current,
+            todos: { ...current.todos, td1: { ...current.todos.td1, dueDate: "2026-09-09" } },
+        }));
+
+        await act(async () => screen.getByText("update").click());
+        await waitFor(() => expect(store.read(OWNER).todos.td1.title).toBe("Updated"));
+        expect(store.read(OWNER).todos.td1.dueDate).toBe("2026-09-09");
+    });
+
+    it("leaves only the edited record pending", async () => {
+        const { data, store } = stagedData();
+        await seedCollections(data, { todos: [todo("td1", "One"), todo("td2", "Two")] });
+        await seedBaseline(store, ["td1", "td2"]);
+        expect(pendingRecordKeys(store.read(OWNER)).size).toBe(0);
+
+        render(wrap(data));
+        await waitFor(() => expect(screen.getByTestId("count")).toHaveTextContent("2"));
+        await act(async () => screen.getByText("update").click());
+        await waitFor(() => expect(store.read(OWNER).todos.td1.title).toBe("Updated"));
+        expect([...pendingRecordKeys(store.read(OWNER))]).toEqual(["todo:td1"]);
+    });
+
+    it("reloads after a failed batch and never resends the discarded edit", async () => {
+        const { data, store } = stagedData();
+        await seedCollections(data, { todos: [todo("td1", "Original")] });
+        render(wrap(data));
+        await waitFor(() => expect(screen.getByTestId("title")).toHaveTextContent("Original"));
+
+        const apply = vi.spyOn(data, "applyTodoChanges").mockRejectedValueOnce(new Error("Unable to save"));
+        await act(async () => screen.getByText("update").click());
+        await waitFor(() => expect(screen.getByTestId("title")).toHaveTextContent("Original"));
+        expect(store.read(OWNER).todos.td1.title).toBe("Original");
+
+        await act(async () => {
+            await store.update(OWNER, (current) => ({ ...current, todos: { ...current.todos, td2: todo("td2", "Synced") } }));
+        });
+        await waitFor(() => expect(screen.getByTestId("count")).toHaveTextContent("2"));
+        expect(apply).toHaveBeenCalledTimes(1);
+        expect(store.read(OWNER).todos.td1.title).toBe("Original");
+        apply.mockRestore();
+    });
+
+    it("re-stamps only the to-dos whose position changed", async () => {
+        const { data, store, advance } = stagedData();
+        await seedCollections(data, { todos: [
+            todo("td1", "One", { position: 0 }),
+            todo("td2", "Two", { position: 1 }),
+            todo("td3", "Three", { position: 5 }),
+        ] });
+        await seedBaseline(store, ["td1", "td2", "td3"]);
+        const before = { ...store.read(OWNER).todoUpdatedAt };
+
+        render(wrap(data));
+        await waitFor(() => expect(screen.getByTestId("positions")).toHaveTextContent("td1:0,td2:1,td3:5"));
+
+        advance(new Date("2026-08-12T00:10:00.000Z"));
+        await act(async () => screen.getByText("reorder").click());
+        await waitFor(() => expect(screen.getByTestId("positions")).toHaveTextContent("td1:0,td2:1,td3:2"));
+        await waitFor(() => expect(store.read(OWNER).todoUpdatedAt.td3).not.toBe(before.td3));
+
+        const after = store.read(OWNER).todoUpdatedAt;
+        expect(after.td1).toBe(before.td1);
+        expect(after.td2).toBe(before.td2);
+        expect(store.read(OWNER).todos.td3.position).toBe(2);
+    });
+
+    it("drops a batch queued behind a failed one instead of resending the failed edit", async () => {
+        const { data, store } = stagedData();
+        await seedCollections(data, { todos: [todo("td1", "Original", { description: "Original notes" })] });
+        render(wrap(data));
+        await waitFor(() => expect(screen.getByTestId("title")).toHaveTextContent("Original"));
+
+        const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+        const gate = deferred<boolean>();
+        const apply = vi.spyOn(data, "applyTodoChanges").mockImplementationOnce(async () => {
+            await gate.promise;
+            throw new Error("Unable to save");
+        });
+
+        // A: the title edit whose batch is held open and then fails.
+        await act(async () => screen.getByText("update").click());
+        await waitFor(() => expect(apply).toHaveBeenCalledTimes(1));
+        // B: a second edit queued behind A before it settles.
+        await act(async () => screen.getByText("edit-notes").click());
+        expect(apply).toHaveBeenCalledTimes(1);
+
+        await act(async () => { gate.resolve(true); });
+        await waitFor(() => expect(screen.getByTestId("title")).toHaveTextContent("Original"));
+
+        // The queued batch was dropped: A's title never travelled again.
+        expect(apply).toHaveBeenCalledTimes(1);
+        expect(screen.getByTestId("description")).toHaveTextContent("Original notes");
+        const stored = store.read(OWNER).todos.td1;
+        expect(stored.title).toBe("Original");
+        expect(stored.description).toBe("Original notes");
+        warn.mockRestore();
+    });
+
+    it("rejects a delete queued behind a failed batch and leaves its linked task alone", async () => {
+        const { data, store } = stagedData();
+        const task = (await data.createTask("Linked task", 1)).value;
+        await seedCollections(data, { todos: [{ ...todo("td1", "Original"), currentTaskId: task.id }] });
+        const archive = vi.spyOn(data, "archiveTask");
+        const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+        const gate = deferred<boolean>();
+        const apply = vi.spyOn(data, "applyTodoChanges").mockImplementationOnce(async () => {
+            await gate.promise;
+            throw new Error("Unable to save");
+        });
+        render(wrapIntegration(data));
+        await waitFor(() => expect(screen.getByTestId("todo-link")).toHaveTextContent(task.id));
+
+        // A: the title edit whose batch is held open and then fails.
+        await act(async () => screen.getByText("update-todo").click());
+        await waitFor(() => expect(apply).toHaveBeenCalledTimes(1));
+        // B: the awaited delete queued behind A before it settles.
+        await act(async () => screen.getByText("delete-todo").click());
+        expect(apply).toHaveBeenCalledTimes(1);
+
+        await act(async () => { gate.resolve(true); });
+        // The delete rejects with the discarding error instead of archiving.
+        await waitFor(() => expect(screen.getByTestId("action-error")).toHaveTextContent("Save discarded after an earlier failure"));
+        expect(apply).toHaveBeenCalledTimes(1);
+        expect(archive).not.toHaveBeenCalled();
+        expect(store.read(OWNER).todos.td1).toMatchObject({ title: "Original" });
+        warn.mockRestore();
+    });
+
+    it("keeps the current list when a reload read fails", async () => {
+        const { data, store } = stagedData();
+        await seedCollections(data, { todos: [todo("td1", "Mine")] });
+        render(wrap(data));
+        await waitFor(() => expect(screen.getByTestId("title")).toHaveTextContent("Mine"));
+
+        const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+        const load = vi.spyOn(data, "loadTodos").mockRejectedValueOnce(new Error("offline"));
+        // A store write bumps the revision; the reload's read fails.
+        await act(async () => {
+            await store.update(OWNER, (current) => ({ ...current, todos: { ...current.todos, td2: todo("td2", "Synced") } }));
+        });
+        await waitFor(() => expect(load).toHaveBeenCalled());
+        expect(screen.getByTestId("count")).toHaveTextContent("1");
+        expect(screen.getByTestId("title")).toHaveTextContent("Mine");
+        expect(warn).toHaveBeenCalledWith("[Todo] failed to load to-dos", expect.any(Error));
+        warn.mockRestore();
+    });
+
+    it("drops the failed edit when the recovery read also fails", async () => {
+        const data = new BrokenTodoRecoveryData(makeAppState());
+        await seedCollections(data, { todos: [todo("td1", "Original", { description: "Original notes" })] });
+        const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+        const apply = vi.spyOn(data, "applyTodoChanges").mockImplementationOnce(async () => {
+            // Only the recovery read that follows this failure fails.
+            data.failNextLoads = 1;
+            throw new Error("Unable to save");
+        });
+        render(wrap(data));
+        await waitFor(() => expect(screen.getByTestId("title")).toHaveTextContent("Original"));
+
+        await act(async () => screen.getByText("update").click());
+        await waitFor(() => expect(data.failNextLoads).toBe(0));
+        // The failed title edit left the screen even though no stored copy arrived.
+        expect(screen.getByTestId("title")).toHaveTextContent("Original");
+        expect(apply).toHaveBeenCalledTimes(1);
+
+        // A later unrelated edit sends only itself.
+        await act(async () => screen.getByText("edit-notes").click());
+        await waitFor(() => expect(screen.getByTestId("description")).toHaveTextContent("Updated"));
+        expect(apply).toHaveBeenCalledTimes(2);
+        const [later] = apply.mock.calls[1];
+        expect(later.todos?.patch?.map((change) => change.id)).toEqual(["td1"]);
+        expect(later.todos?.patch?.[0]?.fields).not.toHaveProperty("title");
+        expect(data.store.todos.find((row) => row.id === "td1")?.title).toBe("Original");
+        warn.mockRestore();
+    });
+});
+
 describe("to-do start occupation", () => {
     it.each(["Work", "ShortBreak"] as const)("joins work or refuses a break from the to-do path: %s", async kind => {
         const data = new InMemoryDataAccess(makeAppState());
@@ -287,7 +568,7 @@ describe("to-do start occupation", () => {
         if (kind === "Work") await data.startWorkTimer();
         else await data.startBreakTimer();
         const original = data.store.state.timer!;
-        await data.saveTodos([todo("td1", "Second path")], []);
+        await seedCollections(data, { todos: [todo("td1", "Second path")] });
         render(wrapIntegration(data));
         await waitFor(() => expect(screen.getByTestId("timer-task")).toHaveTextContent(running.id));
         await act(async () => screen.getByText("start-todo").click());

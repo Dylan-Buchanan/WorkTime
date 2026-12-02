@@ -186,14 +186,16 @@ export class LocalStagingStore {
      * falls back to the single-context path.
      *
      * `origin` defaults to `"local"`; the sync coordinator passes `"sync"` for
-     * its own merge/commit writes so the pending badge can ignore them.
+     * its own merge/commit writes so the pending badge can ignore them. A
+     * mutation that returns the identical `current` record is a no-op: nothing
+     * is persisted and no subscriber is notified.
      */
     async update(
         ownerId: string,
         mutate: (current: StagedOwnerRecord) => StagedOwnerRecord,
         options?: StoreUpdateOptions,
     ): Promise<StagedOwnerRecord> {
-        const persisted = await this.withOwnerLock(ownerId, () => {
+        const outcome = await this.withOwnerLock(ownerId, () => {
             const current = this.read(ownerId);
             const next = mutate(current);
             if (next.ownerId !== ownerId) {
@@ -209,6 +211,10 @@ export class LocalStagingStore {
                     `Staging record for owner "${ownerId}" exceeds the maximum of ${MAX_PENDING_COMPLETIONS} pending completions`,
                 );
             }
+            // An identity result is a no-op: the plan that produced it became
+            // empty after the caller's out-of-lock pre-check, so writing would
+            // bump `revision` and notify subscribers for nothing.
+            if (next === current) return { record: current, wrote: false };
             const stored: StagedOwnerRecord = {
                 ...next,
                 ownerId,
@@ -225,10 +231,10 @@ export class LocalStagingStore {
                     }`,
                 );
             }
-            return stored;
+            return { record: stored, wrote: true };
         });
-        this.notify(ownerId, options?.origin ?? "local");
-        return persisted;
+        if (outcome.wrote) this.notify(ownerId, options?.origin ?? "local");
+        return outcome.record;
     }
 
     /**
@@ -326,7 +332,7 @@ export class LocalStagingStore {
      * mutation itself runs exactly once because the fallback only applies when
      * the manager is absent, not when its callback rejects.
      */
-    private async withOwnerLock(ownerId: string, run: () => StagedOwnerRecord): Promise<StagedOwnerRecord> {
+    private async withOwnerLock<R>(ownerId: string, run: () => R): Promise<R> {
         const manager = typeof navigator !== "undefined" ? navigator.locks : undefined;
         if (!manager || typeof manager.request !== "function") return run();
         return manager.request(`${stagingKey(ownerId)}:lock`, async () => run());

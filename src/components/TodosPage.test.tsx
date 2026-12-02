@@ -10,6 +10,7 @@ import { SyncProvider } from "../state/SyncContext";
 import { TauriCloseProvider } from "../state/TauriCloseContext";
 import { TodoProvider } from "../state/TodoContext";
 import { makeAppState } from "../test/mockTauri";
+import { seedCollections } from "../test/seedCollections";
 
 const OWNER = "todo-page-owner";
 
@@ -78,12 +79,12 @@ describe("TodosPage", () => {
 
     it("groups active to-dos by local due-date bucket", async () => {
         const data = new InMemoryDataAccess(makeAppState());
-        await data.saveTodos([
+        await seedCollections(data, { todos: [
             todo("Overdue item", dateOffset(-1)),
             todo("Today item", dateOffset(0), { position: 1 }),
             todo("Upcoming item", dateOffset(1), { position: 2 }),
             todo("No date item", null, { position: 3 }),
-        ], []);
+        ] });
 
         render(wrap(data));
         await screen.findByText("Overdue item");
@@ -97,7 +98,7 @@ describe("TodosPage", () => {
         const data = new InMemoryDataAccess(makeAppState());
         const today = new Date();
         const todayDate = localDateKey(today) as Todo["dueDate"];
-        await data.saveTodos([todo("Recurring", todayDate, { rule: { type: "weekly", weekdays: [today.getDay()] } })], []);
+        await seedCollections(data, { todos: [todo("Recurring", todayDate, { rule: { type: "weekly", weekdays: [today.getDay()] } })] });
         const user = userEvent.setup();
 
         render(wrap(data));
@@ -122,7 +123,7 @@ describe("TodosPage", () => {
         const nextWeekday = (currentWeekday + 1) % 7;
         const weekdayLabels = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
         const currentDate = localDateKey(today) as Todo["dueDate"];
-        await data.saveTodos([todo("Editable recurring", currentDate, { rule: { type: "weekly", weekdays: [currentWeekday] } })], []);
+        await seedCollections(data, { todos: [todo("Editable recurring", currentDate, { rule: { type: "weekly", weekdays: [currentWeekday] } })] });
         const user = userEvent.setup();
 
         render(wrap(data));
@@ -171,7 +172,7 @@ describe("TodosPage", () => {
 
     it("edits an existing one-off to-do through the calendar", async () => {
         const data = new InMemoryDataAccess(makeAppState());
-        await data.saveTodos([todo("Stored date", "2026-03-04")], []);
+        await seedCollections(data, { todos: [todo("Stored date", "2026-03-04")] });
         const user = userEvent.setup();
         render(wrap(data));
         await screen.findByText("Stored date");

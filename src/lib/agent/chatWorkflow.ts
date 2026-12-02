@@ -74,7 +74,9 @@ function createProposal(create: ChatCreateOutput, selectedProjectId: string, sel
 function habitContext(habits: readonly Habit[], completions: readonly HabitCompletion[]) {
     return habits
         .filter((habit) => !habit.isArchived)
-        .sort((left, right) => left.position - right.position || left.id.localeCompare(right.id))
+        .sort((left, right) => left.position - right.position
+            || left.createdAt.localeCompare(right.createdAt)
+            || left.id.localeCompare(right.id))
         .map((habit) => {
             const buckets = completions
                 .filter((completion) => completion.habitId === habit.id)

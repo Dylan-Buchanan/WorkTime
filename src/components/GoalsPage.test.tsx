@@ -18,6 +18,7 @@ import type { GoalMetric, Habit, Project } from "../state/types";
 import type { LocalDateKey } from "../lib/todos/types";
 import type { DeckPlan } from "../lib/goals/deck/types";
 import { serializeGoalSet } from "../lib/goals/goalSetFile";
+import { seedCollections } from "../test/seedCollections";
 import {
     buildArchivedTrackerFixture,
     buildCheckInHistoryFixture,
@@ -92,7 +93,7 @@ function railOrder() {
 async function oneTracker() {
     const data = new InMemoryDataAccess(makeAppState());
     const tracker = buildGoalTrackerFixture();
-    await data.saveGoals([tracker], [], []);
+    await seedCollections(data, { goalTrackers: [tracker] });
     return { data, tracker };
 }
 function project(overrides: Partial<Project> = {}): Project {
@@ -256,7 +257,7 @@ describe("GoalsPage", () => {
 
     it("shows a distinct empty state when every tracker is archived", async () => {
         const data = new InMemoryDataAccess(makeAppState());
-        await data.saveGoals([buildArchivedTrackerFixture()], [], []);
+        await seedCollections(data, { goalTrackers: [buildArchivedTrackerFixture()] });
         await mount(data);
         expect(screen.getByRole("heading", { name: "No active trackers" })).toBeInTheDocument();
         expect(screen.getByText(/Every tracker you have is archived/)).toBeInTheDocument();
@@ -271,11 +272,11 @@ describe("GoalsPage", () => {
         const work = buildGoalTrackerFixture({ color: "#123456" });
         const life = buildGoalTrackerFixture({ id: "life", name: "Life", sortOrder: 1, lastBuiltPeriodStart: "2026-10-04" });
         const archived = buildArchivedTrackerFixture({ sortOrder: 2 });
-        await data.saveGoals([work, life, archived], [
+        await seedCollections(data, { goalTrackers: [work, life, archived], goals: [
             buildGoalFixture({ id: "active", trackerId: work.id }),
             buildGoalFixture({ id: "achieved", trackerId: work.id, lifecycle: "achieved" }),
             buildGoalFixture({ id: "dropped", trackerId: work.id, lifecycle: "dropped" }),
-        ], []);
+        ] });
         localStorage.setItem(GOAL_UI_STORAGE_KEY, JSON.stringify({ selectedTrackerId: archived.id, expandedGoalIds: {} }));
         const { user } = await mount(data, "2026-10-20");
         const navigation = screen.getByRole("navigation", { name: "Trackers" });
@@ -304,7 +305,7 @@ describe("GoalsPage", () => {
         const data = new InMemoryDataAccess(makeAppState());
         const work = buildGoalTrackerFixture();
         const life = buildGoalTrackerFixture({ id: "life", name: "Life", sortOrder: 1 });
-        await data.saveGoals([work, life], [buildGoalFixture({ trackerId: work.id })], []);
+        await seedCollections(data, { goalTrackers: [work, life], goals: [buildGoalFixture({ trackerId: work.id })] });
         const { user } = await mount(data, "2026-10-20");
         const main = screen.getByRole("main");
         await user.click(screen.getByRole("button", { name: "Check in · October 2026" }));
@@ -328,7 +329,7 @@ describe("GoalsPage", () => {
         const first = buildGoalTrackerFixture();
         const selected = buildGoalTrackerFixture({ id: "selected", name: "Selected", sortOrder: 1 });
         const next = buildGoalTrackerFixture({ id: "next", name: "Next", sortOrder: 2 });
-        await data.saveGoals([first, selected, next, buildArchivedTrackerFixture()], [], []);
+        await seedCollections(data, { goalTrackers: [first, selected, next, buildArchivedTrackerFixture()] });
         const { user } = await mount(data);
         await user.click(trackerRow(selected.name));
         await user.click(screen.getByRole("checkbox", { name: "Show archived (1)" }));
@@ -347,7 +348,7 @@ describe("GoalsPage", () => {
         const data = new InMemoryDataAccess(makeAppState());
         const work = buildGoalTrackerFixture();
         const life = buildGoalTrackerFixture({ id: "life", name: "Life", sortOrder: 1 });
-        await data.saveGoals([work, life], [], []);
+        await seedCollections(data, { goalTrackers: [work, life] });
         const { user } = await mount(data);
         const trigger = screen.getByRole("button", { name: "Trackers" });
         const open = async () => {
@@ -456,7 +457,7 @@ describe("GoalsPage", () => {
     it("follows a project rename in the header chip and keeps a dangling tracker link missing", async () => {
         const data = new InMemoryDataAccess(makeAppState());
         const tracker = buildGoalTrackerFixture({ projectId: "project-1" });
-        await data.saveGoals([tracker], [], []);
+        await seedCollections(data, { goalTrackers: [tracker] });
         await data.savePMState(pmState([project()]));
         const first = await mount(data, "2026-10-20");
         await waitFor(() => expect(first.container.querySelector('[data-goals-slot="tracker-project"]')).toHaveTextContent("Deep Work"));
@@ -467,7 +468,7 @@ describe("GoalsPage", () => {
         await waitFor(() => expect(second.container.querySelector('[data-goals-slot="tracker-project"]')).toHaveTextContent("Deep Work Renamed"));
         second.unmount();
 
-        await data.saveGoals([{ ...tracker, projectId: "project-gone" }], [], []);
+        await seedCollections(data, { goalTrackers: [{ ...tracker, projectId: "project-gone" }] });
         const third = await mount(data, "2026-10-20");
         await waitFor(() => expect(third.container.querySelector('[data-goals-slot="tracker-project"]')).toHaveTextContent("Linked project is missing"));
         expect(screen.queryByRole("alert")).not.toBeInTheDocument();
@@ -498,7 +499,10 @@ describe("GoalsPage", () => {
         const data = new InMemoryDataAccess(makeAppState());
         const tracker = buildGoalTrackerFixture({ projectId: "project-1", lastBuiltPeriodStart: "2026-10-04" });
         const goal = buildGoalFixture({ id: "goal-linked", trackerId: tracker.id, title: "Ship the release", projectLink: { mode: "project", projectId: "project-1" } });
-        await data.saveGoals([tracker], [goal], []);
+        await seedCollections(data, { goalTrackers: [tracker], goals: [goal] });
+        // The goal row as the batch write boundary stored it, to prove the
+        // tracker edit leaves it verbatim.
+        const seededGoal = (await data.loadGoals()).goals[0];
         await data.savePMState(pmState([project(), project({ id: "project-2", name: "Admin", sortOrder: 1 })]));
         const { user, container } = await mount(data, "2026-10-20");
         const row = screen.getByLabelText(goal.title);
@@ -512,7 +516,7 @@ describe("GoalsPage", () => {
         await waitFor(async () => expect((await data.loadGoals()).trackers[0].projectId).toBe("project-2"));
 
         const saved = await data.loadGoals();
-        expect(saved.goals[0]).toEqual(goal);
+        expect(saved.goals[0]).toEqual(seededGoal);
         expect(saved.trackers[0].lastBuiltPeriodStart).toBe("2026-10-04");
         const deviatingRow = screen.getByLabelText(goal.title);
         expect(within(deviatingRow).getByText("Deep Work")).toBeInTheDocument();
@@ -523,7 +527,7 @@ describe("GoalsPage", () => {
     it("keeps showing an archived linked project in the tracker chip", async () => {
         const data = new InMemoryDataAccess(makeAppState());
         const tracker = buildGoalTrackerFixture({ projectId: "project-1" });
-        await data.saveGoals([tracker], [], []);
+        await seedCollections(data, { goalTrackers: [tracker] });
         await data.savePMState(pmState([project({ isArchived: true })]));
         const { container } = await mount(data, "2026-10-20");
 
@@ -536,7 +540,7 @@ describe("GoalsPage", () => {
         const future = buildGoalTrackerFixture({ id: "future", name: "Future", cadenceAnchorAt: "2099-01-04", sortOrder: 0 });
         const past = buildGoalTrackerFixture({ id: "past", name: "Past", sortOrder: 1 });
         const goal = buildGoalFixture({ trackerId: future.id });
-        await data.saveGoals([future, past], [goal], []);
+        await seedCollections(data, { goalTrackers: [future, past], goals: [goal] });
         const { user, container } = await mount(data);
         expect(screen.getByText("Every 2 weeks on Sunday")).toBeInTheDocument();
         expect(screen.getByText(/No open period. First period starts on/)).toHaveTextContent("2099-01-04");
@@ -576,7 +580,7 @@ describe("GoalsPage", () => {
     it("edits a goal and its manual metric, validates values, and stops tracking on save", async () => {
         const { data, tracker } = await oneTracker();
         const goal = buildGoalFixture({ trackerId: tracker.id });
-        await data.saveGoals([tracker], [goal], []);
+        await seedCollections(data, { goalTrackers: [tracker], goals: [goal] });
         const { user } = await mount(data);
         await user.click(screen.getByRole("button", { name: "Edit goal" }));
         await user.clear(screen.getByRole("textbox", { name: "Name" }));
@@ -610,8 +614,8 @@ describe("GoalsPage", () => {
     it("opens the connect wizard from the editor without closing the editor", async () => {
         const { data, tracker } = await oneTracker();
         const goal = buildGoalFixture({ trackerId: tracker.id });
-        await data.saveGoals([tracker], [goal], []);
-        await data.saveHabits([habit("habit-read", { name: "Read" })], []);
+        await seedCollections(data, { goalTrackers: [tracker], goals: [goal] });
+        await seedCollections(data, { habits: [habit("habit-read", { name: "Read" })] });
         const { user } = await mount(data, "2026-11-02");
         await user.click(screen.getByRole("button", { name: "Edit goal" }));
         const editor = screen.getByRole("form", { name: "Edit goal" });
@@ -628,7 +632,7 @@ describe("GoalsPage", () => {
         const { data, tracker } = await oneTracker();
         const metric: GoalMetric = { label: "Sessions", current: 3, target: 8, unit: "sessions", source: "manual", overridePinned: true };
         const goal = buildGoalFixture({ trackerId: tracker.id, metric });
-        await data.saveGoals([tracker], [goal], []);
+        await seedCollections(data, { goalTrackers: [tracker], goals: [goal] });
         const { user } = await mount(data);
         await user.click(screen.getByRole("button", { name: "Edit goal" }));
         await user.click(screen.getByRole("button", { name: "Stop tracking" }));
@@ -642,7 +646,7 @@ describe("GoalsPage", () => {
         const { data, tracker } = await oneTracker();
         const metric: GoalMetric = { label: "Lifts", current: 4, target: 8, unit: "sessions", source, overridePinned: true };
         const goal = buildGoalFixture({ trackerId: tracker.id, metric });
-        await data.saveGoals([tracker], [goal], []);
+        await seedCollections(data, { goalTrackers: [tracker], goals: [goal] });
         const { user } = await mount(data);
         expect(screen.getByText(`${source === "manual" ? "Manual" : "Auto"} · Override`)).toBeInTheDocument();
         await user.click(screen.getByRole("button", { name: "Edit goal" }));
@@ -663,7 +667,7 @@ describe("GoalsPage", () => {
         const { data, tracker } = await oneTracker();
         const metric: GoalMetric = { label: "Lifts", current: 4, target: 8, unit: "sessions", source: "manual", overridePinned: true };
         const goal = buildGoalFixture({ trackerId: tracker.id, metric });
-        await data.saveGoals([tracker], [goal], []);
+        await seedCollections(data, { goalTrackers: [tracker], goals: [goal] });
         const { user } = await mount(data);
         await user.click(screen.getByRole("button", { name: "Edit goal" }));
         await user.clear(screen.getByLabelText("Target"));
@@ -677,8 +681,8 @@ describe("GoalsPage", () => {
     it("connects a habit end to end from the row affordance", async () => {
         const { data, tracker } = await oneTracker();
         const goal = buildGoalFixture({ trackerId: tracker.id });
-        await data.saveGoals([tracker], [goal], []);
-        await data.saveHabits([habit("habit-read", { name: "Read" })], []);
+        await seedCollections(data, { goalTrackers: [tracker], goals: [goal] });
+        await seedCollections(data, { habits: [habit("habit-read", { name: "Read" })] });
         const { user, container } = await mount(data, "2026-11-02");
         const slot = container.querySelector('[data-goals-slot="goal-metric-connect"]') as HTMLElement;
         await user.click(within(slot).getByRole("button", { name: "Connect a habit" }));
@@ -699,8 +703,8 @@ describe("GoalsPage", () => {
     it("offers Connect a habit in an active goal's empty metric slot", async () => {
         const { data, tracker } = await oneTracker();
         const goal = buildGoalFixture({ trackerId: tracker.id });
-        await data.saveGoals([tracker], [goal], []);
-        await data.saveHabits([habit("habit-read", { name: "Read" })], []);
+        await seedCollections(data, { goalTrackers: [tracker], goals: [goal] });
+        await seedCollections(data, { habits: [habit("habit-read", { name: "Read" })] });
         const { user, container } = await mount(data, "2026-11-02");
         const slot = container.querySelector('[data-goals-slot="goal-metric-connect"]') as HTMLElement;
         expect(slot).toHaveTextContent("No metric · Connect a habit");
@@ -715,8 +719,8 @@ describe("GoalsPage", () => {
     it.each(["achieved", "dropped"] as const)("shows no connect affordance on a %s goal without a metric", async lifecycle => {
         const { data, tracker } = await oneTracker();
         const goal = buildGoalFixture({ trackerId: tracker.id, lifecycle });
-        await data.saveGoals([tracker], [goal], []);
-        await data.saveHabits([habit("habit-read", { name: "Read" })], []);
+        await seedCollections(data, { goalTrackers: [tracker], goals: [goal] });
+        await seedCollections(data, { habits: [habit("habit-read", { name: "Read" })] });
         const { user } = await mount(data, "2026-11-02");
         await user.selectOptions(screen.getByLabelText("Goal status"), lifecycle);
         const row = screen.getByLabelText(goal.title);
@@ -727,8 +731,8 @@ describe("GoalsPage", () => {
     it("opens the wizard from a habit-linked row with its habit checked", async () => {
         const { data, tracker } = await oneTracker();
         const goal = buildGoalFixture({ trackerId: tracker.id, metric: habitMetric({ label: "Read" }) });
-        await data.saveGoals([tracker], [goal], []);
-        await data.saveHabits([habit("habit-read", { name: "Read" })], []);
+        await seedCollections(data, { goalTrackers: [tracker], goals: [goal] });
+        await seedCollections(data, { habits: [habit("habit-read", { name: "Read" })] });
         const { user } = await mount(data, "2026-11-02");
         const row = screen.getByLabelText(goal.title);
         await user.click(await within(row).findByRole("button", { name: "Read: 0 / 6 days · 12 days left" }));
@@ -741,8 +745,8 @@ describe("GoalsPage", () => {
         const { data, tracker } = await oneTracker();
         const metric = habitMetric({ label: "Read" });
         const goal = buildGoalFixture({ trackerId: tracker.id, lifecycle, metric });
-        await data.saveGoals([tracker], [goal], []);
-        await data.saveHabits([habit("habit-read", { name: "Read" })], []);
+        await seedCollections(data, { goalTrackers: [tracker], goals: [goal] });
+        await seedCollections(data, { habits: [habit("habit-read", { name: "Read" })] });
         const { user } = await mount(data, "2026-11-02");
         await user.selectOptions(screen.getByLabelText("Goal status"), lifecycle);
         const row = screen.getByLabelText(goal.title);
@@ -761,7 +765,7 @@ describe("GoalsPage", () => {
     ])("renders a %s row reading without a connect button", async (source, metric) => {
         const { data, tracker } = await oneTracker();
         const goal = buildGoalFixture({ trackerId: tracker.id, metric });
-        await data.saveGoals([tracker], [goal], []);
+        await seedCollections(data, { goalTrackers: [tracker], goals: [goal] });
         const { container } = await mount(data, "2026-11-02");
         const row = screen.getByLabelText(goal.title);
         const line = row.querySelector('[data-goals-slot="goal-metric"]') as HTMLElement;
@@ -774,11 +778,11 @@ describe("GoalsPage", () => {
         const { data, tracker } = await oneTracker();
         const metric = habitMetric({ label: "Read", target: 2 });
         const goal = buildGoalFixture({ trackerId: tracker.id, metric });
-        await data.saveGoals([tracker], [goal], []);
-        await data.saveHabits([habit("habit-read", { name: "Read" })], ["2026-11-01", "2026-11-02"].map(bucket => ({
+        await seedCollections(data, { goalTrackers: [tracker], goals: [goal] });
+        await seedCollections(data, { habits: [habit("habit-read", { name: "Read" })], habitCompletions: ["2026-11-01", "2026-11-02"].map(bucket => ({
             id: `habit-read:${bucket}`, habitId: "habit-read", bucket,
             createdAt: `${bucket}T12:00:00.000Z`, updatedAt: `${bucket}T12:00:00.000Z`,
-        })));
+        })) });
         const { user } = await mount(data, "2026-11-02");
         await user.click(screen.getByRole("button", { name: "Edit goal" }));
         const editor = screen.getByRole("form", { name: "Edit goal" });
@@ -798,8 +802,8 @@ describe("GoalsPage", () => {
     it("keeps a wizard write made while the editor is open and still saves the note", async () => {
         const { data, tracker } = await oneTracker();
         const goal = buildGoalFixture({ trackerId: tracker.id });
-        await data.saveGoals([tracker], [goal], []);
-        await data.saveHabits([habit("habit-read", { name: "Read" })], []);
+        await seedCollections(data, { goalTrackers: [tracker], goals: [goal] });
+        await seedCollections(data, { habits: [habit("habit-read", { name: "Read" })] });
         const { user } = await mount(data, "2026-11-02");
         await user.click(screen.getByRole("button", { name: "Edit goal" }));
         const editor = screen.getByRole("form", { name: "Edit goal" });
@@ -822,8 +826,8 @@ describe("GoalsPage", () => {
         const { data, tracker } = await oneTracker();
         const metric = habitMetric({ target: 14 });
         const goal = buildGoalFixture({ trackerId: tracker.id, metric });
-        await data.saveGoals([tracker], [goal], []);
-        await data.saveHabits([habit("habit-read", { name: "Read" })], []);
+        await seedCollections(data, { goalTrackers: [tracker], goals: [goal] });
+        await seedCollections(data, { habits: [habit("habit-read", { name: "Read" })] });
         const { user } = await mount(data, "2026-11-02");
         await user.click(screen.getByRole("button", { name: "Edit goal" }));
         const editor = screen.getByRole("form", { name: "Edit goal" });
@@ -843,8 +847,8 @@ describe("GoalsPage", () => {
         const { data, tracker } = await oneTracker();
         const metric: GoalMetric = { label: "Pages", current: 3, target: 25, unit: "pages", source: "manual", overridePinned: true };
         const goal = buildGoalFixture({ trackerId: tracker.id, metric });
-        await data.saveGoals([tracker], [goal], []);
-        await data.saveHabits([habit("habit-read", { name: "Read" })], []);
+        await seedCollections(data, { goalTrackers: [tracker], goals: [goal] });
+        await seedCollections(data, { habits: [habit("habit-read", { name: "Read" })] });
         const { user } = await mount(data, "2026-11-02");
         await user.click(screen.getByRole("button", { name: "Edit goal" }));
         const editor = screen.getByRole("form", { name: "Edit goal" });
@@ -868,8 +872,8 @@ describe("GoalsPage", () => {
     ])("has no metric enum controls in the editor with a %s goal", async (_kind, metric) => {
         const { data, tracker } = await oneTracker();
         const goal = buildGoalFixture({ trackerId: tracker.id, metric });
-        await data.saveGoals([tracker], [goal], []);
-        await data.saveHabits([habit("habit-read", { name: "Read" })], []);
+        await seedCollections(data, { goalTrackers: [tracker], goals: [goal] });
+        await seedCollections(data, { habits: [habit("habit-read", { name: "Read" })] });
         const { user } = await mount(data, "2026-11-02");
         await user.click(screen.getByRole("button", { name: "Edit goal" }));
         const editor = screen.getByRole("form", { name: "Edit goal" });
@@ -882,8 +886,8 @@ describe("GoalsPage", () => {
         const { data, tracker } = await oneTracker();
         const metric = habitMetric({ label: "Daily walk", target: 20 });
         const goal = buildGoalFixture({ trackerId: tracker.id, metric });
-        await data.saveGoals([tracker], [goal], []);
-        await data.saveHabits([habit("habit-read", { name: "Daily walk" })], []);
+        await seedCollections(data, { goalTrackers: [tracker], goals: [goal] });
+        await seedCollections(data, { habits: [habit("habit-read", { name: "Daily walk" })] });
         const { user } = await mount(data, "2026-11-02");
         const row = screen.getByLabelText(goal.title);
         const rowHint = within(row).getByText("This cadence can hold at most 14 days.");
@@ -904,8 +908,8 @@ describe("GoalsPage", () => {
         const { data, tracker } = await oneTracker();
         const metric = habitMetric({ label: "Daily walk", target: 20 });
         const goal = buildGoalFixture({ trackerId: tracker.id, metric });
-        await data.saveGoals([tracker], [goal], []);
-        await data.saveHabits([habit("habit-read", { name: "Daily walk" })], []);
+        await seedCollections(data, { goalTrackers: [tracker], goals: [goal] });
+        await seedCollections(data, { habits: [habit("habit-read", { name: "Daily walk" })] });
         const { user } = await mount(data, "2026-11-02");
         const row = screen.getByLabelText(goal.title);
         expect(within(row).getByText("This cadence can hold at most 14 days.")).toBeInTheDocument();
@@ -930,8 +934,8 @@ describe("GoalsPage", () => {
     it("repairs a dangling link from the row through the connect wizard", async () => {
         const { data, tracker } = await oneTracker();
         const goal = buildGoalFixture({ trackerId: tracker.id, metric: habitMetric({ habitId: "habit-gone" }) });
-        await data.saveGoals([tracker], [goal], []);
-        await data.saveHabits([habit("habit-walk", { name: "Daily walk" })], []);
+        await seedCollections(data, { goalTrackers: [tracker], goals: [goal] });
+        await seedCollections(data, { habits: [habit("habit-walk", { name: "Daily walk" })] });
         const { user } = await mount(data, "2026-11-02");
         const row = screen.getByLabelText(goal.title);
         expect(await within(row).findByText("Linked habit is missing")).toBeInTheDocument();
@@ -958,8 +962,8 @@ describe("GoalsPage", () => {
         const { data, tracker } = await oneTracker();
         const original = habitMetric({ habitId: "habit-gone", label: "Old reading", current: 3, unit: "sessions" });
         const goal = buildGoalFixture({ trackerId: tracker.id, metric: original });
-        await data.saveGoals([tracker], [goal], []);
-        await data.saveHabits([habit("habit-walk", { name: "Daily walk" })], []);
+        await seedCollections(data, { goalTrackers: [tracker], goals: [goal] });
+        await seedCollections(data, { habits: [habit("habit-walk", { name: "Daily walk" })] });
         const { user } = await mount(data, "2026-11-02");
         await user.click(await screen.findByRole("button", { name: "Repair link" }));
         const dialog = screen.getByRole("dialog", { name: "Connect a habit" });
@@ -974,7 +978,7 @@ describe("GoalsPage", () => {
     it("offers no dangling repair while habits are still hydrating", async () => {
         const { data, tracker } = await oneTracker();
         const goal = buildGoalFixture({ trackerId: tracker.id, metric: habitMetric({ habitId: "habit-gone" }) });
-        await data.saveGoals([tracker], [goal], []);
+        await seedCollections(data, { goalTrackers: [tracker], goals: [goal] });
         vi.spyOn(data, "loadHabits").mockReturnValue(new Promise<never>(() => {}));
         await mount(data, "2026-11-02");
         const row = screen.getByLabelText(goal.title);
@@ -988,8 +992,8 @@ describe("GoalsPage", () => {
         const { data, tracker } = await oneTracker();
         const original = habitMetric({ label: "Old label", target: 20, unit: "sessions" });
         const goal = buildGoalFixture({ trackerId: tracker.id, metric: original });
-        await data.saveGoals([tracker], [goal], []);
-        await data.saveHabits([habit("habit-read", { name: "Daily walk" })], []);
+        await seedCollections(data, { goalTrackers: [tracker], goals: [goal] });
+        await seedCollections(data, { habits: [habit("habit-read", { name: "Daily walk" })] });
         const { user } = await mount(data, "2026-11-02");
         const row = screen.getByLabelText(goal.title);
         const hint = within(row).getByText("This cadence can hold at most 14 days.");
@@ -1017,8 +1021,8 @@ describe("GoalsPage", () => {
     it("opens target recalculation from the editor hint without discarding the note", async () => {
         const { data, tracker } = await oneTracker();
         const goal = buildGoalFixture({ trackerId: tracker.id, metric: habitMetric({ target: 20 }) });
-        await data.saveGoals([tracker], [goal], []);
-        await data.saveHabits([habit("habit-read", { name: "Daily walk" })], []);
+        await seedCollections(data, { goalTrackers: [tracker], goals: [goal] });
+        await seedCollections(data, { habits: [habit("habit-read", { name: "Daily walk" })] });
         const { user } = await mount(data, "2026-11-02");
         await user.click(screen.getByRole("button", { name: "Edit goal" }));
         const editor = screen.getByRole("form", { name: "Edit goal" });
@@ -1040,8 +1044,8 @@ describe("GoalsPage", () => {
         const { data, tracker } = await oneTracker();
         const metric: GoalMetric = { label: "Pages", current: 0, target: 400, unit: "pages", source, overridePinned: false };
         const goal = buildGoalFixture({ trackerId: tracker.id, metric });
-        await data.saveGoals([tracker], [goal], []);
-        await data.saveHabits([habit("habit-read")], []);
+        await seedCollections(data, { goalTrackers: [tracker], goals: [goal] });
+        await seedCollections(data, { habits: [habit("habit-read")] });
         const { user } = await mount(data, "2026-11-02");
         const row = screen.getByLabelText(goal.title);
         expect(row.querySelector('[data-goals-slot="goal-metric"]')).toHaveTextContent("Pages: 0 / 400 pages");
@@ -1057,11 +1061,11 @@ describe("GoalsPage", () => {
     it("explains an archived row link and recomputes it when saving the same habit", async () => {
         const { data, tracker } = await oneTracker();
         const goal = buildGoalFixture({ trackerId: tracker.id, metric: habitMetric({ label: "Old label", current: 3, target: 6, unit: "sessions" }) });
-        await data.saveGoals([tracker], [goal], []);
-        await data.saveHabits([
+        await seedCollections(data, { goalTrackers: [tracker], goals: [goal] });
+        await seedCollections(data, { habits: [
             habit("habit-read", { name: "Read", isArchived: true }),
             habit("habit-old", { name: "Other archived", isArchived: true, position: 1 }),
-        ], []);
+        ] });
         const { user } = await mount(data, "2026-11-02");
         const row = screen.getByLabelText(goal.title);
         await user.click(within(row).getByRole("button", { name: /Old label:/ }));
@@ -1083,7 +1087,7 @@ describe("GoalsPage", () => {
         const metric: GoalMetric = { label: "Pages", current: 0, target: 400, unit: "pages", source: "manual", overridePinned: false };
         const goal = buildGoalFixture({ trackerId: tracker.id, metric });
         const other = buildGoalFixture({ id: "goal-other", trackerId: tracker.id, title: "Another goal", sortOrder: 1 });
-        await data.saveGoals([tracker], [goal, other], []);
+        await seedCollections(data, { goalTrackers: [tracker], goals: [goal, other] });
         const { user } = await mount(data, "2026-11-02");
         await user.click(within(screen.getByLabelText(goal.title)).getByRole("button", { name: "Edit goal" }));
         const editor = screen.getByRole("form", { name: "Edit goal" });
@@ -1100,8 +1104,8 @@ describe("GoalsPage", () => {
         const { data, tracker } = await oneTracker();
         const original = habitMetric({ habitId: "habit-gone" });
         const goal = buildGoalFixture({ trackerId: tracker.id, metric: original, lifecycle });
-        await data.saveGoals([tracker], [goal], []);
-        await data.saveHabits([habit("habit-walk", { name: "Walk" })], []);
+        await seedCollections(data, { goalTrackers: [tracker], goals: [goal] });
+        await seedCollections(data, { habits: [habit("habit-walk", { name: "Walk" })] });
         const { user } = await mount(data, "2026-11-02");
         await user.selectOptions(screen.getByLabelText("Goal status"), lifecycle);
         await user.click(within(screen.getByLabelText(goal.title)).getByRole("button", { name: "Repair link" }));
@@ -1120,7 +1124,7 @@ describe("GoalsPage", () => {
     it("shows a quiet missing-habit note instead of a zero reading on a broken link", async () => {
         const { data, tracker } = await oneTracker();
         const goal = buildGoalFixture({ trackerId: tracker.id, metric: habitMetric({ habitId: "habit-gone" }) });
-        await data.saveGoals([tracker], [goal], []);
+        await seedCollections(data, { goalTrackers: [tracker], goals: [goal] });
         await mount(data, "2026-11-02");
         const row = screen.getByLabelText(goal.title);
         expect(await within(row).findByText("Linked habit is missing")).toBeInTheDocument();
@@ -1131,8 +1135,8 @@ describe("GoalsPage", () => {
     it("never shows a zero reading while the habits provider is still hydrating", async () => {
         const { data, tracker } = await oneTracker();
         const goal = buildGoalFixture({ trackerId: tracker.id, metric: habitMetric({ target: 12 }) });
-        await data.saveGoals([tracker], [goal], []);
-        await data.saveHabits([habit("habit-read", { name: "Read" })], []);
+        await seedCollections(data, { goalTrackers: [tracker], goals: [goal] });
+        await seedCollections(data, { habits: [habit("habit-read", { name: "Read" })] });
         vi.spyOn(data, "loadHabits").mockReturnValue(new Promise<never>(() => {}));
         await mount(data, "2026-11-02");
         const row = screen.getByLabelText(goal.title);
@@ -1143,8 +1147,8 @@ describe("GoalsPage", () => {
     it("renders a project link and a habit reading as two separate links", async () => {
         const { data, tracker } = await oneTracker();
         const goal = buildGoalFixture({ trackerId: tracker.id, projectLink: { mode: "project", projectId: "project-1" }, metric: habitMetric({ target: 3 }) });
-        await data.saveGoals([tracker], [goal], []);
-        await data.saveHabits([habit("habit-read", { name: "Read" })], []);
+        await seedCollections(data, { goalTrackers: [tracker], goals: [goal] });
+        await seedCollections(data, { habits: [habit("habit-read", { name: "Read" })] });
         await data.savePMState({
             projects: { "project-1": project() },
             tasks: {},
@@ -1165,7 +1169,7 @@ describe("GoalsPage", () => {
         const same = buildGoalFixture({ id: "goal-same", trackerId: tracker.id, title: "Same override", sortOrder: 1, projectLink: { mode: "project", projectId: "project-1" } });
         const other = buildGoalFixture({ id: "goal-other", trackerId: tracker.id, title: "Other override", sortOrder: 2, projectLink: { mode: "project", projectId: "project-2" } });
         const none = buildGoalFixture({ id: "goal-none", trackerId: tracker.id, title: "No project", sortOrder: 3, projectLink: { mode: "none" } });
-        await data.saveGoals([tracker], [inherited, same, other, none], []);
+        await seedCollections(data, { goalTrackers: [tracker], goals: [inherited, same, other, none] });
         await data.savePMState(pmState([project(), project({ id: "project-2", name: "Admin", sortOrder: 1 })]));
         await mount(data, "2026-10-20");
 
@@ -1184,7 +1188,7 @@ describe("GoalsPage", () => {
         const tracker = buildGoalTrackerFixture();
         const inherited = buildGoalFixture({ id: "goal-inherit", trackerId: tracker.id, title: "Inherited", sortOrder: 0, projectLink: { mode: "inherit" } });
         const override = buildGoalFixture({ id: "goal-override", trackerId: tracker.id, title: "Override", sortOrder: 1, projectLink: { mode: "project", projectId: "project-1" } });
-        await data.saveGoals([tracker], [inherited, override], []);
+        await seedCollections(data, { goalTrackers: [tracker], goals: [inherited, override] });
         await data.savePMState(pmState([project()]));
         await mount(data, "2026-10-20");
 
@@ -1195,11 +1199,11 @@ describe("GoalsPage", () => {
     it("counts an archived linked habit's completions and names it in the editor summary", async () => {
         const { data, tracker } = await oneTracker();
         const goal = buildGoalFixture({ trackerId: tracker.id, metric: habitMetric({ label: "Read" }) });
-        await data.saveGoals([tracker], [goal], []);
-        await data.saveHabits([habit("habit-read", { name: "Read", isArchived: true })], [{
+        await seedCollections(data, { goalTrackers: [tracker], goals: [goal] });
+        await seedCollections(data, { habits: [habit("habit-read", { name: "Read", isArchived: true })], habitCompletions: [{
             id: "archived-completion", habitId: "habit-read", bucket: "2026-11-01",
             createdAt: "2026-11-01T12:00:00.000Z", updatedAt: "2026-11-01T12:00:00.000Z",
-        }]);
+        }] });
         const { user } = await mount(data, "2026-11-02");
         const row = screen.getByLabelText(goal.title);
         expect(await within(row).findByText("Read: 1 / 6 days · 12 days left")).toBeInTheDocument();
@@ -1213,8 +1217,8 @@ describe("GoalsPage", () => {
         const { data, tracker } = await oneTracker();
         const metric = habitMetric({ label: "Read", habitId: "habit-gone" });
         const goal = buildGoalFixture({ trackerId: tracker.id, metric });
-        await data.saveGoals([tracker], [goal], []);
-        await data.saveHabits([habit("habit-read", { name: "Read 20 minutes" })], []);
+        await seedCollections(data, { goalTrackers: [tracker], goals: [goal] });
+        await seedCollections(data, { habits: [habit("habit-read", { name: "Read 20 minutes" })] });
         const { user } = await mount(data, "2026-11-02");
         await user.click(screen.getByRole("button", { name: "Edit goal" }));
         const editor = screen.getByRole("form", { name: "Edit goal" });
@@ -1231,11 +1235,11 @@ describe("GoalsPage", () => {
         const data = new InMemoryDataAccess(makeAppState());
         const work = buildGoalTrackerFixture();
         const life = buildGoalTrackerFixture({ id: "life", name: "Life", sortOrder: 1 });
-        await data.saveGoals([work, life], [
+        await seedCollections(data, { goalTrackers: [work, life], goals: [
             buildGoalFixture({ id: "goal-work", trackerId: work.id, title: "Work goal" }),
             buildGoalFixture({ id: "goal-life", trackerId: life.id, title: "Life goal", sortOrder: 1 }),
-        ], []);
-        await data.saveHabits([habit("habit-read", { name: "Read" })], []);
+        ] });
+        await seedCollections(data, { habits: [habit("habit-read", { name: "Read" })] });
         const { user } = await mount(data, "2026-11-02");
         await user.click(within(screen.getByLabelText("Work goal")).getByRole("button", { name: "Connect a habit" }));
         expect(screen.getByRole("dialog", { name: "Connect a habit" })).toBeInTheDocument();
@@ -1247,7 +1251,8 @@ describe("GoalsPage", () => {
         const { data, tracker } = await oneTracker();
         const goal = buildGoalFixture({ trackerId: tracker.id });
         const checkIn = buildGoalCheckInFixture({ goalId: goal.id });
-        await data.saveGoals([tracker], [goal], [checkIn]);
+        await seedCollections(data, { goalTrackers: [tracker], goals: [goal], goalCheckIns: [checkIn] });
+        const seededCheckIn = (await data.loadGoals()).checkIns[0];
         const { user } = await mount(data);
         const achieve = screen.getByRole("button", { name: "Achieve" });
         expect(achieve).toHaveClass("border-emerald-700");
@@ -1268,7 +1273,7 @@ describe("GoalsPage", () => {
         await user.click(screen.getByRole("button", { name: "Reactivate" }));
         await user.selectOptions(screen.getByLabelText("Goal status"), "active");
         await waitFor(async () => expect((await data.loadGoals()).goals[0].lifecycle).toBe("active"));
-        expect((await data.loadGoals()).checkIns).toEqual([checkIn]);
+        expect((await data.loadGoals()).checkIns).toEqual([seededCheckIn]);
     });
 
     it("renders colored lifecycle pills for active, achieved, and dropped goals", async () => {
@@ -1276,7 +1281,7 @@ describe("GoalsPage", () => {
         const active = buildGoalFixture({ id: "goal-active", trackerId: tracker.id, title: "Active goal", sortOrder: 0 });
         const achieved = buildGoalFixture({ id: "goal-achieved", trackerId: tracker.id, title: "Achieved goal", sortOrder: 1, lifecycle: "achieved", achievedAt: "2026-10-12T12:00:00.000Z" });
         const dropped = buildGoalFixture({ id: "goal-dropped", trackerId: tracker.id, title: "Dropped goal", sortOrder: 2, lifecycle: "dropped", droppedAt: "2026-10-20T12:00:00.000Z" });
-        await data.saveGoals([tracker], [active, achieved, dropped], []);
+        await seedCollections(data, { goalTrackers: [tracker], goals: [active, achieved, dropped] });
         const { user } = await mount(data);
         await user.selectOptions(screen.getByLabelText("Goal status"), "all");
         const pill = (title: string) => within(screen.getByLabelText(title)).getByText(/^(Active|Achieved|Dropped)$/);
@@ -1293,7 +1298,7 @@ describe("GoalsPage", () => {
         const first = buildGoalFixture({ id: "a", trackerId: tracker.id, title: "First", sortOrder: 0 });
         const hidden = buildGoalFixture({ id: "b", trackerId: tracker.id, title: "Hidden", sortOrder: 1, lifecycle: "dropped" });
         const last = buildGoalFixture({ id: "c", trackerId: tracker.id, title: "Last", sortOrder: 2 });
-        await data.saveGoals([tracker], [first, hidden, last], []);
+        await seedCollections(data, { goalTrackers: [tracker], goals: [first, hidden, last] });
         await mount(data);
         expect(screen.getByRole("button", { name: "Reorder First" })).toBeInTheDocument();
         await act(async () => { drag.goals!({ active: { id: first.id }, over: { id: last.id } } as DragEndEvent); });
@@ -1308,7 +1313,7 @@ describe("GoalsPage", () => {
         const data = new InMemoryDataAccess(makeAppState());
         const work = buildGoalTrackerFixture({ id: "tracker-work", name: "Work", sortOrder: 0 });
         const life = buildGoalTrackerFixture({ id: "tracker-life", name: "Life", sortOrder: 1 });
-        await data.saveGoals([work, life], [], []);
+        await seedCollections(data, { goalTrackers: [work, life] });
         const { user } = await mount(data);
         expect(railOrder()).toEqual(["Work", "Life"]);
         // jsdom has no layout, so give each row a vertical rect; the keyboard
@@ -1337,12 +1342,37 @@ describe("GoalsPage", () => {
         expect(JSON.parse(localStorage.getItem(GOAL_UI_STORAGE_KEY)!).selectedTrackerId).toBe(work.id);
     });
 
+    it("orders equal tracker positions by creation time and then by id", async () => {
+        const data = new InMemoryDataAccess(makeAppState());
+        const later = buildGoalTrackerFixture({ id: "tracker-b-later", name: "Later", sortOrder: 0, createdAt: "2026-11-02T00:00:00.000Z" });
+        const earlierZ = buildGoalTrackerFixture({ id: "tracker-z-earlier", name: "Earlier Z", sortOrder: 0, createdAt: "2026-11-01T00:00:00.000Z" });
+        const earlierA = buildGoalTrackerFixture({ id: "tracker-a-earlier", name: "Earlier A", sortOrder: 0, createdAt: "2026-11-01T00:00:00.000Z" });
+        await seedCollections(data, { goalTrackers: [later, earlierZ, earlierA] });
+        await mount(data);
+
+        expect(railOrder()).toEqual(["Earlier A", "Earlier Z", "Later"]);
+    });
+
+    it("orders equal goal positions by creation time and then by id", async () => {
+        const data = new InMemoryDataAccess(makeAppState());
+        const tracker = buildGoalTrackerFixture();
+        const later = buildGoalFixture({ id: "goal-a-later", trackerId: tracker.id, title: "Alpha", sortOrder: 0, createdAt: "2026-11-02T00:00:00.000Z" });
+        const earlierZ = buildGoalFixture({ id: "goal-z-earlier", trackerId: tracker.id, title: "Zulu", sortOrder: 0, createdAt: "2026-11-01T00:00:00.000Z" });
+        const earlierA = buildGoalFixture({ id: "goal-b-earlier", trackerId: tracker.id, title: "Bravo", sortOrder: 0, createdAt: "2026-11-01T00:00:00.000Z" });
+        await seedCollections(data, { goalTrackers: [tracker], goals: [later, earlierZ, earlierA] });
+        await mount(data);
+
+        const list = screen.getByLabelText("Goals list");
+        expect(within(list).getAllByRole("heading", { level: 3 }).map(heading => heading.textContent))
+            .toEqual(["Bravo", "Zulu", "Alpha"]);
+    });
+
     it("keeps archived trackers in a trailing non-sortable group that accepts no drop", async () => {
         const data = new InMemoryDataAccess(makeAppState());
         const work = buildGoalTrackerFixture({ id: "tracker-work", name: "Work", sortOrder: 1 });
         const life = buildGoalTrackerFixture({ id: "tracker-life", name: "Life", sortOrder: 2 });
         const archived = buildArchivedTrackerFixture({ id: "tracker-archived", name: "Old work", sortOrder: 0 });
-        await data.saveGoals([work, life, archived], [], []);
+        await seedCollections(data, { goalTrackers: [work, life, archived] });
         const { user } = await mount(data);
         expect(railOrder()).toEqual(["Work", "Life"]);
         const nav = screen.getByRole("navigation", { name: "Trackers" });
@@ -1363,7 +1393,7 @@ describe("GoalsPage", () => {
         const data = new InMemoryDataAccess(makeAppState());
         const due = buildGoalTrackerFixture({ id: "due", name: "Due", sortOrder: 0 });
         const built = buildGoalTrackerFixture({ id: "built", name: "Built", sortOrder: 1, lastBuiltPeriodStart: "2026-10-04" });
-        await data.saveGoals([due, built], [], []);
+        await seedCollections(data, { goalTrackers: [due, built] });
         const { user, container } = await mount(data, "2026-10-20");
         const slot = () => container.querySelector('[data-goals-slot="tracker-due"]') as HTMLElement;
         expect(slot()).toHaveAttribute("data-tracker-id", due.id);
@@ -1378,7 +1408,7 @@ describe("GoalsPage", () => {
         const data = new InMemoryDataAccess(makeAppState());
         const active = buildGoalTrackerFixture({ id: "active", name: "Active", sortOrder: 0 });
         const archived = buildArchivedTrackerFixture({ id: "archived", name: "Archived", sortOrder: 1 });
-        await data.saveGoals([active, archived], [], []);
+        await seedCollections(data, { goalTrackers: [active, archived] });
         const { user, container, unmount } = await mount(data, "2026-10-20");
         const slot = () => container.querySelector('[data-goals-slot="tracker-due"]') as HTMLElement;
         await user.click(screen.getByRole("checkbox", { name: "Show archived (1)" }));
@@ -1389,7 +1419,7 @@ describe("GoalsPage", () => {
         unmount();
         const futureData = new InMemoryDataAccess(makeAppState());
         const future = buildGoalTrackerFixture({ id: "future", name: "Future", cadenceAnchorAt: "2099-01-04" });
-        await futureData.saveGoals([future], [], []);
+        await seedCollections(futureData, { goalTrackers: [future] });
         const futureView = await mount(futureData, "2026-10-20");
         const futureSlot = futureView.container.querySelector('[data-goals-slot="tracker-due"]') as HTMLElement;
         expect(futureSlot).toHaveAttribute("data-tracker-id", future.id);
@@ -1401,11 +1431,7 @@ describe("GoalsPage", () => {
         const tracker = buildGoalTrackerFixture();
         const slipping = buildGoalFixture({ id: "goal-ship", trackerId: tracker.id, title: "Slipping", sortOrder: 0 });
         const clean = buildGoalFixture({ id: "goal-clean", trackerId: tracker.id, title: "Clean", sortOrder: 1 });
-        await data.saveGoals(
-            [tracker],
-            [slipping, clean],
-            [...buildCheckInHistoryFixture("goal-ship"), ...buildCleanCheckInHistoryFixture("goal-clean")],
-        );
+        await seedCollections(data, { goalTrackers: [tracker], goals: [slipping, clean], goalCheckIns: [...buildCheckInHistoryFixture("goal-ship"), ...buildCleanCheckInHistoryFixture("goal-clean")] });
         await mount(data, "2026-11-02");
         expect(within(screen.getByLabelText("Slipping")).getByText("Slipped 2×")).toBeInTheDocument();
         expect(within(screen.getByLabelText("Clean")).queryByText(/Slipped/)).not.toBeInTheDocument();
@@ -1415,10 +1441,10 @@ describe("GoalsPage", () => {
         const data = new InMemoryDataAccess(makeAppState());
         const tracker = buildGoalTrackerFixture();
         const goal = buildGoalFixture({ trackerId: tracker.id });
-        await data.saveGoals([tracker], [goal], [
+        await seedCollections(data, { goalTrackers: [tracker], goals: [goal], goalCheckIns: [
             buildGoalCheckInFixture({ id: "one-1", goalId: goal.id, periodStart: "2026-10-18", planned: [{ text: "Ship the migration", dueDate: null }] }),
             buildGoalCheckInFixture({ id: "one-2", goalId: goal.id, periodStart: "2026-11-01", did: "Reviewed the spec" }),
-        ]);
+        ] });
         const { container } = await mount(data, "2026-11-02");
         expect(container.querySelector('[data-goals-slot="goal-slip"]')).toBeEmptyDOMElement();
     });
@@ -1435,7 +1461,7 @@ describe("GoalsPage", () => {
             id: "g-dropped", trackerId: tracker.id, title: "Dropped goal", sortOrder: 2,
             lifecycle: "dropped", droppedAt: "2026-10-13T12:00:00.000Z",
         });
-        await data.saveGoals([tracker], [active, achieved, dropped], []);
+        await seedCollections(data, { goalTrackers: [tracker], goals: [active, achieved, dropped] });
         const { container } = await mount(data, "2026-10-20");
         const health = container.querySelector('[data-goals-slot="tracker-health"]') as HTMLElement;
         expect(health).toHaveTextContent("1 active");
@@ -1450,10 +1476,10 @@ describe("GoalsPage", () => {
         const tracker = buildGoalTrackerFixture();
         const first = buildGoalFixture({ id: "g-first", trackerId: tracker.id, title: "First goal", sortOrder: 0 });
         const second = buildGoalFixture({ id: "g-second", trackerId: tracker.id, title: "Second goal", sortOrder: 1 });
-        await data.saveGoals([tracker], [first, second], [
+        await seedCollections(data, { goalTrackers: [tracker], goals: [first, second], goalCheckIns: [
             buildGoalCheckInFixture({ id: "c-first", goalId: first.id, periodStart: "2026-10-18" }),
             buildGoalCheckInFixture({ id: "c-second", goalId: second.id, periodStart: "2026-10-18" }),
-        ]);
+        ] });
         const { container } = await mount(data, "2026-10-20");
         const entry = container.querySelector('[data-goals-slot="check-in-entry"]') as HTMLElement;
         expect(entry).toHaveTextContent("2 of 2 goals recorded");
@@ -1472,9 +1498,9 @@ describe("GoalsPage", () => {
         const first = buildGoalFixture({ id: "g-first", trackerId: tracker.id, title: "First goal", sortOrder: 0 });
         const second = buildGoalFixture({ id: "g-second", trackerId: tracker.id, title: "Second goal", sortOrder: 1 });
         const dropped = buildGoalFixture({ id: "g-dropped", trackerId: tracker.id, title: "Dropped goal", lifecycle: "dropped", sortOrder: 2 });
-        await data.saveGoals([tracker], [first, second, dropped], [
+        await seedCollections(data, { goalTrackers: [tracker], goals: [first, second, dropped], goalCheckIns: [
             buildGoalCheckInFixture({ id: "c-first", goalId: first.id, periodStart: "2026-10-18" }),
-        ]);
+        ] });
         const { user, container } = await mount(data, "2026-10-20");
         const entry = container.querySelector('[data-goals-slot="check-in-entry"]') as HTMLElement;
         const early = entry.querySelector('[data-goals-slot="early-deck-entry"]') as HTMLElement;
@@ -1500,7 +1526,7 @@ describe("GoalsPage", () => {
     it("keeps the legacy no-open-period copy and disables the check-in control before the first boundary", async () => {
         const data = new InMemoryDataAccess(makeAppState());
         const future = buildGoalTrackerFixture({ id: "future", name: "Future", cadenceAnchorAt: "2099-01-04" });
-        await data.saveGoals([future], [], []);
+        await seedCollections(data, { goalTrackers: [future] });
         const { user, container } = await mount(data, "2026-10-20");
         const entry = container.querySelector('[data-goals-slot="check-in-entry"]') as HTMLElement;
         expect(entry).toHaveAttribute("data-tracker-id", future.id);
@@ -1520,7 +1546,7 @@ describe("GoalsPage", () => {
     it("colors the countdown by days remaining before the first period", async () => {
         const data = new InMemoryDataAccess(makeAppState());
         const soon = buildGoalTrackerFixture({ cadenceAnchorAt: "2026-10-25" });
-        await data.saveGoals([soon], [], []);
+        await seedCollections(data, { goalTrackers: [soon] });
         const { container } = await mount(data, "2026-10-20");
         const countdown = container.querySelector("[data-goal-countdown-tone]") as HTMLElement;
         expect(countdown).toHaveAttribute("data-goal-countdown-tone", "yellow");
@@ -1533,7 +1559,7 @@ describe("GoalsPage", () => {
         const data = new InMemoryDataAccess(makeAppState());
         const tracker = buildGoalTrackerFixture();
         const goal = buildGoalFixture({ id: "goal-ship", trackerId: tracker.id, title: "Ship the release" });
-        await data.saveGoals([tracker], [goal], []);
+        await seedCollections(data, { goalTrackers: [tracker], goals: [goal] });
         const { user, container } = await mount(data, "2026-10-20");
         const entry = container.querySelector('[data-goals-slot="check-in-entry"]') as HTMLElement;
         expect(entry).toHaveAttribute("data-tracker-id", tracker.id);
@@ -1561,7 +1587,7 @@ describe("GoalsPage", () => {
         const data = new InMemoryDataAccess(makeAppState());
         const tracker = buildGoalTrackerFixture();
         const goal = buildGoalFixture({ trackerId: tracker.id, title: "Ship the release" });
-        await data.saveGoals([tracker], [goal], []);
+        await seedCollections(data, { goalTrackers: [tracker], goals: [goal] });
         const { user, container } = await mount(data, "2026-10-20");
         const entry = container.querySelector('[data-goals-slot="deck-entry"]') as HTMLElement;
         expect(entry).toHaveAttribute("data-tracker-id", tracker.id);
@@ -1582,7 +1608,7 @@ describe("GoalsPage", () => {
         const { data, tracker } = await oneTracker();
         const goal = buildGoalFixture({ trackerId: tracker.id });
         const checkIn = buildGoalCheckInFixture({ goalId: goal.id, periodStart: "2026-10-18", did: "Open period recap" });
-        await data.saveGoals([tracker], [goal], [checkIn]);
+        await seedCollections(data, { goalTrackers: [tracker], goals: [goal], goalCheckIns: [checkIn] });
         const { user, container, rerender } = await mount(data, "2026-10-31");
         const early = within(container.querySelector('[data-goals-slot="early-deck-entry"]') as HTMLElement);
         const settled = within(container.querySelector('[data-goals-slot="deck-entry"]') as HTMLElement);
@@ -1632,7 +1658,7 @@ describe("GoalsPage", () => {
                 projectLink: { mode: "project", projectId: ops.id },
             }),
         ];
-        await data.saveGoals([tracker], goals, []);
+        await seedCollections(data, { goalTrackers: [tracker], goals: goals });
         const { user, container } = await mount(data, "2026-10-20");
 
         const entry = container.querySelector('[data-goals-slot="deck-entry"]') as HTMLElement;
@@ -1653,8 +1679,8 @@ describe("GoalsPage", () => {
         const plainTracker = buildGoalTrackerFixture({ id: "plain-tracker", name: "Plain tracker", sortOrder: 1 });
         const goal = buildGoalFixture({ trackerId: tracker.id, metric: habitMetric() });
         const checkIn = buildGoalCheckInFixture({ goalId: goal.id, periodStart: "2026-10-18" });
-        await data.saveGoals([tracker, plainTracker], [goal], [checkIn]);
-        await data.saveHabits([habit("habit-read")], []);
+        await seedCollections(data, { goalTrackers: [tracker, plainTracker], goals: [goal], goalCheckIns: [checkIn] });
+        await seedCollections(data, { habits: [habit("habit-read")] });
         const loadedHabits = await data.loadHabits();
         let finishLoading!: (value: typeof loadedHabits) => void;
         const load = vi.spyOn(data, "loadHabits").mockReturnValue(new Promise(resolve => { finishLoading = resolve; }));
@@ -1693,11 +1719,11 @@ describe("GoalsPage", () => {
             metric: habitMetric({ label: "Practice", current: 9999, target: 3, unit: "sessions" }),
         });
         const checkIn = buildGoalCheckInFixture({ goalId: goal.id, periodStart: "2026-10-04", did: "Practiced twice", isFocus: true });
-        await data.saveGoals([tracker], [goal], [checkIn]);
-        await data.saveHabits([habit("habit-read")], ["2026-10-05", "2026-10-06"].map(bucket => ({
+        await seedCollections(data, { goalTrackers: [tracker], goals: [goal], goalCheckIns: [checkIn] });
+        await seedCollections(data, { habits: [habit("habit-read")], habitCompletions: ["2026-10-05", "2026-10-06"].map(bucket => ({
             id: `habit-read:${bucket}`, habitId: "habit-read", bucket,
             createdAt: `${bucket}T12:00:00.000Z`, updatedAt: `${bucket}T12:00:00.000Z`,
-        })));
+        })) });
         const { user, container } = await mount(data, "2026-10-20");
         await user.click(await screen.findByRole("button", { name: "Build deck" }));
         const preview = container.querySelector('[data-goals-slot="deck-preview"]') as HTMLElement;
@@ -1711,7 +1737,7 @@ describe("GoalsPage", () => {
     it("shows the built cue for the completed period and still allows a same-period rebuild", async () => {
         const data = new InMemoryDataAccess(makeAppState());
         const tracker = buildGoalTrackerFixture({ lastBuiltPeriodStart: "2026-10-04" });
-        await data.saveGoals([tracker], [], []);
+        await seedCollections(data, { goalTrackers: [tracker] });
         const { user, container } = await mount(data, "2026-10-20");
         const entry = container.querySelector('[data-goals-slot="deck-entry"]') as HTMLElement;
         expect(within(entry).getByText("Built")).toBeInTheDocument();
@@ -1728,7 +1754,7 @@ describe("GoalsPage", () => {
         const future = buildGoalTrackerFixture({ id: "future", name: "Future", cadenceAnchorAt: "2099-01-04", sortOrder: 1 });
         const archived = buildArchivedTrackerFixture({ id: "archived", name: "Archived", sortOrder: 2 });
         const dropped = buildGoalFixture({ trackerId: inProgress.id, lifecycle: "dropped" });
-        await data.saveGoals([inProgress, future, archived], [dropped], []);
+        await seedCollections(data, { goalTrackers: [inProgress, future, archived], goals: [dropped] });
         const { user, container } = await mount(data, "2026-10-20");
         const entry = () => container.querySelector('[data-goals-slot="deck-entry"]') as HTMLElement;
         const early = () => container.querySelector('[data-goals-slot="early-deck-entry"]') as HTMLElement;
@@ -1764,7 +1790,7 @@ describe("GoalsPage", () => {
     it("keeps the preview open and writes no export artifacts to localStorage", async () => {
         const data = new InMemoryDataAccess(makeAppState());
         const tracker = buildGoalTrackerFixture();
-        await data.saveGoals([tracker], [], []);
+        await seedCollections(data, { goalTrackers: [tracker] });
         const { user, container } = await mount(data, "2026-10-20");
         const entry = container.querySelector('[data-goals-slot="deck-entry"]') as HTMLElement;
         await user.click(within(entry).getByRole("button", { name: "Build deck" }));
@@ -1833,7 +1859,7 @@ describe("GoalsPage", () => {
         const { data } = await oneTracker();
         const { user, container } = await mount(data, "2026-10-20");
         await user.click(screen.getByRole("button", { name: "Build deck" }));
-        const save = vi.spyOn(data, "saveGoals").mockRejectedValueOnce(new Error("Stamp storage failed"));
+        const save = vi.spyOn(data, "applyGoalChanges").mockRejectedValueOnce(new Error("Stamp storage failed"));
         const preview = container.querySelector('[data-goals-slot="deck-preview"]') as HTMLElement;
         await user.click(within(preview).getByRole("button", { name: "Export deck" }));
         await waitFor(() => expect(screen.getAllByRole("alert")).toHaveLength(2));
@@ -1850,7 +1876,7 @@ describe("GoalsPage", () => {
     it("saves inherit, none, and an explicit project from the goal project link control", async () => {
         const { data, tracker } = await oneTracker();
         const goal = buildGoalFixture({ id: "goal-linked", trackerId: tracker.id, title: "Ship the release" });
-        await data.saveGoals([tracker], [goal], []);
+        await seedCollections(data, { goalTrackers: [tracker], goals: [goal] });
         await data.savePMState(pmState([project()]));
         const { user } = await mount(data, "2026-10-20");
 
@@ -1883,7 +1909,7 @@ describe("GoalsPage", () => {
     it("keeps a dangling explicit project when an unrelated field is edited", async () => {
         const { data, tracker } = await oneTracker();
         const goal = buildGoalFixture({ id: "goal-broken", trackerId: tracker.id, title: "Broken link", projectLink: { mode: "project", projectId: "project-gone" } });
-        await data.saveGoals([tracker], [goal], []);
+        await seedCollections(data, { goalTrackers: [tracker], goals: [goal] });
         await data.savePMState(pmState([project()]));
         const { user } = await mount(data, "2026-10-20");
 
@@ -1904,7 +1930,7 @@ describe("GoalsPage", () => {
     it("preserves an explicit none link when editing a goal's title", async () => {
         const { data, tracker } = await oneTracker();
         const goal = buildGoalFixture({ trackerId: tracker.id, projectLink: { mode: "none" } });
-        await data.saveGoals([{ ...tracker, projectId: "project-1" }], [goal], []);
+        await seedCollections(data, { goalTrackers: [{ ...tracker, projectId: "project-1" }], goals: [goal] });
         const { user } = await mount(data);
 
         await user.click(screen.getByRole("button", { name: "Edit goal" }));
@@ -1920,7 +1946,7 @@ describe("GoalsPage", () => {
     it("shows a quiet missing-project note instead of an error on a broken goal link", async () => {
         const { data, tracker } = await oneTracker();
         const goal = buildGoalFixture({ id: "goal-broken", trackerId: tracker.id, title: "Broken link", projectLink: { mode: "project", projectId: "project-gone" } });
-        await data.saveGoals([tracker], [goal], []);
+        await seedCollections(data, { goalTrackers: [tracker], goals: [goal] });
         await data.savePMState({
             projects: { "project-1": project() },
             tasks: {},
@@ -1949,7 +1975,7 @@ describe("GoalsPage", () => {
         const data = new InMemoryDataAccess(makeAppState());
         const first = buildGoalTrackerFixture({ id: "tracker-alpha", name: "Alpha", sortOrder: 0 });
         const second = buildGoalTrackerFixture({ id: "tracker-beta", name: "Beta", sortOrder: 1 });
-        await data.saveGoals([first, second], [], []);
+        await seedCollections(data, { goalTrackers: [first, second] });
         const { user, container } = await mount(data);
         const slot = () => container.querySelector('[data-goals-slot="goal-set-actions"]') as HTMLElement;
         expect(slot()).toHaveAttribute("data-tracker-id", first.id);
@@ -1966,7 +1992,7 @@ describe("GoalsPage", () => {
         const data = new InMemoryDataAccess(makeAppState());
         const tracker = buildGoalTrackerFixture({ cadenceAnchorAt: "2026-10-04" });
         const goal = buildGoalFixture({ id: "goal-ship", trackerId: tracker.id, title: "Ship the release" });
-        await data.saveGoals([tracker], [goal], []);
+        await seedCollections(data, { goalTrackers: [tracker], goals: [goal] });
         const { user, container } = await mount(data);
         const slot = () => container.querySelector('[data-goals-slot="goal-set-actions"]') as HTMLElement;
         const wizard = () => container.querySelector('[data-goals-slot="check-in-wizard"]') as HTMLElement;

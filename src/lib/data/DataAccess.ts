@@ -3,6 +3,7 @@ import type { GoalTracker, Goal, GoalCheckIn } from "../../state/types";
 import type { EngineResult } from "../engine";
 import type { DeferredFinalizeOutcome } from "../engine/pendingFinalize";
 import type { Todo, TodoCompletion } from "../todos";
+import type { RecordChanges } from "./recordChanges";
 import type { UnsyncedRecord } from "./sync/types";
 import type { UnsyncedItem } from "./sync/unsyncedLabels";
 import type { StoreChangeEvent } from "./staging/LocalStagingStore";
@@ -73,6 +74,38 @@ export interface FetchStateResult extends EngineResult<AppStateData> {
 export interface CompleteTimerResult extends EngineResult<AppStateData> {
     applied: boolean;
 }
+
+/** Records and completions a habits list changed in one batch. */
+export interface HabitChanges {
+    habits?: RecordChanges<Habit>;
+    completions?: RecordChanges<HabitCompletion>;
+}
+
+/** To-dos and occurrence completions a to-do list changed in one batch. */
+export interface TodoChanges {
+    todos?: RecordChanges<Todo>;
+    completions?: RecordChanges<TodoCompletion>;
+}
+
+/** Goal trackers, goals and check-ins a goals list changed in one batch. */
+export interface GoalChanges {
+    trackers?: RecordChanges<GoalTracker>;
+    goals?: RecordChanges<Goal>;
+    checkIns?: RecordChanges<GoalCheckIn>;
+}
+
+/** The record type each pet collection kind stores. */
+export interface PetCollectionRecords {
+    schedule: PetScheduleItem;
+    nap: PetNapRecord;
+    weight: PetWeightEntry;
+    trainingSkill: PetTrainingSkill;
+    fixation: PetFixation;
+    notableEvent: PetNotableEvent;
+}
+
+export type PetCollectionKind = keyof PetCollectionRecords;
+export type PetCollectionRecord = PetCollectionRecords[PetCollectionKind];
 
 /**
  * Stable auth-category codes carried by `DataAccessAuthError`. Callers (the
@@ -145,35 +178,42 @@ export interface DataAccess {
     resetAppState(): Promise<EngineResult<AppStateData>>;
     savePMState(state: SyncedPMState): Promise<void>;
     loadPMState(): Promise<SyncedPMState | null>;
-    /** Full desired set, including archived trackers and achieved/dropped goals. */
-    saveGoals(trackers: GoalTracker[], goals: Goal[], checkIns: GoalCheckIn[]): Promise<void>;
+    /** Applies only the listed tracker/goal/check-in creates, field patches and deletes in one write. */
+    applyGoalChanges(changes: GoalChanges): Promise<void>;
     loadGoals(): Promise<{ trackers: GoalTracker[]; goals: Goal[]; checkIns: GoalCheckIn[] }>;
-    saveHabits(habits: Habit[], completions: HabitCompletion[]): Promise<void>;
+    /** Applies only the listed habit/completion creates, field patches and deletes in one write. */
+    applyHabitChanges(changes: HabitChanges): Promise<void>;
     loadHabits(): Promise<{ habits: Habit[]; completions: HabitCompletion[] }>;
-    saveTodos(todos: Todo[], completions: TodoCompletion[]): Promise<void>;
+    /** Applies only the listed to-do/completion creates, field patches and deletes in one write. */
+    applyTodoChanges(changes: TodoChanges): Promise<void>;
     loadTodos(): Promise<{ todos: Todo[]; completions: TodoCompletion[] }>;
-    savePetActivityRecords(records: PetActivityRecord[]): Promise<void>;
+    /** Applies only the listed pet activity creates, field patches and deletes in one write. */
+    applyPetActivityChanges(changes: RecordChanges<PetActivityRecord>): Promise<void>;
     loadPetActivityRecords(): Promise<PetActivityRecord[]>;
     /** Stages the single pet profile; `null` clears it locally. */
     savePetProfile(profile: PetProfile | null): Promise<void>;
     loadPetProfile(): Promise<PetProfile | null>;
-    savePetScheduleItems(items: PetScheduleItem[]): Promise<void>;
     loadPetScheduleItems(): Promise<PetScheduleItem[]>;
     /** Intentionally owner-local reminder dedup state; remote transport is deferred. */
     savePetReminderMarks(marks: PetReminderMark[]): Promise<void>;
     loadPetReminderMarks(): Promise<PetReminderMark[]>;
-    savePetNapRecords(naps: PetNapRecord[]): Promise<void>;
     loadPetNapRecords(): Promise<PetNapRecord[]>;
-    savePetWeightEntries(entries: PetWeightEntry[]): Promise<void>;
     loadPetWeightEntries(): Promise<PetWeightEntry[]>;
     loadEnergyEntries(): Promise<EnergyEntry[]>;
     createEnergyEntry(entry: EnergyEntry): Promise<boolean>;
     setEnergyRating(workWindowId: string, patch: EnergyRatingPatch, updatedAt: string): Promise<boolean>;
-    savePetTrainingSkills(skills: PetTrainingSkill[]): Promise<void>;
     loadPetTrainingSkills(): Promise<PetTrainingSkill[]>;
-    savePetFixations(fixations: PetFixation[]): Promise<void>;
     loadPetFixations(): Promise<PetFixation[]>;
-    savePetNotableEvents(events: PetNotableEvent[]): Promise<void>;
+
+    /**
+     * Applies only the listed pet collection creates, field patches and deletes
+     * in one write. `kind` selects schedule items, naps, weight entries,
+     * training skills, fixations or notable events.
+     */
+    applyPetCollectionChanges<K extends PetCollectionKind>(
+        kind: K,
+        changes: RecordChanges<PetCollectionRecords[K]>,
+    ): Promise<void>;
     loadPetNotableEvents(): Promise<PetNotableEvent[]>;
     sync(options: SyncOptions): Promise<SyncResult>;
     /**
@@ -204,3 +244,4 @@ export interface DataAccess {
 }
 
 export type { PMTask };
+export type { RecordChanges } from "./recordChanges";
