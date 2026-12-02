@@ -10,3 +10,4 @@ F-002 | A Pending item count you can trust | S-001 | closed 2026-12-02 @c79fe8c:
 F-003 | Lists save only what changed | S-001 | closed 2026-12-02 @c79fe8c:docs/work/features/F-003-lists-save-only-what-changed.md
 F-004 | Auto-sync that actually runs | S-001 | closed 2026-12-02 @c79fe8c:docs/work/features/F-004-auto-sync-that-runs.md
 F-005 | Readable Review deck slides | none | closed 2026-12-02 @b1d54c4:docs/work/features/F-005-readable-review-deck-slides.md
+F-006 | Change a Goal tracker’s Cadence from This period | none | open
