@@ -16,6 +16,8 @@ import { buildGoalTrackerFixture, buildArchivedTrackerFixture, buildGoalFixture,
 import type { Goal, GoalCheckIn, GoalTracker } from "./types";
 import type { DataAccess, GoalChanges, SyncExecutor, SyncOptions, SyncResult } from "../lib/data/DataAccess";
 import { seedCollections } from "../test/seedCollections";
+import { CadenceReviewError, keepAllRemaining, planCadenceRemap, type CadenceDecisions, type CadenceProposal } from "../lib/goals/cadenceEdit";
+import type { GoalCadenceEdit } from "../lib/data/DataAccess";
 
 let api: GoalContextValue;
 function Probe() { api = useGoals(); return null; }
@@ -237,10 +239,12 @@ describe("GoalContext", () => {
             expect(() => api.updateTracker(set.tracker.id, { cadenceAnchorAt: "2020-01-01" })).toThrow(RangeError);
             expect(() => api.updateTracker(set.tracker.id, { lastBuiltPeriodStart: "2026-11-01" } as never)).toThrow("Use stampBuiltPeriod");
             await api.stampBuiltPeriod(set.tracker.id, "2026-11-01");
-            api.updateTracker(set.tracker.id, { cadence });
+            // Cadence changes go through the Cadence editor only (F-006).
+            expect(() => api.updateTracker(set.tracker.id, { cadence })).toThrow("Change the Cadence from This period");
+            api.updateTracker(set.tracker.id, { cadence: set.tracker.cadence, cadenceAnchorAt: set.tracker.cadenceAnchorAt, name: "Kept" });
             await api.persist();
         });
-        expect(api.state.trackers[set.tracker.id].cadenceAnchorAt).toBe("2026-11-29");
+        expect(api.state.trackers[set.tracker.id].cadenceAnchorAt).toBe(set.tracker.cadenceAnchorAt);
         expect(api.state.trackers[set.tracker.id].lastBuiltPeriodStart).toBe("2026-11-01");
         expect(Object.values(api.state.checkIns)).toEqual(expect.arrayContaining(set.checkIns));
     });
@@ -775,5 +779,61 @@ describe("GoalContext check-in re-keying", () => {
         expect(changes.create).toEqual([]);
         expect(changes.patch?.map(change => change.id)).toEqual(["check-stored"]);
         expect(changes.delete).toEqual(["check-draft"]);
+    });
+});
+
+describe("Cadence change (F-006)", () => {
+    const every4: CadenceProposal = { cadence: { kind: "every-n-weeks", weekday: 0, intervalWeeks: 4 }, cadenceAnchorAt: "2026-10-04" };
+    function review(proposal: CadenceProposal, decide: (plan: ReturnType<typeof planCadenceRemap>) => CadenceDecisions = plan => keepAllRemaining(plan, { beforeFirst: {}, collisions: {} })) {
+        const tracker = Object.values(api.state.trackers)[0];
+        const plan = planCadenceRemap({ tracker, goals: Object.values(api.state.goals), checkIns: Object.values(api.state.checkIns), proposal });
+        return { plan, change: { proposal, decisions: decide(plan), sourceSignature: plan.sourceSignature } };
+    }
+
+    it("saves a deliberate anchor with the Check-in remap and Built period reset in one write", async () => {
+        const { data, set } = await seeded();
+        await mount(data);
+        await act(async () => { await api.stampBuiltPeriod(set.tracker.id, "2026-10-18"); });
+        const apply = vi.spyOn(data, "applyGoalCadenceEdit");
+        const changes = vi.spyOn(data, "applyGoalChanges");
+        const { change } = review(every4);
+        await act(async () => { await api.changeTrackerCadence(set.tracker.id, change); });
+        expect(apply).toHaveBeenCalledTimes(1);
+        expect(changes).not.toHaveBeenCalled();
+        const stored = await data.loadGoals();
+        expect(stored.trackers[0]).toMatchObject({ cadence: every4.cadence, cadenceAnchorAt: "2026-10-04", lastBuiltPeriodStart: null });
+        expect(stored.checkIns.map(row => row.id).sort()).toEqual(["check-1", "check-3", "check-achieved", "check-metric"]);
+        expect(stored.checkIns.find(row => row.id === "check-metric")!.periodStart).toBe("2026-10-04");
+        expect(stored.checkIns.find(row => row.id === "check-1")!.did).toContain("Reviewed the spec");
+        expect(api.state.trackers[set.tracker.id].lastBuiltPeriodStart).toBeNull();
+        expect(Object.keys(api.state.checkIns)).toHaveLength(4);
+    });
+
+    it("rejects a non-occurrence anchor, an unresolved review, and a review of changed Check-ins", async () => {
+        const { data, set } = await seeded();
+        await mount(data);
+        const before = await data.loadGoals();
+        const bad = { proposal: { ...every4, cadenceAnchorAt: "2026-10-05" as const }, decisions: { beforeFirst: {}, collisions: {} }, sourceSignature: "" };
+        await act(async () => { await expect(api.changeTrackerCadence(set.tracker.id, bad)).rejects.toThrow(RangeError); });
+        const unresolved = review(every4, () => ({ beforeFirst: {}, collisions: {} }));
+        await act(async () => { await expect(api.changeTrackerCadence(set.tracker.id, unresolved.change)).rejects.toThrow(CadenceReviewError); });
+        const staleReview = review(every4);
+        await act(async () => { await expect(api.changeTrackerCadence(set.tracker.id, { ...staleReview.change, sourceSignature: "old" })).rejects.toThrow("Review the change again"); });
+        expect(await data.loadGoals()).toEqual(before);
+    });
+
+    it("leaves the tracker and Check-ins in place when the save fails", async () => {
+        class FailingCadence extends InMemoryDataAccess {
+            override async applyGoalCadenceEdit(_edit: GoalCadenceEdit): Promise<void> { throw new Error("Storage full"); }
+        }
+        const { data, set } = await seeded(new FailingCadence(makeAppState()));
+        await mount(data);
+        const before = await data.loadGoals();
+        const { change } = review(every4);
+        await act(async () => { await expect(api.changeTrackerCadence(set.tracker.id, change)).rejects.toThrow("Storage full"); });
+        expect(await data.loadGoals()).toEqual(before);
+        expect(api.state.trackers[set.tracker.id]).toEqual(before.trackers[0]);
+        expect(Object.values(api.state.checkIns)).toHaveLength(before.checkIns.length);
+        expect(() => api.updateTracker(set.tracker.id, { lastBuiltPeriodStart: null } as never)).toThrow("Use stampBuiltPeriod");
     });
 });

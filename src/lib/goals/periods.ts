@@ -87,6 +87,31 @@ function monthlyBoundary(year: number, month: number, weekday: Weekday): Date {
     return addLocalDays(first, shift);
 }
 
+/** The monthly-weekday boundary that opens the nominal month `monthKey`. */
+export function monthlyBoundaryKey(weekday: Weekday, monthKey: GoalMonthKey): LocalDateKey {
+    const { year, month } = splitMonthKey(monthKey);
+    return dateKey(monthlyBoundary(year, month, weekday));
+}
+
+/**
+ * The nominal month a monthly-weekday boundary opens, or `null` when `key` is
+ * not a boundary. A boundary can fall in the preceding calendar month.
+ */
+export function monthlyBoundaryMonth(weekday: Weekday, key: LocalDateKey): GoalMonthKey | null {
+    const date = parseKey(key);
+    for (const offset of [0, 1]) {
+        const { year, month } = normalizeMonth(date.getFullYear(), date.getMonth() + offset);
+        if (compareLocalDates(monthlyBoundary(year, month, weekday), date) === 0) return monthKeyOf(year, month);
+    }
+    return null;
+}
+
+/** Moves a month key by whole months. */
+export function shiftMonthKey(monthKey: GoalMonthKey, months: number): GoalMonthKey {
+    const { year, month } = splitMonthKey(monthKey);
+    return monthKeyOf(year, month + months);
+}
+
 function weeklyPeriod(strideDays: number, start: Date): GoalPeriod {
     const periodStart = dateKey(start);
     return {

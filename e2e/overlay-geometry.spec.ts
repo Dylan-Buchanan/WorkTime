@@ -153,3 +153,47 @@ test.describe("Reset confirmation overlay geometry", () => {
         }
     });
 });
+
+/**
+ * The Goals page scrolls inside <main>, so the Cadence editor (F-006) mounts at
+ * the page root. It must cover the viewport, stay inside it, and keep its own
+ * body scrollable instead of being clipped by <main> or the period spine.
+ */
+test.describe("Cadence editor overlay geometry", () => {
+    for (const [label, size] of [["desktop", DESKTOP_VIEWPORT], ["mobile", MOBILE_VIEWPORT]] as const) {
+        test(`covers the viewport from the This period heading on ${label}`, async ({ browser }) => {
+            const app = await openApp(browser, undefined, undefined, { viewport: size });
+            const page = app.page;
+            try {
+                await page.goto("/goals");
+                await page.getByRole("button", { name: "Add tracker" }).click();
+                await page.getByLabel("Tracker name").fill("Cadence geometry");
+                await page.getByRole("button", { name: "Create tracker" }).click();
+                const trigger = page.getByRole("button", { name: "This period" });
+                await trigger.scrollIntoViewIfNeeded();
+                await trigger.click();
+
+                const overlay = page.locator('[data-testid="cadence-editor-overlay"]');
+                const dialog = page.getByRole("dialog", { name: "Change Cadence" });
+                await expect(dialog).toBeVisible();
+                await expectCoversViewport(page, overlay, "cadence editor overlay");
+                await expectCoversViewport(page, page.locator('[data-testid="cadence-editor-scrim"]'), "cadence editor scrim");
+                const box = await dialog.boundingBox();
+                expect(box).not.toBeNull();
+                expect(box!.x).toBeGreaterThanOrEqual(0);
+                expect(box!.y).toBeGreaterThanOrEqual(0);
+                expect(box!.x + box!.width).toBeLessThanOrEqual(size.width);
+                expect(box!.y + box!.height).toBeLessThanOrEqual(size.height);
+                // No scrolling ancestor hosts the overlay.
+                expect(await overlay.evaluate((element) => element.closest("main") === null)).toBe(true);
+                await expect(dialog.getByRole("button", { name: "Save Cadence" })).toBeInViewport();
+
+                await page.keyboard.press("Escape");
+                await expect(overlay).toHaveCount(0);
+                await expect(trigger).toBeFocused();
+            } finally {
+                await app.cleanup();
+            }
+        });
+    }
+});

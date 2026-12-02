@@ -408,3 +408,25 @@ describe("goalGrid", () => {
         expect(() => goalGrid(tracker)).toThrow(RangeError);
     });
 });
+
+describe("monthly boundary months", () => {
+    it("names the nominal month of a boundary, including one in the preceding month", async () => {
+        const { monthlyBoundaryKey, monthlyBoundaryMonth, shiftMonthKey } = await import("./periods");
+        expect(monthlyBoundaryMonth(0, "2026-11-29")).toBe("2026-12");
+        expect(monthlyBoundaryMonth(0, "2026-11-01")).toBe("2026-11");
+        expect(monthlyBoundaryMonth(0, "2026-11-08")).toBeNull();
+        expect(monthlyBoundaryKey(0, "2027-01")).toBe("2027-01-03");
+        expect(shiftMonthKey("2026-12", 1)).toBe("2027-01");
+        expect(shiftMonthKey("2027-01", -2)).toBe("2026-11");
+    });
+
+    it("re-anchors an alternating grid to an anchor earlier than creation without moving later Periods", () => {
+        const grid = (cadenceAnchorAt: LocalDateKey): GoalGridInput => ({
+            cadence: EVERY_TWO_SUNDAYS, cadenceAnchorAt, createdOn: "2026-11-10", isArchived: false, lastBuiltPeriodStart: null,
+        });
+        expect(firstPeriod(grid("2026-11-01")).periodStart).toBe("2026-11-15");
+        expect(firstPeriod(grid("2026-10-18")).periodStart).toBe("2026-11-15");
+        expect(firstPeriod(grid("2026-11-08")).periodStart).toBe("2026-11-22");
+        expect(periodAt(grid("2026-11-08"), "2027-01-01")?.periodStart).toBe("2026-12-20");
+    });
+});

@@ -1,5 +1,5 @@
 import type { EnergyEntry } from "../../../state/types";
-import type { GoalTracker, Goal, GoalCheckIn } from "../../../state/types";
+import type { GoalTracker, Goal, GoalCadence, GoalCheckIn } from "../../../state/types";
 import type {
     ActiveTimer, Habit, HabitCompletion, PetActivityRecord, PetFixation, PetNapRecord,
     PetNotableEvent, PetProfile, PetScheduleItem, PetTrainingSkill, PetWeightEntry,
@@ -32,7 +32,29 @@ export interface SyncRemote {
     push(expectedOwnerId: string, plan: PushPlan): Promise<PushOutcome>;
     /** Refreshes the GoTrue session and verifies it still belongs to the owner. */
     refreshSession(expectedOwnerId: string): Promise<void>;
+    /**
+     * Applies one Cadence change and its Check-in changes atomically, only when
+     * the server's Check-ins for the tracker's Goals still match
+     * `expectedCheckIns`. Clears the tracker's Built period.
+     */
+    applyGoalCadenceEdit(expectedOwnerId: string, request: GoalCadenceEditRequest): Promise<GoalCadenceEditOutcome>;
 }
+
+/** One staged Cadence change as Sync sends it (F-006). */
+export interface GoalCadenceEditRequest {
+    trackerId: string;
+    cadence: GoalCadence;
+    cadenceAnchorAt: GoalTracker["cadenceAnchorAt"];
+    /** The tracker's Edit time for this change. */
+    updatedAt: string;
+    /** The Last-synced Check-ins of the tracker's Goals the user reviewed. */
+    expectedCheckIns: Array<{ id: string; periodStart: GoalCheckIn["periodStart"]; updatedAt: string }>;
+    checkInUpserts: Array<{ value: GoalCheckIn; updatedAt: string }>;
+    checkInDeletes: string[];
+}
+
+/** `stale`: the server's Check-ins changed since the review, so nothing was written. */
+export type GoalCadenceEditOutcome = { status: "applied"; trackerUpdatedAt: string } | { status: "stale" };
 
 /**
  * Transport-neutral outputs for the staged-sync three-way merge. These shapes

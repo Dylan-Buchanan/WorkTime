@@ -48,6 +48,8 @@ import type {
     CompleteTimerResult,
     DataAccess,
     FetchStateResult,
+    GoalCadenceEdit,
+    GoalCadenceReview,
     GoalChanges,
     HabitChanges,
     PetCollectionKind,
@@ -58,6 +60,7 @@ import type {
     TodoChanges,
 } from "./DataAccess";
 import { applyChildRecordChanges, applyRecordChanges, goalRowStamp } from "./recordChanges";
+import { cadenceEditChanges } from "./goalCadenceEdits";
 import type { RecordChanges } from "./recordChanges";
 import { canonicalizeTimestampFields, nowTimestamp, VALUE_TIMESTAMP_FIELDS } from "./sync/timestamps";
 import type { UnsyncedRecord } from "./sync/types";
@@ -595,6 +598,23 @@ export class InMemoryDataAccess implements DataAccess {
 
     /** Applies one tracker/goal/check-in batch with the same guards as the staged batch. */
     async applyGoalChanges(changes: GoalChanges): Promise<void> {
+        this.writeGoalChanges(changes);
+    }
+
+    /** Applies one reviewed Cadence change in a single write, clearing the Built period. */
+    async applyGoalCadenceEdit(edit: GoalCadenceEdit): Promise<void> {
+        const byId = <T extends { id: string }>(rows: T[]) => Object.fromEntries(rows.map((row): [string, T] => [row.id, row]));
+        const changes = cadenceEditChanges(edit, byId(this.store.goalTrackers), byId(this.store.goals), byId(this.store.goalCheckIns));
+        this.writeGoalChanges(changes, edit.trackerId);
+    }
+
+    async loadGoalCadenceReviews(): Promise<GoalCadenceReview[]> {
+        return [];
+    }
+
+    async dismissGoalCadenceReview(): Promise<void> {}
+
+    private writeGoalChanges(changes: GoalChanges, resetBuiltFor?: string): void {
         const stamp = nowTimestamp(this.now());
         const currentTrackers = Object.fromEntries(
             this.store.goalTrackers.map((row): [string, GoalTracker] => [row.id, row]),
@@ -635,6 +655,7 @@ export class InMemoryDataAccess implements DataAccess {
             const tracker = trackers.values[id];
             if (!isGoalTracker(tracker)) throw new RangeError("Invalid goals payload");
             const previous = this.store.goalTrackers.find((row) => row.id === id)?.lastBuiltPeriodStart;
+            if (id === resetBuiltFor) continue;
             if (previous && (!tracker.lastBuiltPeriodStart || tracker.lastBuiltPeriodStart < previous)) {
                 throw new RangeError("lastBuiltPeriodStart cannot move backwards");
             }

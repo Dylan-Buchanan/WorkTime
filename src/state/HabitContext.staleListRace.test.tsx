@@ -85,6 +85,7 @@ function makeRemote(initialServer: SyncSnapshot) {
             return outcome;
         }),
         refreshSession: vi.fn<SyncRemote["refreshSession"]>(async () => {}),
+        applyGoalCadenceEdit: vi.fn<SyncRemote["applyGoalCadenceEdit"]>(async () => ({ status: "stale" })),
     };
     return { remote, server };
 }

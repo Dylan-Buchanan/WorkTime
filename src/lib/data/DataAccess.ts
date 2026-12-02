@@ -1,5 +1,5 @@
 import type { EnergyEntry, EnergyRatingPatch } from "../../state/types";
-import type { GoalTracker, Goal, GoalCheckIn } from "../../state/types";
+import type { GoalTracker, Goal, GoalCadence, GoalCheckIn } from "../../state/types";
 import type { EngineResult } from "../engine";
 import type { DeferredFinalizeOutcome } from "../engine/pendingFinalize";
 import type { Todo, TodoCompletion } from "../todos";
@@ -116,6 +116,32 @@ export interface GoalChanges {
     trackers?: RecordChanges<GoalTracker>;
     goals?: RecordChanges<Goal>;
     checkIns?: RecordChanges<GoalCheckIn>;
+}
+
+/**
+ * One reviewed Cadence change for an existing Goal tracker (F-006). The
+ * Check-in writes come from `resolveCadenceRemap`; the tracker's Built period
+ * is cleared in the same write.
+ */
+export interface GoalCadenceEdit {
+    trackerId: string;
+    cadence: GoalCadence;
+    cadenceAnchorAt: GoalTracker["cadenceAnchorAt"];
+    checkInUpserts: GoalCheckIn[];
+    checkInDeletes: string[];
+}
+
+/**
+ * A Cadence change from this Surface that Sync could not apply because Check-ins
+ * changed on another Surface (or the server refused it). The proposal is kept
+ * so the user can review it again.
+ */
+export interface GoalCadenceReview {
+    trackerId: string;
+    cadence: GoalCadence;
+    cadenceAnchorAt: GoalTracker["cadenceAnchorAt"];
+    reason: "changed-elsewhere" | "failed";
+    flaggedAt: string;
 }
 
 /** The record type each pet collection kind stores. */
@@ -236,6 +262,15 @@ export interface DataAccess {
     /** Applies only the listed tracker/goal/check-in creates, field patches and deletes in one write. */
     applyGoalChanges(changes: GoalChanges): Promise<void>;
     loadGoals(): Promise<{ trackers: GoalTracker[]; goals: Goal[]; checkIns: GoalCheckIn[] }>;
+    /**
+     * Applies one reviewed Cadence change, its Check-in moves, merges and
+     * deletes, and the Built period reset in one write. Nothing is written when
+     * it fails.
+     */
+    applyGoalCadenceEdit(edit: GoalCadenceEdit): Promise<void>;
+    /** Cadence changes Sync sent back for review. */
+    loadGoalCadenceReviews(): Promise<GoalCadenceReview[]>;
+    dismissGoalCadenceReview(trackerId: string): Promise<void>;
     /** Applies only the listed habit/completion creates, field patches and deletes in one write. */
     applyHabitChanges(changes: HabitChanges): Promise<void>;
     loadHabits(): Promise<{ habits: Habit[]; completions: HabitCompletion[] }>;

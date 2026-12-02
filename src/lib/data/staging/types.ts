@@ -20,7 +20,8 @@ import type {
     Settings,
     Task,
 } from "../../../state/types";
-import type { SyncedPMState } from "../DataAccess";
+import type { GoalCadenceReview, SyncedPMState } from "../DataAccess";
+import { isGoalCadenceReview } from "../goalCadenceEdits";
 import { isValidRule } from "../../todos";
 import type { Todo, TodoCompletion, TodoRule } from "../../todos";
 import { isCompleteSettings, parsePersistedSettings } from "../../settings";
@@ -126,8 +127,22 @@ export interface TodoCompletionTombstone {
     todoId?: string;
 }
 
+/**
+ * Marks a Goal tracker whose staged Cadence change must reach the server as one
+ * operation (F-006). Sync derives the operation from the tracker, its Goals'
+ * Check-ins and their Last-synced copies when it runs.
+ */
+export interface GoalCadenceEditMarker {
+    trackerId: string;
+    editedAt: string;
+}
+
 /** The per-owner localStorage record for the staging store. */
 export interface StagedOwnerRecord {
+    /** Staged Cadence changes, keyed by tracker id. Missing means none. */
+    goalCadenceEdits?: Record<string, GoalCadenceEditMarker>;
+    /** Cadence changes Sync sent back for review, keyed by tracker id. Missing means none. */
+    goalCadenceReviews?: Record<string, GoalCadenceReview>;
     energyEntries: Record<string, EnergyEntry>;
     energyUpdatedAt: Record<string, string>;
     goalTrackers: Record<string, GoalTracker>;
@@ -616,6 +631,15 @@ function isEnergyEntry(value: unknown): value is EnergyEntry {
         isEnergyRating(value.energy) && isEnergyRating(value.clarity) && typeof value.caffeine === "boolean" &&
         typeof value.energy_carried === "boolean" && typeof value.clarity_carried === "boolean" &&
         typeof value.created_at === "string" && typeof value.updated_at === "string";
+}
+
+function isGoalCadenceEditMarker(value: unknown): value is GoalCadenceEditMarker {
+    return isObject(value) && typeof value.trackerId === "string" && value.trackerId.length > 0 && typeof value.editedAt === "string";
+}
+
+function normalizeKeyedRows<T extends { trackerId: string }>(rows: unknown, check: (value: unknown) => value is T): Record<string, T> {
+    if (!isObject(rows)) return {};
+    return Object.fromEntries(Object.entries(rows).filter((entry): entry is [string, T] => check(entry[1]) && entry[1].trackerId === entry[0]));
 }
 
 function normalizeEnergyMap(rows: unknown, versioned: boolean): unknown {
@@ -1144,6 +1168,9 @@ export function parseStagedOwnerRecord(raw: string, ownerId: string): StagedOwne
     if (record.schemaVersion === 12) {
         record = upgradeTimestamps(record);
     }
+    // Cadence edit markers and reviews are additive and row tolerant.
+    record.goalCadenceEdits = normalizeKeyedRows(record.goalCadenceEdits, isGoalCadenceEditMarker);
+    record.goalCadenceReviews = normalizeKeyedRows(record.goalCadenceReviews, isGoalCadenceReview);
     // Energy is row tolerant: discard malformed siblings, preserving the record.
     record.energyEntries = normalizeEnergyMap(record.energyEntries, false);
     if (isObject(record.lastSynced)) record.lastSynced = {

@@ -1038,3 +1038,40 @@ describe("request limit", () => {
         }
     });
 });
+
+describe("applyGoalCadenceEdit transport (F-006)", () => {
+    const checkIn = createGoalCheckIn({ goalId: "00000000-0000-4000-8000-000000000002", periodStart: "2026-11-01", did: "Did" }, new Date("2026-11-02T00:00:00.000Z"), "00000000-0000-4000-8000-00000000000a");
+    const request = {
+        trackerId: "00000000-0000-4000-8000-000000000003",
+        cadence: { kind: "monthly-weekday" as const, weekday: 0 as const },
+        cadenceAnchorAt: "2026-11-01" as const,
+        updatedAt: "2026-12-01T00:00:00.000000Z",
+        expectedCheckIns: [{ id: checkIn.id, periodStart: "2026-11-08" as const, updatedAt: "2026-11-09T00:00:00.000000Z" }],
+        checkInUpserts: [{ value: checkIn, updatedAt: "2026-12-01T00:00:00.000000Z" }],
+        checkInDeletes: ["00000000-0000-4000-8000-00000000000b"],
+    };
+
+    it("sends the operation with snake_case Check-in rows and reads an applied result", async () => {
+        const { client, rpc } = mockClient();
+        rpc.mockResolvedValueOnce({ data: { status: "applied", tracker_updated_at: "2026-12-01T00:00:00+00:00" }, error: null });
+        const outcome = await new SupabaseDataAccess(client).applyGoalCadenceEdit(OWNER, request);
+        expect(outcome).toEqual({ status: "applied", trackerUpdatedAt: canonicalTimestamp("2026-12-01T00:00:00.000Z") });
+        expect(rpc).toHaveBeenCalledWith("apply_goal_cadence_edit", {
+            p_tracker_id: request.trackerId,
+            p_cadence: request.cadence,
+            p_cadence_anchor_at: "2026-11-01",
+            p_updated_at: request.updatedAt,
+            p_expected_check_ins: [{ id: checkIn.id, period_start: "2026-11-08", updated_at: "2026-11-09T00:00:00.000000Z" }],
+            p_check_in_upserts: [expect.objectContaining({ id: checkIn.id, goal_id: checkIn.goalId, period_start: "2026-11-01", did: "Did", updated_at: "2026-12-01T00:00:00.000000Z" })],
+            p_check_in_deletes: ["00000000-0000-4000-8000-00000000000b"],
+        });
+    });
+
+    it("reports a stale review and rejects an unexpected reply", async () => {
+        const { client, rpc } = mockClient();
+        rpc.mockResolvedValueOnce({ data: { status: "stale" }, error: null });
+        await expect(new SupabaseDataAccess(client).applyGoalCadenceEdit(OWNER, request)).resolves.toEqual({ status: "stale" });
+        rpc.mockResolvedValueOnce({ data: { status: "odd" }, error: null });
+        await expect(new SupabaseDataAccess(client).applyGoalCadenceEdit(OWNER, request)).rejects.toThrow("unexpected result");
+    });
+});

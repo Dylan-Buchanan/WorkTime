@@ -25,7 +25,7 @@ Summary: This repository implements a cross-platform Pomodoro-style time tracker
 -   Global app state & timer logic: `src/state/AppStateContext.tsx`
 -   Project Manager state & APIs: `src/state/ProjectManagerContext.tsx`
 -   Sync bridge: `src/state/StateSyncBridge.tsx` (propagates PM changes to persistence and task targets)
--   Application data: frontend-owned staging and Supabase sync through `src/lib/data/`, including goal trackers, goals, and check-ins; duplicate check-ins for the same goal and period reconcile, and the latest built-period marker never moves backwards
+-   Application data: frontend-owned staging and Supabase sync through `src/lib/data/`, including goal trackers, goals, and check-ins; duplicate check-ins for the same goal and period reconcile, and the latest built-period marker never moves backwards except when a Cadence change resets it
 -   Native shell: `src-tauri/` (Rust `main.rs`, `lib.rs`, `tauri.conf.json`) — only the opener and notification plugins; no native application-data path
 
 ---
@@ -60,7 +60,7 @@ Summary: This repository implements a cross-platform Pomodoro-style time tracker
 
 ## Goals
 
--   **Trackers & cadence** — Group goals in a named tracker with a purpose, color, and every-n-weeks or monthly-weekday cadence. Periods follow an anchored local-date grid. Archive and reactivate trackers while keeping their goals and history; goals can be active, achieved, or dropped.
+-   **Trackers & cadence** — Group goals in a named tracker with a purpose, color, and every-n-weeks or monthly-weekday cadence. Periods follow an anchored local-date grid. Open **This period** to change an active tracker's Cadence or Cadence anchor: the editor previews the revised first and current Periods, moves saved Check-ins onto them, and asks you to move or discard Check-ins before the new first Period and to pick one Check-in (or **Keep all**) when several land in the same Period. Archive and reactivate trackers while keeping their goals and history; goals can be active, achieved, or dropped.
 -   **Period check-ins** — Use the wizard to record an On track / At risk / Blocked Goal health, Did, Current, Planned items with optional due dates, focus, and a miss reason. “Did not do” compares earlier planned items with the current Did entries rather than adding a separate completion field.
 -   **Project evidence** — Link a goal to a project to review completed-task suggestions with accept/reject checkboxes and a period hours rollup. Accepted evidence task IDs are saved with the check-in. Evidence is best effort: only tasks finalized through the timer are visible. For the open period, a fill button beside Current copies the project’s In Progress task titles into the field on demand, replacing whatever is there; past and future periods never offer today’s titles.
 -   **Review decks** — Build a deck for the most recent completed period and preview it in the app. Dense content slides automatically continue onto numbered parts in the preview and PowerPoint export. Reorder Recaps, hide slides, edit text and speaker notes, or move Recaps to the Appendix. Thin-content warnings help identify gaps. Preview edits stay in memory for that deck build.

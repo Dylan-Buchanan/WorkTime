@@ -6,10 +6,11 @@ import type { LocalDateKey } from "../lib/todos/types";
 import { localDateKey } from "../lib/todos/calendar";
 import { normalizeGoalCadence } from "../lib/goals/cadence";
 import { firstPeriodCandidates, isCadenceOccurrence } from "../lib/goals/periods";
+import { CadenceReviewError, planCadenceRemap, resolveCadenceRemap, type CadenceDecisions, type CadenceProposal } from "../lib/goals/cadenceEdit";
 import { createGoal as makeGoal, createGoalTracker, isGoal, isGoalCheckIn, isGoalDateKey, isGoalTracker } from "../lib/goals/factories";
 import { diffRecords } from "../lib/data/recordChanges";
 import type { RecordChanges, RecordPatch } from "../lib/data/recordChanges";
-import type { GoalChanges } from "../lib/data/DataAccess";
+import type { GoalCadenceReview, GoalChanges } from "../lib/data/DataAccess";
 
 export const GOAL_UI_STORAGE_KEY = "goals_state_v1";
 export interface GoalUIState {
@@ -38,11 +39,27 @@ export interface NewGoalInput {
     metric?: GoalMetric | null;
     sortOrder?: number;
 }
+/** A reviewed Cadence change from the Cadence editor (F-006). */
+export interface TrackerCadenceChange {
+    proposal: CadenceProposal;
+    decisions: CadenceDecisions;
+    /** `CadenceRemapPlan.sourceSignature` of the plan the user reviewed. */
+    sourceSignature: string;
+}
 export interface GoalContextValue {
     state: GoalState;
     hydrated: boolean;
     revision: number;
+    /** Cadence changes Sync sent back for review, keyed by tracker id. */
+    cadenceReviews: Record<string, GoalCadenceReview>;
     createTracker(input: NewGoalTrackerInput): GoalTracker;
+    /**
+     * Saves a reviewed Cadence change: the Cadence, anchor, Check-in moves,
+     * merges and deletes, and the Built period reset, all in one write.
+     * Rejects without writing anything when it fails.
+     */
+    changeTrackerCadence(trackerId: string, change: TrackerCadenceChange): Promise<void>;
+    dismissCadenceReview(trackerId: string): Promise<void>;
     updateTracker(id: string, patch: Partial<Omit<GoalTracker, "id" | "createdAt" | "lastBuiltPeriodStart">>): void;
     archiveTracker(id: string, archived?: boolean): void;
     selectTracker(id: string | null): void;
@@ -206,6 +223,7 @@ export const GoalProvider: React.FC<{ children: React.ReactNode }> = ({ children
     const { initialized, revision, sync } = useSync();
     const [state, setState] = useState<GoalState>(() => ({ ...emptySlice(), ui: emptyUI() }));
     const [hydrated, setHydrated] = useState(false);
+    const [cadenceReviews, setCadenceReviews] = useState<Record<string, GoalCadenceReview>>({});
     const stateRef = useRef(state);
     // Exactly the records the last accepted batch (or reload) was computed from.
     const lastSavedRef = useRef<Slice>(emptySlice());
@@ -228,13 +246,20 @@ export const GoalProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }, []);
     // Reads the store. `keepLocal` overlays rows edited since the last accepted
     // write; `false` discards them, which is how a failed batch is rolled back.
+    const readReviews = useCallback(async (): Promise<void> => {
+        try {
+            const rows = await data.loadGoalCadenceReviews();
+            if (mountedRef.current) setCadenceReviews(Object.fromEntries(rows.map(row => [row.trackerId, row])));
+        } catch (error) { console.warn("[Goals] Failed to read Cadence reviews", error); }
+    }, [data]);
     const readStored = useCallback(async (keepLocal: boolean): Promise<void> => {
+        void readReviews();
         const loaded = loadedSlice(await data.loadGoals());
         const local = stateRef.current;
         const next = keepLocal ? reconcile(loaded, local, lastSavedRef.current) : loaded;
         lastSavedRef.current = loaded;
         publish({ ...next, ui: local.ui });
-    }, [data, publish]);
+    }, [data, publish, readReviews]);
 
     useEffect(() => {
         mountedRef.current = true;
@@ -247,10 +272,11 @@ export const GoalProvider: React.FC<{ children: React.ReactNode }> = ({ children
                 readyRef.current = true;
                 publish({ ...loaded, ui: readUI() });
                 setHydrated(true);
+                void readReviews();
             } catch (error) { console.warn("[Goals] Failed to hydrate goals", error); }
         })();
         return () => { cancelled = true; mountedRef.current = false; };
-    }, [data, publish]);
+    }, [data, publish, readReviews]);
 
     /**
      * Sends one batch of only the records that differ from `lastSaved`, as
@@ -326,6 +352,44 @@ export const GoalProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
     const reload = useCallback(() => enqueue(async () => { await readStored(true); }), [enqueue, readStored]);
 
+    // Flushes pending screen edits first, then plans the change against the
+    // stored rows. The plan must match the one the user reviewed.
+    const changeTrackerCadence = useCallback((trackerId: string, change: TrackerCadenceChange): Promise<void> => enqueue(async () => {
+        if (!readyRef.current || !data.isInitialized()) throw new Error("Goals are not initialized");
+        const current = stateRef.current;
+        const baseline: Slice = { trackers: clone(current.trackers), goals: clone(current.goals), checkIns: clone(current.checkIns) };
+        await write(baseline, baseline);
+        const stored = loadedSlice(await data.loadGoals(), true);
+        const tracker = stored.trackers[trackerId];
+        if (!tracker) throw new RangeError("Unknown goal tracker");
+        if (tracker.isArchived) throw new RangeError("Archived goal trackers keep their Cadence");
+        const plan = planCadenceRemap({
+            tracker,
+            goals: Object.values(stored.goals),
+            checkIns: Object.values(stored.checkIns),
+            proposal: change.proposal,
+            decisions: change.decisions,
+        });
+        if (plan.sourceSignature !== change.sourceSignature) {
+            throw new CadenceReviewError("Check-ins changed while you were reviewing. Review the change again.");
+        }
+        if (plan.unchanged) throw new RangeError("Choose a different Cadence or anchor to save.");
+        const result = resolveCadenceRemap(plan, change.decisions, new Date().toISOString());
+        await data.applyGoalCadenceEdit({
+            trackerId,
+            cadence: plan.proposal.cadence,
+            cadenceAnchorAt: plan.proposal.cadenceAnchorAt,
+            checkInUpserts: result.upserts,
+            checkInDeletes: result.deletes,
+        });
+        await readStored(true);
+    }), [data, enqueue, readStored, write]);
+
+    const dismissCadenceReview = useCallback(async (trackerId: string): Promise<void> => {
+        await data.dismissGoalCadenceReview(trackerId);
+        await readReviews();
+    }, [data, readReviews]);
+
     // Only local state changes send a batch. A revision bump reloads the view
     // and never resends an edit a failed batch already discarded.
     useEffect(() => {
@@ -361,11 +425,13 @@ export const GoalProvider: React.FC<{ children: React.ReactNode }> = ({ children
         if ("lastBuiltPeriodStart" in patch) throw new RangeError("Use stampBuiltPeriod to change the build key");
         const previous = stateRef.current.trackers[id];
         if (!previous) throw new RangeError("Unknown goal tracker");
-        const cadence = normalizeGoalCadence(patch.cadence ?? previous.cadence);
-        const changed = !same(cadence, previous.cadence);
-        const anchor = changed ? firstPeriodCandidates(cadence, today(new Date()), 1)[0].periodStart : previous.cadenceAnchorAt;
-        if (patch.cadenceAnchorAt !== undefined && patch.cadenceAnchorAt !== anchor) throw new RangeError("Cadence anchor must match the rule boundary");
-        const row: GoalTracker = { ...previous, ...patch, name: (patch.name ?? previous.name).trim(), cadence, cadenceAnchorAt: anchor, id, createdAt: previous.createdAt, updatedAt: new Date().toISOString() };
+        // Cadence and anchor change only through changeTrackerCadence, which
+        // also remaps Check-ins and clears the Built period (F-006).
+        if (patch.cadence !== undefined && !same(normalizeGoalCadence(patch.cadence), normalizeGoalCadence(previous.cadence))) {
+            throw new RangeError("Change the Cadence from This period");
+        }
+        if (patch.cadenceAnchorAt !== undefined && patch.cadenceAnchorAt !== previous.cadenceAnchorAt) throw new RangeError("Cadence anchor must match the rule boundary");
+        const row: GoalTracker = { ...previous, ...patch, name: (patch.name ?? previous.name).trim(), cadence: previous.cadence, cadenceAnchorAt: previous.cadenceAnchorAt, id, createdAt: previous.createdAt, updatedAt: new Date().toISOString() };
         if (!isGoalTracker(row)) throw new RangeError("Invalid goal tracker");
         mutate(current => ({ ...current, trackers: { ...current.trackers, [id]: row } }));
     };
@@ -402,7 +468,8 @@ export const GoalProvider: React.FC<{ children: React.ReactNode }> = ({ children
         });
     };
     const value: GoalContextValue = {
-        state, hydrated, revision, createTracker, updateTracker, createGoal, updateGoal, upsertCheckIns,
+        state, hydrated, revision, cadenceReviews, createTracker, updateTracker, createGoal, updateGoal, upsertCheckIns,
+        changeTrackerCadence, dismissCadenceReview,
         archiveTracker: (id, archived = true) => updateTracker(id, { isArchived: archived }),
         selectTracker: id => mutate(previous => ({ ...previous, ui: { ...previous.ui, selectedTrackerId: id } })),
         setGoalExpanded: (id, expanded) => mutate(previous => ({ ...previous, ui: { ...previous.ui, expandedGoalIds: { ...previous.ui.expandedGoalIds, [id]: expanded } } })),

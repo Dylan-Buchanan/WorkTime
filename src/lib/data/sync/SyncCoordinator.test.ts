@@ -141,6 +141,11 @@ function applyPlanToServer(server: SyncSnapshot, plan: PushPlan): void {
             server.energyEntries[id] = clone(row);
         }
     }
+    for (const [kind, key] of [["goalTrackers", "goalTrackerUpserts"], ["goals", "goalUpserts"], ["goalCheckIns", "goalCheckInUpserts"]] as const) {
+        for (const [id, row] of Object.entries(ack[key] ?? {})) {
+            (server[kind] as Record<string, unknown>)[id] = clone(row);
+        }
+    }
     for (const [id, value] of Object.entries(ack.taskUpserts)) {
         server.tasks[id] = { value: clone(value.value), updatedAt: value.updatedAt };
     }
@@ -247,6 +252,26 @@ function makeRemote(initialServer: SyncSnapshot) {
             return ACCEPTED_ALL();
         }),
         refreshSession: vi.fn<SyncRemote["refreshSession"]>(async () => {}),
+        applyGoalCadenceEdit: vi.fn<SyncRemote["applyGoalCadenceEdit"]>(async (_expectedOwnerId, request) => {
+            const tracker = server.goalTrackers[request.trackerId];
+            if (!tracker) return { status: "stale" };
+            const goalIds = new Set(Object.values(server.goals).filter(row => row.value.trackerId === request.trackerId).map(row => row.value.id));
+            const actual = Object.values(server.goalCheckIns)
+                .filter(row => goalIds.has(row.value.goalId))
+                .map(row => ({ id: row.value.id, periodStart: row.value.periodStart, updatedAt: row.updatedAt }))
+                .sort((left, right) => left.id.localeCompare(right.id));
+            if (JSON.stringify(actual) !== JSON.stringify(request.expectedCheckIns)) return { status: "stale" };
+            for (const id of request.checkInDeletes) delete server.goalCheckIns[id];
+            for (const { value, updatedAt } of request.checkInUpserts) {
+                server.goalCheckIns[value.id] = { value: { ...clone(value), updatedAt }, updatedAt };
+            }
+            const updatedAt = request.updatedAt;
+            server.goalTrackers[request.trackerId] = {
+                value: { ...tracker.value, cadence: clone(request.cadence), cadenceAnchorAt: request.cadenceAnchorAt, lastBuiltPeriodStart: null, updatedAt },
+                updatedAt,
+            };
+            return { status: "applied", trackerUpdatedAt: updatedAt };
+        }),
     };
     return { remote, server };
 }
@@ -1833,5 +1858,131 @@ describe("store notification origins", () => {
         // Pull merge, post-CAS pull merge, and the winner/loser replay.
         expect(origins.length).toBeGreaterThanOrEqual(3);
         expect(origins.every((origin) => origin === "sync")).toBe(true);
+    });
+});
+
+describe("goal Cadence change sync (F-006)", () => {
+    const TRACKER = "00000000-0000-4000-8000-000000000001";
+    const GOAL = "00000000-0000-4000-8000-000000000002";
+    const A = "00000000-0000-4000-8000-00000000000a";
+    const B = "00000000-0000-4000-8000-00000000000b";
+    const tracker = {
+        id: TRACKER, name: "Work", purpose: "", projectId: null, cadence: { kind: "every-n-weeks" as const, weekday: 0 as const, intervalWeeks: 1 },
+        cadenceAnchorAt: "2025-11-02" as const, color: "#fff", sortOrder: 0, isArchived: false, lastBuiltPeriodStart: "2025-12-21" as const,
+        createdAt: canonicalTimestamp("2025-11-01T12:00:00.000Z"), updatedAt: C1,
+    };
+    const goal = {
+        id: GOAL, trackerId: TRACKER, title: "Ship", notes: "", projectLink: { mode: "inherit" as const }, metric: null,
+        lifecycle: "active" as const, achievedAt: null, droppedAt: null, sortOrder: 0, createdAt: canonicalTimestamp("2025-11-01T12:00:00.000Z"), updatedAt: C1,
+    };
+    const checkIn = (id: string, periodStart: `${number}-${number}-${number}`, did: string) => ({
+        id, goalId: GOAL, periodStart, did, current: "", planned: [], statusPill: "on-track" as const, missReason: "",
+        isFocus: false, evidenceTaskIds: [], createdAt: C1, updatedAt: C1,
+    });
+    const goalServer = () => snapshot({
+        goalTrackers: { [TRACKER]: { value: tracker, updatedAt: C1 } },
+        goals: { [GOAL]: { value: goal, updatedAt: C1 } },
+        goalCheckIns: { [A]: { value: checkIn(A, "2025-11-02", "first"), updatedAt: C1 }, [B]: { value: checkIn(B, "2025-11-09", "second"), updatedAt: C1 } },
+    });
+    const monthly = { kind: "monthly-weekday" as const, weekday: 0 as const };
+
+    async function setup() {
+        const { remote, server } = makeRemote(goalServer());
+        const store = new LocalStagingStore(makeStorage());
+        const coordinator = new SyncCoordinator(OWNER, store, remote, { now: () => NOW });
+        const data = new StagedDataAccess(OWNER, store, coordinator, { now: () => NOW });
+        await data.sync({ reason: "manual" });
+        return { remote, server, store, data };
+    }
+    const edit = { trackerId: TRACKER, cadence: monthly, cadenceAnchorAt: "2025-11-02" as const, checkInDeletes: [B] };
+    const merged = () => ({ ...checkIn(A, "2025-11-02", "first\n\nsecond") });
+
+    it("stages the change in one write and applies it as one operation that clears the Built period", async () => {
+        const { remote, server, store, data } = await setup();
+        await data.applyGoalCadenceEdit({ ...edit, checkInUpserts: [merged()] });
+        const staged = store.read(OWNER);
+        expect(staged.goalTrackers[TRACKER]).toMatchObject({ cadence: monthly, lastBuiltPeriodStart: null });
+        expect(staged.goalCheckIns[B]).toBeUndefined();
+        expect(Object.keys(staged.goalCadenceEdits ?? {})).toEqual([TRACKER]);
+
+        const result = await data.sync({ reason: "manual" });
+        expect(remote.applyGoalCadenceEdit).toHaveBeenCalledTimes(1);
+        const request = remote.applyGoalCadenceEdit.mock.calls[0][1];
+        expect(request.expectedCheckIns.map(row => row.id)).toEqual([A, B]);
+        expect(request.checkInDeletes).toEqual([B]);
+        expect(request.checkInUpserts.map(row => row.value.did)).toEqual(["first\n\nsecond"]);
+        // The ordinary push never carries the remap's records or a check-in tombstone.
+        for (const call of remote.push.mock.calls) {
+            expect(call[1].goalCheckInTombstones ?? []).toEqual([]);
+            expect((call[1].goalCheckInUpserts ?? []).map(row => row.value.id)).not.toContain(A);
+        }
+        expect(server.goalTrackers[TRACKER].value).toMatchObject({ cadence: monthly, lastBuiltPeriodStart: null });
+        expect(Object.keys(server.goalCheckIns)).toEqual([A]);
+        expect(result.unsynced).toEqual([]);
+        expect(data.pendingCount()).toBe(0);
+        const after = store.read(OWNER);
+        expect(after.goalCadenceEdits).toEqual({});
+        expect(after.goalTrackers[TRACKER].lastBuiltPeriodStart).toBeNull();
+        expect(after.lastSynced!.goalTrackers[TRACKER].value.lastBuiltPeriodStart).toBeNull();
+    });
+
+    it("sends the change back for review when a Check-in changed on another Surface, and the rest of Sync continues", async () => {
+        const { remote, server, store, data } = await setup();
+        await data.applyGoalCadenceEdit({ ...edit, checkInUpserts: [merged()] });
+        server.goalCheckIns[B] = { value: { ...checkIn(B, "2025-11-09", "edited elsewhere"), updatedAt: C2 }, updatedAt: C2 };
+        await data.applyHabitChanges({ habits: { create: [H("h1")] } });
+
+        const result = await data.sync({ reason: "manual" });
+        expect(result.unsynced).toEqual([]);
+        expect(server.goalTrackers[TRACKER].value).toMatchObject({ cadence: tracker.cadence, lastBuiltPeriodStart: "2025-12-21" });
+        expect(server.goalCheckIns[B].value.did).toBe("edited elsewhere");
+        expect(server.habits.h1).toBeDefined();
+        const after = store.read(OWNER);
+        expect(after.goalTrackers[TRACKER]).toMatchObject({ cadence: tracker.cadence, lastBuiltPeriodStart: "2025-12-21" });
+        expect(after.goalCheckIns[B].did).toBe("edited elsewhere");
+        expect(after.goalCadenceEdits).toEqual({});
+        expect(await data.loadGoalCadenceReviews()).toEqual([expect.objectContaining({ trackerId: TRACKER, cadence: monthly, cadenceAnchorAt: "2025-11-02", reason: "changed-elsewhere" })]);
+        expect(data.pendingCount()).toBe(0);
+        await data.dismissGoalCadenceReview(TRACKER);
+        expect(await data.loadGoalCadenceReviews()).toEqual([]);
+        expect(remote.push.mock.calls.every(call => (call[1].goalCheckInTombstones ?? []).length === 0)).toBe(true);
+    });
+
+    it("keeps the Built period reset when another Surface built a deck on the old grid", async () => {
+        const { remote, server, store, data } = await setup();
+        const otherStore = new LocalStagingStore(makeStorage());
+        const later = new Date(NOW.getTime() + 60_000);
+        const other = new StagedDataAccess(OWNER, otherStore, new SyncCoordinator(OWNER, otherStore, remote, { now: () => later }), { now: () => later });
+        await other.sync({ reason: "manual" });
+
+        await data.applyGoalCadenceEdit({ ...edit, checkInUpserts: [merged()] });
+        await data.sync({ reason: "manual" });
+        // The other Surface stamps a later deck on the old grid before it pulls.
+        const stale = (await other.loadGoals()).trackers[0];
+        await other.applyGoalChanges({ trackers: { patch: [{ id: TRACKER, fields: { lastBuiltPeriodStart: "2025-12-28" }, base: { ...stale, lastBuiltPeriodStart: "2025-12-28" } }] } });
+        await other.sync({ reason: "manual" });
+
+        expect(server.goalTrackers[TRACKER].value).toMatchObject({ cadence: monthly, lastBuiltPeriodStart: null });
+        expect(otherStore.read(OWNER).goalTrackers[TRACKER]).toMatchObject({ cadence: monthly, lastBuiltPeriodStart: null });
+        expect(Object.keys(otherStore.read(OWNER).goalCheckIns)).toEqual([A]);
+        await data.sync({ reason: "manual" });
+        expect(store.read(OWNER).goalTrackers[TRACKER].lastBuiltPeriodStart).toBeNull();
+    });
+
+    it("keeps the change staged on a network failure and returns it for review when the server refuses it", async () => {
+        const { remote, store, data } = await setup();
+        await data.applyGoalCadenceEdit({ ...edit, checkInUpserts: [merged()] });
+        remote.applyGoalCadenceEdit.mockRejectedValueOnce(new DataAccessNetworkError("offline", "offline"));
+        await expect(data.sync({ reason: "manual" })).rejects.toBeInstanceOf(DataAccessNetworkError);
+        expect(Object.keys(store.read(OWNER).goalCadenceEdits ?? {})).toEqual([TRACKER]);
+        expect(remote.pull).toHaveBeenCalledTimes(1);
+
+        remote.applyGoalCadenceEdit.mockRejectedValueOnce(new Error("constraint"));
+        const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+        const result = await data.sync({ reason: "manual" });
+        warn.mockRestore();
+        expect(result.unsynced).toEqual([{ entity: "goalTrackerUpserts", id: TRACKER, reason: "cadence_change_failed" }]);
+        expect(store.read(OWNER).goalTrackers[TRACKER].cadence).toEqual(tracker.cadence);
+        expect((await data.loadGoalCadenceReviews())[0]).toMatchObject({ reason: "failed" });
     });
 });

@@ -920,3 +920,67 @@ describe("goals local-first sync", () => {
         expect(preserved.goalCheckIns[first.id].value.did).toBe("Server content");
     });
 });
+
+describe("goal Cadence change sync (F-006)", () => {
+    const id = (suffix: string) => `00000000-0000-4000-8000-3000000001${suffix}`;
+    const storage = (): StorageLike => { const map = new Map<string, string>(); return { getItem: (key) => map.get(key) ?? null, setItem: (key, value) => { map.set(key, value); }, removeItem: (key) => { map.delete(key); } }; };
+    const monthly = { kind: "monthly-weekday" as const, weekday: 0 as const };
+
+    async function twoSurfaces() {
+        const owner = track(await createLocalUser());
+        const tracker = { ...createGoalTracker({ name: "Work", cadence: { kind: "every-n-weeks", weekday: 0, intervalWeeks: 1 }, cadenceAnchorAt: "2026-01-04" }, new Date(T0), id("01")), lastBuiltPeriodStart: "2026-01-11" as const };
+        const goal = createGoal({ trackerId: tracker.id, title: "Ship" }, new Date(T0), id("02"));
+        const a = createGoalCheckIn({ goalId: goal.id, periodStart: "2026-01-04", did: "first" }, new Date(T0), id("03"));
+        const b = createGoalCheckIn({ goalId: goal.id, periodStart: "2026-01-11", did: "second" }, new Date(T0), id("04"));
+        const storeA = new LocalStagingStore(storage()); const storeB = new LocalStagingStore(storage());
+        const surfaceA = new StagedDataAccess(owner.userId, storeA, new SyncCoordinator(owner.userId, storeA, remote(owner)), { now: () => new Date(LATER) });
+        const surfaceB = new StagedDataAccess(owner.userId, storeB, new SyncCoordinator(owner.userId, storeB, remote(owner)), { now: () => new Date(LATER) });
+        await surfaceA.sync({ reason: "manual" });
+        await seedCollections(surfaceA, { goalTrackers: [tracker], goals: [goal], goalCheckIns: [a, b] });
+        await surfaceA.sync({ reason: "manual" });
+        await surfaceB.sync({ reason: "manual" });
+        return { owner, tracker, goal, a, b, storeA, surfaceA, surfaceB };
+    }
+
+    it("round-trips the migrated period_start values and the Built period reset", async () => {
+        const { owner, tracker, a, b, storeA, surfaceA, surfaceB } = await twoSurfaces();
+        const merged = { ...a, did: "first\n\nsecond" };
+        await surfaceA.applyGoalCadenceEdit({ trackerId: tracker.id, cadence: monthly, cadenceAnchorAt: "2026-01-04", checkInUpserts: [merged], checkInDeletes: [b.id] });
+        await surfaceA.sync({ reason: "manual" });
+        expect(surfaceA.pendingCount()).toBe(0);
+        expect(storeA.read(owner.userId).goalCadenceEdits).toEqual({});
+
+        const pulled = await remote(owner).pull(owner.userId);
+        expect(pulled.goalTrackers[tracker.id].value).toMatchObject({ cadence: monthly, cadenceAnchorAt: "2026-01-04", lastBuiltPeriodStart: null });
+        expect(Object.values(pulled.goalCheckIns).map(row => [row.value.id, row.value.periodStart, row.value.did])).toEqual([[a.id, "2026-01-04", "first\n\nsecond"]]);
+
+        await surfaceB.sync({ reason: "manual" });
+        const onB = await surfaceB.loadGoals();
+        expect(onB.trackers[0]).toMatchObject({ cadence: monthly, lastBuiltPeriodStart: null });
+        expect(onB.checkIns.map(row => row.id)).toEqual([a.id]);
+        // An ordinary tracker edit on the other Surface keeps the reset.
+        await surfaceB.applyGoalChanges({ trackers: { patch: [{ id: tracker.id, fields: { name: "Renamed" }, base: { ...onB.trackers[0], name: "Renamed" } }] } });
+        await surfaceB.sync({ reason: "manual" });
+        expect((await remote(owner).pull(owner.userId)).goalTrackers[tracker.id].value).toMatchObject({ name: "Renamed", cadence: monthly, lastBuiltPeriodStart: null });
+    });
+
+    it("holds the whole change for review when another Surface changed a Check-in, and accepts unrelated records", async () => {
+        const { owner, tracker, a, b, surfaceA, surfaceB } = await twoSurfaces();
+        await surfaceA.applyGoalCadenceEdit({ trackerId: tracker.id, cadence: monthly, cadenceAnchorAt: "2026-01-04", checkInUpserts: [{ ...a, did: "merged" }], checkInDeletes: [b.id] });
+        const onB = await surfaceB.loadGoals();
+        const bOnB = onB.checkIns.find(row => row.id === b.id)!;
+        await surfaceB.applyGoalChanges({ checkIns: { patch: [{ id: b.id, fields: { did: "edited on B" }, base: { ...bOnB, did: "edited on B" } }] } });
+        await surfaceB.sync({ reason: "manual" });
+
+        await surfaceA.applyHabitChanges({ habits: { create: [{ id: id("05"), name: "Walk", description: "", color: "#fff", frequency: "daily", position: 0, isArchived: false, createdAt: T0, updatedAt: T0 }] } });
+        await surfaceA.sync({ reason: "manual" });
+
+        const pulled = await remote(owner).pull(owner.userId);
+        expect(pulled.goalTrackers[tracker.id].value).toMatchObject({ cadence: tracker.cadence, lastBuiltPeriodStart: "2026-01-11" });
+        expect(pulled.goalCheckIns[a.id].value.did).toBe("first");
+        expect(pulled.goalCheckIns[b.id].value.did).toBe("edited on B");
+        expect(pulled.habits[id("05")]).toBeDefined();
+        expect(await surfaceA.loadGoalCadenceReviews()).toEqual([expect.objectContaining({ trackerId: tracker.id, reason: "changed-elsewhere" })]);
+        expect(surfaceA.pendingCount()).toBe(0);
+    });
+});

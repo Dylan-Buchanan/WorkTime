@@ -12,9 +12,9 @@ import { DataAccessAuthError, DataAccessJwtTimingError, DataAccessNetworkError }
 import type { DataAccessNetworkErrorKind } from "./DataAccess";
 import { isRequestTimeoutMessage } from "../supabaseFetch";
 import type { PendingTimerCompletion, SyncSnapshot, TimerStateSlice } from "./staging/types";
-import type { AcknowledgedEntity, PushOutcome, PushPlan, SyncRemote } from "./sync/types";
+import type { AcknowledgedEntity, GoalCadenceEditOutcome, GoalCadenceEditRequest, PushOutcome, PushPlan, SyncRemote } from "./sync/types";
 import { completionRpcPayload } from "./sync/timerCompletions";
-import { canonicalizeTimestampFields } from "./sync/timestamps";
+import { canonicalTimestamp, canonicalizeTimestampFields } from "./sync/timestamps";
 import { isValidRule } from "../todos";
 import type { Todo, TodoCompletion, TodoRule } from "../todos";
 import { parsePersistedSettings } from "../settings";
@@ -818,6 +818,32 @@ export class SupabaseDataAccess implements SyncRemote {
     async completeTimer(expectedOwnerId: string, entry: PendingTimerCompletion): Promise<boolean> {
         const ownerId = await this.requireSessionOwner(expectedOwnerId);
         return this.completeTimerRpc(ownerId, entry);
+    }
+
+    /**
+     * Sends one staged Cadence change through `apply_goal_cadence_edit`, which
+     * writes the tracker, its Check-in moves and deletes and the Built period
+     * reset in one transaction, or nothing when the server's Check-ins no
+     * longer match the reviewed set (F-006).
+     */
+    async applyGoalCadenceEdit(expectedOwnerId: string, request: GoalCadenceEditRequest): Promise<GoalCadenceEditOutcome> {
+        await this.requireSessionOwner(expectedOwnerId);
+        const response = await this.client.rpc("apply_goal_cadence_edit", {
+            p_tracker_id: request.trackerId,
+            p_cadence: request.cadence,
+            p_cadence_anchor_at: request.cadenceAnchorAt,
+            p_updated_at: request.updatedAt,
+            p_expected_check_ins: request.expectedCheckIns.map(({ id, periodStart, updatedAt }) => ({ id, period_start: periodStart, updated_at: updatedAt })),
+            p_check_in_upserts: request.checkInUpserts.map(({ value, updatedAt }) => goalCheckInRow(value, updatedAt)),
+            p_check_in_deletes: request.checkInDeletes,
+        });
+        if (response.error) this.fail("apply_goal_cadence_edit", response.error, response.status);
+        const data = response.data as { status?: unknown; tracker_updated_at?: unknown } | null;
+        if (data?.status === "stale") return { status: "stale" };
+        if (data?.status === "applied" && typeof data.tracker_updated_at === "string") {
+            return { status: "applied", trackerUpdatedAt: canonicalTimestamp(data.tracker_updated_at) };
+        }
+        throw new Error("apply_goal_cadence_edit returned an unexpected result");
     }
 
     /**

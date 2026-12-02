@@ -70,6 +70,8 @@ function freshRecord(ownerId: string): StagedOwnerRecord {
         goalCheckIns: {},
         goalCheckInUpdatedAt: {},
         goalCheckInTombstones: {},
+        goalCadenceEdits: {},
+        goalCadenceReviews: {},
         petActivityRecords: {},
         petActivityUpdatedAt: {},
         petActivityTombstones: {},

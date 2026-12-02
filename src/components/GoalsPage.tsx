@@ -2,7 +2,7 @@ import React, { useCallback, useEffect, useRef, useState } from "react";
 import { DndContext, KeyboardSensor, PointerSensor, useSensor, useSensors, type DragEndEvent } from "@dnd-kit/core";
 import { arrayMove, SortableContext, sortableKeyboardCoordinates, useSortable, verticalListSortingStrategy } from "@dnd-kit/sortable";
 import { CSS } from "@dnd-kit/utilities";
-import { Info } from "lucide-react";
+import { CalendarCog, Info } from "lucide-react";
 import { useGoals, type NewGoalTrackerInput } from "../state/GoalContext";
 import { useHabits } from "../state/HabitContext";
 import { usePM } from "../state/ProjectManagerContext";
@@ -19,6 +19,7 @@ import type { DeckPlan } from "../lib/goals/deck/types";
 import { initiateBlobDownload } from "../lib/goals/deck/delivery";
 import { localDateFromKey, localDateKey } from "../lib/todos/calendar";
 import type { LocalDateKey } from "../lib/todos/types";
+import { CadenceEditor, cadenceSummary } from "./goals/CadenceEditor";
 import { CheckInEntry, type CheckInAvailability } from "./goals/CheckInEntry";
 import { CheckInWizard } from "./goals/CheckInWizard";
 import { DeckEntry, type DeckEntryAvailability } from "./goals/DeckEntry";
@@ -46,6 +47,7 @@ const achieveButton = "rounded border border-emerald-700 bg-emerald-950/40 px-3 
 const dropButton = "rounded border border-rose-800 bg-rose-950/30 px-3 py-2 text-xs font-medium text-rose-200 hover:bg-rose-900/40";
 const ordered = <T extends { sortOrder: number; createdAt: string; id: string },>(rows: T[]) => rows.sort((a, b) => a.sortOrder - b.sortOrder || a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id));
 const GOALS_INTRO_ID = "goals-page-intro";
+const CADENCE_HINT = "Change when this tracker’s periods start and how often they repeat.";
 const GOALS_INTRO = "Goal trackers group the goals you are working toward. A tracker can hold one or more goals and lets you know when it’s time to check in on them.";
 const errorMessage = (error: unknown) => error instanceof Error ? error.message : "Unable to save. Please try again.";
 const habitsLoadingMessage = "Habits are still loading. Try again when they finish.";
@@ -77,6 +79,10 @@ export const GoalsPage: React.FC<{ today?: LocalDateKey }> = ({ today: todayProp
     const [trackerActionsOpen, setTrackerActionsOpen] = useState<string | null>(null);
     const [drawerOpen, setDrawerOpen] = useState(false);
     const [introOpen, setIntroOpen] = useState(false);
+    const [cadenceEditor, setCadenceEditor] = useState<{ trackerId: string; fromReview: boolean } | null>(null);
+    const [cadenceHintOpen, setCadenceHintOpen] = useState(false);
+    const cadenceTriggerRef = useRef<HTMLButtonElement>(null);
+    const closeCadenceEditor = useCallback(() => setCadenceEditor(null), []);
     const isLg = useMediaQuery("(min-width: 1024px)");
     const mainRef = useRef<HTMLElement>(null);
     const drawerTriggerRef = useRef<HTMLButtonElement>(null);
@@ -118,6 +124,8 @@ export const GoalsPage: React.FC<{ today?: LocalDateKey }> = ({ today: todayProp
     const checkInGrid = tracker ? goalGrid(tracker) : null;
     const checkInCurrent = checkInGrid ? periodAt(checkInGrid, today) : null;
     const checkInFirst = checkInGrid ? firstPeriod(checkInGrid) : null;
+    const cadenceReview = tracker && !tracker.isArchived ? goals.cadenceReviews[tracker.id] : undefined;
+    const cadenceEditorTracker = cadenceEditor && tracker && !tracker.isArchived && cadenceEditor.trackerId === tracker.id ? tracker : null;
     const daysUntilFirstPeriod = checkInFirst ? daysUntil(checkInFirst, today) : null;
     const checkInAvailability: CheckInAvailability = checkInCurrent !== null && tracker !== undefined && !tracker.isArchived
         ? { kind: "open", periodStart: checkInCurrent.periodStart, periodLabel: periodLabel(checkInCurrent) }
@@ -199,6 +207,7 @@ export const GoalsPage: React.FC<{ today?: LocalDateKey }> = ({ today: todayProp
         setPinnedCheckIn(null);
         setDeckPreview(null);
         setTrackerForm(null);
+        setCadenceEditor(null);
         closeDrawer();
         scrollToTop();
     }
@@ -292,7 +301,7 @@ export const GoalsPage: React.FC<{ today?: LocalDateKey }> = ({ today: todayProp
     />;
 
     return <>
-    <div inert={drawerVisible} className={`grid h-full min-h-0 grid-rows-[auto_minmax(0,1fr)] ${showRail ? "grid-cols-[16rem_minmax(0,1fr)]" : "grid-cols-[minmax(0,1fr)]"}`}>
+    <div inert={drawerVisible || cadenceEditorTracker !== null} className={`grid h-full min-h-0 grid-rows-[auto_minmax(0,1fr)] ${showRail ? "grid-cols-[16rem_minmax(0,1fr)]" : "grid-cols-[minmax(0,1fr)]"}`}>
         {showRail && <aside className="row-span-2 flex min-h-0 w-64 flex-col border-r border-neutral-800 bg-neutral-900/30">{rail}</aside>}
         <header className="border-b border-neutral-800 px-4 py-4 sm:px-6">
             <div className="flex flex-col items-center gap-2">
@@ -363,9 +372,7 @@ export const GoalsPage: React.FC<{ today?: LocalDateKey }> = ({ today: todayProp
                                     </div>
                                 </header>
                                 <div className="flex flex-wrap items-center gap-2">
-                                    <span className="rounded-full border border-neutral-700 bg-neutral-900/60 px-2.5 py-1 text-xs text-neutral-300">{tracker.cadence.kind === "monthly-weekday"
-                                        ? `Monthly on ${weekdays[tracker.cadence.weekday]}`
-                                        : `Every ${weekIntervalLabel(tracker.cadence.intervalWeeks)} on ${weekdays[tracker.cadence.weekday]}`}</span>
+                                    <span className="rounded-full border border-neutral-700 bg-neutral-900/60 px-2.5 py-1 text-xs text-neutral-300" data-goals-slot="tracker-cadence">{cadenceSummary(tracker.cadence)}</span>
                                     {tracker.projectId !== null && <span data-goals-slot="tracker-project" data-tracker-id={tracker.id}
                                         className="rounded-full border border-neutral-700 bg-neutral-900/60 px-2.5 py-1">
                                         <ProjectLink projectId={tracker.projectId} />
@@ -421,16 +428,39 @@ export const GoalsPage: React.FC<{ today?: LocalDateKey }> = ({ today: todayProp
                                 </div>
                                 <div data-goals-slot="check-in-entry" data-tracker-id={tracker.id} className="order-1 space-y-3 p-4 sm:p-5 xl:order-3">
                                     <div className="flex items-baseline justify-between gap-2">
-                                        <h3 className="text-[11px] font-semibold uppercase tracking-[0.14em] text-indigo-200/80">This period</h3>
+                                        <h3 className="text-[11px] font-semibold uppercase tracking-[0.14em] text-indigo-200/80">
+                                            <span className="relative inline-flex" onMouseEnter={() => setCadenceHintOpen(true)} onMouseLeave={() => setCadenceHintOpen(false)}>
+                                                <button ref={cadenceTriggerRef} type="button" aria-haspopup="dialog" aria-describedby={`cadence-hint-${tracker.id}`}
+                                                    data-goals-slot="cadence-trigger"
+                                                    className="inline-flex items-center gap-1 rounded uppercase tracking-[0.14em] underline decoration-indigo-300/40 decoration-dotted underline-offset-4 transition-colors hover:text-indigo-100 hover:decoration-indigo-200 hover:decoration-solid focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-300"
+                                                    onFocus={() => setCadenceHintOpen(true)} onBlur={() => setCadenceHintOpen(false)}
+                                                    onClick={() => { setCadenceHintOpen(false); setCadenceEditor({ trackerId: tracker.id, fromReview: false }); }}>
+                                                    This period<CalendarCog size={12} aria-hidden />
+                                                </button>
+                                                <span id={`cadence-hint-${tracker.id}`} role="tooltip" hidden={!cadenceHintOpen}
+                                                    className="absolute left-0 top-full z-20 mt-2 w-60 max-w-[calc(100vw-2rem)] rounded-lg border border-neutral-700 bg-neutral-900 p-3 text-left text-xs font-normal normal-case tracking-normal text-neutral-300 shadow-xl">
+                                                    {CADENCE_HINT}
+                                                </span>
+                                            </span>
+                                        </h3>
                                         {checkInCurrent && <time dateTime={checkInCurrent.periodStart} className="text-xs text-neutral-400">{periodRangeLabel(checkInCurrent)}</time>}
                                     </div>
+                                    {cadenceReview && <div role="status" data-goals-slot="cadence-review" className="space-y-2 rounded border border-amber-800/60 bg-amber-950/20 p-3 text-xs text-amber-100">
+                                        <p>{cadenceReview.reason === "changed-elsewhere"
+                                            ? "Your Cadence change wasn’t applied because Check-ins changed on another device. Review it again."
+                                            : "Your Cadence change couldn’t be saved to your account. Review it again."}</p>
+                                        <div className="flex flex-wrap gap-2">
+                                            <button type="button" className={button} onClick={() => setCadenceEditor({ trackerId: tracker.id, fromReview: true })}>Review again</button>
+                                            <button type="button" className={button} onClick={() => { void goals.dismissCadenceReview(tracker.id).catch(caught => setError(errorMessage(caught))); }}>Dismiss</button>
+                                        </div>
+                                    </div>}
                                     {checkInCurrent === null
                                         ? <div className="flex flex-wrap items-center gap-2">
                                             <p className="text-sm text-neutral-400">No open period. First period starts on <time dateTime={checkInFirst!.periodStart}>{checkInFirst!.periodStart}</time>.</p>
                                             {daysUntilFirstPeriod !== null && <GoalCountdownBadge daysUntilOpen={daysUntilFirstPeriod} />}
                                         </div>
                                         : <>
-                                            <p className="text-sm text-neutral-400">First period started on <time dateTime={tracker.cadenceAnchorAt}>{tracker.cadenceAnchorAt}</time>.</p>
+                                            <p className="text-sm text-neutral-400">First period started on <time dateTime={checkInFirst!.periodStart}>{checkInFirst!.periodStart}</time>.</p>
                                             <div className="space-y-1">
                                                 <p className={`text-xs ${checkInComplete ? "text-emerald-300" : "text-neutral-400"}`}>
                                                     {allGoals.length === 0
@@ -503,6 +533,14 @@ export const GoalsPage: React.FC<{ today?: LocalDateKey }> = ({ today: todayProp
             </div>
         </main>
     </div>
+        {cadenceEditorTracker && <CadenceEditor
+            key={cadenceEditorTracker.id}
+            tracker={cadenceEditorTracker}
+            today={today}
+            initial={cadenceEditor?.fromReview && cadenceReview ? { cadence: cadenceReview.cadence, cadenceAnchorAt: cadenceReview.cadenceAnchorAt } : undefined}
+            triggerRef={cadenceTriggerRef}
+            onClose={closeCadenceEditor}
+        />}
         {drawerVisible && <TrackerDrawer triggerRef={drawerTriggerRef} onClose={closeDrawer}>{rail}</TrackerDrawer>}
         <div data-goals-slot="deck-preview">
             {deckPreview && deckPreview.trackerId === tracker?.id && <DeckPreview
@@ -599,7 +637,7 @@ function TrackerForm({ tracker, today, onSave, onCancel }: { tracker: GoalTracke
             if (!name.trim()) throw new RangeError("Give this tracker a name.");
             if (/[\r\n]/.test(purpose)) throw new RangeError("Purpose must be one line.");
             if (candidateError) throw candidateError;
-            const cadence = normalizeGoalCadence(rule);
+            const cadence = tracker ? tracker.cadence : normalizeGoalCadence(rule);
             onSave({
                 name, purpose, cadence, color, projectId: projectId || null,
                 ...(selected && { cadenceAnchorAt: selected.periodStart }),
@@ -612,22 +650,27 @@ function TrackerForm({ tracker, today, onSave, onCancel }: { tracker: GoalTracke
             <option value="">No project</option>
             {projects.map(project => <option key={project.id} value={project.id}>{project.name}</option>)}
         </select></label>
-        <label className="grid gap-1">Cadence<select className={control} value={kind} onChange={event => {
-            setKind(event.target.value as typeof kind);
-            setSelectedStart("");
-        }}>
-            <option value="every-n-weeks">Every N weeks</option><option value="monthly-weekday">Monthly weekday</option>
-        </select></label>
-        {kind === "every-n-weeks" && <label className="grid gap-1">Every N weeks<input className={`${control} w-24`} type="number" min="1" step="1" value={interval} onChange={event => {
-            setInterval(event.target.value);
-            setSelectedStart("");
-        }} /></label>}
-        <label className="grid gap-1">Weekday<select className={control} value={weekday} onChange={event => {
-            setWeekday(Number(event.target.value) as Weekday);
-            setSelectedStart("");
-        }}>
-            {weekdays.map((day, index) => <option key={day} value={index}>{day}</option>)}
-        </select></label>
+        {/* An existing tracker changes its Cadence from This period (F-006). */}
+        {tracker
+            ? <p className="w-full text-xs text-neutral-400" data-goals-slot="tracker-form-cadence">Cadence: {cadenceSummary(tracker.cadence)}. Change it from This period.</p>
+            : <>
+                <label className="grid gap-1">Cadence<select className={control} value={kind} onChange={event => {
+                    setKind(event.target.value as typeof kind);
+                    setSelectedStart("");
+                }}>
+                    <option value="every-n-weeks">Every N weeks</option><option value="monthly-weekday">Monthly weekday</option>
+                </select></label>
+                {kind === "every-n-weeks" && <label className="grid gap-1">Every N weeks<input className={`${control} w-24`} type="number" min="1" step="1" value={interval} onChange={event => {
+                    setInterval(event.target.value);
+                    setSelectedStart("");
+                }} /></label>}
+                <label className="grid gap-1">Weekday<select className={control} value={weekday} onChange={event => {
+                    setWeekday(Number(event.target.value) as Weekday);
+                    setSelectedStart("");
+                }}>
+                    {weekdays.map((day, index) => <option key={day} value={index}>{day}</option>)}
+                </select></label>
+            </>}
         {!tracker && <label className="grid gap-1">First period<select className={control} value={selected?.periodStart ?? ""} disabled={!selected} onChange={event => setSelectedStart(event.target.value)}>
             {candidates.map(({ periodStart, period }) => <option key={periodStart} value={periodStart}>
                 {firstPeriodDate.format(localDateFromKey(periodStart))}
@@ -636,13 +679,13 @@ function TrackerForm({ tracker, today, onSave, onCancel }: { tracker: GoalTracke
             </option>)}
         </select></label>}
         <label className="grid gap-1">Color<input type="color" value={color} onChange={event => setColor(event.target.value)} /></label>
-        {selected && <p className="w-full text-xs text-neutral-400">
+        {!tracker && selected && <p className="w-full text-xs text-neutral-400">
             {periodRangeLabel(selected.period)} · later periods follow {rule.kind === "monthly-weekday"
                 ? `on the first ${weekdays[weekday]} of each month`
                 : `every ${weekIntervalLabel(rule.intervalWeeks)}`}
         </p>}
         <p className="w-full text-xs text-neutral-500">Goals inherit this tracker’s project unless they override it.</p>
-        {kind === "monthly-weekday" && <p className="w-full text-neutral-400">First selected weekday of each month; when the 1st is Monday or Tuesday, use the matching weekday on or before the 1st.</p>}
+        {!tracker && kind === "monthly-weekday" && <p className="w-full text-neutral-400">First selected weekday of each month; when the 1st is Monday or Tuesday, use the matching weekday on or before the 1st.</p>}
         {error && <p role="alert" className="w-full text-red-300">{error}</p>}
         <button className={primary} type="submit">{tracker ? "Save tracker" : "Create tracker"}</button>
         <button className={button} type="button" onClick={onCancel}>Cancel</button>

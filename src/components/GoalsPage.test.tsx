@@ -392,14 +392,12 @@ describe("GoalsPage", () => {
         await user.click(screen.getByRole("button", { name: "Save tracker" }));
         expect(screen.getByRole("alert")).toHaveTextContent("Give this tracker a name");
         await user.type(screen.getByLabelText("Tracker name"), "Renamed");
-        await user.clear(screen.getByLabelText("Every N weeks"));
-        await user.type(screen.getByLabelText("Every N weeks"), "0");
-        // Exercise app validation independently of browser number-input validation.
-        fireEvent.submit(screen.getByRole("form", { name: "Edit tracker" }));
-        expect(screen.getByRole("alert")).toBeInTheDocument();
+        // The rail's Edit form edits tracker details; the Cadence moved to This period (F-006).
+        const form = screen.getByRole("form", { name: "Edit tracker" });
+        expect(within(form).queryByLabelText("Every N weeks")).not.toBeInTheDocument();
+        expect(within(form).queryByLabelText("Weekday")).not.toBeInTheDocument();
+        expect(within(form).getByText(/Change it from This period/)).toBeInTheDocument();
         expect((await data.loadGoals()).trackers[0].name).toBe(tracker.name);
-        await user.clear(screen.getByLabelText("Every N weeks"));
-        await user.type(screen.getByLabelText("Every N weeks"), "2");
         await user.click(screen.getByRole("button", { name: "Save tracker" }));
         expect(await screen.findByRole("heading", { name: "Renamed" })).toBeInTheDocument();
         const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
@@ -2045,5 +2043,176 @@ describe("GoalsPage", () => {
         expect(screen.getByRole("heading", { name: "Start your first tracker" })).toBeInTheDocument();
         expect(container.querySelector('[data-goals-slot="goal-set-actions"]')).toBeNull();
         expect(screen.queryByRole("button", { name: "Export tracker" })).not.toBeInTheDocument();
+    });
+});
+
+describe("Cadence editor (F-006)", () => {
+    beforeEach(() => { vi.mocked(useMediaQuery).mockReturnValue(true); });
+    const weekly = { kind: "every-n-weeks" as const, weekday: 0 as const, intervalWeeks: 1 };
+    async function trackerWith(overrides: Parameters<typeof buildGoalTrackerFixture>[0], checkIns: Array<[string, LocalDateKey, string]> = [], data = new InMemoryDataAccess(makeAppState())) {
+        const tracker = buildGoalTrackerFixture(overrides);
+        const goal = buildGoalFixture({ trackerId: tracker.id, createdAt: tracker.createdAt });
+        await seedCollections(data, {
+            goalTrackers: [tracker],
+            goals: [goal],
+            goalCheckIns: checkIns.map(([id, periodStart, did]) => buildGoalCheckInFixture({ id, goalId: goal.id, periodStart, did, createdAt: tracker.createdAt })),
+        });
+        return { data, tracker, goal };
+    }
+    const trigger = () => screen.getByRole("button", { name: "This period" });
+    const dialog = () => screen.getByRole("dialog", { name: "Change Cadence" });
+    const preview = (slot: string) => document.querySelector(`[data-goals-slot="${slot}"]`)?.textContent ?? "";
+
+    it("opens a labelled modal from This period with a hint, traps focus, and restores it on Escape", async () => {
+        const { data } = await oneTracker();
+        const { user } = await mount(data, "2026-11-02");
+        expect(screen.getByRole("heading", { level: 3, name: /This period/ })).toContainElement(trigger());
+        await user.hover(trigger());
+        const hint = screen.getByRole("tooltip");
+        expect(hint).toHaveTextContent("Change when this tracker’s periods start and how often they repeat.");
+        expect(trigger()).toHaveAttribute("aria-describedby", hint.id);
+        await user.unhover(trigger());
+        expect(screen.queryByRole("tooltip")).not.toBeInTheDocument();
+
+        act(() => trigger().focus());
+        expect(screen.getByRole("tooltip")).toBeInTheDocument();
+        await user.keyboard("{Enter}");
+        expect(dialog()).toHaveAttribute("aria-modal", "true");
+        expect(within(dialog()).getByRole("button", { name: "Close" })).toHaveFocus();
+        await user.tab({ shift: true });
+        expect(dialog()).toContainElement(document.activeElement as HTMLElement);
+        expect(within(dialog()).getByRole("button", { name: "Cancel" })).toHaveFocus();
+        await user.tab();
+        expect(within(dialog()).getByRole("button", { name: "Close" })).toHaveFocus();
+        await user.keyboard("{Escape}");
+        expect(screen.queryByRole("dialog", { name: "Change Cadence" })).not.toBeInTheDocument();
+        expect(trigger()).toHaveFocus();
+
+        await user.click(trigger());
+        await user.click(within(dialog()).getByRole("button", { name: "Close" }));
+        expect(screen.queryByRole("dialog", { name: "Change Cadence" })).not.toBeInTheDocument();
+        expect(trigger()).toHaveFocus();
+    });
+
+    it("offers no Cadence trigger on an archived tracker", async () => {
+        const data = new InMemoryDataAccess(makeAppState());
+        await seedCollections(data, { goalTrackers: [buildArchivedTrackerFixture()] });
+        const { user } = await mount(data, "2026-11-02");
+        await user.click(screen.getByRole("checkbox", { name: "Show archived (1)" }));
+        await screen.findByText("This tracker is archived. Its goals and history are kept.");
+        expect(screen.queryByRole("button", { name: "This period" })).not.toBeInTheDocument();
+    });
+
+    it("previews the first and current Periods live and saves a corrected alternating Sunday", async () => {
+        const { data } = await trackerWith({ cadence: { ...weekly, intervalWeeks: 2 }, cadenceAnchorAt: "2026-11-01", createdAt: "2026-11-10T12:00:00.000Z" });
+        const { user } = await mount(data, "2026-12-01");
+        expect(screen.getByText(/First period started on/)).toHaveTextContent("2026-11-15");
+        await user.click(trigger());
+        expect(preview("cadence-saved")).toContain("Every 2 weeks on Sunday");
+        expect(preview("cadence-preview-first")).toBe("Nov 15 – Nov 28, 2026");
+        expect(preview("cadence-preview-current")).toBe("Nov 29 – Dec 12, 2026");
+        expect(within(dialog()).getByRole("button", { name: "Save Cadence" })).toBeDisabled();
+
+        fireEvent.change(within(dialog()).getByLabelText("Anchor date"), { target: { value: "2026-11-09" } });
+        expect(within(dialog()).getByRole("alert")).toHaveTextContent("must be a Sunday");
+        fireEvent.change(within(dialog()).getByLabelText("Anchor date"), { target: { value: "2026-11-08" } });
+        expect(preview("cadence-preview-first")).toBe("Nov 22 – Dec 5, 2026");
+        expect(preview("cadence-preview-current")).toBe("Nov 22 – Dec 5, 2026");
+        await user.click(within(dialog()).getByRole("button", { name: "Later period" }));
+        expect(within(dialog()).getByLabelText("Anchor date")).toHaveValue("2026-11-22");
+        await user.click(within(dialog()).getByRole("button", { name: "Earlier period" }));
+        await user.click(within(dialog()).getByRole("button", { name: "Save Cadence" }));
+
+        await waitFor(() => expect(screen.queryByRole("dialog", { name: "Change Cadence" })).not.toBeInTheDocument());
+        expect((await data.loadGoals()).trackers[0].cadenceAnchorAt).toBe("2026-11-08");
+        expect(screen.getByText(/First period started on/)).toHaveTextContent("2026-11-22");
+        expect(screen.getByRole("heading", { level: 3, name: /This period/ }).parentElement).toHaveTextContent("Nov 22 – Dec 5, 2026");
+    });
+
+    it("shows no current Period when the proposal starts in the future", async () => {
+        const { data } = await trackerWith({ cadence: weekly, cadenceAnchorAt: "2026-11-01", createdAt: "2026-10-25T12:00:00.000Z" });
+        const { user } = await mount(data, "2026-11-02");
+        await user.click(trigger());
+        fireEvent.change(within(dialog()).getByLabelText("Anchor date"), { target: { value: "2026-11-15" } });
+        expect(preview("cadence-preview-first")).toBe("Nov 15 – Nov 21, 2026");
+        expect(preview("cadence-preview-current")).toBe("No current period. The first period starts in 13 days.");
+    });
+
+    it("reviews collisions by hand and with Keep all, then saves the remap", async () => {
+        const { data, goal } = await trackerWith({ cadence: weekly, cadenceAnchorAt: "2026-11-01", createdAt: "2026-10-25T12:00:00.000Z", lastBuiltPeriodStart: "2026-11-29" },
+            [["c1", "2026-11-01", "first"], ["c2", "2026-11-08", "second"], ["c3", "2026-11-29", "third"], ["c4", "2026-12-06", "fourth"]]);
+        const { user } = await mount(data, "2026-12-10");
+        await user.click(trigger());
+        await user.selectOptions(within(dialog()).getByLabelText("Repeats"), "monthly-weekday");
+        expect(within(dialog()).getByLabelText("Starting month")).toHaveValue("2026-11");
+        expect(preview("cadence-preview-current")).toBe("December 2026 · Nov 29, 2026 – Jan 2, 2027");
+        expect(preview("cadence-missing")).toBe("2 Check-in decisions left");
+        const save = within(dialog()).getByRole("button", { name: "Save Cadence" });
+        expect(save).toBeDisabled();
+
+        const november = within(dialog()).getByRole("group", { name: `${goal.title}, Nov 1 – Nov 28, 2026` });
+        expect(november).toHaveTextContent("first");
+        expect(november).toHaveTextContent("second");
+        await user.click(within(november).getByLabelText("Keep the Check-in from Nov 8 – Nov 14, 2026"));
+        expect(within(november).getByText(/Discarded:/)).toHaveTextContent("Nov 1 – Nov 7, 2026");
+
+        await user.click(within(dialog()).getByRole("button", { name: "Keep all" }));
+        const december = within(dialog()).getByRole("group", { name: `${goal.title}, Nov 29, 2026 – Jan 2, 2027` });
+        expect(within(december).getByText("Combined Check-in").parentElement).toHaveTextContent(/third[\s\S]*fourth/);
+        expect(within(november).getByLabelText("Keep the Check-in from Nov 8 – Nov 14, 2026")).toBeChecked();
+        expect(save).toBeEnabled();
+        await user.click(save);
+
+        await waitFor(() => expect(screen.queryByRole("dialog", { name: "Change Cadence" })).not.toBeInTheDocument());
+        const stored = await data.loadGoals();
+        expect(stored.trackers[0]).toMatchObject({ cadence: { kind: "monthly-weekday", weekday: 0 }, lastBuiltPeriodStart: null });
+        expect(stored.checkIns.map(row => [row.id, row.periodStart]).sort()).toEqual([["c2", "2026-11-01"], ["c3", "2026-11-29"]]);
+        expect(stored.checkIns.find(row => row.id === "c3")!.did).toMatch(/third[\s\S]*fourth/);
+    });
+
+    it("asks for a move or discard before the revised first Period and keeps the dialog open with an error when saving fails", async () => {
+        class FailingSave extends InMemoryDataAccess {
+            failNext = false;
+            override async applyGoalCadenceEdit(edit: Parameters<InMemoryDataAccess["applyGoalCadenceEdit"]>[0]) {
+                if (this.failNext) { this.failNext = false; throw new Error("Couldn’t save the Cadence change."); }
+                return super.applyGoalCadenceEdit(edit);
+            }
+        }
+        const failing = new FailingSave(makeAppState());
+        const { data } = await trackerWith({ cadence: weekly, cadenceAnchorAt: "2026-11-01", createdAt: "2026-10-25T12:00:00.000Z" }, [["c1", "2026-11-01", "early"], ["c2", "2026-11-08", "kept"]], failing);
+        const { user } = await mount(data, "2026-11-10");
+        await user.click(trigger());
+        await user.click(within(dialog()).getByRole("button", { name: "Later period" }));
+        const early = within(dialog()).getByRole("group", { name: /Nov 1 – Nov 7, 2026/ });
+        expect(early).toHaveTextContent("from Nov 1 – Nov 7, 2026 to Nov 8 – Nov 14, 2026");
+        await user.click(within(early).getByLabelText("Move to the first period"));
+        expect(within(dialog()).getByRole("group", { name: /Nov 8 – Nov 14, 2026/ })).toHaveTextContent("2 Check-ins land in");
+        await user.click(within(early).getByLabelText("Discard"));
+
+        failing.failNext = true;
+        const before = await data.loadGoals();
+        await user.click(within(dialog()).getByRole("button", { name: "Save Cadence" }));
+        expect(await within(dialog()).findByRole("alert")).toHaveTextContent("Couldn’t save the Cadence change.");
+        expect(await data.loadGoals()).toEqual(before);
+
+        await user.click(within(dialog()).getByRole("button", { name: "Save Cadence" }));
+        await waitFor(() => expect(screen.queryByRole("dialog", { name: "Change Cadence" })).not.toBeInTheDocument());
+        expect((await data.loadGoals()).checkIns.map(row => row.id)).toEqual(["c2"]);
+    });
+
+    it("asks the user to review a Cadence change Sync sent back", async () => {
+        class Reviewed extends InMemoryDataAccess {
+            reviews = [{ trackerId: "tracker-work", cadence: { kind: "monthly-weekday" as const, weekday: 0 as const }, cadenceAnchorAt: "2026-11-01" as const, reason: "changed-elsewhere" as const, flaggedAt: "2026-11-02T00:00:00.000000Z" }];
+            override async loadGoalCadenceReviews() { return this.reviews; }
+            override async dismissGoalCadenceReview() { this.reviews = []; }
+        }
+        const { data } = await trackerWith({ cadence: weekly, cadenceAnchorAt: "2026-11-01", createdAt: "2026-10-25T12:00:00.000Z" }, [], new Reviewed(makeAppState()));
+        const { user } = await mount(data, "2026-11-10");
+        const banner = await screen.findByText(/Check-ins changed on another device/);
+        await user.click(screen.getByRole("button", { name: "Review again" }));
+        expect(within(dialog()).getByLabelText("Repeats")).toHaveValue("monthly-weekday");
+        await user.keyboard("{Escape}");
+        await user.click(screen.getByRole("button", { name: "Dismiss" }));
+        await waitFor(() => expect(banner).not.toBeInTheDocument());
     });
 });

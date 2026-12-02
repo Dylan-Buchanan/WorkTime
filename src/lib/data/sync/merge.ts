@@ -1,7 +1,7 @@
 import type {
     ActiveTimer, AppStateData, Habit, HabitCompletion, PetActivityRecord, PetFixation,
     PetNapRecord, PetNotableEvent, PetScheduleItem, PetTrainingSkill,
-    PetWeightEntry, PomodoroLogEntry, Settings, Task,
+    GoalTracker, PetWeightEntry, PomodoroLogEntry, Settings, Task,
 } from "../../../state/types";
 import type { SyncedPMState } from "../DataAccess";
 import { defaultAppState } from "../../engine";
@@ -921,12 +921,34 @@ function mergeGoalPatch(record: StagedOwnerRecord, base: SyncSnapshot, remote: S
     const goalTrackers = mergeVersionedCollection(record.goalTrackers, record.goalTrackerUpdatedAt, record.goalTrackerTombstones, base.goalTrackers, remote.goalTrackers, now);
     const goals = mergeVersionedCollection(record.goals, record.goalUpdatedAt, record.goalTombstones, base.goals, remote.goals, now);
     const goalCheckIns = mergeVersionedCollection(record.goalCheckIns, record.goalCheckInUpdatedAt, record.goalCheckInTombstones, base.goalCheckIns, remote.goalCheckIns, now);
-    for (const [id, tracker] of Object.entries(goalTrackers.values)) {
-        const localKey = record.goalTrackers[id]?.lastBuiltPeriodStart;
-        const remoteKey = remote.goalTrackers[id]?.value.lastBuiltPeriodStart;
+    const sameGrid = (left: GoalTracker, right: GoalTracker) =>
+        valuesEqual(left.cadence, right.cadence) && left.cadenceAnchorAt === right.cadenceAnchorAt;
+    for (const [id, merged] of Object.entries(goalTrackers.values)) {
+        const localRow = record.goalTrackers[id];
+        const remoteRow = remote.goalTrackers[id]?.value;
+        const baseRow = base.goalTrackers[id]?.value;
+        let tracker = merged;
+        let regridded = false;
+        // A Cadence change on another Surface wins over a local edit that left
+        // the Cadence alone, together with that grid's Built period (F-006).
+        if (localRow && remoteRow && baseRow && sameGrid(localRow, baseRow) && !sameGrid(remoteRow, baseRow) && !sameGrid(tracker, remoteRow)) {
+            tracker = { ...tracker, cadence: remoteRow.cadence, cadenceAnchorAt: remoteRow.cadenceAnchorAt, lastBuiltPeriodStart: remoteRow.lastBuiltPeriodStart };
+            goalTrackers.values[id] = tracker;
+            regridded = true;
+            if (valuesEqual({ ...tracker, updatedAt: "" }, { ...remoteRow, updatedAt: "" })) {
+                // Nothing local is left to send once the remote grid is adopted.
+                goalTrackers.values[id] = { ...remoteRow };
+                delete goalTrackers.stamps[id];
+                continue;
+            }
+        }
+        // A Built period belongs to the Cadence and anchor it was built on. A
+        // copy on another grid (before or after a Cadence change) never wins.
+        const localKey = localRow && sameGrid(localRow, tracker) ? localRow.lastBuiltPeriodStart : null;
+        const remoteKey = remoteRow && sameGrid(remoteRow, tracker) ? remoteRow.lastBuiltPeriodStart : null;
         let latest = tracker.lastBuiltPeriodStart;
         for (const key of [localKey, remoteKey]) if (key && (!latest || key > latest)) latest = key;
-        if (latest !== tracker.lastBuiltPeriodStart) {
+        if (latest !== tracker.lastBuiltPeriodStart || regridded) {
             goalTrackers.values[id] = { ...tracker, lastBuiltPeriodStart: latest };
             let stamp = nowTimestamp(now);
             try {

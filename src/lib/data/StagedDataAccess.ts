@@ -44,6 +44,7 @@ import type {
 } from "../../state/types";
 import type { Todo, TodoCompletion } from "../todos";
 import { applyChildRecordChanges, applyRecordChanges, goalRowStamp } from "./recordChanges";
+import { cadenceEditChanges } from "./goalCadenceEdits";
 import type { RecordChanges } from "./recordChanges";
 import type { LocalStagingStore } from "./staging/LocalStagingStore";
 import type { StoreChangeEvent } from "./staging/LocalStagingStore";
@@ -64,6 +65,8 @@ import type {
     CompleteTimerResult,
     DataAccess,
     FetchStateResult,
+    GoalCadenceEdit,
+    GoalCadenceReview,
     GoalChanges,
     HabitChanges,
     PetCollectionKind,
@@ -387,6 +390,7 @@ function planGoalChanges(
     current: StagedOwnerRecord,
     changes: GoalChanges,
     stamp: string,
+    resetBuiltFor?: string,
 ): StagedOwnerRecord | null {
     const trackers = applyRecordChanges(current.goalTrackers, changes.trackers ?? {}, stamp, {
         canonicalize: (tracker) => canonicalizeTimestampFields(tracker, VALUE_TIMESTAMP_FIELDS.goalTracker),
@@ -417,6 +421,8 @@ function planGoalChanges(
         const tracker = trackers.values[id];
         if (!isGoalTracker(tracker)) throw new RangeError("Invalid goals payload");
         const previous = current.goalTrackers[id]?.lastBuiltPeriodStart;
+        // Only an explicit Cadence change clears the build key (F-006).
+        if (id === resetBuiltFor) continue;
         if (previous && (!tracker.lastBuiltPeriodStart || tracker.lastBuiltPeriodStart < previous)) {
             throw new RangeError("lastBuiltPeriodStart cannot move backwards");
         }
@@ -1075,6 +1081,40 @@ export class StagedDataAccess implements DataAccess {
     /** Applies one tracker/goal/check-in batch against the latest stored record. */
     async applyGoalChanges(changes: GoalChanges): Promise<void> {
         await this.applyPlanned((current, stamp) => planGoalChanges(current, changes, stamp));
+    }
+
+    /**
+     * Stages one reviewed Cadence change in a single write. A tracker the
+     * server already holds is marked so Sync sends the change as one
+     * operation against the reviewed Check-ins (F-006).
+     */
+    async applyGoalCadenceEdit(edit: GoalCadenceEdit): Promise<void> {
+        await this.applyPlanned((current, stamp) => {
+            const changes = cadenceEditChanges(edit, current.goalTrackers, current.goals, current.goalCheckIns);
+            const planned = planGoalChanges(current, changes, stamp, edit.trackerId);
+            if (planned === null) return null;
+            const reviews = { ...(planned.goalCadenceReviews ?? {}) };
+            delete reviews[edit.trackerId];
+            const edits = { ...(planned.goalCadenceEdits ?? {}) };
+            if (planned.lastSynced?.goalTrackers[edit.trackerId]) {
+                edits[edit.trackerId] = { trackerId: edit.trackerId, editedAt: stamp };
+            }
+            return { ...planned, goalCadenceEdits: edits, goalCadenceReviews: reviews };
+        });
+    }
+
+    async loadGoalCadenceReviews(): Promise<GoalCadenceReview[]> {
+        return clone(Object.values(this.store.read(this.ownerId).goalCadenceReviews ?? {}));
+    }
+
+    async dismissGoalCadenceReview(trackerId: string): Promise<void> {
+        if (!this.store.read(this.ownerId).goalCadenceReviews?.[trackerId]) return;
+        await this.store.update(this.ownerId, (current) => {
+            if (!current.goalCadenceReviews?.[trackerId]) return current;
+            const reviews = { ...current.goalCadenceReviews };
+            delete reviews[trackerId];
+            return { ...current, goalCadenceReviews: reviews };
+        });
     }
 
     async loadPetScheduleItems(): Promise<PetScheduleItem[]> {

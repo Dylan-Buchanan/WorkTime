@@ -1,4 +1,4 @@
-import { DataAccessAuthError, DataAccessJwtTimingError } from "../DataAccess";
+import { DataAccessAuthError, DataAccessJwtTimingError, DataAccessNetworkError } from "../DataAccess";
 import type { SyncExecutor, SyncOptions, SyncResult } from "../DataAccess";
 import type { LocalStagingStore } from "../staging/LocalStagingStore";
 import type { PendingTimerCompletion, StagedOwnerRecord, SyncSnapshot } from "../staging/types";
@@ -6,6 +6,8 @@ import type { PushPlan, SyncRemote, UnsyncedRecord } from "./types";
 import { buildPushPlan, commitAcknowledgedPush, mergePulledSnapshot, withoutRejected } from "./merge";
 import { compareTimestamps } from "./timestamps";
 import { applyCompletionLoser, applyCompletionWinner } from "./timerCompletions";
+import { cadenceEditRequest, commitCadenceEdit, dropCadenceEdit, returnCadenceEditForReview } from "./cadenceEdits";
+import type { GoalCadenceEditOutcome } from "./types";
 
 function clone<T>(value: T): T {
     return value === undefined ? value : (JSON.parse(JSON.stringify(value)) as T);
@@ -338,6 +340,11 @@ export class SyncCoordinator implements SyncExecutor {
         // Records whose server Edit time cannot be parsed are skipped by every
         // merge in this sync; the final result reports them once each.
         const skipped: UnsyncedRecord[] = [];
+        // 0. Staged Cadence changes go first, each as one operation against the
+        //    Check-ins the user reviewed. A change the server refuses comes back
+        //    for review and the rest of the sync continues (F-006).
+        await this.applyCadenceEdits(skipped);
+
         // 1. Pull first. A failed initial pull leaves `initialized` untouched and
         //    no remote write method is ever reached.
         const pulled = await this.remote.pull(this.ownerId);
@@ -409,6 +416,46 @@ export class SyncCoordinator implements SyncExecutor {
             completionPending: completionError !== null,
         };
         return result;
+    }
+
+    private async applyCadenceEdits(skipped: UnsyncedRecord[]): Promise<void> {
+        const initial = this.store.read(this.ownerId);
+        if (!initial.initialized || initial.lastSynced === null) return;
+        for (const trackerId of Object.keys(initial.goalCadenceEdits ?? {}).sort()) {
+            const record = this.store.read(this.ownerId);
+            const marker = record.goalCadenceEdits?.[trackerId];
+            if (!marker || record.lastSynced === null) continue;
+            const request = cadenceEditRequest(record, trackerId);
+            if (request === null) {
+                await this.store.update(this.ownerId, (current) => dropCadenceEdit(current, trackerId), { origin: "sync" });
+                continue;
+            }
+            let outcome: GoalCadenceEditOutcome | null;
+            try {
+                outcome = await this.remote.applyGoalCadenceEdit(this.ownerId, request);
+            } catch (error) {
+                // Brief network, timing and login problems keep the change staged
+                // for the next sync; any other refusal returns it for review.
+                if (error instanceof DataAccessAuthError || error instanceof DataAccessJwtTimingError ||
+                    error instanceof DataAccessNetworkError) throw error;
+                console.warn("[Sync] Cadence change could not be applied", error);
+                outcome = null;
+                skipped.push({ entity: "goalTrackerUpserts", id: trackerId, reason: "cadence_change_failed" });
+            }
+            await this.store.update(this.ownerId, (current) => {
+                if (current.lastSynced === null) return current;
+                if (outcome?.status === "applied") {
+                    const committed = commitCadenceEdit(current, request, outcome.trackerUpdatedAt);
+                    // A newer Cadence change made while this one was in flight
+                    // stays staged on top of the new Last-synced copies.
+                    const newer = current.goalCadenceEdits?.[trackerId];
+                    return newer && newer.editedAt !== marker.editedAt
+                        ? { ...committed, goalCadenceEdits: { ...committed.goalCadenceEdits, [trackerId]: newer } }
+                        : committed;
+                }
+                return returnCadenceEditForReview(current, trackerId, outcome ? "changed-elsewhere" : "failed", this.now());
+            }, { origin: "sync" });
+        }
     }
 
     private async resolveCompletion(entry: PendingTimerCompletion, skipped: UnsyncedRecord[]): Promise<void> {
