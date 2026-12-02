@@ -144,6 +144,9 @@ export const SyncProvider: React.FC<{ ownerId: string; children: React.ReactNode
     // when the last one settles.
     const syncingCountRef = useRef(0);
     const followupPendingRef = useRef(false);
+    // The provider can unmount (sign-out) while a sync is still in flight; a
+    // follow-up it would have started must not run against the old session.
+    const mountedRef = useRef(true);
     const syncRef = useRef<((options?: Partial<SyncOptions>) => Promise<SyncResult>) | null>(null);
     const tauriClose = useTauriClose();
     const closeDialogOpenRef = useRef(tauriClose.closeDialogOpen);
@@ -322,8 +325,22 @@ export const SyncProvider: React.FC<{ ownerId: string; children: React.ReactNode
             }
             const result = await data.sync(opts);
             endSyncRun();
+            if (result.skipped) {
+                // Another tab held the cross-tab lock, so this tab made no
+                // server visit. Keep the settled status, displayed error,
+                // notice, unsynced warning, and any waiting retry chain as
+                // they were; only the badge/initialized may refresh.
+                setInitialized(result.initialized);
+                if (dataRef.current === data) setPendingCount(result.pendingCount);
+                setStatus(priorStatusRef.current);
+                return result;
+            }
             // A success ends any chain; nothing is left to retry.
             clearRetryChain();
+            // A successful attempt makes a pending after-edit/ceiling timer
+            // redundant. A local write during the run is carried by the
+            // follow-up, which clears the timers itself, so never drop it here.
+            if (!followupPendingRef.current) clearEditTimers();
             lastFailureRef.current = null;
             setInitialized(result.initialized);
             // The result's count includes the unresolved completion, so the
@@ -352,7 +369,6 @@ export const SyncProvider: React.FC<{ ownerId: string; children: React.ReactNode
             // A thrown sync produces no result, so the previous warning no
             // longer describes it; the next successful sync reports again.
             setUnsynced([]);
-            setNotice(null);
             const message = err instanceof Error ? err.message : String(err);
             const authFailure =
                 err instanceof DataAccessAuthError ||
@@ -364,6 +380,7 @@ export const SyncProvider: React.FC<{ ownerId: string; children: React.ReactNode
                 clearRetryChain();
                 setError(null);
                 setErrorKind(null);
+                setNotice(null);
                 setStatus("offline");
                 throw err;
             }
@@ -385,6 +402,7 @@ export const SyncProvider: React.FC<{ ownerId: string; children: React.ReactNode
             clearRetryChain();
             setErrorKind(authFailure ? "auth" : "sync");
             setError(message);
+            setNotice(null);
             setStatus("error");
             throw err;
         } finally {
@@ -397,14 +415,20 @@ export const SyncProvider: React.FC<{ ownerId: string; children: React.ReactNode
             // One follow-up carries every local edit made during the run. It
             // replaces the pending after-edit/ceiling timers rather than
             // waiting for them. A run that started on a previous owner's data
-            // layer never starts a sync for the new owner.
-            if (dataRef.current === data && syncingCountRef.current === 0 && followupPendingRef.current) {
+            // layer never starts a sync for the new owner, and an unmounted
+            // provider never starts one for the old session. While the close
+            // dialog is open the flag stays set so Cancel can run it later.
+            if (
+                mountedRef.current &&
+                dataRef.current === data &&
+                syncingCountRef.current === 0 &&
+                followupPendingRef.current &&
+                !closeDialogOpenRef.current
+            ) {
                 followupPendingRef.current = false;
                 clearEditTimers();
-                if (!closeDialogOpenRef.current) {
-                    const follow = syncRef.current;
-                    if (follow) void follow({ reason: "followup" }).catch(() => undefined);
-                }
+                const follow = syncRef.current;
+                if (follow) void follow({ reason: "followup" }).catch(() => undefined);
             }
         }
     }, [clearEditTimers, clearRetryChain, data, endSyncRun, scheduleRetry]);
@@ -431,10 +455,15 @@ export const SyncProvider: React.FC<{ ownerId: string; children: React.ReactNode
         }
     }, [runEditSync]);
 
-    useEffect(() => () => {
-        if (watchdogRef.current !== null) clearTimeout(watchdogRef.current);
-        clearEditTimers();
-        clearRetryChain();
+    useEffect(() => {
+        mountedRef.current = true;
+        return () => {
+            mountedRef.current = false;
+            followupPendingRef.current = false;
+            if (watchdogRef.current !== null) clearTimeout(watchdogRef.current);
+            clearEditTimers();
+            clearRetryChain();
+        };
     }, [clearEditTimers, clearRetryChain]);
 
     // Owner changes swap the data layer. Drop the in-flight bookkeeping and
@@ -453,11 +482,20 @@ export const SyncProvider: React.FC<{ ownerId: string; children: React.ReactNode
 
     // The desktop close dialog owns the exit from here: clear any waiting
     // auto-sync so it can never race the close sync or keep a dead window alive.
+    // A follow-up owed by a mid-sync local write stays pending while the dialog
+    // is open: a real exit unmounts the provider, but Cancel must run it once.
     useEffect(() => {
-        if (!tauriClose.closeDialogOpen) return;
-        followupPendingRef.current = false;
-        clearEditTimers();
-        clearRetryChain();
+        if (tauriClose.closeDialogOpen) {
+            clearEditTimers();
+            clearRetryChain();
+            return;
+        }
+        if (followupPendingRef.current && syncingCountRef.current === 0) {
+            followupPendingRef.current = false;
+            clearEditTimers();
+            const follow = syncRef.current;
+            if (follow) void follow({ reason: "followup" }).catch(() => undefined);
+        }
     }, [clearEditTimers, clearRetryChain, tauriClose.closeDialogOpen]);
 
     // Bootstrap once on authenticated mount. StrictMode effect replay shares the
@@ -641,6 +679,9 @@ export const SyncProvider: React.FC<{ ownerId: string; children: React.ReactNode
 
     const discardPendingChanges = useCallback(async (): Promise<void> => {
         await data.discardPendingChanges();
+        // Discarding writes a local change notification; drop the after-edit
+        // timers it armed so a discarded state never syncs 30 s later.
+        clearEditTimers();
         setShowUnsyncedBanner(false);
         // Discarded records are no longer pending, so their warning is stale.
         setUnsynced([]);
@@ -648,7 +689,7 @@ export const SyncProvider: React.FC<{ ownerId: string; children: React.ReactNode
         setErrorKind(null);
         setNotice(null);
         setStatus("idle");
-    }, [data]);
+    }, [clearEditTimers, data]);
 
     const value: SyncContextValue = {
         status,

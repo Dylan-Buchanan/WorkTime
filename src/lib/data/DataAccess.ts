@@ -68,6 +68,12 @@ export interface SyncResult {
      * next sync.
      */
     completionPending: boolean;
+    /**
+     * True only when an automatic sync skipped because another tab held the
+     * cross-tab sync lock. The tab made no server visit, so this result must
+     * not be treated as a successful sync.
+     */
+    skipped?: true;
 }
 
 /**
