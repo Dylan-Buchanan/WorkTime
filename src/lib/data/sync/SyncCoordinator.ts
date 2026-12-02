@@ -263,16 +263,17 @@ export class SyncCoordinator implements SyncExecutor {
         const manager = typeof navigator !== "undefined" ? navigator.locks : undefined;
         if (!manager || typeof manager.request !== "function") return this.performSync(options);
         const name = `${SYNC_LOCK_PREFIX}${this.ownerId}`;
-        const run = () => this.performSync(options);
         const waitsForLock =
             options.reason === "manual" || options.reason === "close" || options.reason === "bootstrap";
-        if (waitsForLock) return manager.request(name, run);
-        const result = (await manager.request(name, { ifAvailable: true }, run)) as
-            | SyncResult
-            | undefined;
-        // The lock callback never ran: another tab is syncing and shares the
-        // same staging store, so its attempt carries these changes.
-        return result ?? this.currentBestEffortResult();
+        if (waitsForLock) return manager.request(name, async () => this.performSync(options));
+        // The Web Locks spec always invokes the callback, handing it `null`
+        // when the lock is unavailable. Another tab is then syncing and shares
+        // the same staging store, so its attempt carries these changes: skip
+        // this one without a network call and report the current staged result.
+        return manager.request(name, { ifAvailable: true }, async (lock) => {
+            if (lock === null) return this.currentBestEffortResult();
+            return this.performSync(options);
+        });
     }
 
     /**

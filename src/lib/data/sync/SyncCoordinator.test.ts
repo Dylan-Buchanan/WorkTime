@@ -1321,6 +1321,68 @@ describe("SyncCoordinator", () => {
     });
 });
 
+/**
+ * A spec-faithful fake `navigator.locks.request`: it always invokes the
+ * callback and hands it whatever `lockFor` returns, which is `null` when the
+ * lock is unavailable. Handles both the `(name, callback)` and
+ * `(name, options, callback)` call shapes the store and the coordinator use.
+ */
+function alwaysGrantingRequest(lockFor: (name: string) => Lock | null) {
+    return vi.fn(async (
+        name: string,
+        optionsOrCallback: unknown,
+        maybeCallback?: unknown,
+    ) => {
+        const callback = (typeof optionsOrCallback === "function"
+            ? optionsOrCallback
+            : maybeCallback) as (lock: Lock | null) => Promise<unknown>;
+        return callback(lockFor(name));
+    });
+}
+
+/**
+ * A FIFO in-process stand-in for `navigator.locks` that models the spec's
+ * `ifAvailable` semantics: a held lock invokes the callback with `null`
+ * immediately when `ifAvailable` is set, and otherwise queues the request until
+ * the holder releases.
+ */
+function makeFakeLockManager() {
+    const held = new Map<string, Lock>();
+    const waiters = new Map<string, Array<() => void>>();
+    const request = vi.fn(async (
+        name: string,
+        optionsOrCallback: unknown,
+        maybeCallback?: unknown,
+    ): Promise<unknown> => {
+        const options = (typeof optionsOrCallback === "function" ? {} : optionsOrCallback) as {
+            ifAvailable?: boolean;
+        };
+        const callback = (typeof optionsOrCallback === "function"
+            ? optionsOrCallback
+            : maybeCallback) as (lock: Lock | null) => Promise<unknown>;
+        if (held.has(name)) {
+            if (options.ifAvailable) return callback(null);
+            await new Promise<void>((resolve) => {
+                const queue = waiters.get(name) ?? [];
+                queue.push(resolve);
+                waiters.set(name, queue);
+            });
+        }
+        const lock: Lock = { name, mode: "exclusive" };
+        held.set(name, lock);
+        try {
+            return await callback(lock);
+        } finally {
+            held.delete(name);
+            const queue = waiters.get(name);
+            const next = queue?.shift();
+            if (queue && queue.length === 0) waiters.delete(name);
+            next?.();
+        }
+    });
+    return { request, held };
+}
+
 describe("SyncCoordinator cross-tab lock", () => {
     afterEach(() => {
         delete (navigator as unknown as { locks?: unknown }).locks;
@@ -1328,7 +1390,9 @@ describe("SyncCoordinator cross-tab lock", () => {
 
     it("skips an automatic sync when another tab holds the lock, without a network call", async () => {
         const { remote } = makeRemote(snapshot());
-        const request = vi.fn(async () => undefined);
+        // The lock is held elsewhere, so the spec still runs the callback, with
+        // `null`, and resolves with its return value.
+        const request = alwaysGrantingRequest(() => null);
         Object.defineProperty(navigator, "locks", { value: { request }, configurable: true });
         const coordinator = new SyncCoordinator(OWNER, new LocalStagingStore(makeStorage()), remote, { now: () => NOW });
 
@@ -1343,6 +1407,56 @@ describe("SyncCoordinator cross-tab lock", () => {
         expect(remote.push).not.toHaveBeenCalled();
         expect(result.initialized).toBe(false);
         expect(result.pendingCount).toBe(0);
+    });
+
+    it("performs an automatic sync when the lock is free", async () => {
+        const { remote } = makeRemote(snapshot());
+        const request = alwaysGrantingRequest((name) => ({ name, mode: "exclusive" }));
+        Object.defineProperty(navigator, "locks", { value: { request }, configurable: true });
+        const coordinator = new SyncCoordinator(OWNER, new LocalStagingStore(makeStorage()), remote, { now: () => NOW });
+
+        const result = await coordinator.sync({ reason: "edit" });
+
+        expect(request).toHaveBeenCalledWith(
+            "worktime:sync:owner-a",
+            { ifAvailable: true },
+            expect.any(Function),
+        );
+        expect(remote.pull).toHaveBeenCalledTimes(1);
+        expect(result.initialized).toBe(true);
+    });
+
+    it("skips another tab's interval sync while a manual sync holds the lock, then runs it after release", async () => {
+        // Two tabs: two stores over one shared storage, one lock manager.
+        const storage = makeStorage();
+        const { remote, server } = makeRemote(snapshot());
+        const tabA = new SyncCoordinator(OWNER, new LocalStagingStore(storage), remote, { now: () => NOW });
+        const tabB = new SyncCoordinator(OWNER, new LocalStagingStore(storage), remote, { now: () => NOW });
+        let releasePull!: () => void;
+        remote.pull.mockImplementationOnce(() => new Promise((resolve) => {
+            releasePull = () => resolve(clone(server));
+        }));
+        const { request } = makeFakeLockManager();
+        Object.defineProperty(navigator, "locks", { value: { request }, configurable: true });
+
+        // Tab A's manual sync holds the lock across a deferred pull.
+        const manual = tabA.sync({ reason: "manual" });
+        await vi.waitFor(() => expect(remote.pull).toHaveBeenCalledTimes(1));
+
+        // Tab B's automatic sync cannot take the lock, so it never syncs.
+        const skipped = await tabB.sync({ reason: "interval" });
+        expect(remote.pull).toHaveBeenCalledTimes(1);
+        expect(remote.push).not.toHaveBeenCalled();
+        expect(skipped.initialized).toBe(false);
+        expect(skipped.pendingCount).toBe(0);
+
+        releasePull();
+        await manual;
+        expect(remote.pull).toHaveBeenCalledTimes(1);
+
+        // Once the lock is free, tab B's next automatic sync runs.
+        await tabB.sync({ reason: "interval" });
+        expect(remote.pull).toHaveBeenCalledTimes(2);
     });
 
     it.each(["manual", "close", "bootstrap"] as const)("waits for the lock on a %s sync", async (reason) => {
