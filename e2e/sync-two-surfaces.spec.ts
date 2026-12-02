@@ -1,6 +1,6 @@
 import { expect, test, type Page } from "@playwright/test";
 import { stagingKey } from "../src/lib/data/staging/LocalStagingStore";
-import { backendState, baseState, defaultSettings, openApp, openSecondSurface, syncData, taskFixture } from "./helpers";
+import { backendPMState, backendState, baseState, defaultSettings, openApp, openSecondSurface, syncData, taskFixture } from "./helpers";
 
 const TASK_ID = "00000000-0000-4000-8000-000000000244";
 const CREATED_AT = "2026-01-01T00:00:00Z";
@@ -139,23 +139,34 @@ test.describe("two Surfaces editing one Task", () => {
             // D2 accepted known behavior: the Project Manager document is
             // whole-value, not merged per Task. A adopts B's newer document and
             // re-derives its Project Manager title from its own Task (the
-            // rename), so it carries exactly one Pending item until its next
-            // sync. A per-task Project Manager merge is a follow-up.
+            // rename), which is a local write made while A's own sync is in
+            // flight. Since #256 R-5 that write schedules exactly one automatic
+            // `followup` sync, which pushes the re-derived document, so A
+            // reaches 0 Pending without the explicit sync it used to need. The
+            // server's Project Manager document is the observable proof: it
+            // carries A's re-derived title. (The follow-up is the observed
+            // trigger; the timeout also tolerates the 30 s after-edit trigger
+            // if the re-derivation lands just after the sync settles.) A
+            // per-task Project Manager merge is a follow-up.
             const aBadge = pageA.getByTestId("pending-badge");
-            await expect(aBadge).toHaveCount(1);
-            const aPending = Number((await aBadge.textContent())?.trim());
-            expect(aPending).toBe(1);
+            await expect.poll(async () => {
+                const pm = await backendPMState(app);
+                return pm?.tasks?.["pm-task-244"]?.title ?? null;
+            }, { timeout: 45_000 }).toBe("Renamed task");
+            await expect(aBadge).toHaveCount(0, { timeout: 45_000 });
 
-            // The same B/A/B order makes B pull A's renamed Task, so B likewise
-            // re-derives its whole-value Project Manager title into one known
-            // Pending item instead of silently dropping the newer Task name.
-            await expect(pageB.getByTestId("pending-badge")).toHaveText("1");
+            // The same B/A/B order makes B pull A's renamed Task and A's
+            // re-derived whole-value Project Manager document. B's document
+            // already carries the renamed title (or B re-derives it from the
+            // renamed Task), so the same automatic sync drains it instead of
+            // leaving a Pending item behind.
+            await expect(pageB.getByTestId("pending-badge")).toHaveCount(0, { timeout: 45_000 });
 
-            // One explicit sync drains A's re-derived title.
+            // The explicit presses still succeed after the automatic drain; the
+            // manual path leaves nothing Pending on either Surface.
             await syncOnce(pageA);
             await expect(aBadge).toHaveCount(0);
 
-            // B pulls A's last push and drains its own re-derived title.
             await syncOnce(pageB);
             await expect(pageB.getByTestId("pending-badge")).toHaveCount(0);
 
