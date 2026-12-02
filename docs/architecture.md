@@ -2,6 +2,45 @@
 
 Standing rules for how WorkTime is built. Domain terms are defined in `GLOSSARY.md`.
 
+## Desktop and auth
+
+- The browser PWA and Tauri webview share the Supabase-backed React app and authenticated routes. Application data goes through the frontend Supabase data access layer and timer behavior lives in the TypeScript engine.
+- `src-tauri/` is the native startup shell and plugin configuration. Retain only the opener and notification plugins. Keep application data out of native `invoke` commands and native file paths.
+- Mount `DataProvider`, `AppStateProvider`, `ProjectManagerProvider`, and `StateSyncBridge` inside the authenticated route shell. Public auth pages must never trigger authenticated data reads.
+- Preserve the `notifyNow` entry point in `src/state/AppStateContext.tsx` and its Web Notification fallback.
+
+## Timer and energy
+
+- `src/lib/engine/` is the timer and task source of truth. Keep it pure. Supply timestamps and IDs through command inputs and leave I/O and network access outside the engine. Update its TypeScript tests whenever timer or task semantics change.
+- A Work period has a fixed wall-clock span identified by `window_started_at`. Switching tasks joins that Work period and gives its remainder to the new task as a new Slice. Keep per-task partial resume state out of the engine. The `inProgressPomodoros` map is retired.
+- Each Slice has a log row with a nullable `work_window_id`. The Today summary counts Work periods.
+- Only the `StateSyncBridge` work-start observer (`src/lib/pm/workStart.ts`) moves a Backlog or Next Task to In Progress and clears `PMTask.waiting` on work start.
+- Only `AppStateContext` command wrappers publish leave and enter transitions through `subscribeTimerTransitions`. Keep state diffs out of transition detection. Refresh, hydration, reconciliation, and natural Work completion stay silent. A locally applied break completion can publish an enter transition with reason `break-end` when it starts the next Work period. See `src/state/timerTransitions.ts`.
+- `src/lib/energy/` contains the pure energy rules. `src/state/EnergyContext.tsx` owns start-time row creation through timer transitions and `setRating`. Reconciliation-driven starts get no energy row.
+
+## Goals and decks
+
+- `src/components/GoalsPage.tsx` and `src/components/goals/` own the UI. Keep Goals, deck, evidence, and Goal tracker file logic in the pure layer under `src/lib/goals/`, alongside its unit tests. Browser export adapters also live under `src/lib/goals/`.
+- Load browser-only `pptxgenjs` with a function-local dynamic import in the deck renderer. Keep it out of the entry chunk and out of static imports from `GoalsPage` and `DeckPreview`.
+- Goal tracker file import always creates a new tracker with fresh IDs. Write `lastBuiltPeriodStart` only through `stampBuiltPeriod` after successful download initiation.
+
+## Local storage
+
+The frontend-owned, per-owner staging store (`worktime:staging:v1:*`, implemented in `src/lib/data/staging/`) is the only general application-data persistence exception. It holds only the owner's local app and Project Manager state plus sync metadata. Keep the store in frontend localStorage and keep the UI-only `pm_state_v1` state and GoTrue `sb-...-auth-token` key outside it.
+
+The agent's pre-workflow snapshot (`worktime:agent:projectSnapshot:v1`) is a Surface-local undo exception. Its completed Start-of-Day handoff (`worktime:agent:startOfDayPlan:v1`) is a Surface-local exception for End-of-Day comparison. Both stay outside sync.
+
+Keep these Surface-local keys outside sync, `Settings`, and the staging store.
+
+| Purpose | Key | Implementation |
+| --- | --- | --- |
+| Appearance preference | `worktime:theme:v1` | `src/lib/theme/` |
+| Resume note | `worktime:resume:v1` | `src/lib/resume/` |
+| Sound preference | `worktime:sound:v1` | `src/lib/sound/` |
+| Aging to-do banner dismissals | `worktime:todo-banner:v1` | `src/lib/todos/agingTodoDismissals.ts` |
+| Timer panel project-group order | `worktime:task-panel-project-order:v1` | `src/lib/pm/taskPanelProjectOrder.ts` |
+| Timer page panel visibility | `worktime:timer-panels:v1` | `src/lib/timerPage/` |
+
 ## Sync
 
 ### Pending items and Edit times

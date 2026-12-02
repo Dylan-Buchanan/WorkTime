@@ -15,7 +15,7 @@ Needs research before implementation: Yes
 The auth model diverges from both existing api-token integrations, and the remote contract needs pinning down.
 
 - **CORS contract:** unlike Shortcut/Linear (tokens stored server-side in Supabase and consumed by service-role Edge Functions), this integration deliberately stores the key browser-local (like the agent key) and fetches directly from the browser. That requires the LiftingTracker API to send permissive CORS headers for the configured base URL — confirm LiftingTracker's actual CORS behavior and whether the base-URL configuration is expected to point at a CORS-enabled deployment.
-- **Policy exception:** a new browser-local secret key means a new `localStorage` key outside the staging store. AGENTS.md currently enumerates the staging store plus the agent keys (`worktime:agent:*`) as the only exceptions — this issue must extend that list explicitly (a new `worktime:liftingtracker:*` key following the `src/lib/agent/apiKey.ts` pattern). Do not skip the AGENTS.md update; a `goals_state_v1` UI-only key needs nothing (habit/pet precedent), but a secret key does.
+- **Policy exception.** Add a scoped exception to the [local storage rules](../architecture.md#local-storage) for the new browser-local secret key. Use the `worktime:liftingtracker:*` namespace and follow the `src/lib/agent/apiKey.ts` pattern. The UI-only `goals_state_v1` key follows the existing habit and pet UI state precedent.
 - **Aggregate contract:** define the versioned endpoint shape — which aggregates exist (sessions completed, total volume, PRs, bodyweight trend), what exactly counts as a PR (absolute best vs. period best), the default endpoint path, and the response schema. A goal whose first period has no history must degrade to "no data yet," not an error.
 
 ## Summary
@@ -42,9 +42,9 @@ No LiftingTracker integration exists; metrics are manual-only.
 
 ## Requirements for completed issue
 
-1. Research spike resolving CORS behavior, the AGENTS.md exception update, and the versioned aggregate contract (documented in the PR).
+1. Research spike resolving CORS behavior, the local storage exception, and the versioned aggregate contract (documented in the PR).
 2. Registry entry in `src/lib/integrations/registry.ts` (+ icon union and `IntegrationsPage` branch/prop) with `registry.test.ts` updated; wire the settings instance in `AuthenticatedIntegrationsRoute` (`src/App.tsx`).
-3. Browser-local key module following `src/lib/agent/apiKey.ts` (storage key, get/set/clear, subscribe) — plus the explicit AGENTS.md exception-list update.
+3. Browser-local key module following `src/lib/agent/apiKey.ts` (storage key, get/set/clear, subscribe) and an explicit exception in the [local storage rules](../architecture.md#local-storage).
 4. Pull-only client (suggested `src/lib/integrations/liftingTracker.ts`): configurable base URL/key/endpoint, per-period aggregate fetch, versioned response parsing, and a cache keyed by (goal, period) so preview/build reuse one fetch.
 5. Metric block integration: source selector, auto value display with badge, override pinning on manual entry, resume-on-clear, "as of" degradation stamp.
 6. The fetched aggregate feeds the #138 sparkline/chart series like any other metric value.

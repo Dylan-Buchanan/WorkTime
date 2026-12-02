@@ -74,9 +74,10 @@ Storage failures fall back to the in-memory preference instead of failing the
 selection.
 
 The preference is **per surface** and deliberately outside `Settings`,
-`settings.data`, the staging store, and every synced key. `AGENTS.md` records the
-key as the scoped theming exception. The default when nothing is stored is
-**Dark**, so existing users see no change.
+`settings.data`, the staging store, and every synced key. The [local storage
+rules](architecture.md#local-storage) record the key as the scoped theming
+exception. The default when nothing is stored is **Dark**, so existing users
+see no change.
 
 ## Browser / PWA chrome
 

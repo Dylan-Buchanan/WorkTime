@@ -4,21 +4,20 @@ This directory contains the local Supabase CLI project, schema/RLS migrations, a
 
 ## Local setup
 
-From the repository root:
+Start Docker Desktop, then run these commands from the repository root.
 
 ```sh
-npx supabase start
-npx supabase db reset
-npx supabase status
+pnpm supabase:start
+pnpm supabase:status
 ```
 
-`db reset` is destructive to the local Supabase data. Never run it against a hosted project. Use the URLs and keys printed by `supabase status` for local clients; do not copy them into source control. Stop the stack with `npx supabase stop`.
+To replay migrations and seed data, run `pnpm supabase:reset`. A reset destroys existing data, so run it only against the local stack. Use the URLs and keys printed by `pnpm supabase:status` for local clients and keep them out of source control. Stop the stack with `pnpm supabase:stop`. See [Invite function](#invite-function) for local function setup with `pnpm supabase:serve`.
 
 `db reset` also replays `supabase/seed.sql`, which creates a fixed local test user (`dbuchananh@gmail.com` / `Test123!`) plus representative timer tasks, project-manager projects/tasks, habits with completion history, to-dos, a weekly goals tracker with two active goals and three periods of check-in history, and a pet routine with schedule items, care and training history, fixations, weights, naps, and timeline events. It is idempotent: re-runs update the password and upsert the same fixed records rather than duplicating them. Never run this seed against a hosted project.
 
 The local Auth configuration disables direct email/password signup while preserving password sign-in. The hosted Auth dashboard must have the equivalent “Allow new users to sign up” setting disabled; `db push` does not change hosted Auth settings.
 
-The browser and Tauri builds require the public variables `VITE_SUPABASE_URL`, `VITE_SUPABASE_ANON_KEY`, and (for production builds) `VITE_PUBLIC_APP_URL`. Set the last value to the canonical Cloudflare Pages origin, without a path or trailing slash. Password-reset emails use its `/reset-password` route, so add that exact URL to the hosted Supabase Auth redirect allow-list. Local development also allows the `http://localhost:3000/reset-password` and `http://127.0.0.1:3000/reset-password` routes above.
+Browser and Tauri configuration is limited to three public variables. Both require `VITE_SUPABASE_URL` and `VITE_SUPABASE_ANON_KEY`. Production builds also require `VITE_PUBLIC_APP_URL`, set to the canonical Cloudflare Pages origin without a path or trailing slash. Password-reset emails use its `/reset-password` route, so add that exact URL to the hosted Supabase Auth redirect allow-list. Local development can omit `VITE_PUBLIC_APP_URL` to use the current browser origin. The local Auth configuration allows `http://localhost:3000/reset-password` and `http://127.0.0.1:3000/reset-password`.
 
 ## Full-precision Work period credit
 

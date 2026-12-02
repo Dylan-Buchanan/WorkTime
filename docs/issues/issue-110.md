@@ -6,7 +6,7 @@ Complexity Classification: T4
 Severity: Low
 Reason: Introduces an entirely new image-storage subsystem: a Supabase Storage bucket with owner RLS, upload/thumbnail UI, persistence changes to the training-skill shape, and cleanup on delete. There is no Storage usage anywhere today; the staging store is localStorage-only; there is no persisted stamp entity. Blast Radius=4 (cross-system: `supabase/migrations`, `src/state/types.ts`, `PetContext`, staged data access/sync, `PetTrainingTab` + new upload component, tests/e2e, plus an external Storage dependency), Uncertainty=3 (no existing Storage pattern; bucket RLS, object-reference shape, size/thumbnail, orphan cleanup all unresolved), Behavior=5 (infra + security/storage RLS + data model), Testing=3 (uploads, bucket RLS, cleanup hard to verify; privacy/data-loss impact), Reversibility=2 (revert leaves orphaned objects requiring cleanup). Total=17.
 Needs research before implementation: Yes
-Research needed: Determine the approved binary-asset path (Supabase Storage bucket + owner RLS vs any approved alternative) and how it reconciles with the `AGENTS.md` constraints (no service-role in browser, no binary data in the localStorage staging store, no Tauri `invoke`/file paths); define bucket naming, RLS mirroring the pet-table `owner_id = auth.uid()` pattern, upload size/type limits, thumbnail strategy, how an image reference is modeled on the training-skill entity and carried through the staged-sync / `apply_staged_sync` flow, and how orphaned objects are cleaned up.
+Research the approved binary-asset path, such as a Supabase Storage bucket with owner RLS. Follow the [local storage rules](../architecture.md#local-storage), [desktop data boundary](../architecture.md#desktop-and-auth), and [server-only credential rules](../../supabase/README.md#invite-function). Keep binary data out of the localStorage staging store. Define bucket naming, RLS mirroring the pet-table `owner_id = auth.uid()` pattern, upload size and type limits, thumbnail strategy, how the training-skill entity carries an image reference through staged sync and `apply_staged_sync`, and how to clean up orphaned objects.
 
 ## Summary
 
@@ -55,4 +55,4 @@ No image upload, storage, or display capability exists anywhere in the app. Stam
 ## Notes
 
 - This is deliberately a separate, later epic from the rest of the Training tab work; the immediate placeholder-emoji requirement belongs to the Skill Stamps gallery issue.
-- Subject to the `AGENTS.md` constraints on persistence and credentials; the approved asset path must be researched before implementation.
+- Confirm the approved asset path meets the persistence and credential rules above before implementation.

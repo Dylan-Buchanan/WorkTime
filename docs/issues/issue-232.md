@@ -67,7 +67,7 @@ Current user flow that exposes the gap:
 
 ### New Files
 
-Unknown until the research above settles the semantics. Per repo convention (`AGENTS.md`), the re-anchoring and check-in re-mapping logic belongs in the pure goals layer next to `src/lib/goals/periods.ts` with pure unit tests, and the dialog belongs under `src/components/goals/`. File names and signatures are implementation choices.
+Unknown until the research above settles the semantics. Follow the [Goals and decks guidance](../architecture.md#goals-and-decks). Put re-anchoring and check-in re-mapping logic and its unit tests in the pure Goals layer next to `src/lib/goals/periods.ts`. Put the dialog under `src/components/goals/`. File names and signatures are implementation choices.
 
 ### Remove Files
 
