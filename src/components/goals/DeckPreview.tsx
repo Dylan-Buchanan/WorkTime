@@ -18,15 +18,22 @@ import { runDeckPolishWorkflow } from "../../lib/agent/deckPolishWorkflow";
 import { findDeckCopyChanges, type DeckSlideCopyChange } from "../../lib/goals/deck/copyChanges";
 import { periodLabel, periodRangeLabel } from "../../lib/goals/periods";
 import {
+    contiguousSlideGroups,
     estimateDeck,
+    hasAppendixEntries,
+    isEmptyAppendixPart,
     metricTextOf,
     moveGoalToAppendix,
     moveGoalToBody,
     moveSlide,
+    moveSlideTo,
     otherProjectsGoalLabel,
+    recapGroups,
     refreshDeckDerivations,
     setSlideHidden,
+    visibleDeckSlides,
 } from "../../lib/goals/deck/plan";
+import { DECK_GOAL_HEALTH_LABELS, deckPartLabel } from "../../lib/goals/deck/slideParts";
 import type {
     DeckAppendixEntry,
     DeckCommitment,
@@ -53,12 +60,6 @@ const KIND_LABELS: Readonly<Record<DeckSlide["kind"], string>> = {
     progress: "Progress",
     closing: "Closing",
     appendix: "Appendix",
-};
-
-const STATUS_LABELS: Readonly<Record<DeckRecapSlide["statusPill"], string>> = {
-    "on-track": "On track",
-    "at-risk": "At risk",
-    blocked: "Blocked",
 };
 
 const toolbarButton =
@@ -91,7 +92,6 @@ interface SlideCardProps {
     selected: boolean;
     polished?: boolean;
     registerRef: (node: HTMLElement | null) => void;
-    style?: React.CSSProperties;
     dragHandle?: React.ReactNode;
     controls: React.ReactNode;
     onTitleChange: (value: string) => void;
@@ -104,17 +104,17 @@ const SlideCard: React.FC<SlideCardProps> = ({
     selected,
     polished,
     registerRef,
-    style,
     dragHandle,
     controls,
     onTitleChange,
     onNotesChange,
     children,
-}) => (
+}) => {
+    const partLabel = deckPartLabel(slide);
+    return (
     <article
         ref={registerRef}
-        style={style}
-        aria-label={`Slide: ${slide.title}`}
+        aria-label={`Slide: ${slide.title}${partLabel ? ` · ${partLabel}` : ""}`}
         aria-current={selected ? "true" : undefined}
         data-deck-slide-id={slide.id}
         className={`rounded-xl border bg-neutral-900/40 p-3 transition-colors ${
@@ -139,6 +139,7 @@ const SlideCard: React.FC<SlideCardProps> = ({
                     onChange={event => onTitleChange(event.target.value)}
                 />
             </label>
+            {partLabel && <p className="text-sm text-neutral-600">{partLabel}</p>}
             <div className="mt-3 space-y-3 text-sm leading-relaxed text-neutral-800 sm:text-base">
                 {children}
             </div>
@@ -159,45 +160,42 @@ const SlideCard: React.FC<SlideCardProps> = ({
             </p>
         </div>
     </article>
-);
+    );
+};
 
-interface SortableRecapCardProps extends SlideCardProps {
+interface SortableRecapGroupProps {
     slide: DeckRecapSlide;
+    children: (dragHandle: React.ReactNode) => React.ReactNode;
 }
 
-const SortableRecapCard: React.FC<SortableRecapCardProps> = props => {
+const SortableRecapGroup: React.FC<SortableRecapGroupProps> = ({ slide, children }) => {
     const { attributes, listeners, setNodeRef, transform, transition, isDragging } = useSortable({
-        id: props.slide.id,
+        id: slide.id,
     });
     return (
-        <SlideCard
-            {...props}
-            registerRef={node => {
-                setNodeRef(node);
-                props.registerRef(node);
-            }}
+        <div
+            ref={setNodeRef}
+            className="space-y-4"
             style={{
-                ...props.style,
                 transform: CSS.Transform.toString(transform),
                 transition,
                 opacity: isDragging ? 0.7 : undefined,
             }}
-            dragHandle={
+        >
+            {children(
                 <button
                     type="button"
                     className={toolbarButton}
-                    aria-label={`Reorder ${props.slide.title}`}
+                    aria-label={`Reorder ${slide.title}`}
                     {...attributes}
                     {...listeners}
                 >
                     ⠿
                 </button>
-            }
-        />
+            )}
+        </div>
     );
 };
-
-const StaticSlideCard: React.FC<SlideCardProps> = props => <SlideCard {...props} />;
 
 /**
  * In-memory deck preview. The local plan copy starts from the supplied plan,
@@ -226,13 +224,15 @@ export const DeckPreview: React.FC<DeckPreviewProps> = ({ plan, periodInProgress
     );
 
     const estimate = estimateDeck(currentPlan);
-    const recapSlides = currentPlan.slides.filter(isRecapSlide);
-    const visibleSlides = currentPlan.slides.filter(slide =>
-        !slide.isHidden && !(isRecapSlide(slide) && slide.placement === "appendix"));
-    const hiddenSlides = currentPlan.slides.filter(slide => slide.isHidden);
-    const visibleRecapIds = visibleSlides.filter(isRecapSlide).map(slide => slide.id);
+    const recapSlides = [...recapGroups(currentPlan.slides).values()].map(([recap]) => recap);
+    const visibleGroups = contiguousSlideGroups(visibleDeckSlides(currentPlan));
+    const hasRosterEntries = hasAppendixEntries(currentPlan.slides);
+    const hiddenSlides = currentPlan.slides.filter(slide => slide.isHidden && !isEmptyAppendixPart(slide, hasRosterEntries));
+    const visibleRecapIds = visibleGroups.map(([slide]) => slide).filter(isRecapSlide).map(slide => slide.id);
     const visibleWarnings = currentPlan.warnings.filter(warning => !skippedWarningIds.has(warning.id));
     const recapByGoalId = new Map(recapSlides.map(slide => [slide.goalId, slide]));
+    const appendixByGoalId = new Map(currentPlan.slides.flatMap(slide =>
+        slide.kind === "appendix" ? slide.entries.map(entry => [entry.goalId, slide] as const) : []));
     const polishedSlideIds = new Set(polishChanges?.map(change => change.slideId));
 
     async function polishDeck(prompt = deckPrompt) {
@@ -426,18 +426,9 @@ export const DeckPreview: React.FC<DeckPreviewProps> = ({ plan, periodInProgress
         const activeId = String(event.active.id);
         const overId = event.over ? String(event.over.id) : null;
         if (!overId || activeId === overId) return;
-        const from = currentPlan.slides.findIndex(slide => slide.id === activeId);
-        const to = currentPlan.slides.findIndex(slide => slide.id === overId);
-        if (from < 0 || to < 0 || from === to) return;
-        if (currentPlan.slides[from].kind !== "recap" || currentPlan.slides[to].kind !== "recap") return;
+        if (![activeId, overId].every(id => currentPlan.slides.some(slide => slide.id === id && isRecapSlide(slide)))) return;
         try {
-            let next = currentPlan;
-            for (let guard = 0; guard < currentPlan.slides.length; guard += 1) {
-                const index = next.slides.findIndex(slide => slide.id === activeId);
-                if (index === to) break;
-                next = moveSlide(next, activeId, index < to ? "down" : "up");
-            }
-            setCurrentPlan(next);
+            setCurrentPlan(moveSlideTo(currentPlan, activeId, overId));
             setError(null);
         } catch (caught) {
             setError(errorMessage(caught));
@@ -458,20 +449,21 @@ export const DeckPreview: React.FC<DeckPreviewProps> = ({ plan, periodInProgress
     }
 
     function fixWarning(warning: DeckThinWarning) {
-        let targetId = warning.goalId ? `recap:${warning.goalId}` : "title";
+        let target: DeckSlide | undefined;
         if (warning.kind === "miss-without-reason") {
-            targetId = "misses";
+            target = currentPlan.slides.find(slide => slide.kind === "misses" &&
+                slide.items.some(item => item.goalId === warning.goalId && item.text.trim() && !item.reason.trim()));
         } else if (warning.kind === "empty-period") {
-            targetId = recapSlides.find(slide => slide.placement === "body")?.id ?? "title";
+            target = recapSlides.find(slide => slide.placement === "body");
         } else if (warning.goalId) {
             const recap = recapByGoalId.get(warning.goalId);
-            targetId = recap && recap.placement === "appendix" ? "appendix" : recap?.id ?? "appendix";
+            target = recap?.placement === "appendix" ? appendixByGoalId.get(warning.goalId) : recap;
         }
-        selectSlide(targetId);
+        selectSlide(target?.id ?? "title");
     }
 
     function renderMoveButtons(slide: DeckRecapSlide) {
-        const index = recapSlides.findIndex(row => row.id === slide.id);
+        const index = recapSlides.findIndex(row => row.goalId === slide.goalId);
         return <>
             <button
                 type="button"
@@ -554,10 +546,11 @@ export const DeckPreview: React.FC<DeckPreviewProps> = ({ plan, periodInProgress
                 </div>;
             case "recap":
                 return <div className="space-y-3">
+                    {slide.part && slide.title !== slide.goalTitle && <p className="font-medium">{slide.goalTitle}</p>}
                     {slide.projectLabel !== null && <p className="text-xs text-neutral-500">{slide.projectLabel}</p>}
                     <div className="flex flex-wrap gap-2 text-xs">
                         <span className="rounded-full border border-neutral-300 bg-white px-2 py-0.5">
-                            {STATUS_LABELS[slide.statusPill]}
+                            {DECK_GOAL_HEALTH_LABELS[slide.statusPill]}
                         </span>
                         <span className="rounded-full border border-neutral-300 bg-white px-2 py-0.5">
                             {slide.placement === "appendix" ? "Appendix placement" : "Full recap"}
@@ -575,7 +568,7 @@ export const DeckPreview: React.FC<DeckPreviewProps> = ({ plan, periodInProgress
                     {slide.metric && <p className="text-sm text-neutral-600">
                         {metricTextOf(slide.metric)}
                     </p>}
-                    <label className="block text-xs font-medium text-neutral-600">
+                    {(!slide.partFields || slide.partFields.includes("did")) && <label className="block text-xs font-medium text-neutral-600">
                         Did
                         <textarea
                             aria-label="Did"
@@ -584,8 +577,8 @@ export const DeckPreview: React.FC<DeckPreviewProps> = ({ plan, periodInProgress
                             value={slide.did}
                             onChange={event => setRecapField(slide.id, { did: event.target.value })}
                         />
-                    </label>
-                    <label className="block text-xs font-medium text-neutral-600">
+                    </label>}
+                    {(!slide.partFields || slide.partFields.includes("current")) && <label className="block text-xs font-medium text-neutral-600">
                         Current
                         <textarea
                             aria-label="Current"
@@ -594,8 +587,8 @@ export const DeckPreview: React.FC<DeckPreviewProps> = ({ plan, periodInProgress
                             value={slide.current}
                             onChange={event => setRecapField(slide.id, { current: event.target.value })}
                         />
-                    </label>
-                    <fieldset>
+                    </label>}
+                    {(!slide.part || slide.planned.length > 0) && <fieldset>
                         <legend className="text-xs font-medium text-neutral-600">Planned next</legend>
                         {slide.planned.length === 0
                             ? <p className="text-sm text-neutral-500">No planned items.</p>
@@ -613,8 +606,8 @@ export const DeckPreview: React.FC<DeckPreviewProps> = ({ plan, periodInProgress
                                     {item.dueDate && <span className="pb-1 text-xs text-neutral-500">Due {item.dueDate}</span>}
                                 </li>)}
                             </ul>}
-                    </fieldset>
-                    <label className="block text-xs font-medium text-neutral-600">
+                    </fieldset>}
+                    {(!slide.partFields || slide.partFields.includes("missReason")) && <label className="block text-xs font-medium text-neutral-600">
                         Miss reason
                         <textarea
                             aria-label="Miss reason"
@@ -623,7 +616,7 @@ export const DeckPreview: React.FC<DeckPreviewProps> = ({ plan, periodInProgress
                             value={slide.missReason}
                             onChange={event => setRecapField(slide.id, { missReason: event.target.value })}
                         />
-                    </label>
+                    </label>}
                     {slide.evidenceTaskTitles.length > 0 && <div>
                         <p className="text-xs font-medium text-neutral-600">Evidence</p>
                         <ul className="list-disc pl-5 text-sm text-neutral-700">
@@ -747,7 +740,7 @@ export const DeckPreview: React.FC<DeckPreviewProps> = ({ plan, periodInProgress
                                     className="rounded border border-neutral-200 bg-white/60 p-2"
                                 >
                                     <div className="flex flex-wrap items-center gap-2 text-xs text-neutral-500">
-                                        <span>{STATUS_LABELS[entry.statusPill]}</span>
+                                        <span>{DECK_GOAL_HEALTH_LABELS[entry.statusPill]}</span>
                                         {entry.slipCount >= 2 && <span>{entry.slipCount} consecutive slips</span>}
                                     </div>
                                     <label className="mt-1 block text-xs font-medium text-neutral-600">
@@ -865,11 +858,13 @@ export const DeckPreview: React.FC<DeckPreviewProps> = ({ plan, periodInProgress
                             {polishChanges.map(change => {
                                 const slide = currentPlan.slides.find(row => row.id === change.slideId);
                                 const inAppendix = slide?.kind === "recap" && slide.placement === "appendix" && !slide.isHidden;
+                                const partLabel = slide ? deckPartLabel(slide) : null;
+                                const targetId = inAppendix ? appendixByGoalId.get(slide.goalId)?.id ?? change.slideId : change.slideId;
                                 return <details key={change.slideId} className="rounded border border-neutral-700 p-2">
-                                    <summary className="cursor-pointer text-sm">{change.slideTitle} · {change.fields.length} {change.fields.length === 1 ? "field" : "fields"}{slide?.isHidden ? " · Hidden" : inAppendix ? " · In appendix" : ""}</summary>
-                                    <button type="button" className={`mt-2 ${toolbarButton}`} onClick={() => selectSlide(inAppendix ? "appendix" : change.slideId)}>
-                                        View slide: {change.slideTitle}
-                                    </button>
+                                    <summary className="cursor-pointer text-sm">{change.slideTitle}{partLabel ? ` · ${partLabel}` : ""} · {change.fields.length} {change.fields.length === 1 ? "field" : "fields"}{slide?.isHidden ? " · Hidden" : inAppendix ? " · In appendix" : ""}</summary>
+                                    {slide && !isEmptyAppendixPart(slide, hasRosterEntries) && <button type="button" className={`mt-2 ${toolbarButton}`} onClick={() => selectSlide(targetId)}>
+                                        View slide: {change.slideTitle}{partLabel ? ` · ${partLabel}` : ""}
+                                    </button>}
                                     <dl className="mt-2 space-y-3 text-xs">{change.fields.map(field => <div key={field.label}>
                                         <dt className="font-semibold text-neutral-200">{field.label}</dt>
                                         <dd className="mt-1 grid gap-2 sm:grid-cols-2">
@@ -960,20 +955,27 @@ export const DeckPreview: React.FC<DeckPreviewProps> = ({ plan, periodInProgress
             <DndContext sensors={sensors} onDragEnd={handleDragEnd}>
                 <SortableContext items={visibleRecapIds} strategy={verticalListSortingStrategy}>
                     <div className="space-y-4">
-                        {visibleSlides.map(slide => {
-                            const cardProps: SlideCardProps = {
-                                slide,
-                                selected: selectedSlideId === slide.id,
-                                polished: polishedSlideIds.has(slide.id),
-                                registerRef: registerSlideRef(slide.id),
-                                controls: renderVisibleControls(slide),
-                                onTitleChange: value => setSlideTitle(slide.id, value),
-                                onNotesChange: value => setSlideNotes(slide.id, value),
-                                children: renderSlideBody(slide),
-                            };
-                            return isRecapSlide(slide)
-                                ? <SortableRecapCard key={slide.id} {...cardProps} slide={slide} />
-                                : <StaticSlideCard key={slide.id} {...cardProps} />;
+                        {visibleGroups.map(group => {
+                            const [first] = group;
+                            const card = (slide: DeckSlide, dragHandle?: React.ReactNode) => <SlideCard
+                                key={slide.id}
+                                slide={slide}
+                                dragHandle={dragHandle}
+                                selected={selectedSlideId === slide.id}
+                                polished={polishedSlideIds.has(slide.id)}
+                                registerRef={registerSlideRef(slide.id)}
+                                controls={renderVisibleControls(slide)}
+                                onTitleChange={value => setSlideTitle(slide.id, value)}
+                                onNotesChange={value => setSlideNotes(slide.id, value)}
+                            >
+                                {renderSlideBody(slide)}
+                            </SlideCard>;
+                            if (isRecapSlide(first)) {
+                                return <SortableRecapGroup key={first.id} slide={first}>
+                                    {dragHandle => group.map(slide => card(slide, dragHandle))}
+                                </SortableRecapGroup>;
+                            }
+                            return group.map(slide => card(slide));
                         })}
                     </div>
                 </SortableContext>
@@ -997,6 +999,7 @@ export const DeckPreview: React.FC<DeckPreviewProps> = ({ plan, periodInProgress
                     >
                         <span className="min-w-0 flex-1 text-sm text-neutral-200">
                             {KIND_LABELS[slide.kind]} · {slide.title}
+                            {slide.part && ` · ${deckPartLabel(slide)}`}
                             <span className="ml-2 text-xs text-neutral-500">{slide.suggestedSeconds}s</span>
                         </span>
                         {polishedSlideIds.has(slide.id) && <span className="text-xs text-indigo-300">Changed by latest polish</span>}

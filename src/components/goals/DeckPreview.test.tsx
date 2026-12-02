@@ -3,7 +3,7 @@ import React from "react";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { act, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import type { DragEndEvent } from "@dnd-kit/core";
 import { DeckPreview, type DeckPreviewProps } from "./DeckPreview";
@@ -44,7 +44,7 @@ vi.mock("@dnd-kit/core", async importOriginal => {
     };
 });
 
-function buildPlan(): DeckPlan {
+function buildPlan(extraShipPlans: string[] = []): DeckPlan {
     const tracker = buildGoalTrackerFixture({
         id: "tracker-work",
         name: "Work",
@@ -91,7 +91,10 @@ function buildPlan(): DeckPlan {
             periodStart: PERIOD.periodStart,
             did: "Reviewed the spec",
             current: "Writing the migration",
-            planned: [{ text: "Ship the migration", dueDate: "2026-10-30" }],
+            planned: [
+                { text: "Ship the migration", dueDate: "2026-10-30" },
+                ...extraShipPlans.map(text => ({ text, dueDate: null })),
+            ],
             statusPill: "at-risk",
             missReason: "",
             isFocus: true,
@@ -709,6 +712,78 @@ describe("DeckPreview", () => {
             "Slide: Ship the release",
             "Slide: Automate invoices",
         ]);
+    });
+
+    it("moves, drags, hides and places a split Recap together while editing parts independently", async () => {
+        const { user } = renderPreview(buildPlan(["Review the release", "Share the release"]));
+        const firstName = "Slide: Ship the release · Part 1 of 2";
+        const secondName = "Slide: Ship the release · Part 2 of 2";
+        const first = () => screen.getByRole("article", { name: firstName });
+        const second = () => screen.getByRole("article", { name: secondName });
+        expect(within(first()).getByText("Part 1 of 2")).toBeInTheDocument();
+        expect(within(second()).getByText("Part 2 of 2")).toBeInTheDocument();
+        const originalIds = [first().dataset.deckSlideId, second().dataset.deckSlideId];
+        const longerCopy = "Describe the release and the remaining work. ".repeat(70);
+        fireEvent.change(within(second()).getByLabelText("Planned item 1"), { target: { value: longerCopy } });
+        expect(within(first()).getByLabelText("Planned item 1")).toHaveValue("Ship the migration");
+        expect(within(second()).getByLabelText("Planned item 1")).toHaveValue(longerCopy);
+        expect([first().dataset.deckSlideId, second().dataset.deckSlideId]).toEqual(originalIds);
+
+        await user.click(within(second()).getByRole("button", { name: "Move Ship the release down" }));
+        expect(articleNames().slice(1, 4)).toEqual(["Slide: Automate invoices", firstName, secondName]);
+        await act(async () => drag.end!({
+            active: { id: originalIds[0] }, over: { id: "recap:goal-ops" },
+        } as DragEndEvent));
+        expect(articleNames().slice(1, 4)).toEqual([firstName, secondName, "Slide: Automate invoices"]);
+
+        await user.click(within(second()).getByRole("button", { name: "Hide slide: Ship the release" }));
+        expect(screen.queryByRole("article", { name: firstName })).not.toBeInTheDocument();
+        expect(screen.queryByRole("article", { name: secondName })).not.toBeInTheDocument();
+        const hidden = screen.getByRole("region", { name: "Hidden slides" });
+        const showButtons = within(hidden).getAllByRole("button", { name: "Show slide: Ship the release" });
+        expect(showButtons).toHaveLength(2);
+        await user.click(showButtons[1]);
+        expect(within(second()).getByLabelText("Planned item 1")).toHaveValue(longerCopy);
+
+        await user.click(within(second()).getByRole("button", { name: "Promote Ship the release to appendix" }));
+        const appendix = screen.getByRole("article", { name: "Slide: Appendix" });
+        expect(within(appendix).getAllByRole("group", { name: "Appendix entry Ship the release" })).toHaveLength(1);
+        expect(screen.queryByRole("article", { name: firstName })).not.toBeInTheDocument();
+        expect(screen.queryByRole("article", { name: secondName })).not.toBeInTheDocument();
+        await user.click(within(appendix).getByRole("button", { name: "Demote Ship the release to body" }));
+        expect([first().dataset.deckSlideId, second().dataset.deckSlideId]).toEqual(originalIds);
+        expect(within(second()).getByLabelText("Planned item 1")).toHaveValue(longerCopy);
+    });
+
+    it("takes Fix to the relevant Recap, Misses and Appendix parts", async () => {
+        const tracker = buildGoalTrackerFixture();
+        const goals = Array.from({ length: 10 }, (_, index) => buildGoalFixture({
+            id: `g${index}`, title: `Goal ${index}`, trackerId: tracker.id, sortOrder: index,
+        }));
+        const checkIns = goals.map((goal, index) => buildGoalCheckInFixture({
+            id: `current-${goal.id}`, goalId: goal.id, periodStart: PERIOD.periodStart,
+            isFocus: index === 0, did: index === 0 ? "Finished the setup. ".repeat(100) : "Prepared",
+            current: "Planning the next steps", missReason: index === 0 ? "Awaiting feedback" : "",
+        }));
+        checkIns.push(buildGoalCheckInFixture({
+            id: "previous-g0", goalId: "g0", periodStart: "2026-09-20",
+            planned: ["First", "Second", "Third", "Fourth"].map(text => ({ text, dueDate: null })),
+        }), buildGoalCheckInFixture({
+            id: "previous-g9", goalId: "g9", periodStart: "2026-09-20", planned: [{ text: "Fifth", dueDate: null }],
+        }));
+        const plan = buildDeckPlan({ tracker, goals, checkIns, period: PERIOD, now: NOW, localDateOf });
+        const { user } = renderPreview(plan);
+        const cases = [
+            ["thin:goal-without-plans:g0", "Slide: Goal 0 · Part 1 of 2"],
+            ["thin:miss-without-reason:g9", "Slide: Misses · Part 2 of 2"],
+            ["thin:goal-without-plans:g9", "Slide: Appendix · Part 2 of 2"],
+        ];
+        for (const [warningId, target] of cases) {
+            const warning = plan.warnings.find(warning => warning.id === warningId)!;
+            const row = screen.getByText(warning.message).closest("li")!;
+            await user.click(within(row).getByRole("button", { name: "Fix" }));
+            expect(screen.getByRole("article", { name: target })).toHaveAttribute("aria-current", "true");
+        }
     });
 
     it("keeps edited appendix copy when the appendix temporarily disappears and returns", async () => {

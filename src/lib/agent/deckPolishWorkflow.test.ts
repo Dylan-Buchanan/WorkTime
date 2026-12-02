@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { buildDeckPlan } from "../goals/deck/plan";
+import { findDeckCopyChanges } from "../goals/deck/copyChanges";
 import { buildGoalCheckInFixture, buildGoalFixture, buildGoalTrackerFixture } from "../goals/testFixtures";
 import type { DeckPlan } from "../goals/deck/types";
 import { setAgentApiKey } from "./apiKey";
@@ -7,7 +8,7 @@ import * as transport from "./llmTransport";
 import type { DeckPolishOutput } from "./outputSchemas";
 import { buildDeckPolishContext, runDeckPolishWorkflow } from "./deckPolishWorkflow";
 
-function fixture(): DeckPlan {
+function fixture(extraPlans: string[] = []): DeckPlan {
     const tracker = buildGoalTrackerFixture({ name: "PRIVATE TRACKER", purpose: "PRIVATE PURPOSE" });
     const goals = Array.from({ length: 6 }, (_, index) => buildGoalFixture({
         id: `goal-${index}`, title: `Goal ${index}`, trackerId: tracker.id, sortOrder: index,
@@ -18,7 +19,10 @@ function fixture(): DeckPlan {
         id: `check-${index}`, goalId: goal.id, periodStart: "2026-10-18",
         did: `Progress ${index}`, current: "Working on the review", missReason: "",
         statusPill: index === 0 ? "blocked" : "at-risk",
-        isFocus: true, planned: [{ text: `Next step ${index}`, dueDate: "2026-11-03" }],
+        isFocus: true, planned: [
+            { text: `Next step ${index}`, dueDate: "2026-11-03" },
+            ...(index === 0 ? extraPlans.map(text => ({ text, dueDate: null })) : []),
+        ],
     }));
     return buildDeckPlan({
         tracker, goals, checkIns, now: new Date("2026-11-01T12:00:00Z"),
@@ -41,6 +45,27 @@ function validOutput(plan: DeckPlan): DeckPolishOutput {
 beforeEach(() => { localStorage.clear(); });
 
 describe("deck polish workflow", () => {
+    it("round-trips numbered parts and keeps one focus choice per Goal when rewritten copy grows", async () => {
+        const plan = fixture(["Review the feedback", "Share the final"]);
+        const context = buildDeckPolishContext(plan, "");
+        expect(context.goals).toHaveLength(6);
+        expect(context.goals[0].taskTitles).toEqual(["Review tests"]);
+        const parts = context.slides.filter(slide => slide.kind === "recap" && slide.goalIndex === 0);
+        expect(parts.map(slide => slide.part)).toEqual([{ index: 1, count: 2 }, { index: 2, count: 2 }]);
+        const output = validOutput(plan);
+        const expanded = "Polished and expanded Planned item. ".repeat(80);
+        output.slides[parts[1].index].body[0] = expanded;
+        const result = await runDeckPolishWorkflow({
+            plan, prompt: "", client: { complete: async () => JSON.stringify(output) }, provider: "deepseek",
+        });
+        expect(result.outcome).toBe("polished");
+        expect(result.suggestedFocusGoalIds).toEqual(["goal-0", "goal-1", "goal-2"]);
+        expect(result.plan.slides.map(slide => [slide.id, slide.part])).toEqual(plan.slides.map(slide => [slide.id, slide.part]));
+        expect(result.plan.slides[parts[1].index]).toMatchObject({ planned: [{ text: expanded }] });
+        expect(findDeckCopyChanges(plan, result.plan).find(change => change.slideId === "recap:goal-0:2")?.fields)
+            .toContainEqual({ label: "Planned item 1", before: "Share the final", after: expanded });
+    });
+
     it("applies validated copy atomically, preserves structure and numbers, and only suggests focus", async () => {
         const plan = fixture();
         const original = structuredClone(plan);

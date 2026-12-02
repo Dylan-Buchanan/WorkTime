@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { buildGoalCheckInFixture, buildGoalFixture, buildGoalTrackerFixture } from "../testFixtures";
-import { buildDeckPlan, suggestedSecondsForSlide } from "./plan";
+import { buildDeckPlan, setSlideHidden, suggestedSecondsForSlide } from "./plan";
 import type { DeckPlan, DeckSeries, DeckSlide } from "./types";
 import { deckFileName, renderDeck } from "./render";
 
@@ -76,6 +76,41 @@ beforeEach(() => {
     mock.presentation = null;
     mock.write.mockReset().mockResolvedValue(new Blob(["pptx"]));
     mock.rasterize.mockReset().mockResolvedValue("data:image/png;base64,chart");
+});
+
+it("exports each Recap part with a subtitle, its Goal header, and its own notes", async () => {
+    const tracker = buildGoalTrackerFixture();
+    const goal = buildGoalFixture({ title: "Release", trackerId: tracker.id });
+    const plan = buildDeckPlan({
+        tracker, goals: [goal], period: { periodStart: "2026-10-18", periodEnd: "2026-11-01", monthKey: "2026-10" },
+        now: new Date("2026-11-01T12:00:00Z"),
+        checkIns: [buildGoalCheckInFixture({
+            goalId: goal.id, isFocus: true, statusPill: "at-risk", periodStart: "2026-10-18",
+            did: "Finished the draft", current: "Waiting for feedback",
+            planned: ["First", "Second", "Third"].map(text => ({ text, dueDate: null })),
+        })],
+    });
+    const parts = plan.slides.filter(slide => slide.kind === "recap");
+    expect(parts).toHaveLength(2);
+    parts[1].title = "Follow-up";
+    parts[1].notes = "Discuss the third Planned item.";
+    await renderDeck(plan);
+    expect(mock.slides).toHaveLength(plan.slides.length);
+    for (const [index, part] of parts.entries()) {
+        const output = mock.slides[index + 1];
+        expect(output.addText.mock.calls[0]).toEqual([part.title, expect.objectContaining({ y: 0.45 })]);
+        expect(output.addText.mock.calls[1]).toEqual([`Part ${index + 1} of 2`, expect.objectContaining({ y: 1.18 })]);
+        expect(copy(index + 1)).toContain("Release");
+        expect(copy(index + 1)).toContain("At risk");
+        expect(output.addNotes).toHaveBeenCalledWith(`${part.notes}\n\nSuggested time: ${suggestedSecondsForSlide(part)} seconds.`);
+    }
+    expect(copy(1)).toContain("Second");
+    expect(copy(2)).toContain("Third");
+    expect(copy(0)).not.toContain("Part 1 of");
+    mock.slides.length = 0;
+    await renderDeck(setSlideHidden(plan, parts[1].id, true));
+    expect(mock.slides).toHaveLength(plan.slides.length - parts.length);
+    expect(mock.slides.some((_, index) => copy(index).includes("Part 1 of"))).toBe(false);
 });
 
 describe("renderDeck", () => {

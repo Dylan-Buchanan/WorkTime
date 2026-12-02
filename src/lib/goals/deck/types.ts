@@ -23,6 +23,13 @@ export interface DeckMetricView {
     delta?: number;
     unavailable?: boolean;
 }
+export interface DeckSlidePart {
+    readonly groupId: string;
+    readonly index: number;
+    readonly count: number;
+    readonly originalTitle: string;
+    readonly originalNotes: string;
+}
 export interface DeckSlideBase<K extends DeckSlideKind> {
     readonly id: string;
     readonly kind: K;
@@ -30,6 +37,7 @@ export interface DeckSlideBase<K extends DeckSlideKind> {
     notes: string;
     suggestedSeconds: number;
     isHidden: boolean;
+    readonly part?: DeckSlidePart;
 }
 export interface DeckTitleSlide extends DeckSlideBase<"title"> {
     trackerName: string;
@@ -43,6 +51,7 @@ export interface DeckRecapItem {
     text: string;
     dueDate: LocalDateKey | null;
 }
+export type DeckRecapField = "did" | "current" | "missReason";
 export interface DeckRecapSlide extends DeckSlideBase<"recap"> {
     goalId: string;
     goalTitle: string;
@@ -60,6 +69,8 @@ export interface DeckRecapSlide extends DeckSlideBase<"recap"> {
     slipBadge: boolean;
     achievedInPeriod: boolean;
     evidenceTaskTitles: string[];
+    /** Editable fields assigned to this part, even after their copy is cleared. */
+    readonly partFields?: readonly DeckRecapField[];
 }
 export interface DeckMissItem {
     goalId: string;
@@ -115,6 +126,8 @@ export interface DeckAppendixEntry {
 }
 export interface DeckAppendixSlide extends DeckSlideBase<"appendix"> {
     entries: DeckAppendixEntry[];
+    /** Roster entries assigned here at build time can return to this part. */
+    readonly builtGoalIds?: readonly string[];
 }
 export type DeckSlide =
     | DeckTitleSlide | DeckRecapSlide | DeckMissesSlide | DeckNextPlansSlide

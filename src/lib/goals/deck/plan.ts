@@ -15,6 +15,7 @@ import {
 } from "../slips";
 import { localDateKey } from "../../todos/calendar";
 import { MISSING_PROJECT_LABEL, resolveGoalProject, resolveTrackerProjectId } from "../projectLink";
+import { deckSlideGroupId, splitDeckSlide } from "./slideParts";
 import {
     DECK_SLIDE_BASE_SECONDS,
     DECK_SLIDE_ORDER,
@@ -438,23 +439,22 @@ export function buildDeckPlan(input: DeckPlanInput): DeckPlan {
         buildProgressSlide(series),
         buildClosingSlide(commitments),
     ];
-    if (recaps.some(recap => recap.placement === "appendix")) {
-        slides.push(buildAppendixSlide(recaps
-            .filter(recap => recap.placement === "appendix")
-            .map(appendixEntryFromRecap)));
-    }
-
+    const parts = slides.flatMap(slide => splitDeckSlide(slide, slide.kind === "recap" ? metricTextOf(slide.metric) : null));
     const appendixEntriesByGoal: Record<string, DeckAppendixEntry> = {};
-    for (const recap of recaps) {
-        appendixEntriesByGoal[recap.goalId] = appendixEntryFromRecap(recap);
+    const rosterEntries: DeckAppendixEntry[] = [];
+    for (const [recap] of recapGroups(parts).values()) {
+        const entry = appendixEntryFromRecap(recap);
+        appendixEntriesByGoal[recap.goalId] = entry;
+        if (recap.placement === "appendix") rosterEntries.push(entry);
     }
+    if (rosterEntries.length) parts.push(...splitDeckSlide(buildAppendixSlide(rosterEntries)));
 
     return refreshDeckDerivations({
         trackerId: input.tracker.id,
         trackerName: input.tracker.name,
         period: input.period,
         generatedAt: input.now.toISOString(),
-        slides,
+        slides: parts,
         appendixEntriesByGoal,
         warnings: [],
         estimate: {
@@ -478,8 +478,14 @@ function words(...values: Array<string | null | undefined>): number {
     return values.reduce((total, value) => total + wordCount(value), 0);
 }
 
-export function countDeckWords(slide: DeckSlide): number {
-    let total = words(slide.title, slide.notes);
+function repeatedBuildCopy(slide: DeckSlide) {
+    const continuation = slide.part && slide.part.index > 1 ? slide.part : undefined;
+    return { title: slide.title === continuation?.originalTitle, notes: slide.notes === continuation?.originalNotes };
+}
+
+export function countDeckWords(slide: DeckSlide, repeated = repeatedBuildCopy(slide)): number {
+    const continuation = slide.part && slide.part.index > 1;
+    let total = words(repeated.title ? null : slide.title, repeated.notes ? null : slide.notes);
     switch (slide.kind) {
         case "title":
             return total + words(
@@ -491,9 +497,9 @@ export function countDeckWords(slide: DeckSlide): number {
                 slide.did,
                 slide.current,
                 slide.missReason,
-                slide.metric?.label,
-                slide.metric?.unit,
-                slide.projectLabel,
+                continuation ? null : slide.metric?.label,
+                continuation ? null : slide.metric?.unit,
+                continuation ? null : slide.projectLabel,
             );
             for (const item of slide.planned) total += words(item.text);
             for (const title of slide.evidenceTaskTitles) total += words(title);
@@ -516,14 +522,47 @@ export function countDeckWords(slide: DeckSlide): number {
     }
 }
 
-export function suggestedSecondsForSlide(slide: DeckSlide): number {
+export function suggestedSecondsForSlide(slide: DeckSlide, repeated?: ReturnType<typeof repeatedBuildCopy>): number {
     return DECK_SLIDE_BASE_SECONDS +
-        Math.ceil(countDeckWords(slide) / DECK_WORDS_PER_MINUTE * 60);
+        Math.ceil(countDeckWords(slide, repeated) / DECK_WORDS_PER_MINUTE * 60);
+}
+
+export function suggestedSecondsForSlides(slides: readonly DeckSlide[]): number[] {
+    const titlesByGroup = new Map<string, Set<string>>();
+    const groupsWithBuildNotes = new Set<string>();
+    return slides.map(slide => {
+        const part = slide.part;
+        if (!part) return suggestedSecondsForSlide(slide);
+        const titles = titlesByGroup.get(part.groupId) ?? new Set<string>();
+        const hasBuildNotes = slide.notes === part.originalNotes;
+        const seconds = suggestedSecondsForSlide(slide, {
+            title: titles.has(slide.title),
+            notes: hasBuildNotes && groupsWithBuildNotes.has(part.groupId),
+        });
+        titles.add(slide.title);
+        titlesByGroup.set(part.groupId, titles);
+        if (hasBuildNotes) groupsWithBuildNotes.add(part.groupId);
+        return seconds;
+    });
+}
+
+export function hasAppendixEntries(slides: readonly DeckSlide[]): boolean {
+    return slides.some(slide => slide.kind === "appendix" && slide.entries.length > 0);
+}
+
+export function isEmptyAppendixPart(slide: DeckSlide, hasRosterEntries: boolean): boolean {
+    return slide.kind === "appendix" && !!slide.part && !hasRosterEntries;
+}
+
+export function visibleDeckSlides(plan: DeckPlan): DeckSlide[] {
+    const hasRosterEntries = hasAppendixEntries(plan.slides);
+    return plan.slides.filter(slide => !slide.isHidden &&
+        !(slide.kind === "recap" && slide.placement === "appendix") &&
+        !isEmptyAppendixPart(slide, hasRosterEntries));
 }
 
 export function estimateDeck(plan: DeckPlan): DeckEstimate {
-    const rendered = plan.slides.filter(slide =>
-        !slide.isHidden && !(slide.kind === "recap" && slide.placement === "appendix"));
+    const rendered = visibleDeckSlides(plan);
     const totalSeconds = rendered.reduce((total, slide) => total + slide.suggestedSeconds, 0);
     return {
         visibleSlides: rendered.length,
@@ -534,8 +573,25 @@ export function estimateDeck(plan: DeckPlan): DeckEstimate {
     };
 }
 
-function recapSlides(slides: readonly DeckSlide[]): DeckRecapSlide[] {
-    return slides.filter((slide): slide is DeckRecapSlide => slide.kind === "recap");
+export function recapGroups(slides: readonly DeckSlide[]): Map<string, DeckRecapSlide[]> {
+    const groups = new Map<string, DeckRecapSlide[]>();
+    for (const slide of slides) {
+        if (slide.kind !== "recap") continue;
+        const group = groups.get(slide.goalId);
+        if (group) group.push(slide);
+        else groups.set(slide.goalId, [slide]);
+    }
+    return groups;
+}
+
+export function contiguousSlideGroups(slides: readonly DeckSlide[]): DeckSlide[][] {
+    const groups: DeckSlide[][] = [];
+    for (const slide of slides) {
+        const previous = groups[groups.length - 1];
+        if (previous && deckSlideGroupId(previous[0]) === deckSlideGroupId(slide)) previous.push(slide);
+        else groups.push([slide]);
+    }
+    return groups;
 }
 
 function recapHasProgress(recap: DeckRecapSlide): boolean {
@@ -546,13 +602,13 @@ function recapHasProgress(recap: DeckRecapSlide): boolean {
 }
 
 export function findThinWarnings(plan: DeckPlan): DeckThinWarning[] {
-    const recaps = recapSlides(plan.slides);
-    const recapOrder = new Map(recaps.map((recap, index) => [recap.goalId, index]));
+    const groups = [...recapGroups(plan.slides).values()];
+    const recapOrder = new Map(groups.map(([recap], index) => [recap.goalId, index]));
     const warnings: DeckThinWarning[] = [];
 
-    const misses = plan.slides.find((slide): slide is DeckMissesSlide => slide.kind === "misses");
+    const missItems = plan.slides.flatMap(slide => slide.kind === "misses" ? slide.items : []);
     const missGoals = new Map<string, DeckMissItem[]>();
-    for (const item of misses?.items ?? []) {
+    for (const item of missItems) {
         const items = missGoals.get(item.goalId) ?? [];
         items.push(item);
         missGoals.set(item.goalId, items);
@@ -572,8 +628,9 @@ export function findThinWarnings(plan: DeckPlan): DeckThinWarning[] {
         });
     }
 
-    for (const recap of recaps) {
-        if (recap.planned.some(item => item.text.trim() !== "")) continue;
+    for (const group of groups) {
+        const [recap] = group;
+        if (group.some(part => part.planned.some(item => item.text.trim() !== ""))) continue;
         warnings.push({
             id: `thin:goal-without-plans:${recap.goalId}`,
             kind: "goal-without-plans",
@@ -582,7 +639,7 @@ export function findThinWarnings(plan: DeckPlan): DeckThinWarning[] {
         });
     }
 
-    for (const recap of recaps) {
+    for (const [recap] of groups) {
         if (recap.metric?.unavailable !== true) continue;
         warnings.push({
             id: `thin:habit-link-missing:${recap.goalId}`,
@@ -592,7 +649,7 @@ export function findThinWarnings(plan: DeckPlan): DeckThinWarning[] {
         });
     }
 
-    if (recaps.every(recap => !recapHasProgress(recap))) {
+    if (groups.every(group => !group.some(recapHasProgress))) {
         warnings.push({
             id: "thin:empty-period",
             kind: "empty-period",
@@ -638,10 +695,6 @@ function cloneSlide(slide: DeckSlide): DeckSlide {
     }
 }
 
-function withSuggestedSeconds(slide: DeckSlide): DeckSlide {
-    return { ...slide, suggestedSeconds: suggestedSecondsForSlide(slide) } as DeckSlide;
-}
-
 /**
  * Recompute seconds, thin warnings, estimate, and appendix roster membership.
  * Retained appendix copy is keyed by stable goal ID and is never replaced by
@@ -649,49 +702,48 @@ function withSuggestedSeconds(slide: DeckSlide): DeckSlide {
  */
 export function refreshDeckDerivations(plan: DeckPlan): DeckPlan {
     const slides = plan.slides.map(cloneSlide);
-    const recaps = recapSlides(slides);
-    const recapGoalIds = new Set(recaps.map(recap => recap.goalId));
+    const recaps = recapGroups(slides);
 
     const retained: Record<string, DeckAppendixEntry> = {};
     for (const [goalId, entry] of Object.entries(plan.appendixEntriesByGoal)) {
-        if (recapGoalIds.has(goalId)) retained[goalId] = cloneAppendixEntry(entry);
+        if (recaps.has(goalId)) retained[goalId] = cloneAppendixEntry(entry);
     }
 
-    const appendixIndex = slides.findIndex(slide => slide.kind === "appendix");
-    if (appendixIndex >= 0) {
-        const appendix = slides[appendixIndex] as DeckAppendixSlide;
+    const appendixSlides = slides.filter(slide => slide.kind === "appendix");
+    for (const appendix of appendixSlides) {
         for (const entry of appendix.entries) {
-            if (recapGoalIds.has(entry.goalId) && !retained[entry.goalId]) {
+            if (recaps.has(entry.goalId) && !retained[entry.goalId]) {
                 retained[entry.goalId] = cloneAppendixEntry(entry);
             }
         }
     }
 
-    for (const recap of recaps) {
-        if (!retained[recap.goalId]) retained[recap.goalId] = appendixEntryFromRecap(recap);
+    const rosterEntries: DeckAppendixEntry[] = [];
+    for (const [recap] of recaps.values()) {
+        const entry = retained[recap.goalId] ?? appendixEntryFromRecap(recap);
+        retained[recap.goalId] = { ...entry, goalId: recap.goalId, recapSlideId: recap.id };
+        if (recap.placement === "appendix") rosterEntries.push(cloneAppendixEntry(retained[recap.goalId]));
     }
 
-    const rosterRecaps = recaps.filter(recap => recap.placement === "appendix");
-    let orderedSlides = slides;
-    if (rosterRecaps.length > 0) {
-        const entries = rosterRecaps.map(recap => ({
-            ...cloneAppendixEntry(retained[recap.goalId]),
-            goalId: recap.goalId,
-            recapSlideId: recap.id,
-        }));
-        if (appendixIndex >= 0) {
-            const appendix = slides[appendixIndex] as DeckAppendixSlide;
-            slides[appendixIndex] = { ...appendix, entries };
-        } else {
-            orderedSlides = [...slides, buildAppendixSlide(entries)];
+    if (appendixSlides.length) {
+        const lastAppendix = appendixSlides[appendixSlides.length - 1];
+        const builtSlideByGoal = new Map<string, DeckAppendixSlide>();
+        for (const appendix of appendixSlides) {
+            appendix.entries = [];
+            for (const goalId of appendix.builtGoalIds ?? []) builtSlideByGoal.set(goalId, appendix);
         }
-    } else if (appendixIndex >= 0) {
-        orderedSlides = slides.filter((_, index) => index !== appendixIndex);
+        for (const entry of rosterEntries) {
+            (builtSlideByGoal.get(entry.goalId) ?? lastAppendix).entries.push(entry);
+        }
+    } else if (rosterEntries.length) {
+        slides.push(buildAppendixSlide(rosterEntries));
     }
 
+    const orderedSlides = slides.filter(slide => slide.kind !== "appendix" || slide.part || rosterEntries.length);
+    const timings = suggestedSecondsForSlides(orderedSlides);
     const draft: DeckPlan = {
         ...plan,
-        slides: orderedSlides.map(withSuggestedSeconds),
+        slides: orderedSlides.map((slide, index) => ({ ...slide, suggestedSeconds: timings[index] })),
         appendixEntriesByGoal: retained,
         warnings: [],
         estimate: {
@@ -720,61 +772,74 @@ function blockIndex(slide: DeckSlide): number {
     return DECK_SLIDE_ORDER.indexOf(slide.kind);
 }
 
-function validateBlockOrder(slides: readonly DeckSlide[]): void {
+function validatedSlideGroups(slides: readonly DeckSlide[]): DeckSlide[][] {
     if (slides.length === 0 || slides[0].kind !== "title") {
         throw new RangeError("Invalid deck slide block order");
     }
     const ids = new Set<string>();
-    const nonRecapKinds = new Set<string>();
-    let previousBlock = blockIndex(slides[0]);
-    for (const [index, slide] of slides.entries()) {
+    for (const slide of slides) {
         if (ids.has(slide.id)) throw new RangeError(`Duplicate deck slide: ${slide.id}`);
         ids.add(slide.id);
+    }
+    const groups = contiguousSlideGroups(slides);
+    const groupIds = new Set<string>();
+    let previousBlock = -1;
+    for (const [slide] of groups) {
         const block = blockIndex(slide);
-        if (block < previousBlock) throw new RangeError("Invalid deck slide block order");
-        previousBlock = block;
-        if (slide.kind !== "recap") {
-            if (nonRecapKinds.has(slide.kind)) throw new RangeError("Invalid deck slide block order");
-            nonRecapKinds.add(slide.kind);
-        }
-        if (index === 0 && slide.kind !== "title") {
+        const groupId = deckSlideGroupId(slide);
+        if (groupIds.has(groupId) || block < previousBlock || (block === previousBlock && slide.kind !== "recap")) {
             throw new RangeError("Invalid deck slide block order");
         }
+        groupIds.add(groupId);
+        previousBlock = block;
     }
+    return groups;
 }
 
 export function setSlideHidden(plan: DeckPlan, slideId: string, hidden: boolean): DeckPlan {
     const index = slideIndexById(plan, slideId);
-    const slides = plan.slides.map((slide, slideIndex) => {
-        const clone = cloneSlide(slide);
-        if (slideIndex === index) clone.isHidden = hidden;
-        return clone;
-    });
+    const groupId = deckSlideGroupId(plan.slides[index]);
+    const slides = plan.slides.map(slide => deckSlideGroupId(slide) === groupId ? { ...slide, isHidden: hidden } : slide);
     return refreshDeckDerivations({ ...plan, slides });
+}
+
+function slideGroupIndex(groups: readonly DeckSlide[][], slideId: string): number {
+    const index = groups.findIndex(group => group.some(slide => slide.id === slideId));
+    if (index < 0) throw new RangeError(`Unknown deck slide: ${slideId}`);
+    return index;
+}
+
+function moveGroup(plan: DeckPlan, groups: DeckSlide[][], from: number, to: number): DeckPlan {
+    if (from === to) return plan;
+    if (!groups[to] || groups[to][0].kind !== groups[from][0].kind) {
+        throw new RangeError("Cannot move a deck slide across blocks");
+    }
+    const [group] = groups.splice(from, 1);
+    groups.splice(to, 0, group);
+    return refreshDeckDerivations({ ...plan, slides: groups.flat() });
 }
 
 export function moveSlide(plan: DeckPlan, slideId: string, direction: "up" | "down"): DeckPlan {
-    validateBlockOrder(plan.slides);
-    const index = slideIndexById(plan, slideId);
-    const target = direction === "up" ? index - 1 : index + 1;
-    if (target < 0 || target >= plan.slides.length ||
-        blockIndex(plan.slides[target]) !== blockIndex(plan.slides[index])) {
-        throw new RangeError("Cannot move a deck slide across blocks");
-    }
-    const slides = plan.slides.map(cloneSlide);
-    [slides[index], slides[target]] = [slides[target], slides[index]];
-    return refreshDeckDerivations({ ...plan, slides });
+    const groups = validatedSlideGroups(plan.slides);
+    const from = slideGroupIndex(groups, slideId);
+    return moveGroup(plan, groups, from, direction === "up" ? from - 1 : from + 1);
+}
+
+export function moveSlideTo(plan: DeckPlan, slideId: string, targetSlideId: string): DeckPlan {
+    const groups = validatedSlideGroups(plan.slides);
+    return moveGroup(plan, groups, slideGroupIndex(groups, slideId), slideGroupIndex(groups, targetSlideId));
 }
 
 function setGoalPlacement(plan: DeckPlan, goalId: string, placement: "body" | "appendix"): DeckPlan {
-    const matches = plan.slides
-        .map((slide, index) => slide.kind === "recap" && slide.goalId === goalId ? index : -1)
-        .filter(index => index >= 0);
+    const matches = plan.slides.filter(slide => slide.kind === "recap" && slide.goalId === goalId);
     if (matches.length === 0) throw new RangeError(`Unknown deck goal: ${goalId}`);
-    if (matches.length > 1) throw new RangeError(`Duplicate deck goal: ${goalId}`);
-    const slides = plan.slides.map(cloneSlide);
-    const recap = slides[matches[0]] as DeckRecapSlide;
-    recap.placement = placement;
+    const [first] = matches;
+    if (matches.length > 1 && matches.some((slide, index) =>
+        slide.part?.groupId !== deckSlideGroupId(first) ||
+        slide.part.index !== index + 1 || slide.part.count !== matches.length)) {
+        throw new RangeError(`Duplicate deck goal: ${goalId}`);
+    }
+    const slides = plan.slides.map(slide => slide.kind === "recap" && slide.goalId === goalId ? { ...slide, placement } : slide);
     return refreshDeckDerivations({ ...plan, slides });
 }
 

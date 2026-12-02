@@ -1,10 +1,13 @@
 import type PptxGenJS from "pptxgenjs";
 import { buildSeriesSvg, rasterizeSvgToPng } from "./chart";
 import { sanitizeDownloadFileName } from "./delivery";
-import { metricTextOf, otherProjectsGoalLabel, suggestedSecondsForSlide } from "./plan";
+import { metricTextOf, otherProjectsGoalLabel, suggestedSecondsForSlides, visibleDeckSlides } from "./plan";
+import {
+    appendixEntryLine, commitmentLine, DECK_BULLET_BOXES, DECK_BULLET_STYLE, DECK_GOAL_HEALTH_LABELS,
+    deckPartLabel, missItemLine, nextPlanLine, plannedItemLine, recapEvidenceLine, recapFieldLine,
+} from "./slideParts";
 import type { DeckPlan, DeckRecapSlide, DeckSlide } from "./types";
 
-const STATUS = { "on-track": "On track", "at-risk": "At risk", blocked: "Blocked" };
 const STATUS_FILL = { "on-track": "DCFCE7", "at-risk": "FEF3C7", blocked: "FEE2E2" };
 const TEXT = "1E293B";
 const WIDTH = 13.333333;
@@ -17,21 +20,23 @@ function text(slide: Slide, copy: string, x: number, y: number, w: number, h: nu
     });
 }
 
-function bullets(slide: Slide, lines: string[], x = 0.65, y = 1.55, w = 12.03, h = 5.3) {
+function bullets(slide: Slide, lines: string[], box = DECK_BULLET_BOXES.list) {
     if (lines.length === 0) return;
-    slide.addText(lines.map(line => ({ text: line, options: { bullet: { indent: 22 }, breakLine: true } })), {
-        x, y, w, h, fontFace: "Arial", fontSize: 24, color: TEXT,
-        margin: 0, valign: "top", paraSpaceAfter: 16, fit: "shrink",
+    const { fontSize, indent, paraSpaceAfter } = DECK_BULLET_STYLE;
+    slide.addText(lines.map(line => ({ text: line, options: { bullet: { indent }, breakLine: true } })), {
+        ...box, fontFace: "Arial", fontSize, color: TEXT,
+        margin: 0, valign: "top", paraSpaceAfter, fit: "shrink",
     });
 }
 
-const due = (date: string | null) => date ? ` (due ${date})` : "";
-const named = (title: string, copy: string) => title ? `${title}: ${copy}` : copy;
-
 function recap(slide: Slide, source: DeckRecapSlide) {
-    text(slide, source.goalTitle, 0.65, 1.3, 12.03, 0.45, 24);
-    slide.addText(STATUS[source.statusPill], {
-        x: 0.65, y: 1.85, w: 2.15, h: 0.45, fontSize: 20, bold: true,
+    const hasDistinctGoalTitle = source.part && source.title !== source.goalTitle;
+    if (!source.part || hasDistinctGoalTitle) {
+        text(slide, source.goalTitle, 0.65, source.part ? 1.55 : 1.3, 12.03, source.part ? 0.42 : 0.45, 24);
+    }
+    const healthY = hasDistinctGoalTitle ? 2.02 : 1.85;
+    slide.addText(DECK_GOAL_HEALTH_LABELS[source.statusPill], {
+        x: 0.65, y: healthY, w: 2.15, h: 0.45, fontSize: 20, bold: true,
         fontFace: "Arial", color: TEXT, fill: { color: STATUS_FILL[source.statusPill] },
         margin: 5, align: "center",
     });
@@ -41,17 +46,22 @@ function recap(slide: Slide, source: DeckRecapSlide) {
         ...(source.slipBadge ? [`${source.slipCount} consecutive slips`] : []),
         ...(source.habitStreak !== null && source.habitStreak >= 2 ? [`hit target ${source.habitStreak} periods running`] : []),
     ];
-    text(slide, cues.join(" · "), 3.05, 1.85, 9.6, 0.5, 20);
-    bullets(slide, [`Did: ${source.did}`, `Current: ${source.current}`], 0.65, 2.65, 5.7, 2.15);
-    text(slide, "Planned", 6.95, 2.65, 5.7, 0.45, 24);
-    bullets(slide, source.planned.map(item => item.text + due(item.dueDate)), 6.95, 3.2, 5.7, 1.6);
+    text(slide, cues.join(" · "), 3.05, healthY, 9.6, 0.5, 20);
+    const progress = (["did", "current"] as const)
+        .filter(field => !source.part || source[field])
+        .map(field => recapFieldLine(field, source[field]));
+    bullets(slide, progress, DECK_BULLET_BOXES.progress);
+    if (!source.part || source.planned.length) {
+        text(slide, "Planned", 6.95, 2.65, 5.7, 0.45, 24);
+        bullets(slide, source.planned.map(plannedItemLine), DECK_BULLET_BOXES.planned);
+    }
     const metricText = metricTextOf(source.metric);
     const details = [
-        ...(source.missReason ? [`Miss reason: ${source.missReason}`] : []),
+        ...(source.missReason ? [recapFieldLine("missReason", source.missReason)] : []),
         ...(metricText !== null ? [metricText] : []),
-        ...(source.evidenceTaskTitles.length ? [`Evidence: ${source.evidenceTaskTitles.join("; ")}`] : []),
+        ...(source.evidenceTaskTitles.length ? [recapEvidenceLine(source.evidenceTaskTitles)] : []),
     ];
-    bullets(slide, details, 0.65, 5.05, 12.03, 1.85);
+    bullets(slide, details, DECK_BULLET_BOXES.details);
 }
 
 async function renderSlide(slide: Slide, source: DeckSlide) {
@@ -76,22 +86,16 @@ async function renderSlide(slide: Slide, source: DeckSlide) {
         }
         case "recap": recap(slide, source); break;
         case "misses":
-            bullets(slide, source.items.length ? source.items.map(item =>
-                `${named(item.goalTitle, item.text)}${due(item.dueDate)}\nReason: ${item.reason}`) : ["No missed plans recorded."]);
+            bullets(slide, source.items.length ? source.items.map(missItemLine) : ["No missed plans recorded."]);
             break;
         case "next-plans":
-            bullets(slide, source.items.length ? source.items.map(item =>
-                named(item.goalTitle, item.text) + due(item.dueDate)) : ["No plans recorded."]);
+            bullets(slide, source.items.length ? source.items.map(nextPlanLine) : ["No plans recorded."]);
             break;
         case "closing":
-            bullets(slide, source.commitments.map(item => named(item.goalTitle, item.text)));
+            bullets(slide, source.commitments.map(commitmentLine));
             break;
         case "appendix":
-            bullets(slide, source.entries.map(entry => [
-                `${entry.goalTitle} · ${STATUS[entry.statusPill]}`,
-                ...(entry.slipCount >= 2 ? [`${entry.slipCount} consecutive slips`] : []),
-                ...(entry.metricText !== null ? [entry.metricText] : []),
-            ].join("\n")));
+            bullets(slide, source.entries.map(appendixEntryLine));
             break;
         case "progress": {
             const series = source.series.filter(item => item.points.length >= 2);
@@ -129,15 +133,18 @@ export async function renderDeck(plan: DeckPlan): Promise<{ blob: Blob; fileName
     presentation.author = "WorkTime";
     presentation.title = plan.trackerName;
     presentation.subject = "Goals period review";
-    for (const source of plan.slides) {
-        if (source.isHidden || (source.kind === "recap" && source.placement === "appendix")) continue;
+    const sources = visibleDeckSlides(plan);
+    const timings = suggestedSecondsForSlides(sources);
+    for (const [index, source] of sources.entries()) {
         const slide = presentation.addSlide();
         slide.background = { color: "FAFAF9" };
-        if (!(source.kind === "recap" && source.goalTitle === source.title)) {
+        if (source.part || !(source.kind === "recap" && source.goalTitle === source.title)) {
             text(slide, source.title, 0.65, 0.45, WIDTH - 1.3, 0.7, 36);
         }
+        const subtitle = deckPartLabel(source);
+        if (subtitle) text(slide, subtitle, 0.65, 1.18, 12.03, 0.33, 20);
         await renderSlide(slide, source);
-        slide.addNotes(`${source.notes}\n\nSuggested time: ${suggestedSecondsForSlide(source)} seconds.`);
+        slide.addNotes(`${source.notes}\n\nSuggested time: ${timings[index]} seconds.`);
     }
     const blob = await presentation.write({ outputType: "blob" });
     if (!(blob instanceof Blob)) throw new Error("The deck renderer did not produce a Blob");

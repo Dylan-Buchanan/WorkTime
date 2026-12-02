@@ -219,8 +219,12 @@ A slide presentation summarising one **Goal tracker**'s **Period**. "Deck" alone
 _Avoid_: Presentation, report
 
 **Recap**:
-The slide that summarises one **Goal** in a **Review deck**.
+The summary of one **Goal** in a **Review deck**, shown on one slide or across consecutive **Slide parts**.
 _Avoid_: Goal slide, summary
+
+**Slide part**:
+One numbered slide that carries a portion of a **Review deck** slide's content when it needs more room.
+_Avoid_: Continuation card, subslide
 
 **Appendix**:
 The trailing section of a **Review deck** that holds **Recaps** moved out of the main flow.

@@ -4,7 +4,7 @@ import { findDeckCopyChanges } from "./copyChanges";
 import { buildDeckPlan, moveGoalToAppendix, refreshDeckDerivations, setSlideHidden } from "./plan";
 import type { DeckPlan, DeckSlide } from "./types";
 
-function fixture(): DeckPlan {
+function fixture(extraPlans: string[] = []): DeckPlan {
     const tracker = buildGoalTrackerFixture();
     const goal = buildGoalFixture();
     return buildDeckPlan({ tracker, goals: [goal], now: new Date("2026-11-01T12:00:00Z"),
@@ -12,7 +12,10 @@ function fixture(): DeckPlan {
         checkIns: [
             buildGoalCheckInFixture({ id: "previous", periodStart: "2026-10-04", planned: [{ text: "Finish the outline", dueDate: null }] }),
             buildGoalCheckInFixture({ periodStart: "2026-10-18", did: "Reviewed the draft", current: "Writing tests", missReason: "Review pending",
-                planned: [{ text: "Ship the draft", dueDate: "2026-11-02" }], isFocus: true }),
+                planned: [
+                    { text: "Ship the draft", dueDate: "2026-11-02" },
+                    ...extraPlans.map(text => ({ text, dueDate: null })),
+                ], isFocus: true }),
         ],
     });
 }
@@ -22,6 +25,23 @@ function slide<K extends DeckSlide["kind"]>(plan: DeckPlan, kind: K): Extract<De
 }
 
 describe("deck copy change summary", () => {
+    it("reports independently edited parts with the same title by their stable IDs", () => {
+        const before = fixture(["Review the feedback", "Share the final"]);
+        const after = structuredClone(before);
+        const recaps = after.slides.filter(slide => slide.kind === "recap");
+        expect(recaps).toHaveLength(2);
+        recaps[0].planned[0].text = "Publish the draft";
+        recaps[1].planned[0].text = "Distribute the final";
+        expect(findDeckCopyChanges(before, refreshDeckDerivations(after))).toEqual([
+            { slideId: recaps[0].id, slideTitle: recaps[0].title, fields: [
+                { label: "Planned item 1", before: "Ship the draft", after: "Publish the draft" },
+            ] },
+            { slideId: recaps[1].id, slideTitle: recaps[1].title, fields: [
+                { label: "Planned item 1", before: "Share the final", after: "Distribute the final" },
+            ] },
+        ]);
+    });
+
     it("reports exact field values and omits unchanged fields and slides", () => {
         const before = fixture();
         const after = structuredClone(before);

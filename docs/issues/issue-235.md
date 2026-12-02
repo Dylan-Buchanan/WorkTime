@@ -1,5 +1,7 @@
 # Title: Split overflowing review-deck slides into labelled parts
 
+**Feature**: F-005 · **Executor**: deepseek-v4.1-flash · **Covers**: AC-1, AC-2, AC-3, AC-4, AC-5, AC-6, AC-7, AC-8
+
 ## Tags
 
 Complexity Classification: T3
@@ -8,15 +10,14 @@ Classification Reason: The change alters the `DeckPlan` slide model (one recap p
 Severity: Medium
 Severity Reason: Overflowing slides make the exported review deck unreadable, which degrades a headline feature. Nothing is corrupted, persisted, or lost, and `fit: "shrink"` provides a partial workaround, so this is a quality/usability defect rather than a destructive one.
 
-Not blocked by research: ❌
+Not blocked by research: ✅
 
-### Research Needed
+### Research Findings
 
-- Derive deterministic per-kind text budgets from the fixed boxes in `src/lib/goals/deck/render.ts`: `bullets()` (0.65, 1.55, 12.03 × 5.3 at 24pt), recap's Did/Current column (5.7 × 2.15), Planned block (5.7 × 1.6), and details block (12.03 × 1.85), including multi-line misses/appendix entries with `(due …)` and `Reason:` lines.
-- Enumerate every slide-ID consumer and settle the group contract: `copyChanges.ts` matching, `deckPolishWorkflow` slide parity, `DeckAppendixEntry.recapSlideId`, `slideIndexById`, `setGoalPlacement`'s duplicate-match throw, `DeckPreview` selection/`data-deck-slide-id`, and `fixWarning` targets.
-- Confirm how the part subtitle fits above the recap status pill (`y 1.85`) and Did/Current columns (`y 2.65`), and above `bullets()` (`y 1.55`), without colliding with the exported title at `y 0.45`.
-- Confirm what the polish workflow requires of slide count and titles so an agent pass round-trips split parts without dropping or renumbering content.
-- Check how part copy survives `refreshDeckDerivations` for preview edits, given the existing clone-and-recompute path.
+- Estimate fit from the exported bullet boxes and formatted lines, including due dates and reasons. PptxGenJS writes explicit newlines as separate paragraphs, each with 16 pt after-spacing.
+- A subtitle at `y 1.18` fits between the common title and the list body. A split Recap with a distinct edited title also needs room for the **Goal** title above **Goal health**.
+- Keep each part's identity for edits, notes, and polish. Group controls use the original slide's identity. The **Appendix** roster links to the first **Recap** part.
+- Polish already validates slide and body counts by position. Send one Goal entry per **Recap** and retain each part in the slide sequence so the existing ID-based diff can report its changes.
 
 ## Issue Summary
 
@@ -40,10 +41,10 @@ The deck plan should estimate whether each content slide's copy fits the slide, 
 5. **R-5** — Each recap part repeats the goal header so it reads on its own: goal title, status pill, project/achieved/slip/habit cues, and metric line.
 6. **R-6** — Parts have unique, stable IDs. Recap parts use `recap:<goalId>:<n>` and keep their `goalId`, so `appendixEntriesByGoal` stays one entry per goal and the appendix roster lists each appendix goal once.
 7. **R-7** — Hide, move (both the move buttons and drag reorder), and promote/demote apply to the whole group. Parts of a group stay contiguous and never interleave with another slide.
-8. **R-8** — Pre-export warning targets and preview selection resolve a split group without error, and **Fix** on a goal warning selects the group's first part.
+8. **R-8** — **Fix** selects the first **Recap** part for a body **Goal**, the roster slide containing an **Appendix** **Goal**, or the first Misses part containing the **Goal**'s miss without a reason.
 9. **R-9** — The talk-length estimate counts each original word once, and the visible-slide count includes every part.
 10. **R-10** — Thin warnings are still emitted once per goal or slide, not once per part.
-11. **R-11** — Splitting is computed at build/rebuild only. Preview edits never create, remove, or renumber parts, and rebuilding from the same inputs produces the same parts and IDs.
+11. **R-11** — Splitting is computed at build or rebuild only. Preview edits never create, remove, or renumber parts. Rebuilding from the same inputs produces the same parts and IDs. The built **Appendix** parts retain their positions and notes through placement changes, with extra entries going on the last part and the roster tucked away when empty.
 12. **R-12** — The optional polish pass still applies and reports copy changes for split slides, keeping slide parity and never silently dropping part content when polished text is longer.
 13. **R-13** — Every part renders as its own PowerPoint slide with its own notes and suggested time, and hidden groups are excluded from the export exactly as hidden single slides are today.
 14. **R-14** — `docs/FEATURES.md` describes the automatic part splitting in the review-deck entry.

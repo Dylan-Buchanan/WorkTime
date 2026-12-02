@@ -26,6 +26,7 @@ import {
     refreshDeckDerivations,
     setSlideHidden,
     suggestedSecondsForSlide,
+    visibleDeckSlides,
 } from "./plan";
 import type { DeckPlanInput } from "./plan";
 import {
@@ -117,6 +118,133 @@ function focusCheckIns(goals: ReturnType<typeof focusGoals>): GoalCheckIn[] {
         isFocus: true,
     }));
 }
+
+describe("Review deck slide parts", () => {
+    it("keeps Recap blocks whole, repeats the Goal header, and counts the original words once", () => {
+        const metricGoal = buildMetricGoalFixture(TRACKER.id);
+        const planned = Array.from({ length: 3 }, (_, index) => ({ text: `Plan ${index + 1}`, dueDate: null }));
+        const checkInRow = checkIn(metricGoal.id, PERIOD.periodStart, {
+            did: "Reviewed the work and checked the results. ".repeat(80),
+            current: "Preparing the follow-up",
+            planned,
+            missReason: "Awaiting feedback",
+            isFocus: true,
+            statusPill: "at-risk",
+        });
+        const evidence = ["Reviewed analysis", "Published the draft"];
+        const input = {
+            goals: [metricGoal], checkIns: [checkInRow], evidenceTitlesByGoal: { [metricGoal.id]: evidence },
+        };
+        const plan = buildPlan(input);
+        const parts = recaps(plan);
+        expect(parts.map(part => part.id)).toEqual([1, 2, 3].map(index => `recap:${metricGoal.id}:${index}`));
+        expect(parts.map(part => [part.part?.index, part.part?.count])).toEqual([[1, 3], [2, 3], [3, 3]]);
+        expect(parts[0]).toMatchObject({ did: checkInRow.did, current: "", planned: [], missReason: "", evidenceTaskTitles: [] });
+        expect(parts.map(part => part.current).filter(Boolean)).toEqual([checkInRow.current]);
+        expect(parts.flatMap(part => part.planned)).toEqual(planned);
+        expect(parts.map(part => part.missReason).filter(Boolean)).toEqual([checkInRow.missReason]);
+        expect(parts.flatMap(part => part.evidenceTaskTitles)).toEqual(evidence);
+        for (const part of parts) {
+            expect(part).toMatchObject({
+                goalId: metricGoal.id, title: metricGoal.title, goalTitle: metricGoal.title,
+                statusPill: "at-risk", metric: parts[0].metric,
+            });
+        }
+        const combined = { ...parts[0], part: undefined, current: checkInRow.current, planned, missReason: checkInRow.missReason, evidenceTaskTitles: evidence };
+        expect(parts.reduce((sum, part) => sum + countDeckWords(part), 0)).toBe(countDeckWords(combined));
+        expect(plan.estimate.visibleSlides).toBe(plan.slides.length);
+        expect(plan.estimate.totalSeconds).toBe(plan.slides.reduce((sum, part) => sum + part.suggestedSeconds, 0));
+        expect(plan.warnings).toEqual([]);
+        expect(buildPlan(input)).toEqual(plan);
+
+        const edited = refreshDeckDerivations({ ...plan, slides: plan.slides.map(slide => {
+            if (slide.id === parts[0].id) return { ...slide, title: "Shared revised headline", notes: "New opening remarks" };
+            if (slide.id === parts[1].id) return { ...slide, title: "Shared revised headline" };
+            return slide;
+        }) });
+        const [, second, third] = recaps(edited);
+        expect(second.suggestedSeconds).toBe(suggestedSecondsForSlide(second, { title: true, notes: false }));
+        expect(third.suggestedSeconds).toBe(suggestedSecondsForSlide(third, { title: false, notes: true }));
+    });
+
+    it("paginates each list in order with due dates and reasons attached", () => {
+        const [target] = focusGoals(1);
+        const past = Array.from({ length: 9 }, (_, index) => ({ text: `Past ${index + 1}`, dueDate: "2026-10-15" as const }));
+        const planned = Array.from({ length: 9 }, (_, index) => ({ text: `Upcoming ${index + 1}`, dueDate: "2026-11-03" as const }));
+        const plan = buildPlan({
+            goals: [target],
+            checkIns: [
+                checkIn(target.id, "2026-10-04", { id: "earlier", planned: past }),
+                checkIn(target.id, PERIOD.periodStart, { did: "Progress", isFocus: true, planned }),
+            ],
+        });
+        const misses = plan.slides.filter(slide => slide.kind === "misses");
+        const nextPlans = plan.slides.filter(slide => slide.kind === "next-plans");
+        const closing = plan.slides.filter(slide => slide.kind === "closing");
+        expect(misses.map(part => part.id)).toEqual(["misses:1", "misses:2", "misses:3"]);
+        expect(misses.map(part => part.items.length)).toEqual([4, 4, 1]);
+        expect(misses.flatMap(part => part.items)).toEqual(past.map(item => ({
+            ...item, goalId: target.id, goalTitle: target.title, reason: "",
+        })));
+        expect(nextPlans.map(part => part.id)).toEqual(["next-plans:1", "next-plans:2"]);
+        expect(nextPlans.flatMap(part => part.items)).toEqual(planned.map(item => ({
+            ...item, goalId: target.id, goalTitle: target.title,
+        })));
+        expect(closing.map(part => part.id)).toEqual(["closing:1", "closing:2"]);
+        expect(closing.flatMap(part => part.commitments.map(item => item.text))).toEqual(planned.map(item => item.text));
+        expect(plan.warnings.map(warning => warning.kind)).toEqual(["miss-without-reason"]);
+        expect(slide(plan, "title").part).toBeUndefined();
+        expect(slide(plan, "progress").part).toBeUndefined();
+    });
+
+    it("leaves a fitting slide alone and isolates an indivisible item that exceeds the budget", () => {
+        const [target] = focusGoals(1);
+        const planned = [
+            { text: "Before", dueDate: null },
+            { text: "M".repeat(1_000), dueDate: null },
+            { text: "After", dueDate: null },
+        ];
+        const build = (items: GoalCheckIn["planned"]) => buildPlan({
+            goals: [target],
+            checkIns: [checkIn(target.id, PERIOD.periodStart, { did: "Progress", isFocus: true, planned: items })],
+        });
+        expect(slide(build(planned.slice(0, 1)), "next-plans")).not.toHaveProperty("part");
+        const parts = build(planned).slides.filter(slide => slide.kind === "next-plans");
+        expect(parts.map(part => part.items.map(item => item.text))).toEqual(planned.map(item => [item.text]));
+    });
+
+    it("keeps the built Appendix parts, one entry per Goal, and each Goal's first Recap part", () => {
+        const goals = focusGoals(10);
+        const [body, splitGoal] = goals;
+        const plan = buildPlan({
+            goals,
+            checkIns: goals.map(created => checkIn(created.id, PERIOD.periodStart, {
+                isFocus: created === body,
+                did: created === splitGoal ? "Reviewed the schedule and the final checklist. ".repeat(70) : "Updated",
+                current: "In progress",
+            })),
+        });
+        const roster = (deck: DeckPlan) => deck.slides.filter(slide => slide.kind === "appendix");
+        expect(roster(plan).map(part => part.id)).toEqual(["appendix:1", "appendix:2"]);
+        expect(roster(plan).flatMap(part => part.entries.map(entry => entry.goalId))).toEqual(goals.slice(1).map(goal => goal.id));
+        expect(Object.keys(plan.appendixEntriesByGoal)).toHaveLength(goals.length);
+        expect(plan.appendixEntriesByGoal[splitGoal.id].recapSlideId).toBe(`recap:${splitGoal.id}:1`);
+        expect(plan.warnings.filter(warning => warning.goalId === splitGoal.id).map(warning => warning.kind))
+            .toEqual(["goal-without-plans"]);
+        const edited = refreshDeckDerivations({
+            ...plan, slides: plan.slides.map(slide => slide.id === "appendix:2"
+                ? { ...slide, title: "Edited roster", notes: "Keep this note" } : slide),
+        });
+        const emptied = goals.slice(1).reduce((deck, goal) => moveGoalToBody(deck, goal.id), edited);
+        expect(roster(emptied).map(part => part.entries)).toEqual([[], []]);
+        expect(visibleDeckSlides(emptied).filter(slide => slide.kind === "appendix")).toEqual([]);
+        const restored = moveGoalToAppendix(moveGoalToAppendix(emptied, splitGoal.id), body.id);
+        expect(roster(restored).map(part => part.entries.map(entry => entry.goalId))).toEqual([[splitGoal.id], [body.id]]);
+        expect(roster(restored)[1]).toMatchObject({ id: "appendix:2", title: "Edited roster", notes: "Keep this note" });
+        expect(visibleDeckSlides(moveGoalToBody(restored, body.id)).filter(slide => slide.kind === "appendix"))
+            .toHaveLength(2);
+    });
+});
 
 describe("buildDeckPlan slide inventory", () => {
     it("keeps the fixed block order and one recap per included goal across goal counts", () => {

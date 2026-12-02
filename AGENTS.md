@@ -15,3 +15,4 @@ Read the relevant guide when working in these areas.
 ## Rules
 
 Do not push a branch to GitHub unless explicitly agreed upon with the user.
+You should always commit your changes.
