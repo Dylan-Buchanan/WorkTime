@@ -1,7 +1,7 @@
 {
     "name": "work-time",
     "private": true,
-    "version": "0.17.7",
+    "version": "0.19.0",
     "type": "module",
     "scripts": {
         "dev": "vite",
