@@ -72,11 +72,14 @@ function isRecord(value: unknown): value is JsonRecord {
 }
 
 /**
- * HTTP statuses that mean the response never carried a server verdict. 520 is
- * a Cloudflare-side failure and 502/503/504 are proxy or restarted-service
- * responses; postgrest-js treats 503 and 520 as worth an internal retry.
+ * HTTP statuses that mean the response never carried a server verdict. 520-524
+ * and 530 are Cloudflare-side failures (origin down, connection timed out,
+ * origin unreachable, TLS handshake failed, origin DNS error) and 502/503/504
+ * are proxy or restarted-service responses; postgrest-js treats 503 and 520 as
+ * worth an internal retry. The Cloudflare set is a user decision (2026-12-01):
+ * they are transport failures, retried quietly like the rest.
  */
-const TRANSPORT_STATUSES: readonly number[] = [0, 502, 503, 504, 520];
+const TRANSPORT_STATUSES: readonly number[] = [0, 502, 503, 504, 520, 521, 522, 523, 524, 530];
 
 /**
  * A fetch implementation's own failure, as postgrest-js flattens it into

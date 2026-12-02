@@ -1,7 +1,16 @@
 import { describe, expect, it, vi } from "vitest";
-import { createSupabaseFetch, isRequestTimeoutMessage, requestTimeoutMessage, SUPABASE_REQUEST_TIMEOUT_MS } from "./supabaseFetch";
+import {
+    createSupabaseFetch,
+    isRequestTimeoutMessage,
+    requestTimeoutMessage,
+    SUPABASE_FUNCTION_TIMEOUT_MS,
+    SUPABASE_REQUEST_TIMEOUT_MS,
+    supabaseRequestTimeoutMs,
+} from "./supabaseFetch";
 
 const REQUEST_URL = "https://worktime.test/rest/v1/tasks";
+const FUNCTIONS_URL = "https://worktime.test/functions/v1/linear-sync";
+const AUTH_URL = "https://worktime.test/auth/v1/token?grant_type=refresh_token";
 
 /** A fetch that never settles — the shape a hung socket has to the caller. */
 function hangingFetch(): typeof fetch {
@@ -216,5 +225,120 @@ describe("createSupabaseFetch", () => {
             expect(removed.mock.calls.some(([, candidate]) => candidate === listener)).toBe(true);
         }
         expect(removed.mock.calls).toHaveLength(added.mock.calls.length);
+    });
+});
+
+describe("per-request limit", () => {
+    const limitCases: Array<{ label: string; input: RequestInfo | URL; expected: number }> = [
+        { label: "a REST path", input: REQUEST_URL, expected: SUPABASE_REQUEST_TIMEOUT_MS },
+        { label: "an auth path", input: AUTH_URL, expected: SUPABASE_REQUEST_TIMEOUT_MS },
+        { label: "an Edge Function path", input: FUNCTIONS_URL, expected: SUPABASE_FUNCTION_TIMEOUT_MS },
+        {
+            label: "an Edge Function path with no trailing segment",
+            input: "https://worktime.test/functions/v1",
+            expected: SUPABASE_FUNCTION_TIMEOUT_MS,
+        },
+        { label: "a URL object for an Edge Function", input: new URL(FUNCTIONS_URL), expected: SUPABASE_FUNCTION_TIMEOUT_MS },
+        {
+            label: "a Request object for an Edge Function",
+            input: new Request(FUNCTIONS_URL),
+            expected: SUPABASE_FUNCTION_TIMEOUT_MS,
+        },
+        {
+            label: "a REST path carrying the segment only in its query",
+            input: "https://worktime.test/rest/v1/tasks?note=eq./functions/v1/linear-sync",
+            expected: SUPABASE_REQUEST_TIMEOUT_MS,
+        },
+    ];
+
+    it.each(limitCases)("chooses the limit for $label", ({ input, expected }) => {
+        expect(supabaseRequestTimeoutMs(input)).toBe(expected);
+    });
+
+    it("leaves an Edge Function call running at 20 s and aborts it at 2 minutes", async () => {
+        vi.useFakeTimers();
+        try {
+            const baseFetch = hangingFetch();
+            const settled = createSupabaseFetch(baseFetch)(FUNCTIONS_URL).catch((error: unknown) => error);
+
+            await vi.advanceTimersByTimeAsync(SUPABASE_REQUEST_TIMEOUT_MS);
+            expect(baseFetch).toHaveBeenCalledTimes(1);
+            // The ordinary limit would have fired by now; this one is still armed.
+            expect(vi.getTimerCount()).toBe(1);
+
+            await vi.advanceTimersByTimeAsync(SUPABASE_FUNCTION_TIMEOUT_MS - SUPABASE_REQUEST_TIMEOUT_MS);
+
+            expect(await settled).toMatchObject({
+                name: "AbortError",
+                message: requestTimeoutMessage(SUPABASE_FUNCTION_TIMEOUT_MS),
+            });
+            expect(vi.getTimerCount()).toBe(0);
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
+    it("keeps an Edge Function call's 2-minute limit armed over its body", async () => {
+        vi.useFakeTimers();
+        try {
+            const baseFetch = vi.fn(async () => stalledBodyResponse()) as unknown as typeof fetch;
+            const response = await createSupabaseFetch(baseFetch)(FUNCTIONS_URL);
+            const body = response.text().catch((error: unknown) => error);
+
+            await vi.advanceTimersByTimeAsync(SUPABASE_REQUEST_TIMEOUT_MS);
+            expect(vi.getTimerCount()).toBe(1);
+
+            await vi.advanceTimersByTimeAsync(SUPABASE_FUNCTION_TIMEOUT_MS - SUPABASE_REQUEST_TIMEOUT_MS);
+
+            expect(await body).toMatchObject({
+                name: "AbortError",
+                message: requestTimeoutMessage(SUPABASE_FUNCTION_TIMEOUT_MS),
+            });
+            expect(vi.getTimerCount()).toBe(0);
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
+    it.each([
+        ["a REST request", REQUEST_URL],
+        ["an auth request", AUTH_URL],
+        ["a request whose query mentions /functions/v1/", "https://worktime.test/rest/v1/tasks?note=eq./functions/v1/linear-sync"],
+    ])("still times out %s at 20 s", async (_label, url) => {
+        vi.useFakeTimers();
+        try {
+            const settled = createSupabaseFetch(hangingFetch())(url).catch((error: unknown) => error);
+
+            await vi.advanceTimersByTimeAsync(SUPABASE_REQUEST_TIMEOUT_MS - 1);
+            expect(vi.getTimerCount()).toBe(1);
+            await vi.advanceTimersByTimeAsync(1);
+
+            expect(await settled).toMatchObject({
+                name: "AbortError",
+                message: requestTimeoutMessage(SUPABASE_REQUEST_TIMEOUT_MS),
+            });
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
+    it("reads an Edge Function limit from a Request object input", async () => {
+        vi.useFakeTimers();
+        try {
+            const settled = createSupabaseFetch(hangingFetch())(new Request(FUNCTIONS_URL)).catch(
+                (error: unknown) => error,
+            );
+
+            await vi.advanceTimersByTimeAsync(SUPABASE_REQUEST_TIMEOUT_MS);
+            expect(vi.getTimerCount()).toBe(1);
+            await vi.advanceTimersByTimeAsync(SUPABASE_FUNCTION_TIMEOUT_MS - SUPABASE_REQUEST_TIMEOUT_MS);
+
+            expect(await settled).toMatchObject({
+                name: "AbortError",
+                message: requestTimeoutMessage(SUPABASE_FUNCTION_TIMEOUT_MS),
+            });
+        } finally {
+            vi.useRealTimers();
+        }
     });
 });

@@ -787,6 +787,36 @@ describe("transport failure classification", () => {
         await expect(failure).rejects.toMatchObject({ name: "DataAccessNetworkError", kind });
     });
 
+    it.each([
+        ["a 521 origin-down failure", 521],
+        ["a 522 connection-timed-out failure", 522],
+        ["a 523 origin-unreachable failure", 523],
+        ["a 524 TLS-handshake failure", 524],
+        ["a 530 origin-DNS failure", 530],
+    ])("treats %s as a transport failure", async (_label, status) => {
+        // The message carries no fetch marker: the status alone has to classify it.
+        const failure = pullFailure({ code: "", message: `Cloudflare ${status}` }, status);
+        await expect(failure).rejects.toBeInstanceOf(DataAccessNetworkError);
+        await expect(failure).rejects.toMatchObject({ name: "DataAccessNetworkError", kind: "network" });
+    });
+
+    it.each([500, 501])("keeps a %i response as a permanent error", async (status) => {
+        const failure = pullFailure({ code: "", message: "Internal Server Error" }, status);
+        await expect(failure).rejects.toThrow("Supabase todos query failed: Internal Server Error");
+        await expect(failure).rejects.not.toBeInstanceOf(DataAccessNetworkError);
+    });
+
+    it("reports an offline browser before a Cloudflare status", async () => {
+        const onLine = vi.spyOn(navigator, "onLine", "get").mockReturnValue(false);
+        try {
+            await expect(pullFailure({ code: "", message: "Cloudflare 522" }, 522)).rejects.toMatchObject({
+                kind: "offline",
+            });
+        } finally {
+            onLine.mockRestore();
+        }
+    });
+
     it("classifies a request that outlived the limit as a timeout", async () => {
         const failure = pullFailure({ code: "", message: `AbortError: ${requestTimeoutMessage()}` }, 0);
         await expect(failure).rejects.toBeInstanceOf(DataAccessNetworkError);
