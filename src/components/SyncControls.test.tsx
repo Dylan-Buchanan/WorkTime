@@ -1,11 +1,11 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { SyncControls, UnsyncedBanner, UNSYNCED_DETAILS_ID } from "./SyncControls";
-import { SyncProvider } from "../state/SyncContext";
+import { SyncProvider, OFFLINE_STATUS_TEXT } from "../state/SyncContext";
 import { DataProvider } from "../state/DataContext";
 import { TauriCloseProvider } from "../state/TauriCloseContext";
 import { InMemoryDataAccess } from "../lib/data/InMemoryDataAccess";
-import { DataAccessAuthError, type SyncOptions, type SyncResult } from "../lib/data/DataAccess";
+import { DataAccessAuthError, DataAccessNetworkError, type SyncOptions, type SyncResult } from "../lib/data/DataAccess";
 import { makeAppState } from "../test/mockTauri";
 import { isTauri } from "@tauri-apps/api/core";
 
@@ -513,6 +513,59 @@ describe("SyncControls couldn't-sync warning", () => {
 
         await waitFor(() => expect(screen.getByTestId("sync-status")).toHaveTextContent("Synced"));
         expect(screen.getByTestId("sync-warning")).toHaveTextContent("1 item couldn't sync: Task 'Write report'");
+    });
+});
+
+describe("SyncControls offline status", () => {
+    it("renders the offline status muted, with its own test id and no failure wording", async () => {
+        const data = new InMemoryDataAccess(makeAppState(), {
+            onSync: () => {
+                throw new DataAccessNetworkError("offline", "you are offline");
+            },
+        });
+        render(wrap(data, <SyncControls />));
+
+        await waitFor(() => expect(screen.getByTestId("sync-offline-status")).toBeInTheDocument());
+        const offline = screen.getByTestId("sync-offline-status");
+        expect(offline).toHaveTextContent(OFFLINE_STATUS_TEXT);
+        expect(offline.className).toContain("text-neutral-500");
+        expect(offline.className).not.toContain("text-red");
+        expect(offline.className).not.toContain("text-amber");
+        expect(screen.getByTestId("sync-status")).toHaveTextContent("Offline — will sync when reconnected");
+        expect(screen.getByTestId("sync-status")).not.toHaveTextContent(/Sync failed/i);
+    });
+
+    it("shows an offline manual failure as the offline status, not Sync failed", async () => {
+        let offline = false;
+        const data = new InMemoryDataAccess(makeAppState(), {
+            onSync: () => {
+                if (offline) throw new DataAccessNetworkError("offline", "you are offline");
+            },
+        });
+        render(wrap(data, <SyncControls />));
+        await waitFor(() => expect(screen.getByTestId("sync-status")).toHaveTextContent("Synced"));
+
+        offline = true;
+        act(() => screen.getByRole("button", { name: /sync data/i }).click());
+
+        await waitFor(() => expect(screen.getByTestId("sync-offline-status")).toBeInTheDocument());
+        expect(screen.getByTestId("sync-status")).not.toHaveTextContent(/Sync failed/i);
+    });
+
+    it("keeps the existing Sync failed text for a real failure", async () => {
+        const data = new InMemoryDataAccess(makeAppState(), {
+            onSync: () => {
+                throw new Error("network down");
+            },
+        });
+        render(wrap(data, <SyncControls />));
+
+        await waitFor(() =>
+            expect(screen.getByTestId("sync-status")).toHaveTextContent(
+                "Sync failed: network down. Your local changes are safe.",
+            ),
+        );
+        expect(screen.queryByTestId("sync-offline-status")).not.toBeInTheDocument();
     });
 });
 

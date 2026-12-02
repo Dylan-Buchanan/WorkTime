@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { useSync } from "../state/SyncContext";
+import { OFFLINE_STATUS_TEXT, useSync } from "../state/SyncContext";
 
 /** Stable id for the Details list, referenced by the button's `aria-controls`. */
 export const UNSYNCED_DETAILS_ID = "sync-unsynced-details";
@@ -40,11 +40,12 @@ export const SyncControls: React.FC = () => {
         void sync({ reason: "manual" }).catch(() => undefined);
     };
     // A local edit flips status from "success" to "idle" while the named
-    // records stay pending, so keep the warning for every settled state.
-    const showUnsyncedWarning = status !== "error" && status !== "syncing" && unsynced.length > 0;
+    // records stay pending, so keep the warning for every settled state. The
+    // offline status stays a single muted sentence.
+    const showUnsyncedWarning = status !== "error" && status !== "syncing" && status !== "offline" && unsynced.length > 0;
     // The partial-success notice describes the last result, so it stays for the
     // same settled states as the warning. A new sync or a thrown error hides it.
-    const showPartialNotice = status !== "error" && status !== "syncing" && notice !== null;
+    const showPartialNotice = status !== "error" && status !== "syncing" && status !== "offline" && notice !== null;
 
     // The warning only exists for one sync result; close its list when it goes
     // away (a clean result or an error), and let Escape return focus.
@@ -64,6 +65,7 @@ export const SyncControls: React.FC = () => {
     }, [showUnsyncedDetails]);
 
     let statusText: string;
+    let offline = false;
     if (status === "syncing") {
         statusText = "Syncing…";
     } else if (status === "error") {
@@ -71,6 +73,10 @@ export const SyncControls: React.FC = () => {
             errorKind === "auth"
                 ? "Sync error: please reauthenticate and retry. Your local changes are safe."
                 : `Sync failed: ${error ?? "unknown error"}. Your local changes are safe.`;
+    } else if (status === "offline") {
+        // Muted and not red or amber: the connection is gone, not the data.
+        offline = true;
+        statusText = OFFLINE_STATUS_TEXT;
     } else if (!initialized) {
         // No baseline yet: there is no record count to show and nothing has been
         // uploaded, so the bar must not claim to be Ready or Synced.
@@ -129,7 +135,9 @@ export const SyncControls: React.FC = () => {
             </button>
             <span className="inline-flex flex-wrap items-center">
                 <span role="status" aria-live="polite" data-testid="sync-status" className="text-neutral-500">
-                    {statusText}
+                    {offline ? (
+                        <span data-testid="sync-offline-status" className="text-neutral-500">{statusText}</span>
+                    ) : statusText}
                     {showUnsyncedWarning && (
                         <span data-testid="sync-warning" className="ml-2 text-amber-400">
                             {unsynced.length === 1

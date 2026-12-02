@@ -1,14 +1,26 @@
 import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from "react";
 import { isTauri } from "@tauri-apps/api/core";
 import { useData } from "./DataContext";
-import { DataAccessAuthError, type DataAccess, type SyncOptions, type SyncResult } from "../lib/data/DataAccess";
+import {
+    DataAccessAuthError,
+    DataAccessNetworkError,
+    type DataAccess,
+    type DataAccessNetworkErrorKind,
+    type SyncOptions,
+    type SyncReason,
+    type SyncResult,
+} from "../lib/data/DataAccess";
 import type { UnsyncedItem } from "../lib/data/sync/unsyncedLabels";
 import { stagingOwnerId } from "../lib/data/staging/LocalStagingStore";
 import type { StoreChangeOrigin } from "../lib/data/staging/LocalStagingStore";
 import { useTauriClose, type CloseSyncHandler } from "./TauriCloseContext";
 
 export interface SyncContextValue {
-    status: "idle" | "syncing" | "success" | "error";
+    /**
+     * "offline" is a state, not a failure: the browser reported no connection,
+     * so the bar shows the muted offline sentence instead of "Sync failed".
+     */
+    status: "idle" | "syncing" | "success" | "error" | "offline";
     error: string | null;
     errorKind: "auth" | "sync" | null;
     /**
@@ -43,10 +55,44 @@ const EDIT_SYNC_DELAY_MS = 30_000;
 const EDIT_SYNC_CEILING_MS = 2 * 60_000;
 /** Periodic automatic sync while the page is visible. */
 const VISIBLE_SYNC_INTERVAL_MS = 10 * 60_000;
+/**
+ * Backoff for a brief Auto-sync failure: the wait after each failed attempt is
+ * about 5 s, then 30 s, then 2 min. Only one chain runs at a time.
+ */
+const RETRY_DELAYS_MS = [5_000, 30_000, 2 * 60_000] as const;
+
+/** Muted status while the browser reports no connection; never an error. */
+export const OFFLINE_STATUS_TEXT = "Offline — will sync when reconnected";
 
 /** Shown when the upload succeeded but the timer-completion step still failed. */
 export const PARTIAL_SUCCESS_NOTICE =
     "Synced. A finished Work period couldn't be confirmed yet and will retry.";
+
+/**
+ * One waiting quiet retry chain. `nextIndex` is the index into
+ * RETRY_DELAYS_MS of the retry to schedule next; `reason` is the automatic
+ * reason of the failing attempt, reused for every retry so the coordinator sees
+ * the same automatic semantics.
+ */
+interface RetryChain {
+    nextIndex: number;
+    reason: SyncReason;
+}
+
+/** Reads the transport kind off a classified network failure, if it is one. */
+function networkFailureKind(err: unknown): DataAccessNetworkErrorKind | null {
+    if (err instanceof DataAccessNetworkError) return err.kind;
+    if (err instanceof Error && err.name === "DataAccessNetworkError") {
+        const kind = (err as { kind?: unknown }).kind;
+        return kind === "offline" || kind === "network" || kind === "timeout" ? kind : "network";
+    }
+    return null;
+}
+
+/** Manual and close syncs never wait on a retry; every other reason is Auto-sync. */
+function isAutoSyncReason(reason: SyncReason): boolean {
+    return reason !== "manual" && reason !== "close";
+}
 
 /**
  * The in-flight sync's steady-badge bookkeeping. `baseKeys` is K0, the pending
@@ -106,6 +152,22 @@ export const SyncProvider: React.FC<{ ownerId: string; children: React.ReactNode
     // sync finishing after an owner change can compare against the current one.
     const dataRef = useRef(data);
     dataRef.current = data;
+    // Quiet retry chain (#257): one waiting timer at a time, cleared with the
+    // other lifecycle timers. Mirrors let callbacks that outlive their render
+    // read the settled status, the displayed error, and any manual/close run.
+    const retryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+    const retryChainRef = useRef<RetryChain | null>(null);
+    const statusRef = useRef<SyncContextValue["status"]>(status);
+    statusRef.current = status;
+    const errorRef = useRef<string | null>(error);
+    errorRef.current = error;
+    // The settled status to restore while a retry waits (never "syncing").
+    const priorStatusRef = useRef<SyncContextValue["status"]>("idle");
+    // The last rejection another overlapping call already classified.
+    const lastFailureRef = useRef<unknown>(null);
+    // Manual/close calls never schedule a retry, even when they share the
+    // in-flight automatic attempt that failed.
+    const urgentSyncCountRef = useRef(0);
     // Captured once at mount: pending work from a previous visit is the backstop
     // banner; edits made during the current visit only drive the button badge.
     // The banner uses the pre-bootstrap-safe check, so a Surface that never
@@ -160,15 +222,85 @@ export const SyncProvider: React.FC<{ ownerId: string; children: React.ReactNode
         }
     }, []);
 
+    /** Drops the waiting quiet retry chain without touching the bar. */
+    const clearRetryChain = useCallback(() => {
+        retryChainRef.current = null;
+        if (retryTimerRef.current !== null) {
+            clearTimeout(retryTimerRef.current);
+            retryTimerRef.current = null;
+        }
+    }, []);
+
+    /**
+     * Runs the retry that just came due. A connection that is gone by then ends
+     * the chain without a sync call: the muted offline status takes over until
+     * the #256 `online` trigger succeeds.
+     */
+    const runRetry = useCallback(() => {
+        retryTimerRef.current = null;
+        const chain = retryChainRef.current;
+        if (!chain) return;
+        if (closeDialogOpenRef.current) {
+            clearRetryChain();
+            return;
+        }
+        if (typeof navigator !== "undefined" && navigator.onLine === false) {
+            clearRetryChain();
+            setError(null);
+            setErrorKind(null);
+            setStatus("offline");
+            return;
+        }
+        const run = syncRef.current;
+        if (run) void run({ reason: chain.reason }).catch(() => undefined);
+    }, [clearRetryChain]);
+
+    /**
+     * Schedules the next quiet retry for a brief automatic failure and reports
+     * whether the bar should stay quiet. Only one chain exists at a time, so a
+     * second brief failure while a retry waits changes nothing. A failure that
+     * arrives while "Sync failed" is already displayed reports false: that text
+     * stays until the next successful sync (R-2).
+     */
+    const scheduleRetry = useCallback((failedReason: SyncReason): boolean => {
+        const chain = retryChainRef.current;
+        if (chain === null) {
+            if (errorRef.current !== null) return false;
+            retryChainRef.current = { nextIndex: 0, reason: failedReason };
+        } else if (retryTimerRef.current !== null) {
+            return true;
+        }
+        const current = retryChainRef.current;
+        if (current === null || current.nextIndex >= RETRY_DELAYS_MS.length) return false;
+        const delay = RETRY_DELAYS_MS[current.nextIndex];
+        retryChainRef.current = { ...current, nextIndex: current.nextIndex + 1 };
+        retryTimerRef.current = setTimeout(runRetry, delay);
+        return true;
+    }, [runRetry]);
+
     const sync = useCallback(async (options?: Partial<SyncOptions>): Promise<SyncResult> => {
         const opts: SyncOptions = {
             reason: options?.reason ?? "manual",
             ...(options?.bestEffort !== undefined ? { bestEffort: options.bestEffort } : {}),
         };
+        const autoSync = isAutoSyncReason(opts.reason);
+        if (!autoSync) {
+            // R-5: a manual or close sync cancels any waiting retry and runs now.
+            clearRetryChain();
+            urgentSyncCountRef.current += 1;
+        }
+        // Remember the settled status so a quiet retry can restore it instead of
+        // leaving the bar on "Syncing…".
+        if (statusRef.current !== "syncing") priorStatusRef.current = statusRef.current;
+        // A new attempt classifies its own rejection; only overlapping calls
+        // that share one coordinator failure dedupe on the error instance.
+        lastFailureRef.current = null;
         syncingCountRef.current += 1;
         setStatus("syncing");
         if (watchdogRef.current !== null) clearTimeout(watchdogRef.current);
         const watchdog = setTimeout(() => {
+            // R-6: while a retry waits, the quiet path owns the bar.
+            if (retryTimerRef.current !== null) return;
             setError("Sync timed out. You can retry; your local changes are safe.");
             setErrorKind("sync");
             setNotice(null);
@@ -190,6 +322,9 @@ export const SyncProvider: React.FC<{ ownerId: string; children: React.ReactNode
             }
             const result = await data.sync(opts);
             endSyncRun();
+            // A success ends any chain; nothing is left to retry.
+            clearRetryChain();
+            lastFailureRef.current = null;
             setInitialized(result.initialized);
             // The result's count includes the unresolved completion, so the
             // badge shows the same Pending items the notice leaves behind. A
@@ -208,15 +343,48 @@ export const SyncProvider: React.FC<{ ownerId: string; children: React.ReactNode
             // A failed sync leaves the real pending work in place; the steady
             // badge settles on that count.
             endSyncRun();
-            const authFailure =
-                err instanceof DataAccessAuthError ||
-                (err instanceof Error && err.name === "DataAccessAuthError");
-            setErrorKind(authFailure ? "auth" : "sync");
-            setError(err instanceof Error ? err.message : String(err));
+            // Overlapping calls share one coordinator attempt, so the same
+            // rejection can arrive here more than once. The first handler
+            // classified it; a later one must not start a retry behind a
+            // manual or close run.
+            if (lastFailureRef.current === err) throw err;
+            lastFailureRef.current = err;
             // A thrown sync produces no result, so the previous warning no
             // longer describes it; the next successful sync reports again.
             setUnsynced([]);
             setNotice(null);
+            const message = err instanceof Error ? err.message : String(err);
+            const authFailure =
+                err instanceof DataAccessAuthError ||
+                (err instanceof Error && err.name === "DataAccessAuthError");
+            const networkKind = networkFailureKind(err);
+            if (networkKind === "offline") {
+                // R-3: offline is a state, never "Sync failed", and never
+                // retried. The #256 online trigger syncs when it comes back.
+                clearRetryChain();
+                setError(null);
+                setErrorKind(null);
+                setStatus("offline");
+                throw err;
+            }
+            const brief = networkKind !== null && !authFailure;
+            if (
+                brief &&
+                isAutoSyncReason(opts.reason) &&
+                urgentSyncCountRef.current === 0 &&
+                scheduleRetry(opts.reason)
+            ) {
+                // R-1: quiet. The bar keeps its normal text and no error is set
+                // while the chain waits or retries.
+                setStatus(priorStatusRef.current);
+                throw err;
+            }
+            // Permanent and auth failures, a manual or close brief failure
+            // (R-5), and Auto-sync retries that ran out (R-2) all show the
+            // existing message immediately and end any waiting chain.
+            clearRetryChain();
+            setErrorKind(authFailure ? "auth" : "sync");
+            setError(message);
             setStatus("error");
             throw err;
         } finally {
@@ -225,6 +393,7 @@ export const SyncProvider: React.FC<{ ownerId: string; children: React.ReactNode
                 watchdogRef.current = null;
             }
             syncingCountRef.current = Math.max(0, syncingCountRef.current - 1);
+            if (!autoSync) urgentSyncCountRef.current = Math.max(0, urgentSyncCountRef.current - 1);
             // One follow-up carries every local edit made during the run. It
             // replaces the pending after-edit/ceiling timers rather than
             // waiting for them. A run that started on a previous owner's data
@@ -238,7 +407,7 @@ export const SyncProvider: React.FC<{ ownerId: string; children: React.ReactNode
                 }
             }
         }
-    }, [clearEditTimers, data, endSyncRun]);
+    }, [clearEditTimers, clearRetryChain, data, endSyncRun, scheduleRetry]);
     syncRef.current = sync;
 
     /** Called by either edit timer: both clear, then one edit sync runs. */
@@ -265,7 +434,8 @@ export const SyncProvider: React.FC<{ ownerId: string; children: React.ReactNode
     useEffect(() => () => {
         if (watchdogRef.current !== null) clearTimeout(watchdogRef.current);
         clearEditTimers();
-    }, [clearEditTimers]);
+        clearRetryChain();
+    }, [clearEditTimers, clearRetryChain]);
 
     // Owner changes swap the data layer. Drop the in-flight bookkeeping and
     // recount from the new layer so the previous owner's keys and count can
@@ -276,9 +446,10 @@ export const SyncProvider: React.FC<{ ownerId: string; children: React.ReactNode
         syncRunRef.current = null;
         followupPendingRef.current = false;
         clearEditTimers();
+        clearRetryChain();
         setNotice(null);
         recountPending(data);
-    }, [clearEditTimers, data, recountPending]);
+    }, [clearEditTimers, clearRetryChain, data, recountPending]);
 
     // The desktop close dialog owns the exit from here: clear any waiting
     // auto-sync so it can never race the close sync or keep a dead window alive.
@@ -286,7 +457,8 @@ export const SyncProvider: React.FC<{ ownerId: string; children: React.ReactNode
         if (!tauriClose.closeDialogOpen) return;
         followupPendingRef.current = false;
         clearEditTimers();
-    }, [clearEditTimers, tauriClose.closeDialogOpen]);
+        clearRetryChain();
+    }, [clearEditTimers, clearRetryChain, tauriClose.closeDialogOpen]);
 
     // Bootstrap once on authenticated mount. StrictMode effect replay shares the
     // coordinator's in-flight promise, so this never produces overlapping pushes.

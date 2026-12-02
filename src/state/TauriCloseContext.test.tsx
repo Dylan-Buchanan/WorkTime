@@ -1,7 +1,12 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, render, screen, waitFor } from "@testing-library/react";
 import { useEffect } from "react";
 import { TauriCloseProvider, useTauriClose, type CloseSyncHandler } from "./TauriCloseContext";
+import { DataProvider } from "./DataContext";
+import { SyncProvider } from "./SyncContext";
+import { InMemoryDataAccess } from "../lib/data/InMemoryDataAccess";
+import { DataAccessNetworkError } from "../lib/data/DataAccess";
+import { makeAppState } from "../test/mockTauri";
 import { createTauriCloseAdapter, type TauriCloseAdapter } from "../lib/platform/tauriClose";
 
 vi.mock("../lib/platform/tauriClose", () => ({
@@ -315,5 +320,69 @@ describe("TauriCloseContext close decisions", () => {
         expect(result.container).toBeInTheDocument();
         expect(screen.queryByRole("dialog")).toBeNull();
         warn.mockRestore();
+    });
+});
+
+describe("TauriCloseContext close during a quiet auto-sync retry", () => {
+    beforeEach(() => {
+        mockedCreateAdapter.mockReset();
+        vi.useFakeTimers();
+    });
+
+    afterEach(() => {
+        vi.useRealTimers();
+    });
+
+    it("syncs immediately on Sync and exit instead of waiting for the scheduled retry", async () => {
+        const fake = createFakeAdapter();
+        mockedCreateAdapter.mockResolvedValue(fake.adapter);
+        const data = new InMemoryDataAccess(makeAppState(), {
+            onSync: (options) => {
+                if (options.reason === "focus") throw new DataAccessNetworkError("network", "network down");
+            },
+        });
+        const settle = async () => {
+            await act(async () => {
+                for (let turn = 0; turn < 10; turn += 1) await Promise.resolve();
+            });
+        };
+        render(
+            <TauriCloseProvider>
+                <DataProvider dataAccess={data}>
+                    <SyncProvider ownerId="owner-1">{null}</SyncProvider>
+                </DataProvider>
+            </TauriCloseProvider>,
+        );
+        await settle();
+        expect(fake.log).toContain("listen");
+
+        // A staged edit keeps the exit dirty; an automatic sync then fails with
+        // a brief network error, so a 5 s retry is waiting when the close comes.
+        await act(async () => {
+            await data.createTask("Pending", 1);
+        });
+        await act(async () => {
+            window.dispatchEvent(new Event("focus"));
+            for (let turn = 0; turn < 5; turn += 1) await Promise.resolve();
+        });
+        expect(data.syncCalls.filter((call) => call.reason === "focus")).toHaveLength(1);
+        expect(fake.log).not.toContain("approve");
+
+        act(() => fake.fire());
+        expect(screen.getByRole("dialog")).toBeInTheDocument();
+
+        await act(async () => {
+            screen.getByText("Sync and exit").click();
+            for (let turn = 0; turn < 5; turn += 1) await Promise.resolve();
+        });
+        expect(data.syncCalls.some((call) => call.reason === "close")).toBe(true);
+        expect(fake.log).toContain("approve");
+        expect(screen.queryByRole("dialog")).toBeNull();
+
+        // The waiting retry was cancelled, never run on the way out.
+        await act(async () => {
+            await vi.advanceTimersByTimeAsync(5_000);
+        });
+        expect(data.syncCalls.filter((call) => call.reason === "focus")).toHaveLength(1);
     });
 });
