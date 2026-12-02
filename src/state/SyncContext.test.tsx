@@ -1577,3 +1577,280 @@ describe("SyncContext quiet retries and offline status", () => {
         expect(data.syncCalls).toHaveLength(2);
     });
 });
+
+/**
+ * A steady fake that can replay the coordinator's lock-skipped result: no
+ * server visit happened, so the result carries `skipped: true` and the current
+ * staged count.
+ */
+class SkippingDataAccess extends SteadyDataAccess {
+    skip = false;
+
+    override async sync(options: SyncOptions): Promise<SyncResult> {
+        if (!this.skip) return super.sync(options);
+        this.syncCalls.push(options);
+        return {
+            state: this.store.state,
+            pmState: this.store.pmState,
+            pendingCount: this.pendingCount(),
+            initialized: true,
+            unsynced: [],
+            completionPending: false,
+            skipped: true,
+        };
+    }
+}
+
+/** Every sync sees a local write, so each attempt owes another follow-up. */
+class EditingDuringSyncDataAccess extends SteadyDataAccess {
+    override async sync(options: SyncOptions): Promise<SyncResult> {
+        this.emit("local");
+        return super.sync(options);
+    }
+}
+
+describe("SyncContext review follow-ups", () => {
+    beforeEach(() => {
+        vi.useFakeTimers();
+    });
+
+    afterEach(() => {
+        vi.mocked(createTauriCloseAdapter).mockResolvedValue(null);
+        vi.useRealTimers();
+    });
+
+    async function flushAsync() {
+        await act(async () => {
+            for (let turn = 0; turn < 8; turn += 1) await Promise.resolve();
+        });
+    }
+
+    async function fire(event: "focus" | "online" | "pagehide") {
+        await act(async () => {
+            window.dispatchEvent(new Event(event));
+            for (let turn = 0; turn < 5; turn += 1) await Promise.resolve();
+        });
+    }
+
+    async function advance(ms: number) {
+        await act(async () => {
+            await vi.advanceTimersByTimeAsync(ms);
+        });
+    }
+
+    function editCount(data: InMemoryDataAccess) {
+        return data.syncCalls.filter((call) => call.reason === "edit").length;
+    }
+
+    function followupCount(data: InMemoryDataAccess) {
+        return data.syncCalls.filter((call) => call.reason === "followup").length;
+    }
+
+    /** Renders with a working fake close adapter and waits for its listener. */
+    async function renderListening(data: InMemoryDataAccess) {
+        const fake = createFakeCloseAdapter();
+        vi.mocked(createTauriCloseAdapter).mockResolvedValue(fake.adapter);
+        render(wrap(data, <Probe />));
+        await flushAsync();
+        for (let attempt = 0; attempt < 10 && !fake.isListening(); attempt += 1) {
+            await flushAsync();
+        }
+        expect(fake.isListening()).toBe(true);
+        return fake;
+    }
+
+    it("re-arms the 30 s edit wait when an edit-triggered sync is skipped with pending work", async () => {
+        const data = new SkippingDataAccess(makeAppState());
+        render(wrap(data, <Probe />));
+        await flushAsync();
+
+        data.setPendingKeys(["task:a"]);
+        await act(async () => data.emit("local"));
+        data.skip = true;
+        await advance(30_000);
+        expect(editCount(data)).toBe(1);
+
+        // The skipped attempt made no server visit. The pending edit gets
+        // another 30 s wait instead of waiting for the 10-minute interval.
+        data.skip = false;
+        await advance(30_000);
+        expect(editCount(data)).toBe(2);
+        expect(screen.getByTestId("pending")).toHaveTextContent("0");
+    });
+
+    it("arms no timer when a skipped sync leaves nothing pending", async () => {
+        const data = new SkippingDataAccess(makeAppState());
+        render(wrap(data, <Probe />));
+        await flushAsync();
+        expect(data.syncCalls).toHaveLength(1);
+
+        data.skip = true;
+        await fire("focus");
+        expect(data.syncCalls).toHaveLength(2);
+        expect(screen.getByTestId("status")).toHaveTextContent("success");
+
+        await advance(2 * 60_000);
+        expect(data.syncCalls).toHaveLength(2);
+    });
+
+    it("keeps a waiting retry chain moving when its retry is skipped", async () => {
+        const data = new SkippingDataAccess(makeAppState());
+        render(wrap(data, <Probe />));
+        await flushAsync();
+
+        data.syncError = networkFailure("network");
+        await fire("focus");
+        expect(data.syncCalls).toHaveLength(2);
+
+        data.syncError = null;
+        data.skip = true;
+        await advance(5_000);
+        expect(data.syncCalls).toHaveLength(3);
+
+        // The chain's next retry still runs instead of stalling forever.
+        data.skip = false;
+        await advance(30_000);
+        expect(data.syncCalls).toHaveLength(4);
+        expect(screen.getByTestId("status")).toHaveTextContent("success");
+    });
+
+    it("does not arm a retry when the provider unmounts during a failing sync", async () => {
+        const data = new SteadyDataAccess(makeAppState());
+        const view = render(wrap(data, <Probe />));
+        await flushAsync();
+        expect(data.syncCalls).toHaveLength(1);
+
+        const gate = deferred();
+        data.gate = gate.promise;
+        data.syncError = networkFailure("network");
+        await fire("focus");
+        expect(data.syncCalls).toHaveLength(2);
+
+        view.unmount();
+        await act(async () => {
+            gate.resolve(undefined);
+            await Promise.resolve();
+        });
+        await flushAsync();
+
+        await advance(2 * 60_000);
+        expect(data.syncCalls).toHaveLength(2);
+    });
+
+    it("does not show the previous owner's failure on the new owner's bar", async () => {
+        const gate = deferred();
+        const ownerA = new SteadyDataAccess(makeAppState());
+        const ownerB = new SteadyDataAccess(makeAppState());
+        const view = render(wrapFor("owner-a", ownerA, <Probe />));
+        await flushAsync();
+        expect(ownerA.syncCalls).toHaveLength(1);
+
+        ownerA.gate = gate.promise;
+        ownerA.syncError = networkFailure("network");
+        act(() => screen.getByText("sync-manual").click());
+        expect(screen.getByTestId("status")).toHaveTextContent("syncing");
+
+        view.rerender(wrapFor("owner-b", ownerB, <Probe />));
+        await flushAsync();
+        expect(ownerB.syncCalls).toHaveLength(1);
+        expect(screen.getByTestId("status")).toHaveTextContent("success");
+
+        await act(async () => {
+            gate.resolve(undefined);
+            await Promise.resolve();
+        });
+        await flushAsync();
+
+        expect(screen.getByTestId("status")).toHaveTextContent("success");
+        expect(screen.getByTestId("error")).toHaveTextContent("none");
+        expect(screen.getByTestId("error-kind")).toHaveTextContent("none");
+
+        await advance(2 * 60_000);
+        expect(ownerB.syncCalls).toHaveLength(1);
+    });
+
+    it("keeps a displayed Sync failed after a skipped best-effort pagehide result", async () => {
+        const data = new SkippingDataAccess(makeAppState());
+        render(wrap(data, <Probe />));
+        await flushAsync();
+
+        data.syncError = new Error("server exploded");
+        await fire("focus");
+        expect(screen.getByTestId("status")).toHaveTextContent("error");
+
+        data.syncError = null;
+        data.skip = true;
+        await fire("pagehide");
+        expect(data.syncCalls[data.syncCalls.length - 1]).toEqual({ reason: "pagehide", bestEffort: true });
+        expect(screen.getByTestId("status")).toHaveTextContent("error");
+        expect(screen.getByTestId("error")).toHaveTextContent("server exploded");
+    });
+
+    it("keeps a waiting retry chain after a skipped best-effort pagehide result", async () => {
+        const data = new SkippingDataAccess(makeAppState());
+        render(wrap(data, <Probe />));
+        await flushAsync();
+
+        data.syncError = networkFailure("network");
+        await fire("focus");
+        expect(data.syncCalls).toHaveLength(2);
+
+        data.syncError = null;
+        data.skip = true;
+        await fire("pagehide");
+        expect(data.syncCalls).toHaveLength(3);
+
+        data.skip = false;
+        await advance(5_000);
+        expect(data.syncCalls).toHaveLength(4);
+        expect(screen.getByTestId("status")).toHaveTextContent("success");
+    });
+
+    it("arms the 30 s edit wait on Cancel when edits stayed pending and no follow-up is owed", async () => {
+        const data = new SteadyDataAccess(makeAppState());
+        data.keysAfterSync = ["task:a"];
+        const fake = await renderListening(data);
+        expect(screen.getByTestId("pending")).toHaveTextContent("1");
+
+        await act(async () => fake.fire());
+        expect(screen.getByRole("dialog")).toBeInTheDocument();
+
+        // A local edit while the dialog is open cannot arm its own wait; Cancel
+        // must start one or the edit waits for the 10-minute interval.
+        await act(async () => {
+            data.setPendingKeys(["task:a", "task:b"]);
+            data.emit("local");
+        });
+        expect(screen.getByTestId("pending")).toHaveTextContent("2");
+
+        await act(async () => {
+            screen.getByText("Cancel").click();
+        });
+        await flushAsync();
+        expect(screen.queryByRole("dialog")).toBeNull();
+
+        await advance(30_000);
+        expect(editCount(data)).toBe(1);
+    });
+
+    it("caps consecutive follow-ups at three and falls back to the 30 s edit wait", async () => {
+        const data = new EditingDuringSyncDataAccess(makeAppState());
+        render(wrap(data, <Probe />));
+        await flushAsync();
+        // The mount-time bootstrap runs before the store subscription exists, so
+        // start the chain from a trigger after it.
+        expect(followupCount(data)).toBe(0);
+
+        await fire("focus");
+        for (let round = 0; round < 10; round += 1) await flushAsync();
+
+        expect(followupCount(data)).toBe(3);
+
+        await advance(29_000);
+        expect(followupCount(data)).toBe(3);
+        expect(editCount(data)).toBe(0);
+
+        await advance(1_000);
+        expect(editCount(data)).toBe(1);
+    });
+});
