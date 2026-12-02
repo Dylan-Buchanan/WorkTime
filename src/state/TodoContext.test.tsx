@@ -95,7 +95,7 @@ function stagedData(initialNow = new Date("2026-08-12T00:00:00.000Z")) {
     const store = new LocalStagingStore(window.localStorage);
     let now = initialNow;
     const sync = vi.fn(async (): Promise<SyncResult> => ({
-        state: makeAppState(), pmState: null, pendingCount: 0, initialized: true, unsynced: [],
+        state: makeAppState(), pmState: null, pendingCount: 0, initialized: true, unsynced: [], completionPending: false,
     }));
     const data = new StagedDataAccess(OWNER, store, { sync }, { now: () => now });
     return {

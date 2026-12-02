@@ -122,6 +122,7 @@ async function staging(remote: SyncSnapshot, options: { stale?: boolean; failure
             pendingCount: 0,
             initialized: store.read(STAGING_OWNER).initialized,
             unsynced: [],
+            completionPending: false,
         }),
     };
     const config: StagedDataAccessOptions = { now: () => new Date(clock.at) };

@@ -1,6 +1,6 @@
 import { expect, test, type Page } from "@playwright/test";
 import { stagingKey } from "../src/lib/data/staging/LocalStagingStore";
-import { backendState, baseState, defaultSettings, openApp, openSecondSurface, syncData, taskFixture } from "./helpers";
+import { backendPMState, backendState, baseState, defaultSettings, openApp, openSecondSurface, syncData, taskFixture } from "./helpers";
 
 const TASK_ID = "00000000-0000-4000-8000-000000000244";
 const CREATED_AT = "2026-01-01T00:00:00Z";
@@ -94,9 +94,23 @@ async function syncOnce(page: Page): Promise<void> {
     await expect(page.getByTestId("sync-status")).toHaveText(/Synced|Ready/);
 }
 
+/**
+ * Counts the uploads this Surface makes. Each push plan goes through the
+ * `apply_staged_sync` RPC, so a growing count proves an extra sync ran.
+ */
+function countSyncRpc(page: Page): { count: number } {
+    const counter = { count: 0 };
+    page.on("request", (request) => {
+        if (request.method() !== "POST") return;
+        if (!request.url().includes("/rpc/apply_staged_sync")) return;
+        counter.count += 1;
+    });
+    return counter;
+}
+
 test.describe("two Surfaces editing one Task", () => {
     test("both field edits survive and neither Surface keeps a Pending item", async ({ browser }) => {
-        test.setTimeout(120_000);
+        test.setTimeout(180_000);
         const fixture = sharedTaskFixture();
         const app = await openApp(browser, fixture.seed, fixture.pm);
         let second: Awaited<ReturnType<typeof openSecondSurface>> | null = null;
@@ -104,6 +118,10 @@ test.describe("two Surfaces editing one Task", () => {
             second = await openSecondSurface(browser, app);
             const pageA = app.page;
             const pageB = second.page;
+            // Every push plan goes through the `apply_staged_sync` RPC, so a
+            // growing count proves an extra sync ran.
+            const syncRequestsA = countSyncRpc(pageA);
+            const syncRequestsB = countSyncRpc(pageB);
 
             await Promise.all([pageA.goto("/"), pageB.goto("/")]);
             await expect(pageA.getByText("Shared task (0/4)")).toBeVisible();
@@ -139,23 +157,34 @@ test.describe("two Surfaces editing one Task", () => {
             // D2 accepted known behavior: the Project Manager document is
             // whole-value, not merged per Task. A adopts B's newer document and
             // re-derives its Project Manager title from its own Task (the
-            // rename), so it carries exactly one Pending item until its next
-            // sync. A per-task Project Manager merge is a follow-up.
+            // rename), which is a local write made while A's own sync is in
+            // flight. Since #256 R-5 that write schedules exactly one automatic
+            // `followup` sync, which pushes the re-derived document, so A
+            // reaches 0 Pending without the explicit sync it used to need. The
+            // server's Project Manager document is the observable proof: it
+            // carries A's re-derived title. (The follow-up is the observed
+            // trigger; the timeout also tolerates the 30 s after-edit trigger
+            // if the re-derivation lands just after the sync settles.) A
+            // per-task Project Manager merge is a follow-up.
             const aBadge = pageA.getByTestId("pending-badge");
-            await expect(aBadge).toHaveCount(1);
-            const aPending = Number((await aBadge.textContent())?.trim());
-            expect(aPending).toBe(1);
+            await expect.poll(async () => {
+                const pm = await backendPMState(app);
+                return pm?.tasks?.["pm-task-244"]?.title ?? null;
+            }, { timeout: 45_000 }).toBe("Renamed task");
+            await expect(aBadge).toHaveCount(0, { timeout: 45_000 });
 
-            // The same B/A/B order makes B pull A's renamed Task, so B likewise
-            // re-derives its whole-value Project Manager title into one known
-            // Pending item instead of silently dropping the newer Task name.
-            await expect(pageB.getByTestId("pending-badge")).toHaveText("1");
+            // The same B/A/B order makes B pull A's renamed Task and A's
+            // re-derived whole-value Project Manager document. B's document
+            // already carries the renamed title (or B re-derives it from the
+            // renamed Task), so the same automatic sync drains it instead of
+            // leaving a Pending item behind.
+            await expect(pageB.getByTestId("pending-badge")).toHaveCount(0, { timeout: 45_000 });
 
-            // One explicit sync drains A's re-derived title.
+            // The explicit presses still succeed after the automatic drain; the
+            // manual path leaves nothing Pending on either Surface.
             await syncOnce(pageA);
             await expect(aBadge).toHaveCount(0);
 
-            // B pulls A's last push and drains its own re-derived title.
             await syncOnce(pageB);
             await expect(pageB.getByTestId("pending-badge")).toHaveCount(0);
 
@@ -171,6 +200,19 @@ test.describe("two Surfaces editing one Task", () => {
                 await expect(page.getByText(/Sync failed/i)).toHaveCount(0);
                 await expect(page.getByText(/couldn't sync/i)).toHaveCount(0);
             }
+
+            // Quiet after the explicit presses: a 35 s window crosses the 30 s
+            // after-edit wait, so a stray automatic sync would show up here.
+            const syncedA = syncRequestsA.count;
+            const syncedB = syncRequestsB.count;
+            // The surfaces pushed during this test, so the counter is live and
+            // the no-growth assertions below are not vacuous.
+            expect(syncedA + syncedB).toBeGreaterThan(0);
+            await pageA.waitForTimeout(35_000);
+            await expect(aBadge).toHaveCount(0);
+            await expect(pageB.getByTestId("pending-badge")).toHaveCount(0);
+            expect(syncRequestsA.count).toBe(syncedA);
+            expect(syncRequestsB.count).toBe(syncedB);
 
             // The task row itself carries both edited fields.
             const state = await backendState(app);

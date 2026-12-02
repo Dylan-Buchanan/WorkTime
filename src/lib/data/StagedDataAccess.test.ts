@@ -1331,6 +1331,7 @@ describe("StagedDataAccess", () => {
             pendingCount: 0,
             initialized: true,
             unsynced: [],
+            completionPending: false,
         };
         sync.mockResolvedValue(result);
         const store = new LocalStagingStore(window.localStorage);
@@ -1375,6 +1376,134 @@ describe("window completion races and upgrade", () => {
         const record = store.read(OWNER_A);
         expect(record.pendingCompletions[0]).toMatchObject({ localOnlyGeneration: true, expectedTimer: upgraded });
         expect(record.lastSynced).toEqual(legacy.lastSynced);
+    });
+});
+
+describe("pendingItems", () => {
+    it("labels every pending key once, grouped by record type then by label", async () => {
+        const { executor } = makeSyncExecutor();
+        const store = new LocalStagingStore(window.localStorage);
+        const timer = makeActiveTimer({
+            task_id: "t1",
+            started_at: "2026-01-01T00:00:00.000000Z",
+            ends_at: "2026-01-01T00:24:59.000000Z",
+            planned_secs: 25 * 60,
+        });
+        const tasks = {
+            t1: { ...TASK_T1, name: "Write report" },
+            t2: { ...TASK_T1, id: "t2", name: "Zebra" },
+            t3: { ...TASK_T1, id: "t3", name: "Alpha" },
+        };
+        const baselineRows = Object.fromEntries(
+            Object.entries(tasks).map(([id, value]) => [id, { value, updatedAt: "2026-01-01T00:00:00.000000Z" }]),
+        );
+        await store.update(OWNER_A, (current) => ({
+            ...current,
+            initialized: true,
+            lastSynced: makeBaseline(timer, {
+                tasks: baselineRows,
+                habits: { h1: { value: H("h1", { name: "Stretch" }), updatedAt: "2026-01-01T00:00:00.000000Z" } },
+            }),
+            state: makeAppState({ tasks, active_task: "t1", timer }),
+            habits: { h1: H("h1", { name: "Stretch" }) },
+        }));
+        const data = new StagedDataAccess(OWNER_A, store, executor, {
+            now: () => new Date("2026-01-01T01:00:00.000000Z"),
+            createLogId: () => "log-1",
+        });
+
+        await data.setTaskTarget("t2", 4);
+        await data.setTaskTarget("t3", 4);
+        await data.applyHabitChanges({
+            completions: { create: [HC("c1", "h1", { bucket: "2026-01-02" })] },
+        });
+        // A finished Work period whose server confirmation is still journaled.
+        await data.completeTimer(timer);
+
+        const record = store.read(OWNER_A);
+        const keys = pendingRecordKeys(record);
+        expect([...keys].sort()).toEqual([
+            "completion:" + `${record.pendingCompletions[0].generationKey}:${record.pendingCompletions[0].sequence}`,
+            "habitCompletion:c1",
+            "task:t2",
+            "task:t3",
+        ]);
+        const labels = data.pendingItems();
+        // One label per pending key: type groups in plan order, labels sorted
+        // within a type, and the finished Work period named as finished.
+        expect(labels).toEqual([
+            "Task 'Alpha'",
+            "Task 'Zebra'",
+            "Finished Work period on 'Write report'",
+            "Habit 'Stretch' on 2026-01-02",
+        ]);
+        expect(labels).toHaveLength(keys.size);
+        expect(new Set(labels).size).toBe(keys.size);
+        expect(labels).toHaveLength(data.pendingCount());
+    });
+
+    it("names a full wipe Reset all timer data with one label per pending key", async () => {
+        const { executor } = makeSyncExecutor();
+        const store = new LocalStagingStore(window.localStorage);
+        await store.update(OWNER_A, (current) => ({
+            ...current,
+            initialized: true,
+            lastSynced: makeBaseline(null),
+        }));
+        const data = new StagedDataAccess(OWNER_A, store, executor, {
+            now: () => new Date("2026-01-02T00:00:00.000000Z"),
+        });
+
+        await data.resetAppState();
+
+        const record = store.read(OWNER_A);
+        expect(data.pendingItems()).toEqual(["Reset all timer data"]);
+        expect(data.pendingItems()).toHaveLength(pendingRecordKeys(record).size);
+    });
+
+    it("names a journaled completion from its own log when the staged log row is missing", async () => {
+        const { executor } = makeSyncExecutor();
+        const store = new LocalStagingStore(window.localStorage);
+        const timer = makeActiveTimer({
+            task_id: "t1",
+            started_at: "2026-01-01T00:00:00.000000Z",
+            ends_at: "2026-01-01T00:24:59.000000Z",
+            planned_secs: 25 * 60,
+        });
+        const tasks = { t1: { ...TASK_T1, name: "Write report" } };
+        await store.update(OWNER_A, (current) => ({
+            ...current,
+            initialized: true,
+            lastSynced: makeBaseline(timer, {
+                tasks: { t1: { value: tasks.t1, updatedAt: "2026-01-01T00:00:00.000000Z" } },
+            }),
+            state: makeAppState({ tasks, active_task: "t1", timer }),
+        }));
+        const data = new StagedDataAccess(OWNER_A, store, executor, {
+            now: () => new Date("2026-01-01T01:00:00.000000Z"),
+            createLogId: () => "log-1",
+        });
+        await data.completeTimer(timer);
+        expect(store.read(OWNER_A).pendingCompletions).toHaveLength(1);
+
+        // The journal entry keeps its own log even when the staged log list no
+        // longer carries the row, so the label still names the task.
+        await store.update(OWNER_A, (current) => ({ ...current, state: { ...current.state, logs: [] } }));
+
+        const labels = data.pendingItems();
+        expect(labels).toContain("Finished Work period on 'Write report'");
+        expect(labels).not.toContain("Finished Work period (unnamed)");
+    });
+
+    it("is empty before the first sync, when the pending rule has no baseline", async () => {
+        const { executor } = makeSyncExecutor();
+        const store = new LocalStagingStore(window.localStorage);
+        const data = new StagedDataAccess(OWNER_A, store, executor);
+
+        await data.createTask("BeforeBootstrap", 1);
+
+        expect(data.hasUnsyncedWork()).toBe(true);
+        expect(data.pendingItems()).toEqual([]);
     });
 });
 

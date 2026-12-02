@@ -262,4 +262,27 @@ describe("describeUnsynced labels", () => {
         expect(item.reason).toBe("The server copy has an unreadable edit time");
         expect(item.reason).not.toBe("unreadable_server_edit_time");
     });
+
+    it("names a full wipe and an unconfirmed finished Work period for the dialog", () => {
+        const record = baseRecord({
+            state: {
+                ...defaultAppState(),
+                tasks: { t1: T("t1", "Write report") },
+                logs: [LOG("log-1", "t1")],
+            },
+        });
+        expect(describeUnsynced(record, { entity: "fullWipe", id: "fullWipe", reason: "" }).label)
+            .toBe("Reset all timer data");
+        // The Delete Changes dialog names the journaled completion as finished.
+        expect(
+            describeUnsynced(
+                record,
+                { entity: "logUpserts", id: "log-1", reason: "" },
+                { unconfirmedCompletion: true },
+            ).label,
+        ).toBe("Finished Work period on 'Write report'");
+        // The sync bar's warning keeps #243's plain Work period name.
+        expect(describeUnsynced(record, { entity: "logUpserts", id: "log-1", reason: "" }).label)
+            .toBe("Work period on 'Write report'");
+    });
 });

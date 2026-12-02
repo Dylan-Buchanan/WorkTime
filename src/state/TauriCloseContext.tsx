@@ -22,6 +22,8 @@ export interface CloseSyncHandler {
 export interface TauriCloseContextValue {
     registerCloseSyncHandler(handler: CloseSyncHandler): void;
     unregisterCloseSyncHandler(): void;
+    /** True while the unsaved-changes close dialog is on screen. */
+    closeDialogOpen: boolean;
 }
 
 interface CloseDialogState {
@@ -202,12 +204,14 @@ export const TauriCloseProvider: React.FC<{ children: React.ReactNode }> = ({ ch
 
     // Memoized so `SyncProvider`'s close-handler registration effect does not
     // churn (unregister/re-register) on every provider re-render.
+    const closeDialogOpen = dialog !== null;
     const value = useMemo<TauriCloseContextValue>(
         () => ({
             registerCloseSyncHandler,
             unregisterCloseSyncHandler,
+            closeDialogOpen,
         }),
-        [registerCloseSyncHandler, unregisterCloseSyncHandler],
+        [registerCloseSyncHandler, unregisterCloseSyncHandler, closeDialogOpen],
     );
 
     return (

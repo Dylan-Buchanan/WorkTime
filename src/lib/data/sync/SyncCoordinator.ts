@@ -12,7 +12,15 @@ function clone<T>(value: T): T {
 }
 
 const JWT_TIMING_RETRY_DELAYS_MS = [2_000, 5_000] as const;
+/** Longest a bootstrap sync waits for another tab's lock before giving up. */
+const BOOTSTRAP_LOCK_TIMEOUT_MS = 90_000;
 const wait = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+
+/**
+ * Cross-tab sync lock. Distinct from the staging store's `<staging key>:lock`,
+ * which `store.update` takes inside this sync; sharing it would deadlock.
+ */
+const SYNC_LOCK_PREFIX = "worktime:sync:";
 
 /** Keeps the first occurrence of each `entity`/`id` pair. */
 function dedupeUnsynced(records: UnsyncedRecord[]): UnsyncedRecord[] {
@@ -225,12 +233,12 @@ export class SyncCoordinator implements SyncExecutor {
         if (this.inFlight) {
             const shared = this.inFlight;
             if (options.bestEffort) {
-                return shared.catch(() => this.currentBestEffortResult());
+                return shared.catch(() => this.skippedResult());
             }
             return shared;
         }
 
-        const attempt = this.performSync(options);
+        const attempt = this.runWithSyncLock(options);
         this.inFlight = attempt;
         attempt.then(
             () => {
@@ -241,9 +249,60 @@ export class SyncCoordinator implements SyncExecutor {
             },
         );
         if (options.bestEffort) {
-            return attempt.catch(() => this.currentBestEffortResult());
+            return attempt.catch(() => this.skippedResult());
         }
         return attempt;
+    }
+
+    /**
+     * Cross-tab serialization around the pull/merge/push cycle. Same-tab calls
+     * already share `inFlight`, so this lock only coordinates tabs. Automatic
+     * triggers skip when another tab holds it and report the current staged
+     * result without a network call; manual and close trigger wait. Bootstrap
+     * waits too, but only up to a bound so a stuck other tab cannot wedge this
+     * one forever. Without a lock manager the attempt runs unlocked, like the
+     * staging store.
+     */
+    private async runWithSyncLock(options: SyncOptions): Promise<SyncResult> {
+        const manager = typeof navigator !== "undefined" ? navigator.locks : undefined;
+        if (!manager || typeof manager.request !== "function") return this.performSync(options);
+        const name = `${SYNC_LOCK_PREFIX}${this.ownerId}`;
+        if (options.reason === "manual" || options.reason === "close") {
+            return manager.request(name, async () => this.performSync(options));
+        }
+        if (options.reason === "bootstrap") {
+            // Bootstrap has nothing to flush yet and must not leave the tab
+            // waiting on a lock it may never get. On timeout report a skipped
+            // result (no network call); later triggers and the 30 s edit wait
+            // carry the work.
+            let started = false;
+            let timedOut = false;
+            const controller = new AbortController();
+            const timer = setTimeout(() => {
+                timedOut = true;
+                controller.abort();
+            }, BOOTSTRAP_LOCK_TIMEOUT_MS);
+            try {
+                return await manager.request(name, { signal: controller.signal }, async () => {
+                    started = true;
+                    clearTimeout(timer);
+                    return this.performSync(options);
+                });
+            } catch (error) {
+                if (timedOut && !started) return this.skippedResult();
+                throw error;
+            } finally {
+                clearTimeout(timer);
+            }
+        }
+        // The Web Locks spec always invokes the callback, handing it `null`
+        // when the lock is unavailable. Another tab is then syncing and shares
+        // the same staging store, so its attempt carries these changes: skip
+        // this one without a network call and report the current staged result.
+        return manager.request(name, { ifAvailable: true }, async (lock) => {
+            if (lock === null) return this.skippedResult();
+            return this.performSync(options);
+        });
     }
 
     /**
@@ -344,8 +403,11 @@ export class SyncCoordinator implements SyncExecutor {
             pendingCount: this.store.pendingCount(this.ownerId),
             initialized: final.initialized,
             unsynced: dedupeUnsynced([...skipped, ...pushFailed]),
+            // A non-auth completion failure leaves the journal entry pending,
+            // but the rest of the sync (including the push) still succeeded.
+            // Only an auth failure propagates to the refresh/retry path.
+            completionPending: completionError !== null,
         };
-        if (completionError) throw completionError;
         return result;
     }
 
@@ -415,6 +477,17 @@ export class SyncCoordinator implements SyncExecutor {
             initialized: record.initialized,
             // A failed attempt reports no per-record outcome.
             unsynced: [],
+            // Whatever is still journaled could not be resolved by this attempt.
+            completionPending: record.pendingCompletions.length > 0,
         };
+    }
+
+    /**
+     * The best-effort result for a call that made no server visit (another tab
+     * held the lock, or the bootstrap wait timed out). `skipped` keeps the
+     * consumer from treating it as a successful sync.
+     */
+    private skippedResult(): SyncResult {
+        return { ...this.currentBestEffortResult(), skipped: true };
     }
 }

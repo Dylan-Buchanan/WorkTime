@@ -1,12 +1,59 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, render, screen, waitFor } from "@testing-library/react";
 import { useEffect } from "react";
-import { TauriCloseProvider, useTauriClose, type CloseSyncHandler } from "./TauriCloseContext";
+import {
+    TauriCloseProvider,
+    useTauriClose,
+    type CloseSyncHandler,
+    type TauriCloseContextValue,
+} from "./TauriCloseContext";
+import { DataProvider } from "./DataContext";
+import { SyncProvider } from "./SyncContext";
+import { InMemoryDataAccess } from "../lib/data/InMemoryDataAccess";
+import { DataAccessNetworkError } from "../lib/data/DataAccess";
+import { makeAppState } from "../test/mockTauri";
 import { createTauriCloseAdapter, type TauriCloseAdapter } from "../lib/platform/tauriClose";
 
 vi.mock("../lib/platform/tauriClose", () => ({
     createTauriCloseAdapter: vi.fn(),
 }));
+
+/**
+ * Counts close-handler registrations. The wrapped functions keep the same
+ * identities the real context hands out (they are stable useCallbacks), so only
+ * a real re-registration moves the counters.
+ */
+const closeBridgeSpy = vi.hoisted(() => ({ register: 0, unregister: 0 }));
+
+vi.mock("./TauriCloseContext", async (importOriginal) => {
+    const actual = await importOriginal<typeof import("./TauriCloseContext")>();
+    const latest: { current: TauriCloseContextValue | null } = { current: null };
+    const register = (handler: CloseSyncHandler) => {
+        closeBridgeSpy.register += 1;
+        latest.current?.registerCloseSyncHandler(handler);
+    };
+    const unregister = () => {
+        closeBridgeSpy.unregister += 1;
+        latest.current?.unregisterCloseSyncHandler();
+    };
+    const cache = new WeakMap<TauriCloseContextValue, TauriCloseContextValue>();
+    return {
+        ...actual,
+        useTauriClose: (): TauriCloseContextValue => {
+            const value = actual.useTauriClose();
+            latest.current = value;
+            const cached = cache.get(value);
+            if (cached) return cached;
+            const wrapped: TauriCloseContextValue = {
+                ...value,
+                registerCloseSyncHandler: register,
+                unregisterCloseSyncHandler: unregister,
+            };
+            cache.set(value, wrapped);
+            return wrapped;
+        },
+    };
+});
 
 const mockedCreateAdapter = vi.mocked(createTauriCloseAdapter);
 
@@ -77,6 +124,12 @@ function Registrar({ handler }: { handler: CloseSyncHandler }) {
     return null;
 }
 
+/** Surfaces the context flag auto-sync uses to stop scheduling timers. */
+function CloseDialogProbe() {
+    const { closeDialogOpen } = useTauriClose();
+    return <div data-testid="close-open">{closeDialogOpen ? "yes" : "no"}</div>;
+}
+
 function renderProvider(fake: ReturnType<typeof createFakeAdapter>, handler?: CloseSyncHandler) {
     mockedCreateAdapter.mockResolvedValue(fake.adapter);
     const result = render(
@@ -126,6 +179,26 @@ describe("TauriCloseContext close decisions", () => {
         expect(screen.getByRole("dialog")).toHaveTextContent("2 changes not synced");
         expect(fake.log).not.toContain("approve");
         expect(handler.syncForClose).not.toHaveBeenCalled();
+    });
+
+    it("exposes the open dialog so auto-sync can clear its timers", async () => {
+        const fake = createFakeAdapter();
+        const { handler } = makeHandler(1, vi.fn().mockResolvedValue(0));
+        mockedCreateAdapter.mockResolvedValue(fake.adapter);
+        render(
+            <TauriCloseProvider>
+                <Registrar handler={handler} />
+                <CloseDialogProbe />
+            </TauriCloseProvider>,
+        );
+        await awaitListener(fake);
+        expect(screen.getByTestId("close-open")).toHaveTextContent("no");
+
+        act(() => fake.fire());
+        expect(screen.getByTestId("close-open")).toHaveTextContent("yes");
+
+        act(() => screen.getByText("Cancel").click());
+        expect(screen.getByTestId("close-open")).toHaveTextContent("no");
     });
 
     it("opens the dialog for edits staged before the first sync, where the count is still zero", async () => {
@@ -289,5 +362,144 @@ describe("TauriCloseContext close decisions", () => {
         expect(result.container).toBeInTheDocument();
         expect(screen.queryByRole("dialog")).toBeNull();
         warn.mockRestore();
+    });
+});
+
+describe("TauriCloseContext close during a quiet auto-sync retry", () => {
+    beforeEach(() => {
+        mockedCreateAdapter.mockReset();
+        vi.useFakeTimers();
+    });
+
+    afterEach(() => {
+        vi.useRealTimers();
+    });
+
+    it("syncs immediately on Sync and exit instead of waiting for the scheduled retry", async () => {
+        const fake = createFakeAdapter();
+        mockedCreateAdapter.mockResolvedValue(fake.adapter);
+        const data = new InMemoryDataAccess(makeAppState(), {
+            onSync: (options) => {
+                if (options.reason === "focus") throw new DataAccessNetworkError("network", "network down");
+            },
+        });
+        const settle = async () => {
+            await act(async () => {
+                for (let turn = 0; turn < 10; turn += 1) await Promise.resolve();
+            });
+        };
+        render(
+            <TauriCloseProvider>
+                <DataProvider dataAccess={data}>
+                    <SyncProvider ownerId="owner-1">{null}</SyncProvider>
+                </DataProvider>
+            </TauriCloseProvider>,
+        );
+        await settle();
+        expect(fake.log).toContain("listen");
+
+        // A staged edit keeps the exit dirty; an automatic sync then fails with
+        // a brief network error, so a 5 s retry is waiting when the close comes.
+        await act(async () => {
+            await data.createTask("Pending", 1);
+        });
+        await act(async () => {
+            window.dispatchEvent(new Event("focus"));
+            for (let turn = 0; turn < 5; turn += 1) await Promise.resolve();
+        });
+        expect(data.syncCalls.filter((call) => call.reason === "focus")).toHaveLength(1);
+        expect(fake.log).not.toContain("approve");
+
+        act(() => fake.fire());
+        expect(screen.getByRole("dialog")).toBeInTheDocument();
+
+        await act(async () => {
+            screen.getByText("Sync and exit").click();
+            for (let turn = 0; turn < 5; turn += 1) await Promise.resolve();
+        });
+        expect(data.syncCalls.some((call) => call.reason === "close")).toBe(true);
+        expect(fake.log).toContain("approve");
+        expect(screen.queryByRole("dialog")).toBeNull();
+
+        // The waiting retry was cancelled, never run on the way out.
+        await act(async () => {
+            await vi.advanceTimersByTimeAsync(5_000);
+        });
+        expect(data.syncCalls.filter((call) => call.reason === "focus")).toHaveLength(1);
+    });
+});
+
+describe("TauriCloseContext close-handler registration", () => {
+    beforeEach(() => {
+        mockedCreateAdapter.mockReset();
+        closeBridgeSpy.register = 0;
+        closeBridgeSpy.unregister = 0;
+    });
+
+    it("does not unregister the handler on dialog open or Cancel and keeps it through the close sync", async () => {
+        const fake = createFakeAdapter();
+        mockedCreateAdapter.mockResolvedValue(fake.adapter);
+        let releaseClose: (() => void) | null = null;
+        const data = new InMemoryDataAccess(makeAppState(), {
+            onSync: (options) => {
+                if (options.reason !== "close") return undefined;
+                return new Promise<void>((resolve) => {
+                    releaseClose = resolve;
+                });
+            },
+        });
+        const settle = async () => {
+            await act(async () => {
+                for (let turn = 0; turn < 10; turn += 1) await Promise.resolve();
+            });
+        };
+        render(
+            <TauriCloseProvider>
+                <DataProvider dataAccess={data}>
+                    <SyncProvider ownerId="owner-1">{null}</SyncProvider>
+                </DataProvider>
+            </TauriCloseProvider>,
+        );
+        await settle();
+        await waitFor(() => expect(fake.log).toContain("listen"));
+        expect(closeBridgeSpy.register).toBe(1);
+
+        // Opening the dialog must not churn the registration.
+        await act(async () => {
+            await data.createTask("Pending", 1);
+        });
+        await act(async () => fake.fire());
+        expect(screen.getByRole("dialog")).toBeInTheDocument();
+        expect(closeBridgeSpy.unregister).toBe(0);
+
+        // The dialog stays open (and the handler registered) while the close
+        // sync is in flight.
+        await act(async () => {
+            screen.getByText("Sync and exit").click();
+            await Promise.resolve();
+        });
+        expect(data.syncCalls.some((call) => call.reason === "close")).toBe(true);
+        expect(screen.getByRole("dialog")).toBeInTheDocument();
+        expect(screen.getByText("Sync and exit")).toBeDisabled();
+        expect(closeBridgeSpy.unregister).toBe(0);
+
+        await act(async () => {
+            releaseClose?.();
+            for (let turn = 0; turn < 10; turn += 1) await Promise.resolve();
+        });
+        await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+        expect(fake.log).toContain("approve");
+        expect(closeBridgeSpy.unregister).toBe(0);
+
+        // Cancel is the other dialog transition; it must not churn either.
+        await act(async () => {
+            await data.createTask("Pending again", 1);
+        });
+        await act(async () => fake.fire());
+        expect(screen.getByRole("dialog")).toBeInTheDocument();
+        await act(async () => screen.getByText("Cancel").click());
+        expect(screen.queryByRole("dialog")).toBeNull();
+        expect(closeBridgeSpy.unregister).toBe(0);
+        expect(closeBridgeSpy.register).toBe(1);
     });
 });

@@ -406,6 +406,8 @@ export class InMemoryDataAccess implements DataAccess {
             pendingCount: this.pending,
             initialized: true,
             unsynced: this.unsyncedAfterSync.map((item) => ({ ...item })),
+            // The fake has no completion journal to leave unresolved.
+            completionPending: false,
         };
     }
 
@@ -695,6 +697,14 @@ export class InMemoryDataAccess implements DataAccess {
         const keys = new Set<string>();
         for (let index = 0; index < this.pending; index += 1) keys.add(`pending:${index}`);
         return keys;
+    }
+
+    /**
+     * The fake has no per-record identity, so each synthetic pending key gets a
+     * generic name; the list length always matches `pendingCount`.
+     */
+    pendingItems(): string[] {
+        return [...this.pendingKeys()].map((_key, index) => `Pending item ${index + 1}`);
     }
 
     hasUnsyncedWork(): boolean {

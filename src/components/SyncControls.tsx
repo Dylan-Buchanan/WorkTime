@@ -1,9 +1,12 @@
 import React, { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { useSync } from "../state/SyncContext";
+import { OFFLINE_STATUS_TEXT, useSync } from "../state/SyncContext";
 
 /** Stable id for the Details list, referenced by the button's `aria-controls`. */
 export const UNSYNCED_DETAILS_ID = "sync-unsynced-details";
+
+/** How many Pending items the Delete Changes confirmation names by default. */
+export const DELETE_CHANGES_ITEM_LIMIT = 10;
 
 /**
  * Global authenticated sync controls: an accessible "Sync data" button with a
@@ -14,15 +17,19 @@ export const UNSYNCED_DETAILS_ID = "sync-unsynced-details";
  * A sync that left records behind shows a non-blocking amber warning sentence
  * inside the same live region, with a Details button visually beside it
  * (outside the live region, so the control is not re-announced) and a list of
- * each named record and its plain reason. The warning survives a later local
- * edit that moves the status from success to idle, because those records are
- * still pending; a thrown error always wins over the warning.
+ * each named record and its plain reason. A sync whose upload succeeded but
+ * whose timer-completion step failed shows a separate amber partial-success
+ * notice after that warning while the status text stays "Synced". The warning
+ * survives a later local edit that moves the status from success to idle,
+ * because those records are still pending; a thrown error always wins.
  */
 export const SyncControls: React.FC = () => {
     const {
-        status, error, errorKind, pendingCount, initialized, hasUnsyncedWork, unsynced, sync, discardPendingChanges,
+        status, error, errorKind, notice, pendingCount, initialized, hasUnsyncedWork, unsynced, pendingItems, sync,
+        discardPendingChanges,
     } = useSync();
     const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
+    const [deleteItems, setDeleteItems] = useState<string[]>([]);
     const [confirmation, setConfirmation] = useState("");
     const [deleteError, setDeleteError] = useState<string | null>(null);
     const [deleting, setDeleting] = useState(false);
@@ -33,8 +40,12 @@ export const SyncControls: React.FC = () => {
         void sync({ reason: "manual" }).catch(() => undefined);
     };
     // A local edit flips status from "success" to "idle" while the named
-    // records stay pending, so keep the warning for every settled state.
-    const showUnsyncedWarning = status !== "error" && status !== "syncing" && unsynced.length > 0;
+    // records stay pending, so keep the warning for every settled state. The
+    // offline status stays a single muted sentence.
+    const showUnsyncedWarning = status !== "error" && status !== "syncing" && status !== "offline" && unsynced.length > 0;
+    // The partial-success notice describes the last result, so it stays for the
+    // same settled states as the warning. A new sync or a thrown error hides it.
+    const showPartialNotice = status !== "error" && status !== "syncing" && status !== "offline" && notice !== null;
 
     // The warning only exists for one sync result; close its list when it goes
     // away (a clean result or an error), and let Escape return focus.
@@ -54,6 +65,7 @@ export const SyncControls: React.FC = () => {
     }, [showUnsyncedDetails]);
 
     let statusText: string;
+    let offline = false;
     if (status === "syncing") {
         statusText = "Syncing…";
     } else if (status === "error") {
@@ -61,6 +73,10 @@ export const SyncControls: React.FC = () => {
             errorKind === "auth"
                 ? "Sync error: please reauthenticate and retry. Your local changes are safe."
                 : `Sync failed: ${error ?? "unknown error"}. Your local changes are safe.`;
+    } else if (status === "offline") {
+        // Muted and not red or amber: the connection is gone, not the data.
+        offline = true;
+        statusText = OFFLINE_STATUS_TEXT;
     } else if (!initialized) {
         // No baseline yet: there is no record count to show and nothing has been
         // uploaded, so the bar must not claim to be Ready or Synced.
@@ -98,6 +114,18 @@ export const SyncControls: React.FC = () => {
                 type="button"
                 onClick={() => {
                     setDeleteError(null);
+                    // Read the named records only when the dialog opens. Before
+                    // bootstrap there is no baseline to name, so the dialog keeps
+                    // its count-free wording and shows no list.
+                    let items: string[] = [];
+                    if (initialized) {
+                        try {
+                            items = pendingItems();
+                        } catch {
+                            items = [];
+                        }
+                    }
+                    setDeleteItems(items);
                     setShowDeleteConfirm(true);
                 }}
                 disabled={!hasUnsyncedWork || status === "syncing"}
@@ -107,12 +135,19 @@ export const SyncControls: React.FC = () => {
             </button>
             <span className="inline-flex flex-wrap items-center">
                 <span role="status" aria-live="polite" data-testid="sync-status" className="text-neutral-500">
-                    {statusText}
+                    {offline ? (
+                        <span data-testid="sync-offline-status" className="text-neutral-500">{statusText}</span>
+                    ) : statusText}
                     {showUnsyncedWarning && (
                         <span data-testid="sync-warning" className="ml-2 text-amber-400">
                             {unsynced.length === 1
                                 ? `1 item couldn't sync: ${unsynced[0].label}`
                                 : `${unsynced.length} items couldn't sync`}
+                        </span>
+                    )}
+                    {showPartialNotice && (
+                        <span data-testid="sync-partial-notice" className="ml-2 text-amber-400">
+                            {notice}
                         </span>
                     )}
                 </span>
@@ -157,11 +192,28 @@ export const SyncControls: React.FC = () => {
                     <div className="absolute left-1/2 top-1/3 w-80 max-w-[calc(100vw-2rem)] -translate-x-1/2 -translate-y-1/2 rounded-lg border border-neutral-700 bg-neutral-900 p-4 text-neutral-200 shadow-xl">
                         <h2 id="delete-changes-title" className="text-sm font-semibold">Delete staged changes?</h2>
                         <p className="mt-2 text-xs leading-relaxed text-neutral-400">
-                            {pendingCount > 0
+                            {initialized && pendingCount > 0
                                 ? `This permanently removes all ${pendingCount} staged change${pendingCount === 1 ? "" : "s"} from this device and restores the last synced data.`
                                 : "This permanently removes your staged changes from this device and restores the last synced data."}
                             {" "}Type <strong className="text-red-400">confirm</strong> to continue.
                         </p>
+                        {initialized && deleteItems.length > 0 && (
+                            <>
+                                <ul
+                                    data-testid="delete-changes-items"
+                                    className="mt-2 max-h-40 space-y-0.5 overflow-y-auto text-xs text-neutral-300"
+                                >
+                                    {deleteItems.slice(0, DELETE_CHANGES_ITEM_LIMIT).map((label, index) => (
+                                        <li key={`${index}-${label}`}>{label}</li>
+                                    ))}
+                                </ul>
+                                {deleteItems.length > DELETE_CHANGES_ITEM_LIMIT && (
+                                    <p data-testid="delete-changes-more" className="mt-1 text-xs text-neutral-400">
+                                        and {deleteItems.length - DELETE_CHANGES_ITEM_LIMIT} more
+                                    </p>
+                                )}
+                            </>
+                        )}
                         <label className="mt-3 block text-xs text-neutral-300" htmlFor="delete-changes-confirmation">
                             Confirmation
                         </label>
@@ -182,6 +234,7 @@ export const SyncControls: React.FC = () => {
                                     setShowDeleteConfirm(false);
                                     setConfirmation("");
                                     setDeleteError(null);
+                                    setDeleteItems([]);
                                 }}
                                 className="flex-1 rounded border border-neutral-700 px-3 py-1.5 text-xs hover:bg-neutral-800 disabled:opacity-50"
                             >
@@ -198,6 +251,7 @@ export const SyncControls: React.FC = () => {
                                         await discardPendingChanges();
                                         setShowDeleteConfirm(false);
                                         setConfirmation("");
+                                        setDeleteItems([]);
                                     } catch (discardError) {
                                         setDeleteError(discardError instanceof Error ? discardError.message : String(discardError));
                                     } finally {

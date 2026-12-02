@@ -61,6 +61,17 @@ function stored<T>(row: T, fields: readonly string[], stamp?: string): T {
 }
 
 describe("InMemoryDataAccess", () => {
+    it("names one pending item per pending key", async () => {
+        const data = new InMemoryDataAccess();
+        expect(data.pendingItems()).toEqual([]);
+
+        await data.createTask("One", 1);
+        await data.createTask("Two", 1);
+
+        expect(data.pendingItems()).toHaveLength(data.pendingKeys().size);
+        expect(data.pendingItems()).toEqual(["Pending item 1", "Pending item 2"]);
+    });
+
     it.each([false, true])("deferred archive preserves the stored Work owner when paused is %s", async paused => {
         const data = new InMemoryDataAccess(undefined, { now: () => new Date("2026-01-01T00:03:00.000Z") });
         const task = (await data.createTask("Owner", 2)).value;

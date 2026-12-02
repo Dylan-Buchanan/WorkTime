@@ -31,7 +31,18 @@ import type {
 export type SyncedPMState = Pick<ProjectManagerState, "projects" | "tasks" | "meta">;
 
 export type SyncStatus = "idle" | "syncing" | "success" | "error";
-export type SyncReason = "bootstrap" | "manual" | "focus" | "visibility" | "pagehide" | "bridge" | "close";
+export type SyncReason =
+    | "bootstrap"
+    | "manual"
+    | "focus"
+    | "visibility"
+    | "pagehide"
+    | "bridge"
+    | "close"
+    | "edit"
+    | "interval"
+    | "online"
+    | "followup";
 
 export interface SyncOptions {
     reason: SyncReason;
@@ -50,6 +61,19 @@ export interface SyncResult {
      * field. Empty when nothing failed (or nothing was pushed).
      */
     unsynced: UnsyncedRecord[];
+    /**
+     * True when at least one journaled timer completion could not be resolved
+     * in this sync because of a non-auth error. The upload itself may have
+     * succeeded; the unresolved Work period stays a Pending item and is retried
+     * next sync.
+     */
+    completionPending: boolean;
+    /**
+     * True only when an automatic sync skipped because another tab held the
+     * cross-tab sync lock. The tab made no server visit, so this result must
+     * not be treated as a successful sync.
+     */
+    skipped?: true;
 }
 
 /**
@@ -109,23 +133,27 @@ export type PetCollectionRecord = PetCollectionRecords[PetCollectionKind];
 
 /**
  * Stable auth-category codes carried by `DataAccessAuthError`. Callers (the
- * sync coordinator, contexts) distinguish "no session at all", "GoTrue refresh
- * failed", and "the session belongs to a different owner" while always matching
- * on the same error `name`. All codes share the `DATA_ACCESS_` auth prefix.
+ * sync coordinator, contexts) distinguish "no session at all", "the login
+ * token expired", "GoTrue refresh failed", and "the session belongs to a
+ * different owner" while always matching on the same error `name`. All codes
+ * share the `DATA_ACCESS_` auth prefix.
  */
 export type DataAccessAuthErrorCode =
     | "DATA_ACCESS_NO_SESSION"
+    | "DATA_ACCESS_TOKEN_EXPIRED"
     | "DATA_ACCESS_REFRESH_FAILED"
     | "DATA_ACCESS_OWNER_MISMATCH";
 
 const DATA_ACCESS_AUTH_ERROR_MESSAGES: Record<DataAccessAuthErrorCode, string> = {
     DATA_ACCESS_NO_SESSION: "An authenticated Supabase session is required",
+    DATA_ACCESS_TOKEN_EXPIRED: "The Supabase login token expired",
     DATA_ACCESS_REFRESH_FAILED: "The Supabase session could not be refreshed",
     DATA_ACCESS_OWNER_MISMATCH: "The authenticated session does not match the local owner",
 };
 
 const DATA_ACCESS_AUTH_ERROR_CODES: readonly string[] = [
     "DATA_ACCESS_NO_SESSION",
+    "DATA_ACCESS_TOKEN_EXPIRED",
     "DATA_ACCESS_REFRESH_FAILED",
     "DATA_ACCESS_OWNER_MISMATCH",
 ];
@@ -151,6 +179,33 @@ export class DataAccessJwtTimingError extends Error {
     constructor(message: string) {
         super(message);
         this.name = "DataAccessJwtTimingError";
+        Object.setPrototypeOf(this, new.target.prototype);
+    }
+}
+
+/**
+ * How a request that never reached the server failed: the browser reported no
+ * connection (`offline`), the 20 s request limit cancelled it (`timeout`), or
+ * the network, a proxy or the runtime dropped it (`network`). Unlike an auth or
+ * server error this is a brief problem the sync layer may retry; #257 reads
+ * `kind` to decide how. A caller-initiated abort stays `network`.
+ */
+export type DataAccessNetworkErrorKind = "offline" | "network" | "timeout";
+
+/**
+ * A Supabase request failed in transport. Callers (the sync coordinator,
+ * contexts) match on this `name` instead of the message text so being offline
+ * is never reported as "please reauthenticate".
+ */
+export class DataAccessNetworkError extends Error {
+    readonly kind: DataAccessNetworkErrorKind;
+    readonly cause?: unknown;
+
+    constructor(kind: DataAccessNetworkErrorKind, message: string, cause?: unknown) {
+        super(message);
+        this.name = "DataAccessNetworkError";
+        this.kind = kind;
+        if (cause !== undefined) this.cause = cause;
         Object.setPrototypeOf(this, new.target.prototype);
     }
 }
@@ -232,6 +287,12 @@ export interface DataAccess {
      * the badge stays steady while a sync runs.
      */
     pendingKeys(): ReadonlySet<string>;
+    /**
+     * The Delete Changes list: one display label per Pending item (the same
+     * records as `pendingKeys`), grouped by record type then by label. Empty
+     * before the first sync, when there is no baseline to diff against.
+     */
+    pendingItems(): string[];
     /**
      * True when a refresh would lose staged local work. Unlike `pendingCount`
      * this also covers edits staged before the first sync, where no baseline

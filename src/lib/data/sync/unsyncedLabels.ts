@@ -13,6 +13,16 @@ export interface UnsyncedItem {
     reason: string;
 }
 
+/** Context a caller knows about a record that the record alone cannot express. */
+export interface DescribeUnsyncedOptions {
+    /**
+     * The record is an unconfirmed finished Work period (a journaled timer
+     * completion). The Delete Changes dialog names it as finished; the sync
+     * bar's warning keeps the plain Work period label.
+     */
+    unconfirmedCompletion?: boolean;
+}
+
 /** The reason code a skipped server row carries into the warning. */
 export const UNREADABLE_SERVER_EDIT_TIME = "unreadable_server_edit_time";
 
@@ -74,7 +84,7 @@ const TYPE_WORDS: Record<AcknowledgedEntity, string> = {
     settings: "Settings",
     timerState: "Timer",
     pmState: "Project Manager",
-    fullWipe: "Settings",
+    fullWipe: "Reset all timer data",
 };
 
 /** An unnamed record of `entity`'s kind, e.g. `Task (unnamed)`. */
@@ -82,6 +92,7 @@ export function fallbackUnsyncedLabel(entity: AcknowledgedEntity): string {
     if (entity === "settings") return "Settings";
     if (entity === "timerState") return "Timer";
     if (entity === "pmState") return "Project Manager";
+    if (entity === "fullWipe") return "Reset all timer data";
     return `${TYPE_WORDS[entity] ?? "Task"} (unnamed)`;
 }
 
@@ -123,6 +134,8 @@ function resolveLabel(
             return "Timer";
         case "pmState":
             return "Project Manager";
+        case "fullWipe":
+            return "Reset all timer data";
         case "taskUpserts":
         case "taskTombstones": {
             const value = fromLastSynced ? record.lastSynced?.tasks[id]?.value : record.state.tasks[id];
@@ -256,10 +269,14 @@ function isCompletionDeletion(entity: AcknowledgedEntity): boolean {
 }
 
 /** Turns one unsent record into the warning's label and plain reason sentence. */
-export function describeUnsynced(record: StagedOwnerRecord, item: UnsyncedRecord): UnsyncedItem {
+export function describeUnsynced(
+    record: StagedOwnerRecord,
+    item: UnsyncedRecord,
+    options: DescribeUnsyncedOptions = {},
+): UnsyncedItem {
     const deletion = isDeletion(item.entity);
     const label = resolveLabel(record, item.entity, item.id, deletion);
-    let displayLabel = label;
+    let displayLabel = options.unconfirmedCompletion ? `Finished ${label}` : label;
     if (isCompletionDeletion(item.entity)) {
         displayLabel = `Unchecked ${lowerFirst(label)}`;
     } else if (deletion) {

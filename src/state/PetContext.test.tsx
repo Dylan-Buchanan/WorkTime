@@ -91,7 +91,7 @@ async function seed(data: DataAccess) {
 /** A staged data layer whose writes all share one deterministic Edit time. */
 function stagedData(store: LocalStagingStore, now = STAGED_NOW): StagedDataAccess {
     const executor: SyncExecutor = {
-        sync: async () => ({ state: makeAppState(), pmState: null, pendingCount: 0, initialized: true, unsynced: [] }),
+        sync: async () => ({ state: makeAppState(), pmState: null, pendingCount: 0, initialized: true, unsynced: [], completionPending: false }),
     };
     return new StagedDataAccess(OWNER, store, executor, { now: () => new Date(now) });
 }

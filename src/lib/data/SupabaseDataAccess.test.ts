@@ -6,11 +6,13 @@ import { resolve } from "node:path";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { parsePushOutcome, SupabaseDataAccess } from "./SupabaseDataAccess";
 import { defaultAppState } from "../engine";
-import { DataAccessJwtTimingError } from "./DataAccess";
+import { DataAccessAuthError, DataAccessJwtTimingError, DataAccessNetworkError } from "./DataAccess";
 import type { Habit, HabitCompletion } from "../../state/types";
 import type { PushPlan } from "./sync/types";
 import type { Todo, TodoCompletion } from "../todos";
 import { canonicalTimestamp, canonicalizeTimestampFields, VALUE_TIMESTAMP_FIELDS } from "./sync/timestamps";
+import { createClient } from "@supabase/supabase-js";
+import { createSupabaseFetch, requestTimeoutMessage, SUPABASE_REQUEST_TIMEOUT_MS } from "../supabaseFetch";
 
 const OWNER = "00000000-0000-4000-8000-000000000001";
 
@@ -69,6 +71,7 @@ function pullClient(
     tableRows: Record<string, unknown[]> = {},
     tableErrors: Record<string, { code: string; message: string }> = {},
     singletonUpdatedAt = "2026-01-01T00:00:00.000Z",
+    tableStatuses: Record<string, number> = {},
 ): SupabaseClient {
     const from = vi.fn((table: string) => {
         if (table === "settings" || table === "timer_state" || table === "pm_state") {
@@ -77,7 +80,7 @@ function pullClient(
                 : null;
             return {
                 select: () => ({
-                    eq: () => ({ maybeSingle: async () => ({ data, error: null }) }),
+                    eq: () => ({ maybeSingle: async () => ({ data, error: null, status: 200 }) }),
                 }),
             };
         }
@@ -85,7 +88,11 @@ function pullClient(
         const query: Record<string, unknown> = {};
         query.eq = () => query;
         query.order = () => query;
-        query.range = async () => ({ data: tableRows[table] ?? [], error: tableErrors[table] ?? null });
+        query.range = async () => ({
+            data: tableRows[table] ?? [],
+            error: tableErrors[table] ?? null,
+            status: tableStatuses[table] ?? 200,
+        });
         return { select: () => query };
     });
     return {
@@ -757,5 +764,277 @@ describe("staged sync push outcome", () => {
         ["a singleton the plan never sent", { rejected_older: [{ entity: "pm_state", id: OWNER }], failed: [] }],
     ])("throws a transport error on %s instead of treating it as all accepted", async (_label, data) => {
         await expect(pushWith(data)).rejects.toThrow(/apply_staged_sync returned a malformed response/);
+    });
+});
+
+describe("transport failure classification", () => {
+    /** The `pull` failure for one table's PostgREST response. */
+    function pullFailure(error: { code: string; message: string }, status: number): Promise<unknown> {
+        const data = new SupabaseDataAccess(pullClient(null, {}, { todos: error }, undefined, { todos: status }));
+        return data.pull(OWNER);
+    }
+
+    it.each([
+        ["a fetch TypeError", { code: "", message: "TypeError: fetch failed" }, 0, "network"],
+        ["a FetchError", { code: "", message: "FetchError: request to /rest/v1/todos failed" }, 0, "network"],
+        ["a 502 proxy failure", { code: "", message: "Bad Gateway" }, 502, "network"],
+        ["a 503 service restart", { code: "", message: "Service Unavailable" }, 503, "network"],
+        ["a 504 gateway timeout", { code: "", message: "Gateway Timeout" }, 504, "network"],
+        ["a 520 Cloudflare failure", { code: "", message: "Web server is down" }, 520, "network"],
+    ])("classifies %s as a network failure", async (_label, error, status, kind) => {
+        const failure = pullFailure(error, status);
+        await expect(failure).rejects.toBeInstanceOf(DataAccessNetworkError);
+        await expect(failure).rejects.toMatchObject({ name: "DataAccessNetworkError", kind });
+    });
+
+    it.each([
+        ["a 521 origin-down failure", 521],
+        ["a 522 connection-timed-out failure", 522],
+        ["a 523 origin-unreachable failure", 523],
+        ["a 524 TLS-handshake failure", 524],
+        ["a 530 origin-DNS failure", 530],
+    ])("treats %s as a transport failure", async (_label, status) => {
+        // The message carries no fetch marker: the status alone has to classify it.
+        const failure = pullFailure({ code: "", message: `Cloudflare ${status}` }, status);
+        await expect(failure).rejects.toBeInstanceOf(DataAccessNetworkError);
+        await expect(failure).rejects.toMatchObject({ name: "DataAccessNetworkError", kind: "network" });
+    });
+
+    it.each([500, 501])("keeps a %i response as a permanent error", async (status) => {
+        const failure = pullFailure({ code: "", message: "Internal Server Error" }, status);
+        await expect(failure).rejects.toThrow("Supabase todos query failed: Internal Server Error");
+        await expect(failure).rejects.not.toBeInstanceOf(DataAccessNetworkError);
+    });
+
+    it("reports an offline browser before a Cloudflare status", async () => {
+        const onLine = vi.spyOn(navigator, "onLine", "get").mockReturnValue(false);
+        try {
+            await expect(pullFailure({ code: "", message: "Cloudflare 522" }, 522)).rejects.toMatchObject({
+                kind: "offline",
+            });
+        } finally {
+            onLine.mockRestore();
+        }
+    });
+
+    it("classifies a request that outlived the limit as a timeout", async () => {
+        const failure = pullFailure({ code: "", message: `AbortError: ${requestTimeoutMessage()}` }, 0);
+        await expect(failure).rejects.toBeInstanceOf(DataAccessNetworkError);
+        await expect(failure).rejects.toMatchObject({ kind: "timeout" });
+    });
+
+    it("does not classify a caller-initiated abort as a timeout", async () => {
+        const failure = pullFailure({ code: "", message: "AbortError: The user aborted a request." }, 0);
+        await expect(failure).rejects.toBeInstanceOf(DataAccessNetworkError);
+        await expect(failure).rejects.toMatchObject({ kind: "network" });
+    });
+
+    it("classifies every failure as offline while the browser reports no connection", async () => {
+        const onLine = vi.spyOn(navigator, "onLine", "get").mockReturnValue(false);
+        try {
+            const failure = pullFailure({ code: "", message: "TypeError: Failed to fetch" }, 0);
+            await expect(failure).rejects.toMatchObject({ kind: "offline" });
+
+            // Even a request that ran into the limit is offline first.
+            await expect(pullFailure({ code: "", message: `AbortError: ${requestTimeoutMessage()}` }, 0))
+                .rejects.toMatchObject({ kind: "offline" });
+            expect(onLine).toHaveBeenCalled();
+        } finally {
+            onLine.mockRestore();
+        }
+    });
+
+    it.each([
+        ["an expired JWT", { code: "PGRST303", message: "JWT expired" }, 401],
+        ["a missing JWT claim", { code: "PGRST301", message: "No JWT found" }, 400],
+        ["an unauthorized response", { code: "", message: "Unauthorized" }, 401],
+    ])("classifies %s as an expired login token", async (_label, error, status) => {
+        const failure = pullFailure(error, status);
+        await expect(failure).rejects.toBeInstanceOf(DataAccessAuthError);
+        await expect(failure).rejects.toMatchObject({
+            name: "DataAccessAuthError",
+            code: "DATA_ACCESS_TOKEN_EXPIRED",
+        });
+    });
+
+    it("keeps the future-dated-JWT mapping on the timing error", async () => {
+        const failure = pullFailure({ code: "PGRST303", message: "JWT issued at future" }, 400);
+        await expect(failure).rejects.toBeInstanceOf(DataAccessJwtTimingError);
+        await expect(failure).rejects.toThrow(
+            "Supabase todos query failed: JWT issued at future (code=PGRST303)",
+        );
+    });
+
+    it("leaves a server verdict as a plain, permanent error", async () => {
+        const failure = pullFailure({ code: "23514", message: "new row violates check constraint" }, 400);
+        await expect(failure).rejects.toThrow(
+            "Supabase todos query failed: new row violates check constraint (code=23514)",
+        );
+        await expect(failure).rejects.not.toBeInstanceOf(DataAccessNetworkError);
+    });
+
+    it("passes the RPC response status into the classification", async () => {
+        const rpc = vi.fn().mockResolvedValue({
+            data: null,
+            error: { code: "", message: "TypeError: fetch failed" },
+            status: 0,
+        });
+        const client = {
+            auth: { getSession: vi.fn().mockResolvedValue({ data: { session: { user: { id: OWNER } } }, error: null }) },
+            from: vi.fn(),
+            rpc,
+        } as unknown as SupabaseClient;
+
+        const failure = new SupabaseDataAccess(client).push(OWNER, emptyPlan());
+        await expect(failure).rejects.toBeInstanceOf(DataAccessNetworkError);
+        await expect(failure).rejects.toMatchObject({ kind: "network" });
+    });
+});
+
+describe("session failures", () => {
+    function authClient(overrides: Record<string, unknown>): SupabaseClient {
+        return { auth: overrides } as unknown as SupabaseClient;
+    }
+
+    it("reports a network failure while refreshing as a network error, not a refresh failure", async () => {
+        const client = authClient({
+            refreshSession: vi.fn().mockResolvedValue({
+                data: { session: null },
+                error: { name: "AuthRetryableFetchError", message: "Failed to fetch", status: 0 },
+            }),
+        });
+
+        const failure = new SupabaseDataAccess(client).refreshSession(OWNER);
+        await expect(failure).rejects.toBeInstanceOf(DataAccessNetworkError);
+        await expect(failure).rejects.toMatchObject({ kind: "network" });
+    });
+
+    it("reports a 5xx auth refresh as a network error", async () => {
+        const client = authClient({
+            refreshSession: vi.fn().mockResolvedValue({
+                data: { session: null },
+                error: { name: "AuthRetryableFetchError", message: "Service Unavailable", status: 503 },
+            }),
+        });
+
+        await expect(new SupabaseDataAccess(client).refreshSession(OWNER))
+            .rejects.toMatchObject({ name: "DataAccessNetworkError", kind: "network" });
+    });
+
+    it("reports a refresh that ran into the limit as a timeout", async () => {
+        const client = authClient({
+            refreshSession: vi.fn().mockResolvedValue({
+                data: { session: null },
+                error: { name: "AuthRetryableFetchError", message: requestTimeoutMessage(), status: 0 },
+            }),
+        });
+
+        await expect(new SupabaseDataAccess(client).refreshSession(OWNER))
+            .rejects.toMatchObject({ name: "DataAccessNetworkError", kind: "timeout" });
+    });
+
+    it("keeps DATA_ACCESS_REFRESH_FAILED for a refused refresh", async () => {
+        const client = authClient({
+            refreshSession: vi.fn().mockResolvedValue({
+                data: { session: null },
+                error: { name: "AuthApiError", message: "Invalid Refresh Token", status: 400 },
+            }),
+        });
+
+        await expect(new SupabaseDataAccess(client).refreshSession(OWNER)).rejects.toMatchObject({
+            name: "DataAccessAuthError",
+            code: "DATA_ACCESS_REFRESH_FAILED",
+        });
+    });
+
+    it("reports a network failure while reading the session as a network error", async () => {
+        const client = authClient({
+            getSession: vi.fn().mockResolvedValue({
+                data: { session: null },
+                error: { name: "AuthRetryableFetchError", message: "Failed to fetch", status: 0 },
+            }),
+        });
+
+        const failure = new SupabaseDataAccess(client).pull(OWNER);
+        await expect(failure).rejects.toBeInstanceOf(DataAccessNetworkError);
+        await expect(failure).rejects.toMatchObject({ kind: "network" });
+    });
+
+    it("reports an offline session read as offline, never as a missing session", async () => {
+        vi.spyOn(navigator, "onLine", "get").mockReturnValue(false);
+        const client = authClient({
+            getSession: vi.fn().mockResolvedValue({
+                data: { session: null },
+                error: { name: "AuthRetryableFetchError", message: "Failed to fetch", status: 0 },
+            }),
+        });
+
+        const failure = new SupabaseDataAccess(client).pull(OWNER);
+        await expect(failure).rejects.toMatchObject({ name: "DataAccessNetworkError", kind: "offline" });
+        await expect(failure).rejects.not.toMatchObject({ name: "DataAccessAuthError" });
+    });
+});
+
+describe("request limit", () => {
+    it("turns a request that outlives the 20 s limit into a timeout", async () => {
+        vi.useFakeTimers();
+        try {
+            // A hung socket: the request never settles on its own.
+            const hangingFetch = vi.fn(() => new Promise<Response>(() => {})) as unknown as typeof fetch;
+            const client = createClient("https://worktime.test", "anon-key", {
+                auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false },
+                global: { fetch: createSupabaseFetch(hangingFetch, SUPABASE_REQUEST_TIMEOUT_MS) },
+            });
+            vi.spyOn(client.auth, "getSession").mockResolvedValue({
+                data: { session: { access_token: "token", user: { id: OWNER } } },
+                error: null,
+            } as never);
+
+            const failure = new SupabaseDataAccess(client).pull(OWNER);
+            const assertion = expect(failure).rejects.toMatchObject({
+                name: "DataAccessNetworkError",
+                kind: "timeout",
+            });
+
+            await vi.advanceTimersByTimeAsync(SUPABASE_REQUEST_TIMEOUT_MS - 1);
+            expect(hangingFetch).toHaveBeenCalled();
+            await vi.advanceTimersByTimeAsync(1);
+
+            await assertion;
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
+    it("turns a response body that stalls after its headers into a timeout", async () => {
+        vi.useFakeTimers();
+        try {
+            // Headers arrive immediately; the body never does.
+            const stalledFetch = vi.fn(async () => new Response(new ReadableStream<Uint8Array>({ start() {} }), {
+                status: 200,
+            })) as unknown as typeof fetch;
+            const client = createClient("https://worktime.test", "anon-key", {
+                auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false },
+                global: { fetch: createSupabaseFetch(stalledFetch, SUPABASE_REQUEST_TIMEOUT_MS) },
+            });
+            vi.spyOn(client.auth, "getSession").mockResolvedValue({
+                data: { session: { access_token: "token", user: { id: OWNER } } },
+                error: null,
+            } as never);
+
+            const failure = new SupabaseDataAccess(client).pull(OWNER);
+            const assertion = expect(failure).rejects.toMatchObject({
+                name: "DataAccessNetworkError",
+                kind: "timeout",
+            });
+
+            await vi.advanceTimersByTimeAsync(SUPABASE_REQUEST_TIMEOUT_MS - 1);
+            expect(stalledFetch).toHaveBeenCalled();
+            await vi.advanceTimersByTimeAsync(1);
+
+            await assertion;
+        } finally {
+            vi.useRealTimers();
+        }
     });
 });
