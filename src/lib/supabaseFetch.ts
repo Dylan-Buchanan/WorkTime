@@ -8,6 +8,44 @@
 export const SUPABASE_REQUEST_TIMEOUT_MS = 20_000;
 
 /**
+ * The limit for a Supabase Edge Function call (`/functions/v1/<name>`): the
+ * integrations and the invite-signup function. Those do slow third-party work
+ * server-side, so they get a longer wait than an ordinary database round trip
+ * (user decision 2026-12-01). Every other Supabase request keeps the 20 s limit.
+ */
+export const SUPABASE_FUNCTION_TIMEOUT_MS = 120_000;
+
+/** The `/functions/v1/` path segment, as a path — never a substring of a query. */
+const EDGE_FUNCTION_PATH = /\/functions\/v1(?:\/|$)/;
+
+/** A base that only exists so a relative request string still parses. */
+const PARSE_BASE_URL = "https://supabase.invalid";
+
+function requestHref(input: RequestInfo | URL): string {
+    if (typeof input === "string") return input;
+    if (input instanceof URL) return input.href;
+    return input.url;
+}
+
+function requestPathname(input: RequestInfo | URL): string {
+    try {
+        return new URL(requestHref(input), PARSE_BASE_URL).pathname;
+    } catch {
+        return "";
+    }
+}
+
+/**
+ * The limit this request gets: the longer one for an Edge Function path, the
+ * ordinary one otherwise. Reads the URL from a string, a `URL` or a `Request`,
+ * and compares the parsed path so a `/functions/v1/` inside a query string is
+ * just a query string.
+ */
+export function supabaseRequestTimeoutMs(input: RequestInfo | URL): number {
+    return EDGE_FUNCTION_PATH.test(requestPathname(input)) ? SUPABASE_FUNCTION_TIMEOUT_MS : SUPABASE_REQUEST_TIMEOUT_MS;
+}
+
+/**
  * The message the limit's error carries. supabase-js flattens a thrown fetch
  * error differently per client (`<name>: <message>` from postgrest-js, the bare
  * `<message>` from GoTrue), so the text is the one field both preserve and the
@@ -29,7 +67,7 @@ type Fetch = typeof fetch;
 /**
  * The limit's error is named `AbortError` on purpose: postgrest-js rethrows an
  * abort instead of retrying an idempotent request, so a hung request costs one
- * 20 s wait rather than four. The message marker above is what separates it
+ * limit's wait rather than four. The message marker above is what separates it
  * from a caller-initiated abort, which is also an `AbortError`.
  */
 function requestTimeoutError(timeoutMs: number): Error {
@@ -215,24 +253,27 @@ function guardResponseBody(response: Response, limit: RequestLimit): Response {
 }
 
 /**
- * Wraps the runtime `fetch` so every request carries the 20 s limit, whether it
- * comes from PostgREST, GoTrue or Storage. A caller's own signal is honoured
- * too, and the two outcomes stay distinguishable: the caller's abort rethrows
- * the caller's reason, while the limit rethrows the timeout marker. Rejecting
- * from the limit's own abort event (not only from `fetch`) also covers a fetch
- * implementation that ignores the signal it is given, and keeps the body inside
- * the same deadline.
+ * Wraps the runtime `fetch` so every request carries the request limit —
+ * 20 s by default, 2 minutes for an Edge Function path — whether it comes from
+ * PostgREST, GoTrue, Storage or the integrations. `timeoutMs` overrides the
+ * choice for every request (the tests use it; production leaves it out).
+ * A caller's own signal is honoured too, and the two outcomes stay
+ * distinguishable: the caller's abort rethrows the caller's reason, while the
+ * limit rethrows the timeout marker. Rejecting from the limit's own abort event
+ * (not only from `fetch`) also covers a fetch implementation that ignores the
+ * signal it is given, and keeps the body inside the same deadline.
  */
-export function createSupabaseFetch(baseFetch: Fetch, timeoutMs = SUPABASE_REQUEST_TIMEOUT_MS): Fetch {
+export function createSupabaseFetch(baseFetch: Fetch, timeoutMs?: number): Fetch {
     return async (input, init) => {
+        const limitMs = timeoutMs ?? supabaseRequestTimeoutMs(input);
         const caller = init?.signal ?? undefined;
         // An already-cancelled request must fail as a caller abort, not as a
         // deadline the caller never waited for.
         if (caller?.aborted) return baseFetch(input, init);
 
-        const deadline = requestDeadline(timeoutMs);
+        const deadline = requestDeadline(limitMs);
         const combined = caller ? combineSignals([caller, deadline.signal]) : { signal: deadline.signal, detach: () => {} };
-        const limit = createRequestLimit(caller, combined, deadline, timeoutMs);
+        const limit = createRequestLimit(caller, combined, deadline, limitMs);
         try {
             const response = await Promise.race([baseFetch(input, { ...init, signal: combined.signal }), limit.failure]);
             // The request is not over at the headers: the body reader settles it.
@@ -242,7 +283,7 @@ export function createSupabaseFetch(baseFetch: Fetch, timeoutMs = SUPABASE_REQUE
             // The runtime reports an abort with its own reason (a DOMException
             // named `AbortError`); report the limit through one marker on every
             // path so the data access layer can tell it from the caller's abort.
-            if (deadline.signal.aborted && !caller?.aborted) throw requestTimeoutError(timeoutMs);
+            if (deadline.signal.aborted && !caller?.aborted) throw requestTimeoutError(limitMs);
             throw error;
         }
     };

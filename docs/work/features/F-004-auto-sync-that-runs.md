@@ -80,6 +80,8 @@ Brief problems are retried quietly. "Sync failed" appears only when the user nee
 - "Hidden" is the page's own visibility state. The desktop app has no tray; if a minimized window still reports visible, the 10-minute sync keeps running (accepted).
 - Closing the app and manual syncs never wait on a retry.
 - Each server request has a 20 s limit; running out counts as a brief network problem.
+- User decision (2026-12-01): Supabase Edge Function calls (`/functions/v1/` — the integrations and invite-signup) get a 2-minute limit instead; every other Supabase request keeps 20 s.
+- User decision (2026-12-01): Cloudflare 521, 522, 523, 524 and 530 responses from PostgREST are transport failures, retried quietly like 502/503/504/520; offline still wins.
 - Sync lock: an automatic sync skips while another tab syncs (tabs share one store); a manual sync waits, then runs.
 - Partial success shows amber "Synced. A finished Work period couldn't be confirmed yet and will retry." and still counts 1 **Pending item**.
 - Offline stops retries until reconnect. Once retries run out, "Sync failed" stays until the next success, and ordinary triggers keep trying.
