@@ -6,7 +6,7 @@ import { defaultAppState } from "../../engine";
 import { LocalStagingStore, stagingKey, type StorageLike } from "../staging/LocalStagingStore";
 import type { StoreChangeOrigin } from "../staging/LocalStagingStore";
 import type { PendingTimerCompletion, SyncSnapshot, TimerStateSlice } from "../staging/types";
-import { DataAccessAuthError, DataAccessJwtTimingError } from "../DataAccess";
+import { DataAccessAuthError, DataAccessJwtTimingError, DataAccessNetworkError } from "../DataAccess";
 import type { PushOutcome, PushPlan, SyncRemote } from "./types";
 import { timerGenerationKey } from "./timerCompletions";
 import { withoutRejected } from "./merge";
@@ -1344,7 +1344,8 @@ function alwaysGrantingRequest(lockFor: (name: string) => Lock | null) {
  * A FIFO in-process stand-in for `navigator.locks` that models the spec's
  * `ifAvailable` semantics: a held lock invokes the callback with `null`
  * immediately when `ifAvailable` is set, and otherwise queues the request until
- * the holder releases.
+ * the holder releases. A queued request whose options carry an `AbortSignal`
+ * rejects with an AbortError when that signal aborts, like the browser.
  */
 function makeFakeLockManager() {
     const held = new Map<string, Lock>();
@@ -1356,16 +1357,28 @@ function makeFakeLockManager() {
     ): Promise<unknown> => {
         const options = (typeof optionsOrCallback === "function" ? {} : optionsOrCallback) as {
             ifAvailable?: boolean;
+            signal?: AbortSignal;
         };
         const callback = (typeof optionsOrCallback === "function"
             ? optionsOrCallback
             : maybeCallback) as (lock: Lock | null) => Promise<unknown>;
         if (held.has(name)) {
             if (options.ifAvailable) return callback(null);
-            await new Promise<void>((resolve) => {
+            await new Promise<void>((resolve, reject) => {
                 const queue = waiters.get(name) ?? [];
-                queue.push(resolve);
+                const wake = () => resolve();
+                queue.push(wake);
                 waiters.set(name, queue);
+                const signal = options.signal;
+                if (!signal) return;
+                const onAbort = () => {
+                    const index = queue.indexOf(wake);
+                    if (index >= 0) queue.splice(index, 1);
+                    if (queue.length === 0 && waiters.get(name) === queue) waiters.delete(name);
+                    reject(new DOMException("The lock request was aborted", "AbortError"));
+                };
+                if (signal.aborted) onAbort();
+                else signal.addEventListener("abort", onAbort, { once: true });
             });
         }
         const lock: Lock = { name, mode: "exclusive" };
@@ -1462,7 +1475,7 @@ describe("SyncCoordinator cross-tab lock", () => {
         expect(remote.pull).toHaveBeenCalledTimes(2);
     });
 
-    it.each(["manual", "close", "bootstrap"] as const)("waits for the lock on a %s sync", async (reason) => {
+    it.each(["manual", "close"] as const)("waits for the lock on a %s sync", async (reason) => {
         const { remote } = makeRemote(snapshot());
         const request = vi.fn(async (
             _name: string,
@@ -1483,6 +1496,86 @@ describe("SyncCoordinator cross-tab lock", () => {
         expect(remote.pull).toHaveBeenCalledTimes(1);
     });
 
+    it("waits for the lock on a bootstrap sync but gives up after 90 s without a network call", async () => {
+        vi.useFakeTimers();
+        try {
+            const storage = makeStorage();
+            const { remote, server } = makeRemote(snapshot());
+            const tabA = new SyncCoordinator(OWNER, new LocalStagingStore(storage), remote, { now: () => NOW });
+            const tabB = new SyncCoordinator(OWNER, new LocalStagingStore(storage), remote, { now: () => NOW });
+            let releasePull!: () => void;
+            remote.pull.mockImplementationOnce(() => new Promise((resolve) => {
+                releasePull = () => resolve(clone(server));
+            }));
+            const { request } = makeFakeLockManager();
+            Object.defineProperty(navigator, "locks", { value: { request }, configurable: true });
+
+            // Tab A holds the lock across a deferred pull.
+            const manual = tabA.sync({ reason: "manual" });
+            for (let turn = 0; turn < 10; turn += 1) await Promise.resolve();
+            expect(remote.pull).toHaveBeenCalledTimes(1);
+
+            let settled = false;
+            const bootstrap = tabB.sync({ reason: "bootstrap" }).finally(() => {
+                settled = true;
+            });
+            await vi.advanceTimersByTimeAsync(89_999);
+            expect(settled).toBe(false);
+
+            await vi.advanceTimersByTimeAsync(1);
+            const result = await bootstrap;
+            expect(result.skipped).toBe(true);
+            expect(settled).toBe(true);
+            // The timed-out bootstrap made no server visit of its own.
+            expect(remote.pull).toHaveBeenCalledTimes(1);
+            expect(remote.push).not.toHaveBeenCalled();
+            expect(request).toHaveBeenLastCalledWith(
+                "worktime:sync:owner-a",
+                expect.objectContaining({ signal: expect.any(AbortSignal) }),
+                expect.any(Function),
+            );
+
+            releasePull();
+            await manual;
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
+    it("keeps waiting for the lock on a manual sync past 90 s", async () => {
+        vi.useFakeTimers();
+        try {
+            const storage = makeStorage();
+            const { remote, server } = makeRemote(snapshot());
+            const tabA = new SyncCoordinator(OWNER, new LocalStagingStore(storage), remote, { now: () => NOW });
+            const tabB = new SyncCoordinator(OWNER, new LocalStagingStore(storage), remote, { now: () => NOW });
+            let releasePull!: () => void;
+            remote.pull.mockImplementationOnce(() => new Promise((resolve) => {
+                releasePull = () => resolve(clone(server));
+            }));
+            const { request } = makeFakeLockManager();
+            Object.defineProperty(navigator, "locks", { value: { request }, configurable: true });
+
+            const manualA = tabA.sync({ reason: "manual" });
+            for (let turn = 0; turn < 10; turn += 1) await Promise.resolve();
+            let settledB = false;
+            const manualB = tabB.sync({ reason: "manual" }).finally(() => {
+                settledB = true;
+            });
+
+            await vi.advanceTimersByTimeAsync(90_000);
+            expect(settledB).toBe(false);
+
+            releasePull();
+            await manualA;
+            const result = await manualB;
+            expect(result.skipped).toBeUndefined();
+            expect(remote.pull).toHaveBeenCalledTimes(2);
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
     it("runs unlocked when the runtime has no Web Locks API", async () => {
         delete (navigator as unknown as { locks?: unknown }).locks;
         const { remote } = makeRemote(snapshot());
@@ -1492,6 +1585,39 @@ describe("SyncCoordinator cross-tab lock", () => {
 
         expect(remote.pull).toHaveBeenCalledTimes(1);
         expect(result.initialized).toBe(true);
+    });
+
+    it("flags a best-effort fallback as skipped when its own attempt fails", async () => {
+        const { remote } = makeRemote(snapshot());
+        remote.pull.mockRejectedValueOnce(new DataAccessNetworkError("network", "network down"));
+        const coordinator = new SyncCoordinator(OWNER, new LocalStagingStore(makeStorage()), remote, { now: () => NOW });
+
+        const result = await coordinator.sync({ reason: "pagehide", bestEffort: true });
+
+        expect(remote.pull).toHaveBeenCalledTimes(1);
+        expect(result.skipped).toBe(true);
+        expect(result.pendingCount).toBe(0);
+    });
+
+    it("flags a best-effort call that joins a failing automatic attempt as skipped", async () => {
+        const { remote } = makeRemote(snapshot());
+        let rejectPull!: (error: unknown) => void;
+        remote.pull.mockImplementationOnce(() => new Promise((_resolve, reject) => {
+            rejectPull = reject;
+        }));
+        const coordinator = new SyncCoordinator(OWNER, new LocalStagingStore(makeStorage()), remote, { now: () => NOW });
+
+        const automatic = coordinator.sync({ reason: "interval" });
+        const automaticOutcome = automatic.catch((error: unknown) => error);
+        for (let turn = 0; turn < 10; turn += 1) await Promise.resolve();
+        expect(remote.pull).toHaveBeenCalledTimes(1);
+
+        const bestEffort = coordinator.sync({ reason: "pagehide", bestEffort: true });
+        rejectPull(new DataAccessNetworkError("network", "network down"));
+
+        expect(await automaticOutcome).toBeInstanceOf(DataAccessNetworkError);
+        const result = await bestEffort;
+        expect(result.skipped).toBe(true);
     });
 });
 

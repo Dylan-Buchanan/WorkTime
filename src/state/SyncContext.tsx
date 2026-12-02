@@ -60,6 +60,12 @@ const VISIBLE_SYNC_INTERVAL_MS = 10 * 60_000;
  * about 5 s, then 30 s, then 2 min. Only one chain runs at a time.
  */
 const RETRY_DELAYS_MS = [5_000, 30_000, 2 * 60_000] as const;
+/**
+ * Longest run of back-to-back follow-ups. A follow-up that itself sees a
+ * mid-sync local write counts as consecutive; past this the after-edit wait
+ * takes over so a write caused by a sync cannot spin forever.
+ */
+const MAX_CONSECUTIVE_FOLLOWUPS = 3;
 
 /** Muted status while the browser reports no connection; never an error. */
 export const OFFLINE_STATUS_TEXT = "Offline — will sync when reconnected";
@@ -144,6 +150,8 @@ export const SyncProvider: React.FC<{ ownerId: string; children: React.ReactNode
     // when the last one settles.
     const syncingCountRef = useRef(0);
     const followupPendingRef = useRef(false);
+    // Consecutive follow-ups started without an intervening ordinary sync.
+    const followupStreakRef = useRef(0);
     // The provider can unmount (sign-out) while a sync is still in flight; a
     // follow-up it would have started must not run against the old session.
     const mountedRef = useRef(true);
@@ -281,6 +289,27 @@ export const SyncProvider: React.FC<{ ownerId: string; children: React.ReactNode
         return true;
     }, [runRetry]);
 
+    /** Called by either edit timer: both clear, then one edit sync runs. */
+    const runEditSync = useCallback(() => {
+        clearEditTimers();
+        if (closeDialogOpenRef.current) return;
+        const run = syncRef.current;
+        if (run) void run({ reason: "edit" }).catch(() => undefined);
+    }, [clearEditTimers]);
+
+    /**
+     * A local write restarts the 30 s wait. The first write of a run also arms
+     * the 2 min ceiling, which later writes never restart.
+     */
+    const scheduleEditSync = useCallback(() => {
+        if (closeDialogOpenRef.current) return;
+        if (editTimerRef.current !== null) clearTimeout(editTimerRef.current);
+        editTimerRef.current = setTimeout(runEditSync, EDIT_SYNC_DELAY_MS);
+        if (ceilingTimerRef.current === null) {
+            ceilingTimerRef.current = setTimeout(runEditSync, EDIT_SYNC_CEILING_MS);
+        }
+    }, [runEditSync]);
+
     const sync = useCallback(async (options?: Partial<SyncOptions>): Promise<SyncResult> => {
         const opts: SyncOptions = {
             reason: options?.reason ?? "manual",
@@ -292,6 +321,8 @@ export const SyncProvider: React.FC<{ ownerId: string; children: React.ReactNode
             clearRetryChain();
             urgentSyncCountRef.current += 1;
         }
+        // Any ordinary sync ends a run of consecutive follow-ups.
+        if (opts.reason !== "followup") followupStreakRef.current = 0;
         // Remember the settled status so a quiet retry can restore it instead of
         // leaving the bar on "Syncing…".
         if (statusRef.current !== "syncing") priorStatusRef.current = statusRef.current;
@@ -333,6 +364,18 @@ export const SyncProvider: React.FC<{ ownerId: string; children: React.ReactNode
                 setInitialized(result.initialized);
                 if (dataRef.current === data) setPendingCount(result.pendingCount);
                 setStatus(priorStatusRef.current);
+                // A skip is never a failure, so it starts no chain; but when it
+                // is the chain's own retry the chain must keep moving instead
+                // of stalling on a null timer.
+                const chain = retryChainRef.current;
+                if (chain !== null && retryTimerRef.current === null && !scheduleRetry(chain.reason)) {
+                    clearRetryChain();
+                }
+                // The lock holder's attempt may have started before this tab's
+                // last edit, so pending work still needs its own 30 s wait
+                // rather than waiting for the 10-minute interval. An existing
+                // timer (and the ceiling already running) is kept.
+                if (result.pendingCount > 0) scheduleEditSync();
                 return result;
             }
             // A success ends any chain; nothing is left to retry.
@@ -357,6 +400,10 @@ export const SyncProvider: React.FC<{ ownerId: string; children: React.ReactNode
             setStatus("success");
             return result;
         } catch (err) {
+            // A failure that arrives after sign-out or an owner change belongs
+            // to a session that is gone. Never arm a retry or publish a status
+            // for the new bar; the settled state of the new owner stands.
+            if (!mountedRef.current || dataRef.current !== data) throw err;
             // A failed sync leaves the real pending work in place; the steady
             // badge settles on that count.
             endSyncRun();
@@ -418,6 +465,8 @@ export const SyncProvider: React.FC<{ ownerId: string; children: React.ReactNode
             // layer never starts a sync for the new owner, and an unmounted
             // provider never starts one for the old session. While the close
             // dialog is open the flag stays set so Cancel can run it later.
+            // A follow-up that itself sees a mid-sync write counts as
+            // consecutive; past the cap the 30 s after-edit wait takes over.
             if (
                 mountedRef.current &&
                 dataRef.current === data &&
@@ -426,34 +475,25 @@ export const SyncProvider: React.FC<{ ownerId: string; children: React.ReactNode
                 !closeDialogOpenRef.current
             ) {
                 followupPendingRef.current = false;
-                clearEditTimers();
-                const follow = syncRef.current;
-                if (follow) void follow({ reason: "followup" }).catch(() => undefined);
+                if (followupStreakRef.current < MAX_CONSECUTIVE_FOLLOWUPS) {
+                    followupStreakRef.current += 1;
+                    clearEditTimers();
+                    const follow = syncRef.current;
+                    if (follow) void follow({ reason: "followup" }).catch(() => undefined);
+                } else {
+                    scheduleEditSync();
+                }
+            } else if (
+                opts.reason === "followup" &&
+                syncingCountRef.current === 0 &&
+                !followupPendingRef.current
+            ) {
+                // The chain ended cleanly, so the next run starts afresh.
+                followupStreakRef.current = 0;
             }
         }
-    }, [clearEditTimers, clearRetryChain, data, endSyncRun, scheduleRetry]);
+    }, [clearEditTimers, clearRetryChain, data, endSyncRun, scheduleEditSync, scheduleRetry]);
     syncRef.current = sync;
-
-    /** Called by either edit timer: both clear, then one edit sync runs. */
-    const runEditSync = useCallback(() => {
-        clearEditTimers();
-        if (closeDialogOpenRef.current) return;
-        const run = syncRef.current;
-        if (run) void run({ reason: "edit" }).catch(() => undefined);
-    }, [clearEditTimers]);
-
-    /**
-     * A local write restarts the 30 s wait. The first write of a run also arms
-     * the 2 min ceiling, which later writes never restart.
-     */
-    const scheduleEditSync = useCallback(() => {
-        if (closeDialogOpenRef.current) return;
-        if (editTimerRef.current !== null) clearTimeout(editTimerRef.current);
-        editTimerRef.current = setTimeout(runEditSync, EDIT_SYNC_DELAY_MS);
-        if (ceilingTimerRef.current === null) {
-            ceilingTimerRef.current = setTimeout(runEditSync, EDIT_SYNC_CEILING_MS);
-        }
-    }, [runEditSync]);
 
     useEffect(() => {
         mountedRef.current = true;
@@ -484,19 +524,24 @@ export const SyncProvider: React.FC<{ ownerId: string; children: React.ReactNode
     // auto-sync so it can never race the close sync or keep a dead window alive.
     // A follow-up owed by a mid-sync local write stays pending while the dialog
     // is open: a real exit unmounts the provider, but Cancel must run it once.
+    // Cancelling with edits that stayed pending starts the ordinary 30 s wait so
+    // they are not deferred to the 10-minute interval.
     useEffect(() => {
         if (tauriClose.closeDialogOpen) {
             clearEditTimers();
             clearRetryChain();
             return;
         }
-        if (followupPendingRef.current && syncingCountRef.current === 0) {
+        if (syncingCountRef.current > 0) return;
+        if (followupPendingRef.current) {
             followupPendingRef.current = false;
             clearEditTimers();
             const follow = syncRef.current;
             if (follow) void follow({ reason: "followup" }).catch(() => undefined);
+            return;
         }
-    }, [clearEditTimers, clearRetryChain, tauriClose.closeDialogOpen]);
+        if (dataRef.current.hasUnsyncedWork()) scheduleEditSync();
+    }, [clearEditTimers, clearRetryChain, scheduleEditSync, tauriClose.closeDialogOpen]);
 
     // Bootstrap once on authenticated mount. StrictMode effect replay shares the
     // coordinator's in-flight promise, so this never produces overlapping pushes.
@@ -594,11 +639,15 @@ export const SyncProvider: React.FC<{ ownerId: string; children: React.ReactNode
                 return result.pendingCount;
             },
         };
+        // The registration effect depends on the stable functions only: the
+        // whole context value changes with `closeDialogOpen`, and re-registering
+        // then would unregister the live handler every time the dialog opens or
+        // closes.
         tauriClose.registerCloseSyncHandler(handler);
         return () => {
             tauriClose.unregisterCloseSyncHandler();
         };
-    }, [tauriClose, data, sync]);
+    }, [data, sync, tauriClose.registerCloseSyncHandler, tauriClose.unregisterCloseSyncHandler]);
 
     // Cross-tab refresh only: another tab writing this owner's staging key
     // reloads the local view and bumps the revision but never auto-syncs.

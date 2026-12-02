@@ -1,7 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, render, screen, waitFor } from "@testing-library/react";
 import { useEffect } from "react";
-import { TauriCloseProvider, useTauriClose, type CloseSyncHandler } from "./TauriCloseContext";
+import {
+    TauriCloseProvider,
+    useTauriClose,
+    type CloseSyncHandler,
+    type TauriCloseContextValue,
+} from "./TauriCloseContext";
 import { DataProvider } from "./DataContext";
 import { SyncProvider } from "./SyncContext";
 import { InMemoryDataAccess } from "../lib/data/InMemoryDataAccess";
@@ -12,6 +17,43 @@ import { createTauriCloseAdapter, type TauriCloseAdapter } from "../lib/platform
 vi.mock("../lib/platform/tauriClose", () => ({
     createTauriCloseAdapter: vi.fn(),
 }));
+
+/**
+ * Counts close-handler registrations. The wrapped functions keep the same
+ * identities the real context hands out (they are stable useCallbacks), so only
+ * a real re-registration moves the counters.
+ */
+const closeBridgeSpy = vi.hoisted(() => ({ register: 0, unregister: 0 }));
+
+vi.mock("./TauriCloseContext", async (importOriginal) => {
+    const actual = await importOriginal<typeof import("./TauriCloseContext")>();
+    const latest: { current: TauriCloseContextValue | null } = { current: null };
+    const register = (handler: CloseSyncHandler) => {
+        closeBridgeSpy.register += 1;
+        latest.current?.registerCloseSyncHandler(handler);
+    };
+    const unregister = () => {
+        closeBridgeSpy.unregister += 1;
+        latest.current?.unregisterCloseSyncHandler();
+    };
+    const cache = new WeakMap<TauriCloseContextValue, TauriCloseContextValue>();
+    return {
+        ...actual,
+        useTauriClose: (): TauriCloseContextValue => {
+            const value = actual.useTauriClose();
+            latest.current = value;
+            const cached = cache.get(value);
+            if (cached) return cached;
+            const wrapped: TauriCloseContextValue = {
+                ...value,
+                registerCloseSyncHandler: register,
+                unregisterCloseSyncHandler: unregister,
+            };
+            cache.set(value, wrapped);
+            return wrapped;
+        },
+    };
+});
 
 const mockedCreateAdapter = vi.mocked(createTauriCloseAdapter);
 
@@ -384,5 +426,80 @@ describe("TauriCloseContext close during a quiet auto-sync retry", () => {
             await vi.advanceTimersByTimeAsync(5_000);
         });
         expect(data.syncCalls.filter((call) => call.reason === "focus")).toHaveLength(1);
+    });
+});
+
+describe("TauriCloseContext close-handler registration", () => {
+    beforeEach(() => {
+        mockedCreateAdapter.mockReset();
+        closeBridgeSpy.register = 0;
+        closeBridgeSpy.unregister = 0;
+    });
+
+    it("does not unregister the handler on dialog open or Cancel and keeps it through the close sync", async () => {
+        const fake = createFakeAdapter();
+        mockedCreateAdapter.mockResolvedValue(fake.adapter);
+        let releaseClose: (() => void) | null = null;
+        const data = new InMemoryDataAccess(makeAppState(), {
+            onSync: (options) => {
+                if (options.reason !== "close") return undefined;
+                return new Promise<void>((resolve) => {
+                    releaseClose = resolve;
+                });
+            },
+        });
+        const settle = async () => {
+            await act(async () => {
+                for (let turn = 0; turn < 10; turn += 1) await Promise.resolve();
+            });
+        };
+        render(
+            <TauriCloseProvider>
+                <DataProvider dataAccess={data}>
+                    <SyncProvider ownerId="owner-1">{null}</SyncProvider>
+                </DataProvider>
+            </TauriCloseProvider>,
+        );
+        await settle();
+        await waitFor(() => expect(fake.log).toContain("listen"));
+        expect(closeBridgeSpy.register).toBe(1);
+
+        // Opening the dialog must not churn the registration.
+        await act(async () => {
+            await data.createTask("Pending", 1);
+        });
+        await act(async () => fake.fire());
+        expect(screen.getByRole("dialog")).toBeInTheDocument();
+        expect(closeBridgeSpy.unregister).toBe(0);
+
+        // The dialog stays open (and the handler registered) while the close
+        // sync is in flight.
+        await act(async () => {
+            screen.getByText("Sync and exit").click();
+            await Promise.resolve();
+        });
+        expect(data.syncCalls.some((call) => call.reason === "close")).toBe(true);
+        expect(screen.getByRole("dialog")).toBeInTheDocument();
+        expect(screen.getByText("Sync and exit")).toBeDisabled();
+        expect(closeBridgeSpy.unregister).toBe(0);
+
+        await act(async () => {
+            releaseClose?.();
+            for (let turn = 0; turn < 10; turn += 1) await Promise.resolve();
+        });
+        await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+        expect(fake.log).toContain("approve");
+        expect(closeBridgeSpy.unregister).toBe(0);
+
+        // Cancel is the other dialog transition; it must not churn either.
+        await act(async () => {
+            await data.createTask("Pending again", 1);
+        });
+        await act(async () => fake.fire());
+        expect(screen.getByRole("dialog")).toBeInTheDocument();
+        await act(async () => screen.getByText("Cancel").click());
+        expect(screen.queryByRole("dialog")).toBeNull();
+        expect(closeBridgeSpy.unregister).toBe(0);
+        expect(closeBridgeSpy.register).toBe(1);
     });
 });

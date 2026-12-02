@@ -94,9 +94,23 @@ async function syncOnce(page: Page): Promise<void> {
     await expect(page.getByTestId("sync-status")).toHaveText(/Synced|Ready/);
 }
 
+/**
+ * Counts the uploads this Surface makes. Each push plan goes through the
+ * `apply_staged_sync` RPC, so a growing count proves an extra sync ran.
+ */
+function countSyncRpc(page: Page): { count: number } {
+    const counter = { count: 0 };
+    page.on("request", (request) => {
+        if (request.method() !== "POST") return;
+        if (!request.url().includes("/rpc/apply_staged_sync")) return;
+        counter.count += 1;
+    });
+    return counter;
+}
+
 test.describe("two Surfaces editing one Task", () => {
     test("both field edits survive and neither Surface keeps a Pending item", async ({ browser }) => {
-        test.setTimeout(120_000);
+        test.setTimeout(180_000);
         const fixture = sharedTaskFixture();
         const app = await openApp(browser, fixture.seed, fixture.pm);
         let second: Awaited<ReturnType<typeof openSecondSurface>> | null = null;
@@ -104,6 +118,10 @@ test.describe("two Surfaces editing one Task", () => {
             second = await openSecondSurface(browser, app);
             const pageA = app.page;
             const pageB = second.page;
+            // Every push plan goes through the `apply_staged_sync` RPC, so a
+            // growing count proves an extra sync ran.
+            const syncRequestsA = countSyncRpc(pageA);
+            const syncRequestsB = countSyncRpc(pageB);
 
             await Promise.all([pageA.goto("/"), pageB.goto("/")]);
             await expect(pageA.getByText("Shared task (0/4)")).toBeVisible();
@@ -182,6 +200,19 @@ test.describe("two Surfaces editing one Task", () => {
                 await expect(page.getByText(/Sync failed/i)).toHaveCount(0);
                 await expect(page.getByText(/couldn't sync/i)).toHaveCount(0);
             }
+
+            // Quiet after the explicit presses: a 35 s window crosses the 30 s
+            // after-edit wait, so a stray automatic sync would show up here.
+            const syncedA = syncRequestsA.count;
+            const syncedB = syncRequestsB.count;
+            // The surfaces pushed during this test, so the counter is live and
+            // the no-growth assertions below are not vacuous.
+            expect(syncedA + syncedB).toBeGreaterThan(0);
+            await pageA.waitForTimeout(35_000);
+            await expect(aBadge).toHaveCount(0);
+            await expect(pageB.getByTestId("pending-badge")).toHaveCount(0);
+            expect(syncRequestsA.count).toBe(syncedA);
+            expect(syncRequestsB.count).toBe(syncedB);
 
             // The task row itself carries both edited fields.
             const state = await backendState(app);
