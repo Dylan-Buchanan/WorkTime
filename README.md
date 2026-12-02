@@ -18,7 +18,7 @@ If `pnpm dev` is slow to become usable, especially the first run after an instal
 
 ## Updating
 
-Run `pnpm install` to make sure dependencies are up to date, then use the commands below. The explicit `run` is required: pnpm 9 forwards bare `pnpm version` to npm's built-in version command instead of this project script.
+Run `pnpm install` to make sure dependencies are up to date, then use the commands below. The explicit `run` is required: bare `pnpm version` invokes pnpm's own version-bump command instead of this project script.
 
 ```powershell
 pnpm run version patch git
