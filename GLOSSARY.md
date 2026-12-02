@@ -325,7 +325,7 @@ An edit saved on one **Surface** that has not yet reached the account's shared d
 _Avoid_: Local change, unsynced change, dirty row
 
 **Pending item**:
-One record that holds at least one **Staged change**. The sync bar counts pending items, so several edits to one **Task** count once.
+One record that holds at least one **Staged change**. The sync bar counts pending items, so several edits to one **Task** count once. A finished **Work period** the server hasn't confirmed counts as one until it does; a pending full wipe counts as one, plus each record it carries.
 _Avoid_: Pending change, unsynced item
 
 **Auto-sync**:
@@ -337,5 +337,5 @@ The copy of each record as it stood after the last successful sync on this **Sur
 _Avoid_: Baseline, snapshot
 
 **Edit time**:
-When a record was last edited on any **Surface**. When two **Surfaces** edit the same record, the later edit time wins.
+When a record was last edited on any **Surface**. When two **Surfaces** edit the same record, the later edit time wins. Edit times are stored in one canonical UTC form and compared as moments, never as text.
 _Avoid_: Stamp, updated_at, timestamp

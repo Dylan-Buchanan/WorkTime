@@ -4,8 +4,8 @@ Written by workfiles.py. Do not edit. One line per ID ever issued.
 Format: `ID | title | parent | state`. State is open, closed, dropped, or rescaled.
 Recover a closed or dropped file: `git show <sha>:<path>` (the part after @).
 
-S-001 | Sync reliability | none | open
-F-001 | Uploads that never stall or quietly lose edits | S-001 | open
-F-002 | A Pending item count you can trust | S-001 | open
-F-003 | Lists save only what changed | S-001 | open
-F-004 | Auto-sync that actually runs | S-001 | open
+S-001 | Sync reliability | none | closed 2026-12-02 @c79fe8c:docs/work/segments/S-001-sync-reliability.md
+F-001 | Uploads that never stall or quietly lose edits | S-001 | closed 2026-12-02 @c79fe8c:docs/work/features/F-001-uploads-never-stall.md
+F-002 | A Pending item count you can trust | S-001 | closed 2026-12-02 @c79fe8c:docs/work/features/F-002-pending-count-you-can-trust.md
+F-003 | Lists save only what changed | S-001 | closed 2026-12-02 @c79fe8c:docs/work/features/F-003-lists-save-only-what-changed.md
+F-004 | Auto-sync that actually runs | S-001 | closed 2026-12-02 @c79fe8c:docs/work/features/F-004-auto-sync-that-runs.md
