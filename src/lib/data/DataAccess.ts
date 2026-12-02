@@ -3,6 +3,8 @@ import type { GoalTracker, Goal, GoalCheckIn } from "../../state/types";
 import type { EngineResult } from "../engine";
 import type { DeferredFinalizeOutcome } from "../engine/pendingFinalize";
 import type { Todo, TodoCompletion } from "../todos";
+import type { UnsyncedRecord } from "./sync/types";
+import type { UnsyncedItem } from "./sync/unsyncedLabels";
 import type {
     ActiveTimer,
     AppStateData,
@@ -39,6 +41,13 @@ export interface SyncResult {
     pmState: SyncedPMState | null;
     pendingCount: number;
     initialized: boolean;
+    /**
+     * Records the last push sent but the server refused with an error. They
+     * stay Pending items and are retried on every sync. Records the server
+     * rejected as older are not listed: the next sync merges them field by
+     * field. Empty when nothing failed (or nothing was pushed).
+     */
+    unsynced: UnsyncedRecord[];
 }
 
 /**
@@ -166,6 +175,12 @@ export interface DataAccess {
     savePetNotableEvents(events: PetNotableEvent[]): Promise<void>;
     loadPetNotableEvents(): Promise<PetNotableEvent[]>;
     sync(options: SyncOptions): Promise<SyncResult>;
+    /**
+     * Turns the last sync's unsent records into the sync bar's display items:
+     * a name taken from the staged record (or its Last-synced copy for a
+     * deletion) plus a plain reason sentence.
+     */
+    describeUnsynced(records: UnsyncedRecord[]): UnsyncedItem[];
     discardPendingChanges(): Promise<void>;
     pendingCount(): number;
     isInitialized(): boolean;

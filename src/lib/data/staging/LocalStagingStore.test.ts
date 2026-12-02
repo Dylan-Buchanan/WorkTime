@@ -840,6 +840,38 @@ describe("LocalStagingStore", () => {
         expect(store.pendingCount(OWNER_A)).toBe(7);
     });
 
+    it("does not count a task whose completed Work period credit only differs at single precision", async () => {
+        const store = new LocalStagingStore(window.localStorage);
+        const baseline = makeBaseline({
+            tasks: {
+                t1: {
+                    value: { ...BASE_TASK, completed_pomodoros: 0.3 },
+                    updatedAt: "2026-01-01T00:00:00.000Z",
+                },
+            },
+        });
+        await store.update(OWNER_A, (current) => ({
+            ...current,
+            initialized: true,
+            state: makeAppState({
+                tasks: { t1: { ...BASE_TASK, completed_pomodoros: 0.1 + 0.2 } },
+                logs: [{ ...BASE_LOG }],
+                settings: { ...(baseline.settings.value ?? makeAppState().settings) },
+            }),
+            settingsUpdatedAt: baseline.settings.updatedAt,
+            timerUpdatedAt: baseline.timerState.updatedAt,
+            lastSynced: baseline,
+        }));
+        expect(store.pendingCount(OWNER_A)).toBe(0);
+
+        // A credit change that differs at single precision is still a Staged change.
+        await store.update(OWNER_A, (current) => ({
+            ...current,
+            state: { ...current.state, tasks: { t1: { ...BASE_TASK, completed_pomodoros: 1.5 } } },
+        }));
+        expect(store.pendingCount(OWNER_A)).toBe(1);
+    });
+
     it("counts a full wipe as one scoped change plus PM and each habit/completion delta", async () => {
         const store = new LocalStagingStore(window.localStorage);
         const baseline = makeBaseline({

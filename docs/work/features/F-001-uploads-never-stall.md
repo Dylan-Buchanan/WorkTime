@@ -15,13 +15,13 @@ Tracking issue: #231 (`docs/issues/issue-231.md`). This feature's implementation
 
 ## How It Works
 
-Pressing Sync data, or any **Auto-sync**, always sends every **Staged change** it can. A record that differs from its **Last-synced copy** but has no **Edit time** is sent with the sync's time as its **Edit time** (ADR-0002). A difference that is only a rounding artifact in fractional **Work period** credit counts as no change (ADR-0001). If one record still can't be sent, the others go anyway, and that record stays a **Pending item** with a named warning. When another **Surface** has a newer edit to the same record, the two are merged field by field. The local edit is never silently dropped.
+Pressing Sync data, or any **Auto-sync**, always sends every **Staged change** it can. A record that differs from its **Last-synced copy** but has no **Edit time** is sent with the sync's time as its **Edit time** (ADR-0002). A difference that is only a rounding artifact in fractional **Work period** credit counts as no change (ADR-0001). If one record still can't be sent, the others go anyway, and that record stays a **Pending item** with a named warning. When another **Surface** has a newer edit to the same record row, the two are merged field by field. The local edit is never silently dropped. **Settings**, the **Timer** state and the **Project Manager** document are whole-value: the newer copy wins.
 
 ## User Flows
 
 1. **Ordinary day.** Complete several fractional **Work periods** and edit some **Tasks**, then sync. The sync finishes, the bar shows "Synced", and the badge is 0. The next sync sends nothing.
 2. **A record the server refuses.** One record breaks a database rule. The other records sync, and the bar shows "1 item couldn't sync: Task 'Write report'" with **Details** giving the reason. Every later sync retries that record until it goes through or is discarded.
-3. **Two Surfaces, one record.** The desktop app changes a **Task**'s name while the browser app changes its **Estimate**. After both have synced, both changes appear everywhere, and neither **Surface** shows a **Pending item**.
+3. **Two Surfaces, one record.** The desktop app changes a **Task**'s name while the browser app changes its **Estimate**. After both have synced, both changes appear everywhere. The **Surface** that saved last shows no **Pending item**. The other may briefly show one **Pending item** until its next sync, because its **Project Manager** title is re-derived from the **Task** after it adopts the other **Surface**'s newer **Project Manager** document (D2).
 
 ## Acceptance Criteria
 
@@ -31,25 +31,26 @@ Pressing Sync data, or any **Auto-sync**, always sends every **Staged change** i
 - AC-4: After the migration, fractional `completed_pomodoros` and `duration_minutes` values come back from the server exactly as they were sent.
 - AC-5: A record the server refuses doesn't stop the rest of the sync. It stays a **Pending item**, appears in the named "couldn't sync" warning with a reason, and is retried on every sync.
 - AC-6: A record whose server copy has an unreadable **Edit time** is skipped and named in the warning. Every other record syncs.
-- AC-7: When the server already has a newer edit, the local **Staged change** isn't recorded as sent. The next sync merges the two field by field, and no local edit is silently lost. No message is shown.
+- AC-7: When the server already has a newer edit to a record row (**Task**, **Habit**, **To-do**, **Goal**, **Pet**, **Energy rating** and the other record types), the local **Staged change** isn't recorded as sent. The next sync merges the two field by field, and no local edit is silently lost. **Settings**, the **Timer** state and the **Project Manager** document are whole-value: when another **Surface** saved a newer copy, the newer copy wins and replaces the whole local copy. No message is shown.
 - AC-8: After a timer completion, the **Last-synced copy** of the **Task**, the timer state and the Work period log match what the server stored. The next sync raises no error and shows no phantom **Pending item**.
 - AC-9: A Playwright e2e test covers User Flow 3.
 - AC-10: Existing behavior is unchanged for deletions, the completion journal and its conflict check, full wipe staying all-or-nothing, the "cannot build a push plan before bootstrap" guard, and checks that apply to the whole upload (e.g. missing login).
 
 ## Edge Cases
 
-- Another **Surface** edited the same record: fields merge one by one. Different fields both survive; the same field goes to the later **Edit time**. No message is shown.
+- Another **Surface** edited the same record row: fields merge one by one. Different fields both survive; the same field goes to the later **Edit time**. No message is shown. **Settings**, the **Timer** state and the **Project Manager** document are whole-value instead: the newer copy wins.
 - A record keeps failing: it is retried on every sync with no limit. The warning stays until it goes through or the user discards it with Delete Changes. It is never given up on silently.
 
 ## UI and Behavior Details
 
 - Records that can't be sent show amber, non-error text in the sync bar: "1 item couldn't sync: Task 'Write report'", or "3 items couldn't sync" for more than one. A **Details** link opens a short list of each item with a plain reason.
 - Everything else in that sync shows as synced. The badge still counts the records that failed.
-- Verification includes a Playwright e2e test against local Supabase: two browser contexts signed in as the same owner edit different fields of the same **Task**. Both edits must survive, and neither ends up with a phantom **Pending item**.
+- Verification includes a Playwright e2e test against local Supabase: two browser contexts signed in as the same owner edit different fields of the same **Task**. Both edits must survive. The **Surface** that saved last ends with no **Pending item**; the other may briefly show one until its next sync, because its **Project Manager** title is re-derived after it adopts the newer **Project Manager** document (D2). The test asserts that known item instead of draining it silently.
 
 ## Out of Scope
 
 - **Pending item** count accuracy beyond #231's phantom rows (F-B in S-001), list saves (F-C), and **Auto-sync** triggers and retries (F-D).
+- Per-task **Project Manager** merge (follow-up).
 
 ## Decisions
 
@@ -59,6 +60,8 @@ Pressing Sync data, or any **Auto-sync**, always sends every **Staged change** i
 - No compatibility with older installed desktop apps is needed. The owner is the only desktop user and updates after production deploys. Database functions may change signatures freely.
 - The database's upload function saves each record on its own and reports two lists: rejected as older (no warning; field-merged next sync) and failed (named warning). Only accepted records advance the **Last-synced copy**. Checks on the whole upload still fail the sync.
 - Warning names: the record's own name; derived names for logs, completions and deletions (deletions are named from the **Last-synced copy**); fixed labels for Settings, Timer and Project Manager.
+- User decision (D1): the field-by-field merge covers record rows only. **Settings**, the **Timer** state and the **Project Manager** document stay whole-value last-write-wins, so when another **Surface** saved a newer copy, the newer copy wins. A per-task **Project Manager** merge is a follow-up, not part of F-001.
+- User decision (D2): after two **Surfaces** edit the same **Task**, the first **Surface** may briefly show one **Pending item** until its next sync. Its **Project Manager** title is re-derived from the **Task** after it adopts the other **Surface**'s newer **Project Manager** document. This is accepted known behavior, and the e2e test asserts it openly.
 
 ## Issues
 

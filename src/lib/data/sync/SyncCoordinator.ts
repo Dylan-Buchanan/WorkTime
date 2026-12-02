@@ -2,8 +2,8 @@ import { DataAccessAuthError, DataAccessJwtTimingError } from "../DataAccess";
 import type { SyncExecutor, SyncOptions, SyncResult } from "../DataAccess";
 import type { LocalStagingStore } from "../staging/LocalStagingStore";
 import type { PendingTimerCompletion, StagedOwnerRecord, SyncSnapshot } from "../staging/types";
-import type { PushPlan, SyncRemote } from "./types";
-import { buildPushPlan, commitAcknowledgedPush, mergePulledSnapshot, timestampMs } from "./merge";
+import type { PushPlan, SyncRemote, UnsyncedRecord } from "./types";
+import { buildPushPlan, commitAcknowledgedPush, mergePulledSnapshot, timestampMs, withoutRejected } from "./merge";
 import { applyCompletionLoser, applyCompletionWinner } from "./timerCompletions";
 
 function clone<T>(value: T): T {
@@ -12,6 +12,19 @@ function clone<T>(value: T): T {
 
 const JWT_TIMING_RETRY_DELAYS_MS = [2_000, 5_000] as const;
 const wait = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+
+/** Keeps the first occurrence of each `entity`/`id` pair. */
+function dedupeUnsynced(records: UnsyncedRecord[]): UnsyncedRecord[] {
+    const seen = new Set<string>();
+    const unique: UnsyncedRecord[] = [];
+    for (const record of records) {
+        const key = `${record.entity}\u0000${record.id}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        unique.push(record);
+    }
+    return unique;
+}
 
 /** True when a push plan carries at least one entity/marker to apply. */
 export function isPlanNonEmpty(plan: PushPlan): boolean {
@@ -262,15 +275,20 @@ export class SyncCoordinator implements SyncExecutor {
     }
 
     private async syncOnce(): Promise<SyncResult> {
+        // Records whose server Edit time cannot be parsed are skipped by every
+        // merge in this sync; the final result reports them once each.
+        const skipped: UnsyncedRecord[] = [];
         // 1. Pull first. A failed initial pull leaves `initialized` untouched and
         //    no remote write method is ever reached.
         const pulled = await this.remote.pull(this.ownerId);
 
         // 2. Merge the pull into the latest stored revision and persist the real
         //    baseline. The merge always advances `initialized` to true.
-        await this.store.update(this.ownerId, (current) =>
-            mergePulledSnapshot(current, pulled, this.now()).record,
-        );
+        await this.store.update(this.ownerId, (current) => {
+            const merged = mergePulledSnapshot(current, pulled, this.now());
+            skipped.push(...merged.skipped);
+            return merged.record;
+        });
 
         // 3. Resolve pending completion entries chronologically. Each entry may
         //    install a local-only generation only when the local timer LWW wins,
@@ -282,7 +300,7 @@ export class SyncCoordinator implements SyncExecutor {
         let completionError: unknown = null;
         for (const entry of entries) {
             try {
-                await this.resolveCompletion(entry);
+                await this.resolveCompletion(entry, skipped);
             } catch (error) {
                 // Auth failures still need the outer refresh/retry path. Other
                 // completion failures leave the journal entry intact, but must
@@ -296,33 +314,41 @@ export class SyncCoordinator implements SyncExecutor {
         //    delta. completionMask excludes unresolved completion-owned
         //    entities from this plan, so unrelated settings/PM/task changes can
         //    safely move forward while a completion journal entry is retried.
+        //    The server saves each record on its own; only the records it
+        //    accepted are recorded as uploaded. Records rejected as older or
+        //    failed keep their Last-synced copy and Edit time, so they stay
+        //    Pending items and are retried (and field-merged) next sync.
         const latest = this.store.read(this.ownerId);
-        const plan = buildPushPlan(latest);
+        const plan = buildPushPlan(latest, this.now());
+        let pushFailed: UnsyncedRecord[] = [];
         if (isPlanNonEmpty(plan)) {
-            await this.remote.push(this.ownerId, plan);
+            const outcome = await this.remote.push(this.ownerId, plan);
+            const accepted = withoutRejected(plan, outcome);
+            pushFailed = outcome.failed.map(({ entity, id, reason }) => ({ entity, id, reason }));
             await this.store.update(this.ownerId, (current) => {
                 // A storage clear during the push replaces the record; the
                 // fresh record has no baseline and must never be treated as
                 // the acknowledged owner of this push.
                 if (current.lastSynced === null) return current;
-                return commitAcknowledgedPush(current, plan, pushedSnapshotFromPlan(current, plan));
+                return commitAcknowledgedPush(current, accepted, pushedSnapshotFromPlan(current, accepted));
             });
         }
 
         // 5. Return the final local state, PM slice, pending count, and
-        //    initialized flag.
+        //    initialized flag plus every record the sync could not send.
         const final = this.store.read(this.ownerId);
         const result = {
             state: clone(final.state),
             pmState: clone(final.pmState),
             pendingCount: this.store.pendingCount(this.ownerId),
             initialized: final.initialized,
+            unsynced: dedupeUnsynced([...skipped, ...pushFailed]),
         };
         if (completionError) throw completionError;
         return result;
     }
 
-    private async resolveCompletion(entry: PendingTimerCompletion): Promise<void> {
+    private async resolveCompletion(entry: PendingTimerCompletion, skipped: UnsyncedRecord[]): Promise<void> {
         if (entry.localOnlyGeneration && this.localTimerLwwWins(entry)) {
             // The install decision may rest on an empty timer baseline (the last
             // pull observed no timer row). A concurrent tab could have started a
@@ -332,9 +358,11 @@ export class SyncCoordinator implements SyncExecutor {
             if (baselineTimerUpdatedAt === null) {
                 const now = this.now();
                 const recheck = await this.remote.pull(this.ownerId);
-                await this.store.update(this.ownerId, (current) =>
-                    mergePulledSnapshot(current, recheck, now).record,
-                );
+                await this.store.update(this.ownerId, (current) => {
+                    const merged = mergePulledSnapshot(current, recheck, now);
+                    skipped.push(...merged.skipped);
+                    return merged.record;
+                });
             }
             if (this.localTimerLwwWins(entry)) {
                 await this.remote.installTimerGeneration(this.ownerId, entry);
@@ -345,15 +373,21 @@ export class SyncCoordinator implements SyncExecutor {
 
         // Pull again before applying the winner/loser reconciliation so the
         // reconciliation observes the server state produced by the CAS attempt.
+        // Capture the sanitized snapshot the merge actually used: an unreadable
+        // server Edit time must never be copied into the baseline.
         const now = this.now();
         const freshPull = await this.remote.pull(this.ownerId);
-        await this.store.update(this.ownerId, (current) =>
-            mergePulledSnapshot(current, freshPull, now).record,
-        );
+        let completionBaseline = freshPull;
+        await this.store.update(this.ownerId, (current) => {
+            const merged = mergePulledSnapshot(current, freshPull, now);
+            skipped.push(...merged.skipped);
+            completionBaseline = merged.remoteBaseline;
+            return merged.record;
+        });
         await this.store.update(this.ownerId, (current) =>
             applied
-                ? applyCompletionWinner(current, entry)
-                : applyCompletionLoser(current, entry, freshPull, now),
+                ? applyCompletionWinner(current, entry, completionBaseline)
+                : applyCompletionLoser(current, entry, completionBaseline, now),
         );
     }
 
@@ -377,6 +411,8 @@ export class SyncCoordinator implements SyncExecutor {
             pmState: clone(record.pmState),
             pendingCount: this.store.pendingCount(this.ownerId),
             initialized: record.initialized,
+            // A failed attempt reports no per-record outcome.
+            unsynced: [],
         };
     }
 }

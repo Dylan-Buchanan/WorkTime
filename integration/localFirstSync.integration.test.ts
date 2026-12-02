@@ -14,6 +14,7 @@ import { createLocalUser, type LocalUser } from "../tests/supabase/localSupabase
 const TASK_A = "00000000-0000-4000-8000-300000000001";
 const TASK_B = "00000000-0000-4000-8000-300000000002";
 const TASK_C = "00000000-0000-4000-8000-300000000003";
+const TASK_D = "00000000-0000-4000-8000-300000000030";
 const LOG_ID = "00000000-0000-4000-8000-300000000004";
 const LOG_ID_OLD = "00000000-0000-4000-8000-300000000005";
 const HABIT_A = "00000000-0000-4000-8000-300000000010";
@@ -223,6 +224,25 @@ describe("local-first staged sync transport", () => {
         expect((await other.client.from("settings").select("owner_id")).data).toHaveLength(0);
         expect((await other.client.from("timer_state").select("owner_id")).data).toHaveLength(0);
         expect((await other.client.from("pm_state").select("owner_id")).data).toHaveLength(0);
+    });
+
+    it("round-trips fractional Work period credit through apply_staged_sync at full precision", async () => {
+        const owner = track(await createLocalUser());
+        const data = remote(owner);
+        const credit = 0.1 + 0.2;
+
+        await data.push(owner.userId, {
+            ...emptyPlan(),
+            taskUpserts: [{
+                value: { ...task(TASK_D, "Fractional credit"), completed_pomodoros: credit },
+                updatedAt: T0,
+            }],
+        });
+
+        const row = await owner.client.from("tasks").select("completed_pomodoros").eq("id", TASK_D).single();
+        expect(row.error).toBeNull();
+        expect(row.data!.completed_pomodoros).toBe(credit);
+        expect((await data.pull(owner.userId)).tasks[TASK_D].value.completed_pomodoros).toBe(credit);
     });
 
     it("rejects stale task and singleton upserts when a newer server row exists", async () => {
@@ -657,6 +677,214 @@ describe("local-first staged sync transport", () => {
             p_full_wipe: false,
         });
         expect(response.error).not.toBeNull();
+    });
+});
+
+
+describe("per-record staged sync outcome", () => {
+    const uuid = () => crypto.randomUUID();
+    const TRACKER_CADENCE = { kind: "every-n-weeks", weekday: 0, intervalWeeks: 2 } as const;
+
+    /** Every apply_staged_sync argument, null, for raw RPC calls. */
+    function nullArgs(): Record<string, unknown> {
+        const names = [
+            "task_upserts", "task_tombstones", "log_upserts", "log_tombstones", "habit_upserts", "habit_tombstones",
+            "habit_completion_upserts", "habit_completion_tombstones", "todo_upserts", "todo_tombstones",
+            "todo_completion_upserts", "todo_completion_tombstones", "pet_activity_upserts", "pet_activity_tombstones",
+            "pet_profile_upsert", "pet_profile_tombstone", "pet_schedule_upserts", "pet_schedule_tombstones",
+            "pet_nap_upserts", "pet_nap_tombstones", "pet_weight_upserts", "pet_weight_tombstones",
+            "pet_training_skill_upserts", "pet_training_skill_tombstones", "pet_fixation_upserts", "pet_fixation_tombstones",
+            "pet_notable_event_upserts", "pet_notable_event_tombstones", "settings_data", "settings_updated_at",
+            "timer_data", "timer_updated_at", "pm_data", "pm_updated_at", "goal_tracker_upserts", "goal_tracker_tombstones",
+            "goal_upserts", "goal_tombstones", "goal_check_in_upserts", "goal_check_in_tombstones", "energy_upserts",
+        ];
+        return { ...Object.fromEntries(names.map((name) => [`p_${name}`, null])), p_timer_new_generation: false, p_full_wipe: false };
+    }
+
+    it("returns empty outcome lists from the raw RPC when every record is accepted", async () => {
+        const owner = track(await createLocalUser());
+        const id = uuid();
+        const response = await owner.client.rpc("apply_staged_sync", {
+            ...nullArgs(),
+            p_task_upserts: [{ ...task(id, "Accepted"), updated_at: T0 }],
+        });
+        expect(response.error).toBeNull();
+        expect(response.data).toEqual({ rejected_older: [], failed: [] });
+    });
+
+    it("stores the valid rows of other types and lists only the constraint-violating row as failed", async () => {
+        const owner = track(await createLocalUser());
+        const data = remote(owner);
+        const taskId = uuid(); const habitId = uuid(); const todoId = uuid(); const logId = uuid();
+        const tracker = createGoalTracker({ name: "Work", cadence: TRACKER_CADENCE, cadenceAnchorAt: "2026-01-04" }, new Date(T0), uuid());
+        // A blank title violates goals_title_check.
+        const blankGoal = { ...createGoal({ trackerId: tracker.id, title: "Ship" }, new Date(T0), uuid()), title: "   " };
+        const pm = { projects: {}, tasks: {}, meta: { initializedAt: T0 } };
+
+        const outcome = await data.push(owner.userId, {
+            ...emptyPlan(),
+            taskUpserts: [{ value: task(taskId, "Valid task"), updatedAt: T0 }],
+            logUpserts: [{ ...log(logId), task_id: taskId }],
+            habitUpserts: [{ value: habit(habitId, "Valid habit"), updatedAt: T0 }],
+            todoUpserts: [{ value: todo(todoId, "Valid todo"), updatedAt: T0 }],
+            goalTrackerUpserts: [{ value: tracker, updatedAt: T0 }],
+            goalUpserts: [{ value: blankGoal, updatedAt: T0 }],
+            settings: { value: { ...DEFAULT_SETTINGS }, updatedAt: T0 },
+            pmState: { value: pm, updatedAt: T0 },
+        });
+
+        expect(outcome).toEqual({
+            rejectedOlder: [],
+            failed: [{ entity: "goalUpserts", id: blankGoal.id, reason: "check_violation" }],
+        });
+        const pulled = await data.pull(owner.userId);
+        expect(pulled.tasks[taskId].value.name).toBe("Valid task");
+        expect(pulled.logs[logId]).toBeDefined();
+        expect(pulled.habits[habitId].value.name).toBe("Valid habit");
+        expect(pulled.todos[todoId].value.title).toBe("Valid todo");
+        expect(pulled.goalTrackers[tracker.id]).toBeDefined();
+        expect(pulled.goals[blankGoal.id]).toBeUndefined();
+        expect(pulled.settings.value).toMatchObject({ work_minutes: 25 });
+        expect(pulled.pmState.value).toEqual(pm);
+    });
+
+    it("maps a bad cast to invalid_value and a missing parent to foreign_key_violation", async () => {
+        const owner = track(await createLocalUser());
+        const good = uuid();
+        const response = await owner.client.rpc("apply_staged_sync", {
+            ...nullArgs(),
+            p_task_upserts: [{ ...task(good, "Good"), updated_at: T0 }, { ...task("not-a-uuid", "Bad"), updated_at: T0 }],
+            p_goal_upserts: [{ id: uuid(), tracker_id: uuid(), title: "Orphan", notes: "", project_link_mode: "inherit", project_id: null, metric: null, lifecycle: "active", achieved_at: null, dropped_at: null, sort_order: 0, created_at: T0, updated_at: T0 }],
+        });
+        expect(response.error).toBeNull();
+        expect(response.data.rejected_older).toEqual([]);
+        expect(response.data.failed).toEqual([
+            { entity: "tasks", id: "not-a-uuid", reason: "invalid_value" },
+            { entity: "goals", id: expect.any(String), reason: "foreign_key_violation" },
+        ]);
+        expect((await owner.client.from("tasks").select("id")).data).toEqual([{ id: good }]);
+    });
+
+    it("lists an upsert older than the stored row as rejected_older and leaves the stored row unchanged", async () => {
+        const owner = track(await createLocalUser());
+        const data = remote(owner);
+        const taskId = uuid(); const habitId = uuid();
+        await data.push(owner.userId, {
+            ...emptyPlan(),
+            taskUpserts: [{ value: task(taskId, "Newer"), updatedAt: LATER }],
+            habitUpserts: [{ value: habit(habitId, "Newer habit", LATER), updatedAt: LATER }],
+            settings: { value: { ...DEFAULT_SETTINGS, work_minutes: 30 }, updatedAt: LATER },
+        });
+
+        const outcome = await data.push(owner.userId, {
+            ...emptyPlan(),
+            taskUpserts: [{ value: task(taskId, "Older"), updatedAt: T0 }],
+            habitUpserts: [{ value: habit(habitId, "Equal stamp habit", LATER), updatedAt: LATER }],
+            settings: { value: { ...DEFAULT_SETTINGS }, updatedAt: T0 },
+        });
+
+        expect(outcome).toEqual({
+            rejectedOlder: [
+                { entity: "taskUpserts", id: taskId },
+                { entity: "settings", id: owner.userId },
+                { entity: "habitUpserts", id: habitId },
+            ],
+            failed: [],
+        });
+        const pulled = await data.pull(owner.userId);
+        expect(pulled.tasks[taskId].value.name).toBe("Newer");
+        expect(Date.parse(pulled.tasks[taskId].updatedAt)).toBe(Date.parse(LATER));
+        expect(pulled.habits[habitId].value.name).toBe("Newer habit");
+        expect(pulled.settings.value).toMatchObject({ work_minutes: 30 });
+    });
+
+    it("lists a tombstone older than the stored row as rejected_older and accepts one whose row is already gone", async () => {
+        const owner = track(await createLocalUser());
+        const data = remote(owner);
+        const kept = uuid(); const gone = uuid(); const todoId = uuid();
+        await data.push(owner.userId, {
+            ...emptyPlan(),
+            taskUpserts: [{ value: task(kept, "Edited later"), updatedAt: LATER }],
+            todoUpserts: [{ value: todo(todoId, "Edited later", LATER), updatedAt: LATER }],
+        });
+
+        const outcome = await data.push(owner.userId, {
+            ...emptyPlan(),
+            taskTombstones: [{ id: kept, deletedAt: T0 }, { id: gone, deletedAt: T0 }],
+            todoTombstones: [{ id: todoId, deletedAt: T0 }],
+        });
+
+        expect(outcome).toEqual({
+            rejectedOlder: [{ entity: "taskTombstones", id: kept }, { entity: "todoTombstones", id: todoId }],
+            failed: [],
+        });
+        const pulled = await data.pull(owner.userId);
+        expect(pulled.tasks[kept].value.name).toBe("Edited later");
+        expect(pulled.todos[todoId]).toBeDefined();
+    });
+
+    it("fails a whole full-wipe batch with a bad row and changes nothing", async () => {
+        const owner = track(await createLocalUser());
+        const data = remote(owner);
+        const taskId = uuid(); const habitId = uuid();
+        await data.push(owner.userId, {
+            ...emptyPlan(),
+            taskUpserts: [{ value: task(taskId, "Survives"), updatedAt: T0 }],
+            settings: { value: { ...DEFAULT_SETTINGS, work_minutes: 40 }, updatedAt: T0 },
+            timerState: { value: { active_task: taskId, current_cycle_pomodoros: 1, timer: null }, updatedAt: T0, newGeneration: false },
+        });
+        const before = await data.pull(owner.userId);
+        const tracker = createGoalTracker({ name: "Work", cadence: TRACKER_CADENCE, cadenceAnchorAt: "2026-01-04" }, new Date(T0), uuid());
+        const blankGoal = { ...createGoal({ trackerId: tracker.id, title: "Ship" }, new Date(T0), uuid()), title: "" };
+
+        await expect(data.push(owner.userId, {
+            ...emptyPlan(),
+            fullWipe: true,
+            settings: { value: { ...DEFAULT_SETTINGS }, updatedAt: LATER },
+            timerState: { value: { active_task: null, current_cycle_pomodoros: 0, timer: null }, updatedAt: LATER, newGeneration: true },
+            habitUpserts: [{ value: habit(habitId, "Rides the wipe"), updatedAt: LATER }],
+            goalTrackerUpserts: [{ value: tracker, updatedAt: LATER }],
+            goalUpserts: [{ value: blankGoal, updatedAt: LATER }],
+        })).rejects.toThrow(/goals_title_check/);
+
+        const after = await data.pull(owner.userId);
+        expect(after.tasks).toEqual(before.tasks);
+        expect(after.settings).toEqual(before.settings);
+        expect(after.timerState).toEqual(before.timerState);
+        expect(after.habits).toEqual({});
+        expect(after.goalTrackers).toEqual({});
+    });
+
+    it("still fails the whole call without a session owner", async () => {
+        const owner = track(await createLocalUser());
+        const taskId = uuid();
+        // The service role is allowed to execute the RPC but has no auth.uid().
+        const response = await owner.admin.rpc("apply_staged_sync", {
+            ...nullArgs(),
+            p_task_upserts: [{ ...task(taskId, "Ownerless"), updated_at: T0 }],
+        });
+        expect(response.error?.message).toMatch(/AUTH_OWNER_REQUIRED/);
+        expect((await owner.admin.from("tasks").select("id").eq("id", taskId)).data).toEqual([]);
+
+        // The transport refuses before calling the RPC when signed out.
+        await owner.client.auth.signOut();
+        await expect(remote(owner).push(owner.userId, {
+            ...emptyPlan(), taskUpserts: [{ value: task(taskId, "Ownerless"), updatedAt: T0 }],
+        })).rejects.toMatchObject({ name: "DataAccessAuthError" });
+        expect((await owner.admin.from("tasks").select("id").eq("id", taskId)).data).toEqual([]);
+    });
+
+    it("keeps the remaining whole-upload checks fatal", async () => {
+        const owner = track(await createLocalUser());
+        const taskId = uuid();
+        const withTask = { ...nullArgs(), p_task_upserts: [{ ...task(taskId, "Rolled back"), updated_at: T0 }] };
+        const wipe = await owner.client.rpc("apply_staged_sync", { ...withTask, p_full_wipe: true, p_timer_data: { active_task: null, current_cycle_pomodoros: 0, timer: null } });
+        expect(wipe.error?.message).toMatch(/WIPE_REQUIRES_DEFAULT_SINGLETONS/);
+        const archive = await owner.client.rpc("apply_staged_sync", { ...withTask, p_goal_tombstones: [{ id: uuid(), deleted_at: T0 }] });
+        expect(archive.error?.message).toMatch(/GOALS_ARCHIVE_ONLY/);
+        const legacy = await owner.client.rpc("apply_staged_sync", { ...withTask, p_goal_upserts: [{ id: uuid(), title: "Old client" }] });
+        expect(legacy.error?.message).toMatch(/GOAL_PROJECT_LINK_MODE_REQUIRED/);
+        expect((await owner.client.from("tasks").select("id")).data).toEqual([]);
     });
 });
 

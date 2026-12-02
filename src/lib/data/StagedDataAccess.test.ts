@@ -219,6 +219,16 @@ function makeBaseline(timer: ActiveTimer | null, overrides: Partial<SyncSnapshot
 }
 
 describe("StagedDataAccess", () => {
+    it("describes unsynced records from the current staging record", async () => {
+        const { executor } = makeSyncExecutor();
+        const store = new LocalStagingStore(window.localStorage);
+        const data = new StagedDataAccess(OWNER_A, store, executor);
+        await data.createTask("Write report", 1);
+        const task = Object.values(store.read(OWNER_A).state.tasks)[0];
+        expect(data.describeUnsynced([{ entity: "taskUpserts", id: task.id, reason: "check_violation" }]))
+            .toEqual([{ label: "Task 'Write report'", reason: "A value is out of range" }]);
+    });
+
     it.each([false, true])("deferred archive preserves the stored Work owner when paused is %s", async paused => {
         const { executor, sync } = makeSyncExecutor();
         const store = new LocalStagingStore(window.localStorage);
@@ -1260,6 +1270,7 @@ describe("StagedDataAccess", () => {
             pmState: null,
             pendingCount: 0,
             initialized: true,
+            unsynced: [],
         };
         sync.mockResolvedValue(result);
         const store = new LocalStagingStore(window.localStorage);
@@ -1345,9 +1356,18 @@ it.each(["switch", "finalize"])("journals an engine-internal expired %s so a sta
     expect(entry.expectedTimer).toEqual(timer);
     expect(completionRpcPayload(entry).p_expected_timer).toEqual(timer);
     expect(entry.resultTimerState).toMatchObject({ active_task: "t1", timer: null, current_cycle_pomodoros: 1 });
-    expect(buildPushPlan(completed).logUpserts).toEqual([]);
-    expect(buildPushPlan(completed).taskUpserts.some(row => row.value.id === "t1")).toBe(false);
-    const resolved = applyCompletionWinner(completed, entry);
+    expect(buildPushPlan(completed, new Date("2026-01-01T00:26:00Z")).logUpserts).toEqual([]);
+    expect(buildPushPlan(completed, new Date("2026-01-01T00:26:00Z")).taskUpserts.some(row => row.value.id === "t1")).toBe(false);
+    const freshPull: SyncSnapshot = {
+        ...completed.lastSynced!,
+        tasks: {
+            ...completed.lastSynced!.tasks,
+            [entry.taskAfter!.id]: { value: { ...entry.taskAfter! }, updatedAt: entry.completedAt },
+        },
+        logs: { ...completed.lastSynced!.logs, [entry.log.id]: { ...entry.log } },
+        timerState: { value: entry.resultTimerState, updatedAt: entry.completedAt, completed: true },
+    };
+    const resolved = applyCompletionWinner(completed, entry, freshPull);
     expect(resolved.state).toEqual(completed.state);
     if (command === "finalize") {
         expect(entry.taskAfter!.archived).toBe(false);

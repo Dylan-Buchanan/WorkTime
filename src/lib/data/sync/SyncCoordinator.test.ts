@@ -6,9 +6,9 @@ import { defaultAppState } from "../../engine";
 import { LocalStagingStore, stagingKey, type StorageLike } from "../staging/LocalStagingStore";
 import type { PendingTimerCompletion, SyncSnapshot, TimerStateSlice } from "../staging/types";
 import { DataAccessAuthError, DataAccessJwtTimingError } from "../DataAccess";
-import type { PushPlan, SyncRemote } from "./types";
+import type { PushOutcome, PushPlan, SyncRemote } from "./types";
 import { timerGenerationKey } from "./timerCompletions";
-import { timestampMs } from "./merge";
+import { timestampMs, withoutRejected } from "./merge";
 import { SyncCoordinator } from "./SyncCoordinator";
 
 const OWNER = "owner-a";
@@ -123,6 +123,11 @@ function makeStorage(): StorageLike {
     };
 }
 
+/** A push outcome in which the server accepted every planned record. */
+function ACCEPTED_ALL(): PushOutcome {
+    return { rejectedOlder: [], failed: [] };
+}
+
 /** Applies a plan's acknowledged values to the fake server snapshot. */
 function applyPlanToServer(server: SyncSnapshot, plan: PushPlan): void {
     const ack = plan.acknowledged;
@@ -235,6 +240,7 @@ function makeRemote(initialServer: SyncSnapshot) {
         }),
         push: vi.fn<SyncRemote["push"]>(async (_expectedOwnerId, plan) => {
             applyPlanToServer(server, plan);
+            return ACCEPTED_ALL();
         }),
         refreshSession: vi.fn<SyncRemote["refreshSession"]>(async () => {}),
     };
@@ -434,6 +440,38 @@ describe("SyncCoordinator", () => {
         expect(result.state.tasks.t2).toEqual(T("t2"));
     });
 
+    it("pushes a changed unstamped task once and leaves no pending items", async () => {
+        const baseline = snapshot({ tasks: { t1: { value: T("t1", { name: "Base" }), updatedAt: T1 } } });
+        const { remote, server } = makeRemote(baseline);
+        const store = new LocalStagingStore(makeStorage());
+        await store.update(OWNER, (current) => ({
+            ...current,
+            initialized: true,
+            lastSynced: clone(baseline),
+            state: { ...current.state, tasks: { t1: T("t1", { name: "Local" }) } },
+        }));
+
+        const coordinator = new SyncCoordinator(OWNER, store, remote, { now: () => NOW });
+        const result = await coordinator.sync({ reason: "manual" });
+
+        expect(remote.push).toHaveBeenCalledTimes(1);
+        const plan = remote.push.mock.calls[0][1];
+        // The merge moves the Edit time past the pulled copy so the server's
+        // strict LWW gate accepts the recovered record (ADR-0002).
+        expect(plan.taskUpserts).toEqual([{
+            value: T("t1", { name: "Local" }),
+            updatedAt: new Date(timestampMs(T1) + 1).toISOString(),
+        }]);
+        expect(server.tasks.t1.value.name).toBe("Local");
+        expect(result.pendingCount).toBe(0);
+        expect(store.pendingCount(OWNER)).toBe(0);
+        expect(store.read(OWNER).taskUpdatedAt.t1).toBeUndefined();
+
+        // The acknowledged push is the baseline now, so the next sync is empty.
+        await coordinator.sync({ reason: "manual" });
+        expect(remote.push).toHaveBeenCalledTimes(1);
+    });
+
     it("retries an identical sync without pushing duplicate work", async () => {
         const { remote } = makeRemote(snapshot({ tasks: { t1: { value: T("t1"), updatedAt: T1 } } }));
         const store = new LocalStagingStore(makeStorage());
@@ -469,6 +507,29 @@ describe("SyncCoordinator", () => {
         expect(record.initialized).toBe(true); // pulled baseline persisted
         expect(record.taskUpdatedAt.t1).toBe(T1);
         expect(store.pendingCount(OWNER)).toBe(1);
+    });
+
+    it("reports a record that was both skipped and push-failed only once", async () => {
+        const { remote } = makeRemote(snapshot({
+            tasks: { t1: { value: T("t1"), updatedAt: "garbage" } },
+        }));
+        const store = new LocalStagingStore(makeStorage());
+        await store.update(OWNER, (current) => ({
+            ...current,
+            state: { ...current.state, tasks: { t1: T("t1") } },
+            taskUpdatedAt: { t1: T1 },
+        }));
+        remote.push.mockResolvedValue({
+            rejectedOlder: [],
+            failed: [{ entity: "taskUpserts", id: "t1", reason: "rejected_by_database" }],
+        });
+
+        const coordinator = new SyncCoordinator(OWNER, store, remote, { now: () => NOW });
+        const result = await coordinator.sync({ reason: "manual" });
+
+        expect(result.unsynced).toEqual([
+            { entity: "taskUpserts", id: "t1", reason: "unreadable_server_edit_time" },
+        ]);
     });
 
     it("pushes unrelated staged changes when a completion retry fails", async () => {
@@ -512,7 +573,7 @@ describe("SyncCoordinator", () => {
             tasks: { t1: { value: entry.taskBefore as Task, updatedAt: T1 } },
             timerState: { value: entry.expectedTimerState, updatedAt: T1, completed: false },
         });
-        const { remote } = makeRemote(baseline);
+        const { remote, server } = makeRemote(baseline);
         const store = new LocalStagingStore(makeStorage());
         await seedCompletion(store, entry, baseline);
 
@@ -523,11 +584,158 @@ describe("SyncCoordinator", () => {
         expect(remote.installTimerGeneration).not.toHaveBeenCalled();
         const record = store.read(OWNER);
         expect(record.pendingCompletions).toHaveLength(0);
-        expect(record.lastSynced?.timerState.completed).toBe(true);
-        expect(record.lastSynced?.logs["log-1"]).toEqual(entry.log);
-        expect(record.lastSynced?.tasks.t1).toEqual({ value: entry.taskAfter, updatedAt: entry.completedAt });
+        // The baseline is the server's stored rows from the post-CAS pull, not
+        // the journal's prediction of them.
+        expect(record.lastSynced?.timerState).toEqual(server.timerState);
+        expect(record.lastSynced?.logs["log-1"]).toEqual(server.logs["log-1"]);
+        expect(record.lastSynced?.tasks.t1).toEqual(server.tasks.t1);
         expect(record.state.tasks.t1.completed_pomodoros).toBe(1);
         expect(result.state.tasks.t1.completed_pomodoros).toBe(1);
+    });
+
+    it("skips a completion pull row with an unreadable stamp without poisoning the baseline", async () => {
+        const entry = completionEntry();
+        const baseline = snapshot({
+            tasks: { t1: { value: entry.taskBefore as Task, updatedAt: T1 } },
+            timerState: { value: entry.expectedTimerState, updatedAt: T1, completed: false },
+        });
+        const { remote, server } = makeRemote(baseline);
+        remote.completeTimer.mockImplementation(async (_ownerId, completedEntry) => {
+            const current = server.timerState.value;
+            if (current === null || current.timer === null) return false;
+            if (JSON.stringify(current.timer) !== JSON.stringify(completedEntry.expectedTimer)) return false;
+            if (completedEntry.taskAfter) {
+                server.tasks[completedEntry.taskAfter.id] = {
+                    value: clone(completedEntry.taskAfter),
+                    updatedAt: "garbage",
+                };
+            }
+            server.logs[completedEntry.log.id] = clone(completedEntry.log);
+            server.timerState = {
+                value: clone(completedEntry.resultTimerState),
+                updatedAt: completedEntry.completedAt,
+                completed: true,
+            };
+            return true;
+        });
+        const store = new LocalStagingStore(makeStorage());
+        await seedCompletion(store, entry, baseline);
+
+        const coordinator = new SyncCoordinator(OWNER, store, remote, { now: () => NOW });
+        const result = await coordinator.sync({ reason: "manual" });
+
+        expect(store.read(OWNER).pendingCompletions).toHaveLength(0);
+        expect(result.unsynced).toEqual([
+            { entity: "taskUpserts", id: "t1", reason: "unreadable_server_edit_time" },
+        ]);
+        // The unreadable pull row never reached the baseline as-is.
+        expect(Date.parse(store.read(OWNER).lastSynced?.tasks.t1?.updatedAt ?? "")).not.toBeNaN();
+
+        await expect(coordinator.sync({ reason: "manual" })).resolves.toBeDefined();
+    });
+
+    it("completes from a rounded server task with no pending work and pushes nothing next", async () => {
+        const entry = completionEntry({
+            taskBefore: T("t1", { completed_pomodoros: 0.1 }),
+            taskAfter: T("t1", { completed_pomodoros: 0.1 + 0.2 }),
+        });
+        const baseline = snapshot({
+            tasks: { t1: { value: entry.taskBefore as Task, updatedAt: T1 } },
+            timerState: { value: entry.expectedTimerState, updatedAt: T1, completed: false },
+        });
+        const { remote, server } = makeRemote(baseline);
+        // The retired `real` column stored the same credit rounded to 0.3.
+        remote.completeTimer.mockImplementation(async (_ownerId, completedEntry) => {
+            const current = server.timerState.value;
+            if (current === null || current.timer === null) return false;
+            if (JSON.stringify(current.timer) !== JSON.stringify(completedEntry.expectedTimer)) return false;
+            if (completedEntry.taskAfter) {
+                server.tasks[completedEntry.taskAfter.id] = {
+                    value: { ...completedEntry.taskAfter, completed_pomodoros: 0.3 },
+                    updatedAt: completedEntry.completedAt,
+                };
+            }
+            server.logs[completedEntry.log.id] = clone(completedEntry.log);
+            server.timerState = {
+                value: clone(completedEntry.resultTimerState),
+                updatedAt: completedEntry.completedAt,
+                completed: true,
+            };
+            return true;
+        });
+        const store = new LocalStagingStore(makeStorage());
+        await seedCompletion(store, entry, baseline);
+
+        const coordinator = new SyncCoordinator(OWNER, store, remote, { now: () => NOW });
+        const result = await coordinator.sync({ reason: "manual" });
+
+        expect(remote.completeTimer).toHaveBeenCalledTimes(1);
+        expect(store.read(OWNER).pendingCompletions).toHaveLength(0);
+        expect(store.read(OWNER).lastSynced?.tasks.t1?.value.completed_pomodoros).toBe(0.3);
+        expect(result.pendingCount).toBe(0);
+        expect(store.pendingCount(OWNER)).toBe(0);
+        expect(remote.push).not.toHaveBeenCalled();
+
+        await coordinator.sync({ reason: "manual" });
+        expect(remote.push).not.toHaveBeenCalled();
+    });
+
+    it("completes from a single-precision rounded server task with nothing pending and nothing pushed next", async () => {
+        // The #231 report: a fractional credit written at double precision comes
+        // back from the server rounded at single precision. The completion must
+        // still finish with 0 Pending items and the next sync must send nothing.
+        const rawCredit = 0.1 + 0.2;
+        const singlePrecisionCredit = Math.fround(rawCredit);
+        expect(singlePrecisionCredit).not.toBe(rawCredit);
+        const entry = completionEntry({
+            taskBefore: T("t1", { completed_pomodoros: 0.1 }),
+            taskAfter: T("t1", { completed_pomodoros: rawCredit }),
+        });
+        const baseline = snapshot({
+            tasks: { t1: { value: entry.taskBefore as Task, updatedAt: T1 } },
+            timerState: { value: entry.expectedTimerState, updatedAt: T1, completed: false },
+        });
+        const { remote, server } = makeRemote(baseline);
+        remote.completeTimer.mockImplementation(async (_ownerId, completedEntry) => {
+            const current = server.timerState.value;
+            if (current === null || current.timer === null) return false;
+            if (JSON.stringify(current.timer) !== JSON.stringify(completedEntry.expectedTimer)) return false;
+            if (completedEntry.taskAfter) {
+                server.tasks[completedEntry.taskAfter.id] = {
+                    value: { ...completedEntry.taskAfter, completed_pomodoros: singlePrecisionCredit },
+                    updatedAt: completedEntry.completedAt,
+                };
+            }
+            server.logs[completedEntry.log.id] = clone(completedEntry.log);
+            server.timerState = {
+                value: clone(completedEntry.resultTimerState),
+                updatedAt: completedEntry.completedAt,
+                completed: true,
+            };
+            return true;
+        });
+        const store = new LocalStagingStore(makeStorage());
+        await seedCompletion(store, entry, baseline);
+
+        const coordinator = new SyncCoordinator(OWNER, store, remote, { now: () => NOW });
+        const result = await coordinator.sync({ reason: "manual" });
+
+        expect(remote.completeTimer).toHaveBeenCalledTimes(1);
+        expect(store.read(OWNER).pendingCompletions).toHaveLength(0);
+        // The completion reads the server's stored row, not the local prediction.
+        expect(store.read(OWNER).lastSynced?.tasks.t1?.value.completed_pomodoros).toBe(singlePrecisionCredit);
+        expect(result.state.tasks.t1.completed_pomodoros).toBe(singlePrecisionCredit);
+        expect(result.pendingCount).toBe(0);
+        expect(store.pendingCount(OWNER)).toBe(0);
+        // A single-precision difference is not a change, so the completion run
+        // pushes nothing and leaves no phantom Pending item behind.
+        expect(remote.push).not.toHaveBeenCalled();
+
+        const pushesAfterCompletion = remote.push.mock.calls.length;
+        const next = await coordinator.sync({ reason: "manual" });
+        expect(next.pendingCount).toBe(0);
+        expect(remote.push.mock.calls.length).toBe(pushesAfterCompletion);
+        expect(pushesAfterCompletion).toBe(0);
     });
 
     it("installs a local-only generation before its CAS when the local timer wins LWW", async () => {
@@ -921,8 +1129,8 @@ describe("SyncCoordinator", () => {
         let releasePush!: () => void;
         remote.push.mockImplementation(
             () =>
-                new Promise<void>((resolve) => {
-                    releasePush = resolve;
+                new Promise<PushOutcome>((resolve) => {
+                    releasePush = () => resolve(ACCEPTED_ALL());
                 }),
         );
 
@@ -1002,6 +1210,7 @@ describe("SyncCoordinator", () => {
         }));
         remote.push.mockImplementation(async () => {
             storage.removeItem(stagingKey(OWNER));
+            return ACCEPTED_ALL();
         });
 
         const coordinator = new SyncCoordinator(OWNER, store, remote, { now: () => NOW });
@@ -1013,5 +1222,178 @@ describe("SyncCoordinator", () => {
         expect(record.taskUpdatedAt).toEqual({});
         expect(Object.keys(record.state.tasks)).toHaveLength(0);
         expect(result.initialized).toBe(false);
+    });
+});
+
+describe("per-record push outcome", () => {
+    const LOCAL_SETTINGS = { work_minutes: 50, short_break_minutes: 5, long_break_minutes: 20, segment_length: 4, start_of_day: "00:00", end_of_day: "22:00" };
+
+    /** A bootstrapped record with local edits to t1, h1, a new t2 and settings. */
+    async function stagedEdits(store: LocalStagingStore, server: SyncSnapshot) {
+        await store.update(OWNER, (current) => ({
+            ...current,
+            initialized: true,
+            lastSynced: clone(server),
+            state: {
+                ...current.state,
+                tasks: { t1: T("t1", { name: "Local" }), t2: T("t2", { name: "New" }) },
+                settings: { ...LOCAL_SETTINGS },
+            },
+            taskUpdatedAt: { t1: T1, t2: T1 },
+            settingsUpdatedAt: T1,
+            habits: { h1: H("h1", { name: "Local" }) },
+            habitUpdatedAt: { h1: T1 },
+        }));
+    }
+
+    it("commits accepted records and keeps a task rejected as older and a failed habit pending", async () => {
+        const initial = snapshot({
+            tasks: { t1: { value: T("t1", { name: "Base" }), updatedAt: T0 } },
+            habits: { h1: { value: H("h1", { name: "Base" }), updatedAt: T0 } },
+        });
+        const { remote, server } = makeRemote(initial);
+        const store = new LocalStagingStore(makeStorage());
+        await stagedEdits(store, initial);
+
+        // Between this sync's pull and push another Surface saves a newer t1
+        // (a different field), so the server rejects t1 as older; h1 fails.
+        remote.push.mockImplementationOnce(async (_owner, plan) => {
+            server.tasks.t1 = { value: T("t1", { name: "Base", target_pomodoros: 5 }), updatedAt: T2 };
+            const outcome: PushOutcome = {
+                rejectedOlder: [{ entity: "taskUpserts", id: "t1" }],
+                failed: [{ entity: "habitUpserts", id: "h1", reason: "check_violation" }],
+            };
+            applyPlanToServer(server, withoutRejected(plan, outcome));
+            return outcome;
+        });
+
+        const coordinator = new SyncCoordinator(OWNER, store, remote, { now: () => NOW });
+        const result = await coordinator.sync({ reason: "manual" });
+
+        expect(remote.push).toHaveBeenCalledTimes(1);
+        expect(result.unsynced).toEqual([{ entity: "habitUpserts", id: "h1", reason: "check_violation" }]);
+        const record = store.read(OWNER);
+        // Accepted records are committed.
+        expect(record.lastSynced!.tasks.t2).toEqual({ value: T("t2", { name: "New" }), updatedAt: T1 });
+        expect(record.lastSynced!.settings).toEqual({ value: LOCAL_SETTINGS, updatedAt: T1 });
+        expect(record.taskUpdatedAt.t2).toBeUndefined();
+        expect(record.settingsUpdatedAt).toBeNull();
+        // The rejected task and the failed habit keep their Edit times and old
+        // Last-synced copies, so they stay Pending items.
+        expect(record.taskUpdatedAt.t1).toBe(T1);
+        expect(record.habitUpdatedAt.h1).toBe(T1);
+        expect(record.lastSynced!.tasks.t1).toEqual(initial.tasks.t1);
+        expect(record.lastSynced!.habits.h1).toEqual(initial.habits.h1);
+        expect(record.state.tasks.t1.name).toBe("Local");
+        expect(record.habits.h1.name).toBe("Local");
+        expect(result.pendingCount).toBe(2);
+        expect(store.pendingCount(OWNER)).toBe(2);
+    });
+
+    it("field-merges the rejected task on the next sync and pushes it with a stamp after the remote's", async () => {
+        const initial = snapshot({
+            tasks: { t1: { value: T("t1", { name: "Base" }), updatedAt: T0 } },
+            habits: { h1: { value: H("h1", { name: "Base" }), updatedAt: T0 } },
+        });
+        const { remote, server } = makeRemote(initial);
+        const store = new LocalStagingStore(makeStorage());
+        await stagedEdits(store, initial);
+        remote.push.mockImplementationOnce(async (_owner, plan) => {
+            server.tasks.t1 = { value: T("t1", { name: "Base", target_pomodoros: 5 }), updatedAt: T2 };
+            const outcome: PushOutcome = {
+                rejectedOlder: [{ entity: "taskUpserts", id: "t1" }],
+                failed: [{ entity: "habitUpserts", id: "h1", reason: "check_violation" }],
+            };
+            applyPlanToServer(server, withoutRejected(plan, outcome));
+            return outcome;
+        });
+        const coordinator = new SyncCoordinator(OWNER, store, remote, { now: () => NOW });
+        await coordinator.sync({ reason: "manual" });
+
+        const result = await coordinator.sync({ reason: "manual" });
+
+        expect(remote.push).toHaveBeenCalledTimes(2);
+        const retry = remote.push.mock.calls[1][1];
+        expect(retry.taskUpserts).toHaveLength(1);
+        const [pushedTask] = retry.taskUpserts;
+        // Both edits survive: the local name and the remote target.
+        expect(pushedTask.value).toEqual(T("t1", { name: "Local", target_pomodoros: 5 }));
+        expect(timestampMs(pushedTask.updatedAt)).toBeGreaterThan(timestampMs(T2));
+        // The failed habit is retried with its own Edit time.
+        expect(retry.habitUpserts).toHaveLength(1);
+        expect(retry.habitUpserts[0]).toMatchObject({ value: { id: "h1", name: "Local" }, updatedAt: T1 });
+        expect(server.tasks.t1).toEqual({ value: T("t1", { name: "Local", target_pomodoros: 5 }), updatedAt: pushedTask.updatedAt });
+        expect(result.unsynced).toEqual([]);
+        expect(result.pendingCount).toBe(0);
+    });
+
+    it("reports no unsynced records when nothing was pushed", async () => {
+        const { remote } = makeRemote(snapshot());
+        const coordinator = new SyncCoordinator(OWNER, new LocalStagingStore(makeStorage()), remote, { now: () => NOW });
+        const result = await coordinator.sync({ reason: "manual" });
+        expect(remote.push).not.toHaveBeenCalled();
+        expect(result.unsynced).toEqual([]);
+    });
+
+    it("returns an empty unsynced list from a best-effort failure", async () => {
+        const { remote } = makeRemote(snapshot());
+        remote.pull.mockRejectedValue(new Error("offline"));
+        const coordinator = new SyncCoordinator(OWNER, new LocalStagingStore(makeStorage()), remote, { now: () => NOW });
+        const result = await coordinator.sync({ reason: "pagehide", bestEffort: true });
+        expect(result.unsynced).toEqual([]);
+    });
+
+    it("fails the sync and commits nothing when the push rejects", async () => {
+        const initial = snapshot({ tasks: { t1: { value: T("t1", { name: "Base" }), updatedAt: T0 } }, habits: { h1: { value: H("h1", { name: "Base" }), updatedAt: T0 } } });
+        const { remote } = makeRemote(initial);
+        const store = new LocalStagingStore(makeStorage());
+        await stagedEdits(store, initial);
+        remote.push.mockRejectedValueOnce(new Error("apply_staged_sync returned a malformed response: not an object"));
+        const coordinator = new SyncCoordinator(OWNER, store, remote, { now: () => NOW });
+        await expect(coordinator.sync({ reason: "manual" })).rejects.toThrow(/malformed/);
+        const record = store.read(OWNER);
+        expect(record.lastSynced!.tasks.t2).toBeUndefined();
+        expect(record.taskUpdatedAt).toEqual({ t1: T1, t2: T1 });
+        expect(record.settingsUpdatedAt).toBe(T1);
+    });
+
+    it("reports a skipped server row and a failed push record in the same result", async () => {
+        const initial = snapshot();
+        const { remote, server } = makeRemote(initial);
+        const store = new LocalStagingStore(makeStorage());
+        await store.update(OWNER, (current) => ({
+            ...current,
+            initialized: true,
+            lastSynced: clone(initial),
+            habits: { h1: H("h1", { name: "Local" }) },
+            habitUpdatedAt: { h1: T1 },
+        }));
+        // The server gains a task row whose Edit time cannot be parsed while the
+        // staged habit is refused with a stable reason code.
+        server.tasks.t1 = { value: T("t1", { name: "Server" }), updatedAt: "garbage" };
+        remote.push.mockImplementationOnce(async (_owner, plan) => {
+            const outcome: PushOutcome = {
+                rejectedOlder: [],
+                failed: [{ entity: "habitUpserts", id: "h1", reason: "check_violation" }],
+            };
+            applyPlanToServer(server, withoutRejected(plan, outcome));
+            return outcome;
+        });
+
+        const coordinator = new SyncCoordinator(OWNER, store, remote, { now: () => NOW });
+        const result = await coordinator.sync({ reason: "manual" });
+
+        expect(result.unsynced).toEqual([
+            { entity: "taskUpserts", id: "t1", reason: "unreadable_server_edit_time" },
+            { entity: "habitUpserts", id: "h1", reason: "check_violation" },
+        ]);
+        // The unreadable row was not merged into the Last-synced copy and the
+        // failed habit still holds its local value and Edit time.
+        const record = store.read(OWNER);
+        expect(record.lastSynced!.tasks.t1).toBeUndefined();
+        expect(record.habits.h1.name).toBe("Local");
+        expect(record.habitUpdatedAt.h1).toBe(T1);
+        expect(result.pendingCount).toBe(1);
+        expect(remote.push).toHaveBeenCalledTimes(1);
     });
 });

@@ -23,8 +23,13 @@ export interface SyncRemote {
     installTimerGeneration(expectedOwnerId: string, entry: PendingTimerCompletion): Promise<void>;
     /** Replays one journaled completion through the CAS; true when it won. */
     completeTimer(expectedOwnerId: string, entry: PendingTimerCompletion): Promise<boolean>;
-    /** Applies one idempotent staged non-completion batch transactionally. */
-    push(expectedOwnerId: string, plan: PushPlan): Promise<void>;
+    /**
+     * Applies one idempotent staged non-completion batch. The server saves each
+     * record on its own and reports the records it rejected as older or failed;
+     * every other planned record was accepted. Whole-upload failures (and any
+     * failure during a full wipe) reject instead.
+     */
+    push(expectedOwnerId: string, plan: PushPlan): Promise<PushOutcome>;
     /** Refreshes the GoTrue session and verifies it still belongs to the owner. */
     refreshSession(expectedOwnerId: string): Promise<void>;
 }
@@ -85,6 +90,23 @@ export interface AcknowledgedChanges {
     pmState: VersionedValue<SyncedPMState> | null;
     fullWipe: { createdAt: string } | null;
 }
+
+/** One `AcknowledgedChanges` key: the entity kind (and upsert vs tombstone list). */
+export type AcknowledgedEntity = keyof AcknowledgedChanges;
+
+/**
+ * What the server did with one push. Records listed here were not stored as
+ * sent: `rejectedOlder` lost the server's last-write-wins check (the server
+ * already holds a newer version), and `failed` raised an error with a stable
+ * user-safe reason code. Every other planned record was accepted.
+ */
+export interface PushOutcome {
+    rejectedOlder: Array<{ entity: AcknowledgedEntity; id: string }>;
+    failed: Array<{ entity: AcknowledgedEntity; id: string; reason: string }>;
+}
+
+/** A record the last sync could not send, with the server's reason code. */
+export interface UnsyncedRecord { entity: AcknowledgedEntity; id: string; reason: string }
 
 /**
  * The idempotent delta a client pushes through `apply_staged_sync`. Only
@@ -147,6 +169,12 @@ export interface MergeResult {
     record: StagedOwnerRecord;
     remoteBaseline: SyncSnapshot;
     pendingCount: number;
+    /**
+     * Server rows whose **Edit time** could not be parsed. They were left
+     * unmerged (local value, local stamp, tombstone and Last-synced copy kept
+     * as they were) and are reported in the sync's "couldn't sync" warning.
+     */
+    skipped: UnsyncedRecord[];
 }
 
 // Re-exported for convenience so sync consumers can name the merge primitives

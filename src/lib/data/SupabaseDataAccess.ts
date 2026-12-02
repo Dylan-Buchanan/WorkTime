@@ -10,7 +10,7 @@ import type {
 } from "../../state/types";
 import { DataAccessAuthError, DataAccessJwtTimingError } from "./DataAccess";
 import type { PendingTimerCompletion, SyncSnapshot, TimerStateSlice } from "./staging/types";
-import type { PushPlan, SyncRemote } from "./sync/types";
+import type { AcknowledgedEntity, PushOutcome, PushPlan, SyncRemote } from "./sync/types";
 import { completionRpcPayload } from "./sync/timerCompletions";
 import { isValidRule } from "../todos";
 import type { Todo, TodoCompletion, TodoRule } from "../todos";
@@ -149,6 +149,88 @@ function goalRow(value: Goal, updatedAt: string) {
 }
 function goalCheckInRow(value: GoalCheckIn, updatedAt: string) {
     return { id: value.id, goal_id: value.goalId, period_start: value.periodStart, did: value.did, current: value.current, planned: value.planned, status_pill: value.statusPill, miss_reason: value.missReason, is_focus: value.isFocus, evidence_task_ids: value.evidenceTaskIds, created_at: value.createdAt, updated_at: updatedAt };
+}
+
+type PlanIds = (plan: PushPlan) => Array<string | undefined>;
+const ids = <T>(items: T[] | undefined, id: (item: T) => string | undefined): Array<string | undefined> => (items ?? []).map(id);
+const valueIds = (items: Array<{ value: { id: string } }> | undefined) => ids(items, (item) => item.value.id);
+const tombstoneIds = (items: Array<{ id: string }> | undefined) => ids(items, (item) => item.id);
+
+/**
+ * Server `entity` (table name) -> the `AcknowledgedChanges` key for each plan
+ * list that writes that table, with the ids the plan sent in that list. The
+ * client tells an upsert from a tombstone by which list the id was sent in.
+ * Singletons accept any id (the server reports the owner id) but only when the
+ * plan actually sent that singleton.
+ */
+const PUSH_OUTCOME_ENTITIES: Record<string, Array<{ key: AcknowledgedEntity; sent: PlanIds; singleton?: true }>> = {
+    tasks: [{ key: "taskUpserts", sent: (plan) => valueIds(plan.taskUpserts) }, { key: "taskTombstones", sent: (plan) => tombstoneIds(plan.taskTombstones) }],
+    pomodoro_logs: [{ key: "logUpserts", sent: (plan) => ids(plan.logUpserts, (log) => log.id) }, { key: "logTombstones", sent: (plan) => tombstoneIds(plan.logTombstones) }],
+    habits: [{ key: "habitUpserts", sent: (plan) => valueIds(plan.habitUpserts) }, { key: "habitTombstones", sent: (plan) => tombstoneIds(plan.habitTombstones) }],
+    habit_completions: [{ key: "habitCompletionUpserts", sent: (plan) => ids(plan.habitCompletionUpserts, (row) => row.id) }, { key: "habitCompletionTombstones", sent: (plan) => tombstoneIds(plan.habitCompletionTombstones) }],
+    todos: [{ key: "todoUpserts", sent: (plan) => valueIds(plan.todoUpserts) }, { key: "todoTombstones", sent: (plan) => tombstoneIds(plan.todoTombstones) }],
+    todo_completions: [{ key: "todoCompletionUpserts", sent: (plan) => ids(plan.todoCompletionUpserts, (row) => row.id) }, { key: "todoCompletionTombstones", sent: (plan) => tombstoneIds(plan.todoCompletionTombstones) }],
+    settings: [{ key: "settings", sent: (plan) => (plan.settings ? [undefined] : []), singleton: true }],
+    timer_state: [{ key: "timerState", sent: (plan) => (plan.timerState ? [undefined] : []), singleton: true }],
+    pm_state: [{ key: "pmState", sent: (plan) => (plan.pmState ? [undefined] : []), singleton: true }],
+    pet_profiles: [{ key: "petProfile", sent: (plan) => (plan.petProfile ? [plan.petProfile.value.id] : []) }, { key: "petProfileTombstone", sent: (plan) => (plan.petProfileTombstone ? [plan.petProfileTombstone.id] : []) }],
+    pet_activity_records: [{ key: "petActivityUpserts", sent: (plan) => valueIds(plan.petActivityUpserts) }, { key: "petActivityTombstones", sent: (plan) => tombstoneIds(plan.petActivityTombstones) }],
+    pet_schedule_items: [{ key: "petScheduleUpserts", sent: (plan) => valueIds(plan.petScheduleUpserts) }, { key: "petScheduleTombstones", sent: (plan) => tombstoneIds(plan.petScheduleTombstones) }],
+    pet_nap_records: [{ key: "petNapUpserts", sent: (plan) => valueIds(plan.petNapUpserts) }, { key: "petNapTombstones", sent: (plan) => tombstoneIds(plan.petNapTombstones) }],
+    pet_weight_entries: [{ key: "petWeightUpserts", sent: (plan) => valueIds(plan.petWeightUpserts) }, { key: "petWeightTombstones", sent: (plan) => tombstoneIds(plan.petWeightTombstones) }],
+    pet_training_skills: [{ key: "petTrainingSkillUpserts", sent: (plan) => valueIds(plan.petTrainingSkillUpserts) }, { key: "petTrainingSkillTombstones", sent: (plan) => tombstoneIds(plan.petTrainingSkillTombstones) }],
+    pet_fixations: [{ key: "petFixationUpserts", sent: (plan) => valueIds(plan.petFixationUpserts) }, { key: "petFixationTombstones", sent: (plan) => tombstoneIds(plan.petFixationTombstones) }],
+    pet_notable_events: [{ key: "petNotableEventUpserts", sent: (plan) => valueIds(plan.petNotableEventUpserts) }, { key: "petNotableEventTombstones", sent: (plan) => tombstoneIds(plan.petNotableEventTombstones) }],
+    goal_trackers: [{ key: "goalTrackerUpserts", sent: (plan) => valueIds(plan.goalTrackerUpserts) }, { key: "goalTrackerTombstones", sent: (plan) => tombstoneIds(plan.goalTrackerTombstones) }],
+    goals: [{ key: "goalUpserts", sent: (plan) => valueIds(plan.goalUpserts) }, { key: "goalTombstones", sent: (plan) => tombstoneIds(plan.goalTombstones) }],
+    goal_check_ins: [{ key: "goalCheckInUpserts", sent: (plan) => valueIds(plan.goalCheckInUpserts) }, { key: "goalCheckInTombstones", sent: (plan) => tombstoneIds(plan.goalCheckInTombstones) }],
+    energy_sessions: [{ key: "energyUpserts", sent: (plan) => ids(plan.energyUpserts, (row) => row.value.work_window_id) }],
+};
+
+/**
+ * Parses the `apply_staged_sync` response into a `PushOutcome`. Anything other
+ * than the exact `{ rejected_older: [{ entity, id }], failed: [{ entity, id,
+ * reason }] }` shape, an unknown entity, or an id the plan never sent throws: a
+ * malformed response is a transport error, never "everything was accepted".
+ */
+export function parsePushOutcome(data: unknown, plan: PushPlan): PushOutcome {
+    const malformed = (detail: string): never => {
+        throw new Error(`apply_staged_sync returned a malformed response: ${detail}`);
+    };
+    if (!isRecord(data)) return malformed("not an object");
+    const { rejected_older: rejectedOlder, failed } = data;
+    if (!Array.isArray(rejectedOlder)) return malformed("rejected_older is not a list");
+    if (!Array.isArray(failed)) return malformed("failed is not a list");
+    const keysFor = (item: unknown, list: string): { keys: AcknowledgedEntity[]; id: string } => {
+        if (!isRecord(item) || typeof item.entity !== "string" || typeof item.id !== "string") {
+            return malformed(`${list} item is not { entity, id }`);
+        }
+        const lists = Object.prototype.hasOwnProperty.call(PUSH_OUTCOME_ENTITIES, item.entity)
+            ? PUSH_OUTCOME_ENTITIES[item.entity]
+            : undefined;
+        if (!lists) return malformed(`unknown entity ${JSON.stringify(item.entity)}`);
+        const id = item.id;
+        const keys = lists
+            .filter(({ sent, singleton }) => {
+                const sentIds = sent(plan);
+                return singleton ? sentIds.length > 0 : sentIds.includes(id);
+            })
+            .map(({ key }) => key);
+        if (keys.length === 0) return malformed(`${item.entity} ${JSON.stringify(id)} was not sent`);
+        return { keys, id };
+    };
+    const outcome: PushOutcome = { rejectedOlder: [], failed: [] };
+    for (const item of rejectedOlder) {
+        const { keys, id } = keysFor(item, "rejected_older");
+        for (const entity of keys) outcome.rejectedOlder.push({ entity, id });
+    }
+    for (const item of failed) {
+        const { keys, id } = keysFor(item, "failed");
+        const reason = (item as JsonRecord).reason;
+        if (typeof reason !== "string") return malformed("failed item has no reason");
+        for (const entity of keys) outcome.failed.push({ entity, id, reason });
+    }
+    return outcome;
 }
 
 /**
@@ -626,9 +708,11 @@ export class SupabaseDataAccess implements SyncRemote {
      * Unchanged singletons are sent as null, empty entity arrays are sent as
      * null, and the full wipe is one request (never split across requests).
      * Unresolved completion-derived rows never appear here: `buildPushPlan`
-     * already masks them, and the transport adds nothing to the plan.
+     * already masks them, and the transport adds nothing to the plan. Returns
+     * the records the server rejected as older or failed, mapped onto the
+     * `AcknowledgedChanges` key of the list each id was sent in.
      */
-    async push(expectedOwnerId: string, plan: PushPlan): Promise<void> {
+    async push(expectedOwnerId: string, plan: PushPlan): Promise<PushOutcome> {
         const ownerId = await this.requireSessionOwner(expectedOwnerId);
         // Keep transport tolerant of an older in-memory plan during a rolling
         // frontend update; omitted new-domain arrays are equivalent to empty.
@@ -708,6 +792,7 @@ export class SupabaseDataAccess implements SyncRemote {
             p_full_wipe: plan.fullWipe,
         });
         if (response.error) this.fail("apply_staged_sync", response.error);
+        return parsePushOutcome(response.data, plan);
     }
 
     /**

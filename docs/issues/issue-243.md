@@ -16,7 +16,7 @@ Parent tracking issue: #231. Feature file: `docs/work/features/F-001-uploads-nev
    - **Own name:** Task `name`, Habit `name`, To-do `title`, Goal tracker `name`, Goal `title`, Pet profile `name`, Pet schedule item / training skill / fixation `label`, Pet notable event `title`.
    - **Derived:** a log becomes "Work period on '<task name>'"; a habit or to-do completion becomes "Habit '<name>' on <date>" / "To-do '<title>' on <date>"; a goal check-in becomes "Check-in for '<goal title>' (<period start>)"; pet activity, nap and weight use their type plus date; an energy entry becomes "Energy check-in".
    - **Fixed:** "Settings", "Timer", "Project Manager".
-   - **Deletion:** "Deleted <type> '<name>'", named from the **Last-synced copy**.
+   - **Deletion:** "Deleted <type> '<name>'", named from the **Last-synced copy**. A habit or to-do completion deletion instead reads "Unchecked habit '<name>' on <date>" / "Unchecked to-do '<name>' on <date>".
    - **Fallback:** if a name can't be found, "<Type> (unnamed)". The record id is never shown.
 2. R-2: The sync bar shows the warning when the latest sync result has any unsynced records:
    - One item: "1 item couldn't sync: <label>".

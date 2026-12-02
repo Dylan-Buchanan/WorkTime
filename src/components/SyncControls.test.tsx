@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { SyncControls, UnsyncedBanner } from "./SyncControls";
+import { SyncControls, UnsyncedBanner, UNSYNCED_DETAILS_ID } from "./SyncControls";
 import { SyncProvider } from "../state/SyncContext";
 import { DataProvider } from "../state/DataContext";
 import { TauriCloseProvider } from "../state/TauriCloseContext";
@@ -142,6 +142,188 @@ describe("SyncControls", () => {
 
         expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
         expect(data.pendingCount()).toBe(1);
+    });
+});
+
+describe("SyncControls couldn't-sync warning", () => {
+    function namedUnsynced(data: InMemoryDataAccess, items: Array<{ label: string; reason: string }>) {
+        data.describeUnsynced = (records) => (records.length === 0 ? [] : items);
+    }
+
+    it("names a single unsynced task in amber", async () => {
+        const data = new InMemoryDataAccess(makeAppState(), {
+            unsyncedAfterSync: [{ entity: "taskUpserts", id: "t1", reason: "check_violation" }],
+        });
+        namedUnsynced(data, [{ label: "Task 'Write report'", reason: "A value is out of range" }]);
+        render(wrap(data, <SyncControls />));
+
+        await waitFor(() => expect(screen.getByTestId("sync-status")).toHaveTextContent("Synced"));
+        const warning = screen.getByTestId("sync-warning");
+        expect(warning).toHaveTextContent("1 item couldn't sync: Task 'Write report'");
+        expect(warning.className).toContain("text-amber-400");
+        expect(screen.getByTestId("sync-status")).toHaveTextContent("Synced");
+    });
+
+    it("summarises three items and lists each label with its reason", async () => {
+        const data = new InMemoryDataAccess(makeAppState(), {
+            unsyncedAfterSync: [
+                { entity: "taskUpserts", id: "t1", reason: "check_violation" },
+                { entity: "habitUpserts", id: "h1", reason: "unique_violation" },
+                { entity: "settings", id: OWNER, reason: "invalid_value" },
+            ],
+        });
+        const items = [
+            { label: "Task 'Write report'", reason: "A value is out of range" },
+            { label: "Habit 'Stretch'", reason: "It conflicts with another item" },
+            { label: "Settings", reason: "A value isn't valid" },
+        ];
+        namedUnsynced(data, items);
+        render(wrap(data, <SyncControls />));
+
+        await waitFor(() => expect(screen.getByTestId("sync-warning")).toHaveTextContent("3 items couldn't sync"));
+        expect(screen.queryByTestId("unsynced-details")).not.toBeInTheDocument();
+
+        act(() => screen.getByRole("button", { name: "Details" }).click());
+
+        const details = screen.getByTestId("unsynced-details");
+        expect(details).toHaveTextContent("Task 'Write report'");
+        expect(details).toHaveTextContent("A value is out of range");
+        expect(details).toHaveTextContent("Habit 'Stretch'");
+        expect(details).toHaveTextContent("It conflicts with another item");
+        expect(details).toHaveTextContent("Settings");
+        expect(details).toHaveTextContent("A value isn't valid");
+        expect(screen.getAllByTestId("unsynced-details-item")).toHaveLength(3);
+    });
+
+    it("shows the error instead of the warning when a sync throws", async () => {
+        let attempts = 0;
+        const data = new InMemoryDataAccess(makeAppState(), {
+            unsyncedAfterSync: [{ entity: "taskUpserts", id: "t1", reason: "check_violation" }],
+            onSync: () => {
+                attempts += 1;
+                if (attempts > 1) throw new Error("network down");
+            },
+        });
+        namedUnsynced(data, [{ label: "Task 'Write report'", reason: "A value is out of range" }]);
+        render(wrap(data, <SyncControls />));
+        await waitFor(() => expect(screen.getByTestId("sync-warning")).toBeInTheDocument());
+
+        act(() => screen.getByRole("button", { name: /sync data/i }).click());
+
+        await waitFor(() => expect(screen.getByTestId("sync-status")).toHaveTextContent(/Sync failed/i));
+        expect(screen.queryByTestId("sync-warning")).not.toBeInTheDocument();
+    });
+
+    it("clears the warning after a clean result", async () => {
+        const data = new InMemoryDataAccess(makeAppState(), {
+            unsyncedAfterSync: [{ entity: "taskUpserts", id: "t1", reason: "check_violation" }],
+        });
+        namedUnsynced(data, [{ label: "Task 'Write report'", reason: "A value is out of range" }]);
+        render(wrap(data, <SyncControls />));
+        await waitFor(() => expect(screen.getByTestId("sync-warning")).toBeInTheDocument());
+
+        data.unsyncedAfterSync = [];
+        act(() => screen.getByRole("button", { name: /sync data/i }).click());
+
+        await waitFor(() => expect(screen.queryByTestId("sync-warning")).not.toBeInTheDocument());
+        expect(screen.getByTestId("sync-status")).toHaveTextContent("Synced");
+    });
+
+    it("closes Details on Escape and returns focus to its button", async () => {
+        const data = new InMemoryDataAccess(makeAppState(), {
+            unsyncedAfterSync: [{ entity: "taskUpserts", id: "t1", reason: "check_violation" }],
+        });
+        namedUnsynced(data, [{ label: "Task 'Write report'", reason: "A value is out of range" }]);
+        render(wrap(data, <SyncControls />));
+        await waitFor(() => expect(screen.getByTestId("sync-warning")).toBeInTheDocument());
+
+        const detailsButton = screen.getByRole("button", { name: "Details" });
+        act(() => detailsButton.click());
+        expect(screen.getByTestId("unsynced-details")).toBeInTheDocument();
+
+        fireEvent.keyDown(document, { key: "Escape" });
+
+        expect(screen.queryByTestId("unsynced-details")).not.toBeInTheDocument();
+        expect(detailsButton).toHaveFocus();
+    });
+
+    it("points the Details button at the list it controls", async () => {
+        const data = new InMemoryDataAccess(makeAppState(), {
+            unsyncedAfterSync: [{ entity: "taskUpserts", id: "t1", reason: "check_violation" }],
+        });
+        namedUnsynced(data, [{ label: "Task 'Write report'", reason: "A value is out of range" }]);
+        render(wrap(data, <SyncControls />));
+        await waitFor(() => expect(screen.getByTestId("sync-warning")).toBeInTheDocument());
+
+        const detailsButton = screen.getByRole("button", { name: "Details" });
+        expect(detailsButton).toHaveAttribute("aria-controls", UNSYNCED_DETAILS_ID);
+        expect(detailsButton).toHaveAttribute("aria-expanded", "false");
+
+        act(() => detailsButton.click());
+
+        expect(screen.getByTestId("unsynced-details")).toHaveAttribute("id", UNSYNCED_DETAILS_ID);
+        expect(detailsButton).toHaveAttribute("aria-expanded", "true");
+    });
+
+    it("keeps the Details button outside the live region", async () => {
+        const data = new InMemoryDataAccess(makeAppState(), {
+            unsyncedAfterSync: [{ entity: "taskUpserts", id: "t1", reason: "check_violation" }],
+        });
+        namedUnsynced(data, [{ label: "Task 'Write report'", reason: "A value is out of range" }]);
+        render(wrap(data, <SyncControls />));
+        await waitFor(() => expect(screen.getByTestId("sync-warning")).toBeInTheDocument());
+
+        const liveRegion = screen.getByTestId("sync-status");
+        const detailsButton = screen.getByRole("button", { name: "Details" });
+        expect(liveRegion).toContainElement(screen.getByTestId("sync-warning"));
+        expect(liveRegion).not.toContainElement(detailsButton);
+    });
+
+    it("keeps the warning after a local edit moves the status from success to idle", async () => {
+        const data = new InMemoryDataAccess(makeAppState(), {
+            unsyncedAfterSync: [{ entity: "taskUpserts", id: "t1", reason: "check_violation" }],
+        });
+        namedUnsynced(data, [{ label: "Task 'Write report'", reason: "A value is out of range" }]);
+        render(wrap(data, <SyncControls />));
+        await waitFor(() => expect(screen.getByTestId("sync-warning")).toBeInTheDocument());
+
+        await act(async () => {
+            await data.createTask("Pending", 1);
+        });
+
+        await waitFor(() => expect(screen.getByTestId("sync-status")).toHaveTextContent("Ready"));
+        expect(screen.getByTestId("sync-warning")).toHaveTextContent("1 item couldn't sync: Task 'Write report'");
+    });
+
+    it("hides the warning while a new sync is in flight and restores it on a successful result", async () => {
+        const retryGate = deferred();
+        let attempts = 0;
+        const data = new InMemoryDataAccess(makeAppState(), {
+            unsyncedAfterSync: [{ entity: "taskUpserts", id: "t1", reason: "check_violation" }],
+            onSync: () => {
+                attempts += 1;
+                if (attempts === 2) throw new Error("network down");
+                if (attempts === 3) return retryGate.promise;
+            },
+        });
+        namedUnsynced(data, [{ label: "Task 'Write report'", reason: "A value is out of range" }]);
+        render(wrap(data, <SyncControls />));
+        await waitFor(() => expect(screen.getByTestId("sync-warning")).toBeInTheDocument());
+
+        act(() => screen.getByRole("button", { name: /sync data/i }).click());
+        await waitFor(() => expect(screen.getByTestId("sync-status")).toHaveTextContent(/Sync failed/i));
+        expect(screen.queryByTestId("sync-warning")).not.toBeInTheDocument();
+
+        act(() => screen.getByRole("button", { name: /sync data/i }).click());
+        expect(screen.getByTestId("sync-status")).toHaveTextContent(/Syncing/i);
+        expect(screen.queryByTestId("sync-warning")).not.toBeInTheDocument();
+
+        await act(async () => {
+            retryGate.resolve(undefined);
+        });
+
+        await waitFor(() => expect(screen.getByTestId("sync-status")).toHaveTextContent("Synced"));
+        expect(screen.getByTestId("sync-warning")).toHaveTextContent("1 item couldn't sync: Task 'Write report'");
     });
 });
 

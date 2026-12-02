@@ -600,11 +600,15 @@ describe("SupabaseDataAccess transport", () => {
             expect(spoof.error).not.toBeNull();
 
             // The definer RPC must not select another owner's row via a global
-            // primary-key conflict. A colliding id fails without modifying it.
+            // primary-key conflict. A colliding id fails without modifying it;
+            // since #242 that record alone is reported as failed.
             await expect(new SupabaseDataAccess(other.client).push(other.userId, {
                 ...emptyPlan(),
                 petActivityUpserts: [{ value: { id: PET_ACTIVITY_ID, activityType: "feeding", timestamp: LATER, createdAt: T0 }, updatedAt: LATER }],
-            })).rejects.toThrow();
+            })).resolves.toEqual({
+                rejectedOlder: [],
+                failed: [{ entity: "petActivityUpserts", id: PET_ACTIVITY_ID, reason: "unique_violation" }],
+            });
             expect((await remote.pull(user.userId)).petActivityRecords[PET_ACTIVITY_ID].value.activityType).toBe("potty");
         } finally {
             await other.cleanup();

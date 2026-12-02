@@ -34,6 +34,8 @@ function Probe() {
             <div data-testid="error">{ctx.error ?? "none"}</div>
             <div data-testid="pending">{ctx.pendingCount}</div>
             <div data-testid="revision">{ctx.revision}</div>
+            <div data-testid="unsynced">{ctx.unsynced.map((item) => item.label).join(" | ") || "none"}</div>
+            <div data-testid="unsynced-reasons">{ctx.unsynced.map((item) => item.reason).join(" | ") || "none"}</div>
             <div data-testid="banner">{ctx.showUnsyncedBanner ? "yes" : "no"}</div>
             <button onClick={() => { void ctx.sync({ reason: "manual" }).catch(() => undefined); }}>sync-manual</button>
             <button onClick={ctx.dismissUnsyncedBanner}>dismiss</button>
@@ -247,5 +249,62 @@ describe("SyncContext pending state and banner", () => {
         });
         expect(screen.getByTestId("banner")).toHaveTextContent("no");
         expect(screen.getByTestId("pending")).toHaveTextContent("2");
+    });
+});
+
+describe("SyncContext unsynced warning", () => {
+    it("reports the unsynced records from each successful result and clears them on a clean one", async () => {
+        const data = new InMemoryDataAccess(makeAppState(), {
+            unsyncedAfterSync: [{ entity: "taskUpserts", id: "t1", reason: "check_violation" }],
+        });
+        render(wrap(data, <Probe />));
+
+        // The fake data layer has no record names, so the fallback label applies.
+        await waitFor(() => expect(screen.getByTestId("unsynced")).toHaveTextContent("Task (unnamed)"));
+        expect(screen.getByTestId("unsynced-reasons")).toHaveTextContent("A value is out of range");
+
+        data.unsyncedAfterSync = [];
+        act(() => screen.getByText("sync-manual").click());
+
+        await waitFor(() => expect(screen.getByTestId("unsynced")).toHaveTextContent("none"));
+        expect(screen.getByTestId("unsynced-reasons")).toHaveTextContent("none");
+        expect(screen.getByTestId("status")).toHaveTextContent("success");
+    });
+});
+
+describe("SyncContext unsynced warning", () => {
+    it("takes unsynced items from each successful result and clears them on a clean result", async () => {
+        const data = new InMemoryDataAccess(makeAppState(), {
+            unsyncedAfterSync: [{ entity: "taskUpserts", id: "t1", reason: "check_violation" }],
+        });
+        render(wrap(data, <Probe />));
+
+        // The fake store has no record names, so the label is the typed fallback.
+        await waitFor(() => expect(screen.getByTestId("unsynced")).toHaveTextContent("Task (unnamed)"));
+
+        data.unsyncedAfterSync = [];
+        act(() => screen.getByText("sync-manual").click());
+
+        await waitFor(() => expect(screen.getByTestId("status")).toHaveTextContent("success"));
+        expect(screen.getByTestId("unsynced")).toHaveTextContent("none");
+    });
+
+    it("clears the reported records when a later sync throws", async () => {
+        let attempts = 0;
+        const data = new InMemoryDataAccess(makeAppState(), {
+            unsyncedAfterSync: [{ entity: "taskUpserts", id: "t1", reason: "check_violation" }],
+            onSync: () => {
+                attempts += 1;
+                if (attempts > 1) throw new Error("network down");
+            },
+        });
+        render(wrap(data, <Probe />));
+        await waitFor(() => expect(screen.getByTestId("unsynced")).toHaveTextContent("Task (unnamed)"));
+
+        act(() => screen.getByText("sync-manual").click());
+
+        await waitFor(() => expect(screen.getByTestId("status")).toHaveTextContent("error"));
+        expect(screen.getByTestId("unsynced")).toHaveTextContent("none");
+        expect(screen.getByTestId("unsynced-reasons")).toHaveTextContent("none");
     });
 });
