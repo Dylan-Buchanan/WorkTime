@@ -5,8 +5,9 @@ import { SyncProvider, useSync, PARTIAL_SUCCESS_NOTICE } from "./SyncContext";
 import { DataProvider } from "./DataContext";
 import { TauriCloseProvider } from "./TauriCloseContext";
 import { InMemoryDataAccess } from "../lib/data/InMemoryDataAccess";
+import type { InMemoryDataAccessOptions } from "../lib/data/InMemoryDataAccess";
 import { stagingKey, type StoreChangeOrigin } from "../lib/data/staging/LocalStagingStore";
-import type { SyncOptions, SyncResult } from "../lib/data/DataAccess";
+import { DataAccessNetworkError, type SyncOptions, type SyncResult } from "../lib/data/DataAccess";
 import { makeAppState } from "../test/mockTauri";
 import { isTauri } from "@tauri-apps/api/core";
 import { createTauriCloseAdapter, type TauriCloseAdapter } from "../lib/platform/tauriClose";
@@ -921,5 +922,421 @@ describe("SyncContext auto-sync triggers", () => {
             await vi.advanceTimersByTimeAsync(2 * 60_000);
         });
         expect(editCount(data)).toBe(0);
+    });
+});
+
+type SyncHandler = (options: SyncOptions) => void | Promise<void>;
+
+/** A data layer whose behaviour the test swaps between steps. */
+function retryData(options: InMemoryDataAccessOptions = {}) {
+    let handler: SyncHandler = () => undefined;
+    const data = new InMemoryDataAccess(makeAppState(), {
+        ...options,
+        onSync: (call) => handler(call),
+    });
+    return {
+        data,
+        behave(next: SyncHandler) {
+            handler = next;
+        },
+    };
+}
+
+function networkFailure(kind: "network" | "timeout", message = "network down"): DataAccessNetworkError {
+    return new DataAccessNetworkError(kind, message);
+}
+
+describe("SyncContext quiet retries and offline status", () => {
+    beforeEach(() => {
+        vi.useFakeTimers();
+    });
+
+    afterEach(() => {
+        vi.mocked(createTauriCloseAdapter).mockResolvedValue(null);
+        vi.useRealTimers();
+    });
+
+    async function settle() {
+        await act(async () => {
+            for (let turn = 0; turn < 5; turn += 1) await Promise.resolve();
+        });
+    }
+
+    async function fire(event: "focus" | "online") {
+        await act(async () => {
+            window.dispatchEvent(new Event(event));
+            for (let turn = 0; turn < 5; turn += 1) await Promise.resolve();
+        });
+    }
+
+    async function syncManually() {
+        await act(async () => {
+            screen.getByText("sync-manual").click();
+            for (let turn = 0; turn < 5; turn += 1) await Promise.resolve();
+        });
+    }
+
+    async function advance(ms: number) {
+        await act(async () => {
+            await vi.advanceTimersByTimeAsync(ms);
+        });
+    }
+
+    function expectQuiet() {
+        expect(screen.getByTestId("error")).toHaveTextContent("none");
+        expect(screen.getByTestId("error-kind")).toHaveTextContent("none");
+    }
+
+    it("retries a brief automatic failure at 5 s, 30 s and 2 min quietly, then shows Sync failed", async () => {
+        const { data, behave } = retryData();
+        render(wrap(data, <Probe />));
+        await settle();
+        expect(screen.getByTestId("status")).toHaveTextContent("success");
+        expect(data.syncCalls).toHaveLength(1);
+
+        behave(() => {
+            throw networkFailure("network");
+        });
+        await fire("focus");
+        // The failed attempt left the previous success on the bar: no error yet.
+        expect(screen.getByTestId("status")).toHaveTextContent("success");
+        expectQuiet();
+        expect(data.syncCalls).toHaveLength(2);
+
+        await advance(4_999);
+        expect(data.syncCalls).toHaveLength(2);
+        await advance(1);
+        expect(data.syncCalls).toHaveLength(3);
+        expectQuiet();
+        expect(screen.getByTestId("status")).toHaveTextContent("success");
+
+        await advance(29_999);
+        expect(data.syncCalls).toHaveLength(3);
+        await advance(1);
+        expect(data.syncCalls).toHaveLength(4);
+        expectQuiet();
+
+        await advance(119_999);
+        expect(data.syncCalls).toHaveLength(4);
+        await advance(1);
+        expect(data.syncCalls).toHaveLength(5);
+
+        // The retries ran out: the existing failure text appears and stays.
+        expect(screen.getByTestId("status")).toHaveTextContent("error");
+        expect(screen.getByTestId("error")).toHaveTextContent("network down");
+        expect(screen.getByTestId("error-kind")).toHaveTextContent("sync");
+        expect(data.syncCalls.slice(2).every((call) => call.reason === "focus")).toBe(true);
+    });
+
+    it("ends the chain with no error ever shown when a retry succeeds", async () => {
+        const { data, behave } = retryData();
+        render(wrap(data, <Probe />));
+        await settle();
+
+        let failures = 0;
+        behave(() => {
+            failures += 1;
+            if (failures === 1) throw networkFailure("timeout", "request timed out");
+        });
+        await fire("focus");
+        expect(screen.getByTestId("status")).toHaveTextContent("success");
+        expectQuiet();
+
+        await advance(5_000);
+        expect(data.syncCalls).toHaveLength(3);
+        expect(data.syncCalls[2].reason).toBe("focus");
+        expect(screen.getByTestId("status")).toHaveTextContent("success");
+        expectQuiet();
+
+        // The chain is over: nothing else fires later.
+        await advance(2 * 60_000 + 35_000);
+        expect(data.syncCalls).toHaveLength(3);
+        expectQuiet();
+    });
+
+    it("shows the muted offline status on an offline failure, never retries, and clears it on reconnect", async () => {
+        const { data, behave } = retryData();
+        render(wrap(data, <Probe />));
+        await settle();
+
+        behave(() => {
+            throw networkFailure("network", "network down");
+        });
+        await fire("focus");
+        expect(data.syncCalls).toHaveLength(2);
+
+        behave(() => {
+            throw new DataAccessNetworkError("offline", "you are offline");
+        });
+        // A retry comes due and fails offline while the connection is gone.
+        await advance(5_000);
+        expect(data.syncCalls).toHaveLength(3);
+        expect(screen.getByTestId("status")).toHaveTextContent("offline");
+        expectQuiet();
+
+        // No retries happen while offline.
+        await advance(2 * 60_000);
+        expect(data.syncCalls).toHaveLength(3);
+
+        behave(() => undefined);
+        await fire("online");
+        expect(data.syncCalls).toHaveLength(4);
+        expect(data.syncCalls[3].reason).toBe("online");
+        expect(screen.getByTestId("status")).toHaveTextContent("success");
+        expectQuiet();
+    });
+
+    it("treats an offline failure from a manual sync as offline, not Sync failed", async () => {
+        const { data, behave } = retryData();
+        render(wrap(data, <Probe />));
+        await settle();
+
+        behave(() => {
+            throw new DataAccessNetworkError("offline", "you are offline");
+        });
+        await syncManually();
+
+        expect(screen.getByTestId("status")).toHaveTextContent("offline");
+        expectQuiet();
+        await advance(2 * 60_000);
+        expect(data.syncCalls).toHaveLength(2);
+    });
+
+    it("shows a manual brief failure immediately with no retry", async () => {
+        const { data, behave } = retryData();
+        render(wrap(data, <Probe />));
+        await settle();
+
+        behave(() => {
+            throw networkFailure("network");
+        });
+        await syncManually();
+
+        expect(screen.getByTestId("status")).toHaveTextContent("error");
+        expect(screen.getByTestId("error")).toHaveTextContent("network down");
+        expect(data.syncCalls).toHaveLength(2);
+
+        await advance(2 * 60_000);
+        expect(data.syncCalls).toHaveLength(2);
+    });
+
+    it("cancels a scheduled retry when a manual sync runs now", async () => {
+        const { data, behave } = retryData();
+        render(wrap(data, <Probe />));
+        await settle();
+
+        let failures = 0;
+        behave(() => {
+            failures += 1;
+            if (failures === 1) throw networkFailure("network");
+        });
+        await fire("focus");
+        expect(data.syncCalls).toHaveLength(2);
+
+        await syncManually();
+        expect(data.syncCalls).toHaveLength(3);
+        expect(data.syncCalls[2].reason).toBe("manual");
+        expect(screen.getByTestId("status")).toHaveTextContent("success");
+
+        // The waiting 5 s retry was cancelled, so no fourth attempt arrives.
+        await advance(2 * 60_000);
+        expect(data.syncCalls).toHaveLength(3);
+    });
+
+    it("shows a permanent error immediately, cancels the chain, and keeps the text until a success", async () => {
+        const { data, behave } = retryData();
+        render(wrap(data, <Probe />));
+        await settle();
+
+        behave(() => {
+            throw networkFailure("network");
+        });
+        await fire("focus");
+        expect(data.syncCalls).toHaveLength(2);
+        expectQuiet();
+
+        behave(() => {
+            throw new Error("server exploded");
+        });
+        await fire("focus");
+        expect(data.syncCalls).toHaveLength(3);
+        expect(screen.getByTestId("status")).toHaveTextContent("error");
+        expect(screen.getByTestId("error")).toHaveTextContent("server exploded");
+
+        // The waiting retry was cancelled; a later brief failure cannot hide
+        // the displayed failure behind fresh quiet retries.
+        await advance(2 * 60_000);
+        expect(data.syncCalls).toHaveLength(3);
+        behave(() => {
+            throw networkFailure("network");
+        });
+        await fire("focus");
+        expect(data.syncCalls).toHaveLength(4);
+        expect(screen.getByTestId("status")).toHaveTextContent("error");
+        expect(screen.getByTestId("error")).toHaveTextContent("network down");
+        await advance(2 * 60_000);
+        expect(data.syncCalls).toHaveLength(4);
+
+        behave(() => undefined);
+        await syncManually();
+        expect(screen.getByTestId("status")).toHaveTextContent("success");
+        expectQuiet();
+    });
+
+    it("does not start a second chain when another automatic trigger fails while a retry waits", async () => {
+        const { data, behave } = retryData();
+        render(wrap(data, <Probe />));
+        await settle();
+
+        behave(() => {
+            throw networkFailure("network");
+        });
+        await fire("focus");
+        expect(data.syncCalls).toHaveLength(2);
+
+        await advance(1_000);
+        await fire("focus");
+        expect(data.syncCalls).toHaveLength(3);
+
+        // Only the one chain's retry runs at 5 s; a second chain would double it.
+        await advance(4_000);
+        expect(data.syncCalls).toHaveLength(4);
+        await advance(30_000);
+        expect(data.syncCalls).toHaveLength(5);
+        await advance(2 * 60_000);
+        expect(data.syncCalls).toHaveLength(6);
+        expect(screen.getByTestId("status")).toHaveTextContent("error");
+    });
+
+    it("shows offline without calling sync when a retry comes due while the browser is offline", async () => {
+        const { data, behave } = retryData();
+        render(wrap(data, <Probe />));
+        await settle();
+
+        behave(() => {
+            throw networkFailure("network");
+        });
+        await fire("focus");
+        expect(data.syncCalls).toHaveLength(2);
+
+        Object.defineProperty(navigator, "onLine", { configurable: true, value: false });
+        try {
+            await advance(5_000);
+        } finally {
+            delete (navigator as unknown as { onLine?: boolean }).onLine;
+        }
+
+        expect(data.syncCalls).toHaveLength(2);
+        expect(screen.getByTestId("status")).toHaveTextContent("offline");
+        expectQuiet();
+    });
+
+    it("suppresses the watchdog text while a retry is scheduled", async () => {
+        const { data, behave } = retryData();
+        render(wrap(data, <Probe />));
+        await settle();
+
+        behave(() => {
+            throw networkFailure("network");
+        });
+        await fire("focus");          // fails, 5 s retry
+        await advance(5_000);         // fails, 30 s retry
+        await advance(30_000);        // fails, 2 min retry
+        expect(data.syncCalls).toHaveLength(4);
+
+        // An overlapping automatic attempt hangs while the 2 min retry waits.
+        const gate = deferred();
+        behave(() => gate.promise);
+        await fire("focus");
+        expect(screen.getByTestId("status")).toHaveTextContent("syncing");
+
+        await advance(60_000);
+        expect(screen.getByTestId("status")).toHaveTextContent("syncing");
+        expectQuiet();
+
+        await act(async () => {
+            gate.resolve(undefined);
+        });
+        await settle();
+        expect(screen.getByTestId("status")).toHaveTextContent("success");
+    });
+
+    it("shows the watchdog text when no retry is scheduled", async () => {
+        const gate = deferred();
+        const data = new InMemoryDataAccess(makeAppState(), { onSync: () => gate.promise });
+        render(wrap(data, <Probe />));
+        expect(screen.getByTestId("status")).toHaveTextContent("syncing");
+
+        await advance(60_000);
+        expect(screen.getByTestId("status")).toHaveTextContent("error");
+        expect(screen.getByTestId("error")).toHaveTextContent("Sync timed out");
+
+        await act(async () => {
+            gate.resolve(undefined);
+        });
+        await settle();
+    });
+
+    it("clears a scheduled retry on unmount", async () => {
+        const { data, behave } = retryData();
+        const view = render(wrap(data, <Probe />));
+        await settle();
+
+        behave(() => {
+            throw networkFailure("network");
+        });
+        await fire("focus");
+        expect(data.syncCalls).toHaveLength(2);
+
+        view.unmount();
+        await advance(2 * 60_000);
+        expect(data.syncCalls).toHaveLength(2);
+    });
+
+    it("clears the previous owner's scheduled retry on owner change", async () => {
+        const ownerA = retryData();
+        const ownerB = retryData();
+        const view = render(wrapFor("owner-a", ownerA.data, <Probe />));
+        await settle();
+
+        ownerA.behave(() => {
+            throw networkFailure("network");
+        });
+        await fire("focus");
+        expect(ownerA.data.syncCalls).toHaveLength(2);
+
+        view.rerender(wrapFor("owner-b", ownerB.data, <Probe />));
+        await settle();
+        expect(ownerB.data.syncCalls).toHaveLength(1);
+
+        await advance(2 * 60_000);
+        expect(ownerA.data.syncCalls).toHaveLength(2);
+        expect(ownerB.data.syncCalls).toHaveLength(1);
+    });
+
+    it("clears a scheduled retry when the close dialog opens", async () => {
+        const fake = createFakeCloseAdapter();
+        vi.mocked(createTauriCloseAdapter).mockResolvedValue(fake.adapter);
+        const { data, behave } = retryData({ pendingAfterSync: 1 });
+        render(wrap(data, <Probe />));
+        await settle();
+        for (let attempt = 0; attempt < 10 && !fake.isListening(); attempt += 1) {
+            await settle();
+        }
+        expect(fake.isListening()).toBe(true);
+
+        behave(() => {
+            throw networkFailure("network");
+        });
+        await fire("focus");
+        expect(data.syncCalls).toHaveLength(2);
+
+        await act(async () => {
+            fake.fire();
+        });
+        expect(screen.getByRole("dialog")).toBeInTheDocument();
+
+        await advance(2 * 60_000);
+        expect(data.syncCalls).toHaveLength(2);
     });
 });
