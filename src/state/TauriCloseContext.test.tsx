@@ -77,6 +77,12 @@ function Registrar({ handler }: { handler: CloseSyncHandler }) {
     return null;
 }
 
+/** Surfaces the context flag auto-sync uses to stop scheduling timers. */
+function CloseDialogProbe() {
+    const { closeDialogOpen } = useTauriClose();
+    return <div data-testid="close-open">{closeDialogOpen ? "yes" : "no"}</div>;
+}
+
 function renderProvider(fake: ReturnType<typeof createFakeAdapter>, handler?: CloseSyncHandler) {
     mockedCreateAdapter.mockResolvedValue(fake.adapter);
     const result = render(
@@ -126,6 +132,26 @@ describe("TauriCloseContext close decisions", () => {
         expect(screen.getByRole("dialog")).toHaveTextContent("2 changes not synced");
         expect(fake.log).not.toContain("approve");
         expect(handler.syncForClose).not.toHaveBeenCalled();
+    });
+
+    it("exposes the open dialog so auto-sync can clear its timers", async () => {
+        const fake = createFakeAdapter();
+        const { handler } = makeHandler(1, vi.fn().mockResolvedValue(0));
+        mockedCreateAdapter.mockResolvedValue(fake.adapter);
+        render(
+            <TauriCloseProvider>
+                <Registrar handler={handler} />
+                <CloseDialogProbe />
+            </TauriCloseProvider>,
+        );
+        await awaitListener(fake);
+        expect(screen.getByTestId("close-open")).toHaveTextContent("no");
+
+        act(() => fake.fire());
+        expect(screen.getByTestId("close-open")).toHaveTextContent("yes");
+
+        act(() => screen.getByText("Cancel").click());
+        expect(screen.getByTestId("close-open")).toHaveTextContent("no");
     });
 
     it("opens the dialog for edits staged before the first sync, where the count is still zero", async () => {

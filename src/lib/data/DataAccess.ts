@@ -31,7 +31,18 @@ import type {
 export type SyncedPMState = Pick<ProjectManagerState, "projects" | "tasks" | "meta">;
 
 export type SyncStatus = "idle" | "syncing" | "success" | "error";
-export type SyncReason = "bootstrap" | "manual" | "focus" | "visibility" | "pagehide" | "bridge" | "close";
+export type SyncReason =
+    | "bootstrap"
+    | "manual"
+    | "focus"
+    | "visibility"
+    | "pagehide"
+    | "bridge"
+    | "close"
+    | "edit"
+    | "interval"
+    | "online"
+    | "followup";
 
 export interface SyncOptions {
     reason: SyncReason;

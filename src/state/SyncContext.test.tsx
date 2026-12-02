@@ -9,6 +9,7 @@ import { stagingKey, type StoreChangeOrigin } from "../lib/data/staging/LocalSta
 import type { SyncOptions, SyncResult } from "../lib/data/DataAccess";
 import { makeAppState } from "../test/mockTauri";
 import { isTauri } from "@tauri-apps/api/core";
+import { createTauriCloseAdapter, type TauriCloseAdapter } from "../lib/platform/tauriClose";
 
 vi.mock("@tauri-apps/api/core", () => ({ isTauri: vi.fn() }));
 // These tests exercise sync lifecycle behavior, not the native close bridge.
@@ -685,5 +686,240 @@ describe("SyncContext pending items", () => {
         data.setPendingKeys(["task:a", "task:b", "task:c"]);
         act(() => screen.getByText("read-items").click());
         expect(screen.getByTestId("items")).toHaveTextContent("Pending item 1 | Pending item 2 | Pending item 3");
+    });
+});
+
+/** A close adapter whose native event the test can fire synchronously. */
+function createFakeCloseAdapter() {
+    let handler: (() => void) | null = null;
+    const adapter: TauriCloseAdapter = {
+        async listen(fn) {
+            handler = fn;
+            return () => {};
+        },
+        async signalReady() {},
+        async signalUnready() {},
+        async approveAndClose() {},
+    };
+    return { adapter, fire: () => handler?.(), isListening: () => handler !== null };
+}
+
+describe("SyncContext auto-sync triggers", () => {
+    beforeEach(() => {
+        vi.useFakeTimers();
+    });
+
+    afterEach(() => {
+        vi.mocked(createTauriCloseAdapter).mockResolvedValue(null);
+        vi.useRealTimers();
+    });
+
+    async function flushAsync() {
+        await act(async () => {
+            await Promise.resolve();
+            await Promise.resolve();
+            await Promise.resolve();
+        });
+    }
+
+    function editCount(data: InMemoryDataAccess) {
+        return data.syncCalls.filter((call) => call.reason === "edit").length;
+    }
+
+    it("syncs 30 s after the last local write and restarts the wait on each edit", async () => {
+        const data = new SteadyDataAccess(makeAppState());
+        render(wrap(data, <Probe />));
+        await flushAsync();
+
+        await act(async () => data.emit("local"));
+        await act(async () => {
+            await vi.advanceTimersByTimeAsync(29_000);
+        });
+        expect(editCount(data)).toBe(0);
+
+        await act(async () => data.emit("local"));
+        await act(async () => {
+            await vi.advanceTimersByTimeAsync(29_000);
+        });
+        expect(editCount(data)).toBe(0);
+
+        await act(async () => {
+            await vi.advanceTimersByTimeAsync(1_000);
+        });
+        expect(editCount(data)).toBe(1);
+    });
+
+    it("syncs at the 2 min ceiling when edits keep restarting the 30 s wait and does not restart the ceiling", async () => {
+        const data = new SteadyDataAccess(makeAppState());
+        render(wrap(data, <Probe />));
+        await flushAsync();
+
+        await act(async () => data.emit("local"));
+        for (let index = 0; index < 5; index += 1) {
+            await act(async () => {
+                await vi.advanceTimersByTimeAsync(20_000);
+            });
+            await act(async () => data.emit("local"));
+        }
+        // 100 s in, with the next 30 s wait due at 130 s.
+        await act(async () => {
+            await vi.advanceTimersByTimeAsync(19_000);
+        });
+        expect(editCount(data)).toBe(0);
+
+        await act(async () => {
+            await vi.advanceTimersByTimeAsync(1_000);
+        });
+        expect(editCount(data)).toBe(1);
+
+        // The ceiling cleared the 30 s wait that was due at 130 s; later edits
+        // would start a fresh run, but none arrived.
+        await act(async () => {
+            await vi.advanceTimersByTimeAsync(30_000);
+        });
+        expect(editCount(data)).toBe(1);
+    });
+
+    it("never schedules from sync or external writes, or from storage events", async () => {
+        const data = new SteadyDataAccess(makeAppState());
+        render(wrap(data, <Probe />));
+        await flushAsync();
+
+        await act(async () => {
+            data.emit("sync");
+            data.emit("external");
+        });
+        await act(async () => {
+            window.dispatchEvent(new StorageEvent("storage", { key: stagingKey(OWNER), newValue: "{}" }));
+        });
+
+        await act(async () => {
+            await vi.advanceTimersByTimeAsync(2 * 60_000);
+        });
+        expect(editCount(data)).toBe(0);
+    });
+
+    it("syncs every 10 min only while the document is visible", async () => {
+        const data = new SteadyDataAccess(makeAppState());
+        render(wrap(data, <Probe />));
+        await flushAsync();
+        const intervalCount = () => data.syncCalls.filter((call) => call.reason === "interval").length;
+
+        await act(async () => {
+            await vi.advanceTimersByTimeAsync(10 * 60_000);
+        });
+        expect(intervalCount()).toBe(1);
+
+        Object.defineProperty(document, "visibilityState", { configurable: true, value: "hidden" });
+        await act(async () => {
+            document.dispatchEvent(new Event("visibilitychange"));
+        });
+        await act(async () => {
+            await vi.advanceTimersByTimeAsync(20 * 60_000);
+        });
+        expect(intervalCount()).toBe(1);
+
+        Object.defineProperty(document, "visibilityState", { configurable: true, value: "visible" });
+        await act(async () => {
+            document.dispatchEvent(new Event("visibilitychange"));
+        });
+        expect(data.syncCalls.some((call) => call.reason === "visibility")).toBe(true);
+
+        await act(async () => {
+            await vi.advanceTimersByTimeAsync(10 * 60_000);
+        });
+        expect(intervalCount()).toBe(2);
+    });
+
+    it("syncs when the connection returns", async () => {
+        const data = new SteadyDataAccess(makeAppState());
+        render(wrap(data, <Probe />));
+        await flushAsync();
+
+        await act(async () => {
+            window.dispatchEvent(new Event("online"));
+        });
+        expect(data.syncCalls.filter((call) => call.reason === "online")).toHaveLength(1);
+    });
+
+    it("runs exactly one follow-up after several local edits during a sync, and clears the edit timers", async () => {
+        const data = new SteadyDataAccess(makeAppState());
+        render(wrap(data, <Probe />));
+        await flushAsync();
+
+        const gate = deferred();
+        data.gate = gate.promise;
+        act(() => screen.getByText("sync-manual").click());
+        expect(screen.getByTestId("status")).toHaveTextContent("syncing");
+
+        await act(async () => data.emit("local"));
+        await act(async () => data.emit("local"));
+        await act(async () => data.emit("local"));
+        expect(data.syncCalls.filter((call) => call.reason === "followup")).toHaveLength(0);
+
+        await act(async () => {
+            gate.resolve(undefined);
+            await vi.advanceTimersByTimeAsync(0);
+        });
+        expect(screen.getByTestId("status")).toHaveTextContent("success");
+        expect(data.syncCalls.filter((call) => call.reason === "followup")).toHaveLength(1);
+
+        // The follow-up carried those edits, so the pending 30 s and 2 min
+        // timers were cleared rather than firing a separate edit sync.
+        await act(async () => {
+            await vi.advanceTimersByTimeAsync(2 * 60_000);
+        });
+        expect(editCount(data)).toBe(0);
+    });
+
+    it("clears the after-edit timers on unmount", async () => {
+        const data = new SteadyDataAccess(makeAppState());
+        const view = render(wrap(data, <Probe />));
+        await flushAsync();
+
+        await act(async () => data.emit("local"));
+        view.unmount();
+        await act(async () => {
+            await vi.advanceTimersByTimeAsync(2 * 60_000);
+        });
+        expect(editCount(data)).toBe(0);
+    });
+
+    it("clears the previous owner's after-edit timers on owner change", async () => {
+        const ownerA = new SteadyDataAccess(makeAppState());
+        const ownerB = new SteadyDataAccess(makeAppState());
+        const view = render(wrapFor("owner-a", ownerA, <Probe />));
+        await flushAsync();
+
+        await act(async () => ownerA.emit("local"));
+        view.rerender(wrapFor("owner-b", ownerB, <Probe />));
+        await flushAsync();
+        await act(async () => {
+            await vi.advanceTimersByTimeAsync(2 * 60_000);
+        });
+        expect(editCount(ownerA)).toBe(0);
+        expect(editCount(ownerB)).toBe(0);
+    });
+
+    it("clears the after-edit timers when the close dialog opens", async () => {
+        const fake = createFakeCloseAdapter();
+        vi.mocked(createTauriCloseAdapter).mockResolvedValue(fake.adapter);
+        const data = new SteadyDataAccess(makeAppState());
+        data.keysAfterSync = ["task:a"];
+        render(wrap(data, <Probe />));
+        await flushAsync();
+        for (let attempt = 0; attempt < 10 && !fake.isListening(); attempt += 1) {
+            await flushAsync();
+        }
+        expect(fake.isListening()).toBe(true);
+
+        await act(async () => data.emit("local"));
+        await act(async () => fake.fire());
+        expect(screen.getByRole("dialog")).toBeInTheDocument();
+
+        await act(async () => {
+            await vi.advanceTimersByTimeAsync(2 * 60_000);
+        });
+        expect(editCount(data)).toBe(0);
     });
 });
