@@ -65,6 +65,8 @@ Each **Project** can have a **Project priority**, a whole number from 0 to 99, w
 
 | Order | Issue | Parallel / Sequential |
 |---|---|---|
+| 1 | issue-261 | Sequential |
+| 2 | issue-262 | Sequential (after issue-261) |
 
 ## Sketch
 
