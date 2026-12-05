@@ -4,7 +4,7 @@ title: Day chips
 scale: feature
 parent: S-002
 depends_on: [F-010]
-status: draft
+status: ready
 executor: opus-5.5
 adrs: [0004]
 ---

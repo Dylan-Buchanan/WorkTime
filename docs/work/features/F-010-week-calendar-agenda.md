@@ -4,7 +4,7 @@ title: Week calendar agenda
 scale: feature
 parent: S-002
 depends_on: [F-009]
-status: draft
+status: ready
 executor: opus-5.5
 adrs: [0004]
 ---
@@ -30,7 +30,7 @@ The layout was chosen from a throwaway prototype (Variant B on the local branch 
 **Columns and headers**
 - AC-1: Seven Mon–Sun columns appear below the summary cards, with no time axis, sized to their content. Below about 900 px wide, the row scrolls sideways.
 - AC-2: Each column header shows the day, the date, and the day's totals from #271 (`dayTotals`) as "N.N WP · Xh Ym free". Today's column is highlighted. In the current week, past days are dimmed. The separate day-card row from F-009 is not shown.
-- AC-3: A day-chip row under each header shows all-day events as chips, and leaves a slot for S-002 Feature 5's To-do and Done chips.
+- AC-3: A day-chip row under each header shows all-day events as chips, and leaves a slot for F-011's To-do and Done chips.
 
 **Entries**
 - AC-4: Entries are in start-time order. Each shows its title and start–end time.
@@ -79,7 +79,7 @@ The layout was chosen from a throwaway prototype (Variant B on the local branch 
 ## Out of Scope
 
 - A time axis or hour scale (prototype Variant A, not chosen).
-- To-do and Done chips (S-002 Feature 5).
+- To-do and Done chips (F-011).
 - Dragging or editing blocks (ADR 0004).
 
 ## Decisions

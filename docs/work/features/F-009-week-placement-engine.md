@@ -4,7 +4,7 @@ title: Week placement engine
 scale: feature
 parent: S-002
 depends_on: [F-007, F-008]
-status: draft
+status: ready
 executor: opus-5.5
 adrs: [0004]
 ---
@@ -17,7 +17,7 @@ The **Week overview** works out a real plan. It places each unfinished **Task**'
 
 Calendar data comes from one cached source that every Google Calendar reader in the app shares. So the plan, the Pet page, the agent and the integration card all see the same events, and they survive a dropped connection. The Google edge function also stops counting events you declined.
 
-The time-of-day grid itself is S-002 Feature 4. This Feature delivers the plan and the summary cards.
+The agenda columns themselves are F-010, and the To-do and Done chips are F-011. This Feature delivers the plan and the summary cards.
 
 ## User Flows
 
@@ -35,7 +35,7 @@ The time-of-day grid itself is S-002 Feature 4. This Feature delivers the plan a
   - **Storage**: Surface-local in `worktime:calendar-cache:v1`, keyed by account, outside sync, Settings and the staging store. Cleared on sign-out and on disconnect.
   - **What's kept**: busy time for the requested ranges, and event titles only for weeks that were viewed. Anything before the current week is dropped on each write.
   - **Refresh**: cached data is returned first, then refreshed in the background when the Week overview opens and every 10 min while it's visible.
-- AC-4: When a refresh fails but a cache exists, the Week overview shows "Calendar as of <time>". With no cache for the range, or no calendar connected, the plan treats all time as free. The banner text is owned by S-002 Feature 4.
+- AC-4: When a refresh fails but a cache exists, the Week overview shows "Calendar as of <time>". With no cache for the range, or no calendar connected, the plan treats all time as free. The banner text is owned by F-010.
 - AC-5: Each reader keeps its current behaviour:
   - the Pet page and reminders behave as today for the current schedule day
   - the Project Manager agent forces a fresh fetch and keeps its per-account Reconnect handling
@@ -80,7 +80,7 @@ The time-of-day grid itself is S-002 Feature 4. This Feature delivers the plan a
 
 ## Out of Scope
 
-- The time-of-day grid, navigation, banners and day chips (S-002 Features 4 and 5).
+- The agenda columns, navigation and banners (F-010), and the day chips (F-011).
 - Dragging blocks (ADR 0004).
 - Pet placement using duration (#266).
 

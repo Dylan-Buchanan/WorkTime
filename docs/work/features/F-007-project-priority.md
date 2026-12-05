@@ -4,7 +4,7 @@ title: Project priority
 scale: feature
 parent: S-002
 depends_on: []
-status: draft
+status: ready
 executor: opus-5.5
 adrs: []
 ---

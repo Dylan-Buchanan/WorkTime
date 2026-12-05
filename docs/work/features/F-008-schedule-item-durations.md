@@ -4,7 +4,7 @@ title: Schedule item durations
 scale: feature
 parent: S-002
 depends_on: []
-status: draft
+status: ready
 executor: opus-5.5
 adrs: []
 ---
@@ -13,7 +13,7 @@ adrs: []
 
 ## How It Works
 
-A **Schedule item** can have an optional duration: how long the **Care activity** takes. The Daily and Weekly projected finish on the Timer page count that time, so the estimate no longer understates the day (#171). A new projection gives every Schedule item occurrence over a date range. The finish estimates use it now, and the **Week calendar** (S-002 Feature 3) uses it later. A Schedule item with no duration is a marker that blocks no time.
+A **Schedule item** can have an optional duration: how long the **Care activity** takes. The Daily and Weekly projected finish on the Timer page count that time, so the estimate no longer understates the day (#171). A new projection gives every Schedule item occurrence over a date range. The finish estimates use it now, and the **Week calendar** (F-009) uses it later. A Schedule item with no duration is a marker that blocks no time.
 
 ## User Flows
 

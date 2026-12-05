@@ -69,7 +69,7 @@ export function compareWeekTasks(a: PMTask, b: PMTask, context: WeekTaskSortCont
 export function sortTasksForWeek(tasks: readonly PMTask[], projects: Readonly<Record<string, Project>>): PMTask[];
 ```
 
-Use `waitingOf` from `src/lib/pm/waiting.ts` for Waiting, and `parseDueDateKey` from `src/lib/timer` for due dates. This mirrors `remainingPomodoros` in `src/lib/engine/weekOverview.ts`. Don't change that file in this issue: Feature 3 of S-002 replaces it.
+Use `waitingOf` from `src/lib/pm/waiting.ts` for Waiting, and `parseDueDateKey` from `src/lib/timer` for due dates. This mirrors `remainingPomodoros` in `src/lib/engine/weekOverview.ts`. Don't change that file in this issue: F-009 (#271) replaces it.
 
 ### Change Files
 

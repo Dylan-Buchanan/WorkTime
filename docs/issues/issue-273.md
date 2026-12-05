@@ -12,7 +12,7 @@ Render the **Week calendar** below the summary cards as seven Mon–Sun agenda c
 
 1. R-1: **Layout**: a `WeekCalendar` component renders seven columns in a CSS grid (`grid-cols-7`, minimum column width about 120 px) inside a container that scrolls sideways when narrower than about 900 px. There's no time axis.
 2. R-2: **Column header**: weekday and date, then "N.N WP · Xh Ym free" from `dayTotals` (#271). Today's header and column are highlighted (indigo accent). In the current week, past days are dimmed.
-3. R-3: **Day-chip row**: under each header, all-day events show as small neutral chips. The row takes a `children`/slot prop so S-002 Feature 5 can add To-do and Done chips without restructuring.
+3. R-3: **Day-chip row**: under each header, all-day events show as small neutral chips. The row takes a `children`/slot prop so F-011 (#276) can add To-do and Done chips without restructuring.
 4. R-4: **Entries**, all showing title and start–end time, truncating with a tooltip rather than wrapping:
    - `work`: a tinted fill (Project colour ~16%) with a 3 px Project-colour left edge, the Task title in the Project colour, and "HH:MM–HH:MM · N.N WP". Unknown or no Project uses a neutral colour.
    - `event`: a neutral raised surface with a border.

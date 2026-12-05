@@ -26,10 +26,11 @@ Connect the **Week overview** to the new placement engine. Gather Tasks, Project
    - **Unplaced**: Tasks in the tray
 5. R-5: **Day totals**: for each of the 7 days, compute planned Work periods and "free time left". Free time left is Working-hours time on that day minus anchors and planned blocks (work and break), counted from now for today and as 0 for past days. Expose them as `dayTotals: Record<dateKey, { workPeriods: number; freeMinutes: number }>` on `WeekPlanView`. Remove the existing day-card row: F-010 shows these totals in its agenda column headers.
 6. R-6: **Week progress**: the bar shows only when the viewed week is the current week. Remove the Due/Flexible rows, the "Flexible" card and the footnote. No new text says "pomodoros".
-7. R-7: **Calendar status**: the page reads `calendarStatus` (`fresh`, `stale` with `refreshedAt`, `missing`, or `not-connected`) and exposes it for S-002 Feature 4's banners. This issue doesn't render the banner.
+7. R-7: **Calendar status**: the page reads `calendarStatus` (`fresh`, `stale` with `refreshedAt`, `missing`, or `not-connected`) and exposes it for the banners in #274. This issue doesn't render the banner.
 8. R-8: **Remove the old engine**: delete `src/lib/engine/weekOverview.ts` and its test, and drop its export from `src/lib/engine/index.ts`. Rewrite `WeekOverviewPage.test.tsx` for the new cards.
 9. R-9: **Refresh triggers**: the page passes its viewed-week ranges to the cached source so it refreshes on open and every 10 min while visible (#268 R-4).
 10. R-10: Close #259 when this merges.
+11. R-11: **Docs**: add a "Week overview" section to `docs/architecture.md`: the Week calendar is a live projection (link ADR 0004), anchors are placed first, then Tasks in the shared sort into the overlap of Working hours and Project hours, breaks count as occupied time, Work periods can split (10-minute minimum), and the plan stops at 13 weeks. Point to `src/lib/engine/weekPlan.ts` and `useWeekPlan`.
 
 ## Testing
 
@@ -73,7 +74,7 @@ export function useWeekPlan(viewedWeekStartKey: string): WeekPlanView;
 
 Code Source: `src/components/WeekOverviewPage.tsx`
 Code Description: `WeekOverviewContent` calls `buildWeekOverview({ tasks, projects, reference })` and renders `SummaryCard`s (Planned, Due, Flexible), a progress bar, 7 day `article`s with Due/Flexible rows, and a footnote. The day `article`s are removed, not restyled.
-Code Change Description: Take `viewedWeekStartKey` as a prop (default: the current week; navigation arrives in S-002 Feature 4), render from `useWeekPlan`, and keep `SummaryCard` and the day-card styling. Keep a content component that takes plain data for tests.
+Code Change Description: Take `viewedWeekStartKey` as a prop (default: the current week; navigation arrives in #274), render from `useWeekPlan`, and keep `SummaryCard` and the day-card styling. Keep a content component that takes plain data for tests.
 
 #### Task links (R-2)
 
