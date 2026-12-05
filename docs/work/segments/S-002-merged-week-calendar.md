@@ -25,6 +25,7 @@ Along the way, **Projects** get a priority. **Schedule items** get an optional d
 |---|---|---|---|
 | 1 | F-007 | | Parallel with order 2 |
 | 2 | F-008 | | Parallel with order 1 |
+| 3 | F-009 | F-007, F-008 | Sequential |
 
 ## Dependency Check
 
@@ -86,7 +87,9 @@ One PR per feature.
 - **Today**: placement starts from now, rounded up to the next 5 minutes. A running Work period occupies its start to planned end, credited to the **Active task**. Planning resumes from its end, Active task first.
 - **Late marker**: a Work block that lands after its Task's due date is marked late. Due date stays a sort key only.
 - **Unplaced tray**: **Blocked** and **Waiting** Tasks get no Work block and go here.
-- **Horizon**: the week holding the last Work block. Backlog counts toward it. There is no cap.
+- **Horizon**: the week holding the last Work block. Backlog counts toward it. The engine stops 13 weeks out as a safety limit.
+- **Pins**: Tasks pushed to Google Calendar are pinned at their pushed time.
+- **Declined events**: no longer count as busy time (edge function change).
 - **Summary cards**: derived from this placement. The old even-spread math is removed.
 - **Calendar cache**:
   - One Surface-local cached source behind `CalendarBusyContext` handles every Google Calendar read: busy intervals, event lists, and the integration card's list.

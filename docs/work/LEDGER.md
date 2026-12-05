@@ -14,3 +14,4 @@ F-005 | Readable Review deck slides | none | closed 2026-12-02 @b1d54c4:docs/wor
 F-006 | Change a Goal tracker’s Cadence from This period | none | closed 2026-12-02 @8395ea0:docs/work/features/F-006-change-goal-tracker-cadence.md
 F-007 | Project priority | S-002 | open
 F-008 | Schedule item durations | S-002 | open
+F-009 | Week placement engine | S-002 | open
