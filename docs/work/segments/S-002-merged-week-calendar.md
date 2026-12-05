@@ -27,6 +27,7 @@ Along the way, **Projects** get a priority. **Schedule items** get an optional d
 | 2 | F-008 | | Parallel with order 1 |
 | 3 | F-009 | F-007, F-008 | Sequential |
 | 4 | F-010 | F-009 | Sequential |
+| 5 | F-011 | F-010 | Sequential |
 
 ## Dependency Check
 
@@ -106,11 +107,7 @@ Designed in F-010, from prototype Variant B: seven content-sized agenda columns 
 
 ### 5. Day chips
 
-- **To-do** chips show each To-do's pending **Occurrence** on its due day and never reserve time.
-- Overdue To-dos are pulled forward to today with their own colour and an "N days overdue" count, from the due date.
-- **Aging to-dos** are pulled forward to today with another colour and an "N days waiting" count, from creation.
-- **Done** Tasks show as struck-through chips on their completion day (`completedAt`).
-- Rough issues: To-do chips with overdue/aging treatment; Done chips.
+See [F-011 Day chips](../features/F-011-day-chips.md).
 
 ## Open Questions
 

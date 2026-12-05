@@ -16,3 +16,4 @@ F-007 | Project priority | S-002 | open
 F-008 | Schedule item durations | S-002 | open
 F-009 | Week placement engine | S-002 | open
 F-010 | Week calendar grid | S-002 | open
+F-011 | Day chips | S-002 | open
