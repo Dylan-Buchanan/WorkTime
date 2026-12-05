@@ -24,7 +24,7 @@ Connect the **Week overview** to the new placement engine. Gather Tasks, Project
    - **Planned**: total work-block minutes ÷ `work_minutes`, rounded to one decimal place, labelled "Work periods placed"
    - **Late**: Tasks with a late block in the week
    - **Unplaced**: Tasks in the tray
-5. R-5: **Day cards**: each of the 7 days shows planned Work periods and "free time left". Free time left is Working-hours time on that day minus anchors and planned blocks (work and break), counted from now for today and as 0 for past days, shown as `Xh Ym`.
+5. R-5: **Day totals**: for each of the 7 days, compute planned Work periods and "free time left". Free time left is Working-hours time on that day minus anchors and planned blocks (work and break), counted from now for today and as 0 for past days. Expose them as `dayTotals: Record<dateKey, { workPeriods: number; freeMinutes: number }>` on `WeekPlanView`. Remove the existing day-card row: F-010 shows these totals in its agenda column headers.
 6. R-6: **Week progress**: the bar shows only when the viewed week is the current week. Remove the Due/Flexible rows, the "Flexible" card and the footnote. No new text says "pomodoros".
 7. R-7: **Calendar status**: the page reads `calendarStatus` (`fresh`, `stale` with `refreshedAt`, `missing`, or `not-connected`) and exposes it for S-002 Feature 4's banners. This issue doesn't render the banner.
 8. R-8: **Remove the old engine**: delete `src/lib/engine/weekOverview.ts` and its test, and drop its export from `src/lib/engine/index.ts`. Rewrite `WeekOverviewPage.test.tsx` for the new cards.
@@ -35,7 +35,7 @@ Connect the **Week overview** to the new placement engine. Gather Tasks, Project
 
 - `WeekOverviewPage.test.tsx`, with injected data (no network):
   - the cards show Planned, Late and Unplaced from a fixture plan
-  - day cards show Work periods and free time
+  - `dayTotals` gives Work periods and free minutes per day, and the old day-card row is gone
   - the progress bar is hidden for a future week
   - no "pomodoros" text
 - `useWeekPlan` tests:
@@ -57,6 +57,7 @@ export interface WeekPlanView {
     plan: WeekPlan;
     eventsForWeek: GoogleCalendarEvent[]; // with taskId-marked events removed
     calendarStatus: "fresh" | "stale" | "missing" | "not-connected";
+    dayTotals: Record<string, { workPeriods: number; freeMinutes: number }>; // local date key -> totals
     refreshedAt: string | null;
 }
 export function useWeekPlan(viewedWeekStartKey: string): WeekPlanView;
@@ -71,7 +72,7 @@ export function useWeekPlan(viewedWeekStartKey: string): WeekPlanView;
 #### Page (R-4 to R-6, R-8)
 
 Code Source: `src/components/WeekOverviewPage.tsx`
-Code Description: `WeekOverviewContent` calls `buildWeekOverview({ tasks, projects, reference })` and renders `SummaryCard`s (Planned, Due, Flexible), a progress bar, 7 day `article`s with Due/Flexible rows, and a footnote.
+Code Description: `WeekOverviewContent` calls `buildWeekOverview({ tasks, projects, reference })` and renders `SummaryCard`s (Planned, Due, Flexible), a progress bar, 7 day `article`s with Due/Flexible rows, and a footnote. The day `article`s are removed, not restyled.
 Code Change Description: Take `viewedWeekStartKey` as a prop (default: the current week; navigation arrives in S-002 Feature 4), render from `useWeekPlan`, and keep `SummaryCard` and the day-card styling. Keep a content component that takes plain data for tests.
 
 #### Task links (R-2)

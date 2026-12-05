@@ -325,8 +325,8 @@ The page that shows the week's planned work, day by day, as summary cards above 
 _Avoid_: Week view, weekly plan
 
 **Week calendar**:
-The time-of-day grid on the **Week overview** that lays calendar events, **Schedule items**, and **Work blocks** on each day, with **To-dos** as day-level chips. It is recomputed from current state and never edited directly.
-_Avoid_: Weekly plan, schedule, timeline
+The day-by-day agenda on the **Week overview** that lists calendar events, **Schedule items**, and **Work blocks** in time order for each day, with **To-dos** as day-level chips. It is recomputed from current state and never edited directly.
+_Avoid_: Weekly plan, schedule, timeline, week grid
 
 **Work block**:
 A stretch of time on the **Week calendar** planned for one **Task**'s remaining **Work periods** and their breaks, placed in free time inside its **Project**'s workable hours.

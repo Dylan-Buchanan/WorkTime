@@ -26,6 +26,7 @@ Along the way, **Projects** get a priority. **Schedule items** get an optional d
 | 1 | F-007 | | Parallel with order 2 |
 | 2 | F-008 | | Parallel with order 1 |
 | 3 | F-009 | F-007, F-008 | Sequential |
+| 4 | F-010 | F-009 | Sequential |
 
 ## Dependency Check
 
@@ -99,14 +100,9 @@ One PR per feature.
   - When a refresh fails, the Week calendar shows "Calendar as of <time>", and the integration card shows a clear error.
 - Rough issues: cached Google Calendar source + migrate all readers; placement engine (anchors, overlap of hours, splitting, Prerequisites, horizon); summary cards from placement.
 
-### 4. Week calendar grid
+### 4. Week calendar agenda (F-010)
 
-- A time-of-day grid below the summary cards, rendering only the viewed week. Its vertical range spans the earliest start to the latest end across Working hours and all Project hours, and grows to fit any anchor outside that.
-- It shows Google events (titled), Schedule items (blocks or markers), Work blocks with late markers, and the Unplaced tray.
-- Read-only. Clicking a Work block opens its Task.
-- Opens on the current week, with forward-only navigation up to the horizon.
-- Shows "Calendar events unavailable — plan may overlap meetings" when there's no cached data for the range, or no calendar is connected.
-- Rough issues: grid layout and time axis; anchor and Work block rendering; Unplaced tray; week navigation; calendar status banner.
+Designed in F-010, from prototype Variant B: seven content-sized agenda columns with no time axis. Rough issues are in F-010.
 
 ### 5. Day chips
 

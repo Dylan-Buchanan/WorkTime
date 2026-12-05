@@ -21,8 +21,8 @@ The time-of-day grid itself is S-002 Feature 4. This Feature delivers the plan a
 
 ## User Flows
 
-1. The user opens the Week overview. The top cards read Planned 34 · Late 1 · Unplaced 2. Each day card shows its planned Work periods and free time left.
-2. The user finishes a Task early and marks it Done. Back on the Week overview, the next Tasks' blocks have moved earlier and the day cards have updated.
+1. The user opens the Week overview. The top cards read Planned 34 · Late 1 · Unplaced 2.
+2. The user finishes a Task early and marks it Done. Back on the Week overview, the next Tasks' blocks have moved earlier and each day's totals have updated.
 3. The user's network drops. The Week overview still plans around the cached meetings and shows "Calendar as of Tue 10:32".
 4. The user declines a meeting in Google. After the next refresh, that time is free again on the Week overview and in the Start-of-Day plan.
 
@@ -62,7 +62,7 @@ The time-of-day grid itself is S-002 Feature 4. This Feature delivers the plan a
 
 **Summary cards**
 - AC-19: The Week overview's top cards show **Planned** (Work periods placed in the viewed week), **Late** (Tasks with a late Work block in the viewed week), and **Unplaced** (Tasks in the tray).
-- AC-20: Each day card shows that day's planned Work periods and free time left.
+- AC-20: For each day, the plan provides planned Work periods and free time left. F-010 shows them in the agenda column headers.
 - AC-21: The week progress bar shows only for the current week. The Due/Flexible split and its footnote are removed. New text says "Work periods", not "pomodoros".
 
 ## Edge Cases
