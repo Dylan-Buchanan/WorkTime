@@ -72,6 +72,10 @@ _Avoid_: Partial, partial pomodoro, log row
 A named, coloured group of **Tasks**.
 _Avoid_: Workspace, list
 
+**Project priority**:
+A number from 0 to 99 ranking a **Project** against others when planning the week; lower goes first. A **Project** without one comes after every **Project** that has one.
+_Avoid_: Project rank, project order, sort order
+
 **Task**:
 A unit of work, usually in a **Project**, that has a **Status** and is worked on in **Work periods**.
 _Avoid_: PM task, app task, timer task
