@@ -317,8 +317,16 @@ The page for the current day's **Tasks**, **To-dos**, and **Habits**, with the d
 _Avoid_: Dashboard, home
 
 **Week overview**:
-The page that spreads the remaining **Estimates** of the current week's **Tasks** across its days.
+The page that shows the week's planned work, day by day, as summary cards above a **Week calendar**.
 _Avoid_: Week view, weekly plan
+
+**Week calendar**:
+The time-of-day grid on the **Week overview** that lays calendar events, **Schedule items**, and **Work blocks** on each day, with **To-dos** as day-level chips. It is recomputed from current state and never edited directly.
+_Avoid_: Weekly plan, schedule, timeline
+
+**Work block**:
+A stretch of time on the **Week calendar** planned for one **Task**'s remaining **Work periods** and their breaks, placed in free time inside its **Project**'s workable hours.
+_Avoid_: Slot, reservation, time block
 
 ### Platform
 
