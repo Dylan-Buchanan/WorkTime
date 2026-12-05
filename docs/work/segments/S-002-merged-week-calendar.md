@@ -23,7 +23,8 @@ Along the way, **Projects** get a priority. **Schedule items** get an optional d
 
 | Order | Feature | Depends on | Parallel / Sequential |
 |---|---|---|---|
-| 1 | F-007 | | Parallel with Sketch item 2 |
+| 1 | F-007 | | Parallel with order 2 |
+| 2 | F-008 | | Parallel with order 1 |
 
 ## Dependency Check
 

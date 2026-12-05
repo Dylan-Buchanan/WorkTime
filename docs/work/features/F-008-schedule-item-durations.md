@@ -1,0 +1,83 @@
+---
+id: F-008
+title: Schedule item durations
+scale: feature
+parent: S-002
+depends_on: []
+status: draft
+executor: opus-5.5
+adrs: []
+---
+
+# F-008 Schedule item durations
+
+## How It Works
+
+A **Schedule item** can have an optional duration: how long the **Care activity** takes. The Daily and Weekly projected finish on the Timer page count that time, so the estimate no longer understates the day (#171). A new projection gives every Schedule item occurrence over a date range. The finish estimates use it now, and the **Week calendar** (S-002 Feature 3) uses it later. A Schedule item with no duration is a marker that blocks no time.
+
+## User Flows
+
+1. On the Pet page, the user edits the "Potty" Schedule item and enters 10 in Duration (min). The schedule card now reads "· 10 min".
+2. On the Timer page, the Daily projected finish moves later by the potty breaks that fall between now and the finish.
+3. The user logs a potty **Activity record**. That occurrence stops counting, and the finish moves earlier again.
+
+## Acceptance Criteria
+
+- AC-1: A Schedule item can store an optional duration of 1–240 whole minutes. Existing and new items have none until one is set.
+- AC-2: The Schedule item form has an optional "Duration (min)" field. Blank saves none. Out-of-range or non-integer input is rejected.
+- AC-3: Schedule item cards show "· N min" when a duration is set.
+- AC-4: The duration syncs like other Schedule item fields.
+- AC-5: A projection returns, for a time range, every occurrence of each active Schedule item with a duration, as a blocked time range:
+  - **Today**: each item's next occurrence comes from the Pet page's own day schedule, including **Nap** and calendar shifts. Later occurrences today chain from it.
+  - **Future days**: fixed-time items start at their window start each day. Interval items start at day start plus their minimum interval, then chain every minimum interval.
+  - Each occurrence blocks from the earliest point of its window. One whose window is already open blocks from now. Everything stays within **Working hours**.
+- AC-6: An occurrence fulfilled by an Activity record blocks no time. An overdue, unfulfilled occurrence blocks its duration starting now.
+- AC-7: The Daily and Weekly projected finish both count Schedule item time:
+  - Each occurrence starting before the finish pushes the finish later by the part not already overlapping another counted block.
+  - This repeats until no new occurrence falls before the finish.
+  - Occurrences after the finish don't count.
+- AC-8: With no Schedule item durations set, both projected finish values are unchanged.
+
+## Edge Cases
+
+- Two occurrences with overlapping time count the overlap once.
+- An interval chain that runs past the end of Working hours stops for that day. The next day starts fresh from day start.
+- A paused interval item (the Pet is napping) follows the Pet page schedule for today.
+- An inactive Schedule item never blocks time.
+- Pushing the finish into the next day brings that day's occurrences in, through the future-day rule.
+
+## UI and Behavior Details
+
+- The duration field sits with the other timing fields on the Schedule item form, as a narrow number input.
+- The projected finish info text is not changed.
+
+## Out of Scope
+
+- Pet placement around calendar Busy time using duration: separate bug #266, outside S-002.
+- Counting calendar Busy time in the projected finish (follow-up idea).
+- Shifting future-day occurrences around meetings. On the Week calendar they may overlap.
+- Per-Care-activity default durations.
+
+## Decisions
+
+- Duration is optional, from 1 to 240 minutes, with no defaults. Blank means a marker only.
+- Both the Daily and Weekly finish count it. Only occurrences before the finish count, rather than a flat sum.
+- Today's next occurrence comes from the Pet page schedule, so the Pet page, the finish estimates and the Week calendar agree.
+
+## Issues
+
+| Order | Issue | Parallel / Sequential |
+|---|---|---|
+| 1 | issue-263 | Parallel with issue-264 |
+| 2 | issue-264 | Parallel with issue-263 |
+| 3 | issue-265 | Sequential (after issue-263 and issue-264) |
+
+## Sketch
+
+1. **Schedule item duration field**: migration, sync function, data access, factory, form field and card text. Covers AC-1 to AC-4.
+2. **Multi-day Schedule item projection**: a pure function in `src/lib/pets/`. Covers AC-5 and AC-6. Can run in parallel with 1.
+3. **Projected finish counts Schedule item time**: Daily and Weekly in `TimerPanel`. Covers AC-7 and AC-8. Needs 1 and 2.
+
+## Open Questions
+
+- None
