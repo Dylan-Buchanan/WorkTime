@@ -18,7 +18,7 @@ import {
 } from "../lib/timer";
 import { useOptionalTodos } from "../state/TodoContext";
 import { isProjectWorkableOnDate } from "../lib/projectSchedule";
-import { addProjectedDuration, combinedProjectFinish, extendFinishForBlocks } from "../lib/projection";
+import { addProjectedDuration, combinedProjectFinish, extendFinishForBlocks, FINISH_BLOCK_CAP_DAYS } from "../lib/projection";
 import { projectScheduleItemBlocks } from "../lib/pets/projection";
 import { CalendarDays, CalendarRange, Check, Clock3, Coffee, Info, ListTodo, Target } from "lucide-react";
 import { TodaySurface } from "./TodaySurface";
@@ -567,6 +567,27 @@ export const TimerPanel: React.FC = () => {
     const taskName = activeAppTask?.name ?? metadataTask?.title ?? (timer ? "Task" : null);
     const emptyDetailsMessage = pmSelectedId || linkedTaskId || activeAppTaskId ? "Syncing task details…" : "Select or start a task to view details.";
 
+    // Schedule item blocks only change once a minute, so they are memoized on a
+    // minute bucket instead of being rebuilt on every one-second timer tick.
+    const blockMinute = Math.floor(Date.now() / 60000);
+    const projectionStartOfDay = state?.settings?.start_of_day;
+    const projectionEndOfDay = state?.settings?.end_of_day;
+    const petBlocks = useMemo(() => {
+        if (!projectionStartOfDay || !projectionEndOfDay) return [];
+        const bucketStart = new Date(blockMinute * 60000);
+        return projectScheduleItemBlocks({
+            now: bucketStart,
+            scheduleItems: petScheduleItems,
+            activityRecords: petActivityRecords,
+            naps: petNaps,
+            busyIntervals: calendarBusyIntervals,
+            startOfDay: projectionStartOfDay,
+            endOfDay: projectionEndOfDay,
+            rangeStart: bucketStart,
+            rangeEnd: new Date(bucketStart.getTime() + (FINISH_BLOCK_CAP_DAYS + 1) * 24 * 60 * 60 * 1000),
+        });
+    }, [blockMinute, petScheduleItems, petActivityRecords, petNaps, calendarBusyIntervals, projectionStartOfDay, projectionEndOfDay]);
+
     const finishProjections = useMemo<{ daily: FinishProjection; weekly: FinishProjection } | null>(() => {
         if (!state?.settings) return null;
         const settings = state.settings;
@@ -582,17 +603,6 @@ export const TimerPanel: React.FC = () => {
         const shortBreakMs = (settings.short_break_minutes || 0) * 60000;
         const longBreakMs = (settings.long_break_minutes || 0) * 60000;
         const segmentLength = Math.max(1, settings.segment_length || 1);
-        const blocks = projectScheduleItemBlocks({
-            now: projectionStart,
-            scheduleItems: petScheduleItems,
-            activityRecords: petActivityRecords,
-            naps: petNaps,
-            busyIntervals: calendarBusyIntervals,
-            startOfDay: settings.start_of_day,
-            endOfDay: settings.end_of_day,
-            rangeStart: projectionStart,
-            rangeEnd: new Date(projectionStart.getTime() + 15 * 24 * 60 * 60 * 1000),
-        });
         const eligibleTasks = collectEligibleProjectionTasks({
             pmTasks,
             backendTasks,
@@ -663,7 +673,7 @@ export const TimerPanel: React.FC = () => {
                 const unassignedFinish = addProjectedDuration(projectionStart, totalMs * (unassignedRemaining / totalRemaining), settings.end_of_day);
                 if (unassignedFinish > finishDate) finishDate = unassignedFinish;
             }
-            if (blocks.length > 0) finishDate = extendFinishForBlocks(projectionStart, finishDate, blocks);
+            if (petBlocks.length > 0) finishDate = extendFinishForBlocks(projectionStart, finishDate, petBlocks);
             const finishDayKey = toLocalDateKey(finishDate);
             const extendsPastWindow = finishDayKey > windowEndKey;
             const dayLabelFormatter = new Intl.DateTimeFormat(undefined, { weekday: "short", month: "short", day: "numeric" });
@@ -693,7 +703,7 @@ export const TimerPanel: React.FC = () => {
             daily: createProjection(backlogs.daily, todayKey, dailyTimer),
             weekly: createProjection(backlogs.weekly, weekEndKey, timer),
         };
-    }, [state?.settings, state?.tasks, state?.current_cycle_pomodoros, pmState.tasks, pmState.projects, timer, ms, tick, activeWorkPlannedSecs, activeRemainingSecs, activeFractionComplete, linkedTask, petScheduleItems, petActivityRecords, petNaps, calendarBusyIntervals]);
+    }, [state?.settings, state?.tasks, state?.current_cycle_pomodoros, pmState.tasks, pmState.projects, timer, ms, tick, activeWorkPlannedSecs, activeRemainingSecs, activeFractionComplete, linkedTask, petBlocks]);
 
     const activePomodoroSummary = useMemo(() => {
         if (!activeAppTaskId) return null;

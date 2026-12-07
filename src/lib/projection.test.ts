@@ -92,6 +92,41 @@ describe("extendFinishForBlocks", () => {
         const result = extendFinishForBlocks(start, finish, blocks);
         expect(result.getTime()).toBe(start.getTime() + 14 * 24 * 60 * 60_000);
     });
+
+    it("leaves a finish already past the cap unchanged", () => {
+        const cappedStart = new Date(2026, 2, 10, 10, 0);
+        const beyondCap = new Date(cappedStart.getTime() + 20 * 24 * 60 * 60_000);
+        const result = extendFinishForBlocks(cappedStart, beyondCap, [
+            { start: new Date(cappedStart.getTime() + 60 * 60_000), end: new Date(cappedStart.getTime() + 70 * 60_000) },
+        ]);
+        expect(result.getTime()).toBe(beyondCap.getTime());
+    });
+
+    it("caps a finish just below the cap at the cap instead of an earlier time", () => {
+        const cappedStart = new Date(2026, 2, 10, 10, 0);
+        const justBelowCap = new Date(cappedStart.getTime() + 13 * 24 * 60 * 60_000 + 23 * 60 * 60_000 + 50 * 60_000);
+        const result = extendFinishForBlocks(cappedStart, justBelowCap, [
+            { start: new Date(cappedStart.getTime() + 60 * 60_000), end: new Date(cappedStart.getTime() + 90 * 60_000) },
+        ]);
+        expect(result.getTime()).toBe(cappedStart.getTime() + 14 * 24 * 60 * 60_000);
+    });
+
+    it("ignores a block that starts strictly after the finish", () => {
+        const result = extendFinishForBlocks(start, finish, [{ start: at(13, 0), end: at(13, 10) }]);
+        expect(result).toEqual(finish);
+    });
+
+    it("gives the same result for unsorted input as for sorted input", () => {
+        const blocks = [
+            { start: at(12, 5), end: at(12, 15) },
+            { start: at(11, 0), end: at(11, 10) },
+            { start: at(11, 5), end: at(11, 20) },
+        ];
+        const sorted = [...blocks].sort((left, right) => left.start.getTime() - right.start.getTime() || left.end.getTime() - right.end.getTime());
+        expect(extendFinishForBlocks(start, finish, blocks).getTime())
+            .toBe(extendFinishForBlocks(start, finish, sorted).getTime());
+        expectLocal(extendFinishForBlocks(start, finish, blocks), 2026, 0, 10, 12, 30);
+    });
 });
 
 describe("project workable-time projection", () => {

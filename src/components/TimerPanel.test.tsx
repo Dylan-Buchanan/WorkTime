@@ -924,6 +924,19 @@ describe("TimerPanel projected finish with pet Schedule item time", () => {
             vi.useRealTimers();
         }
     });
+
+    it("moves the weekly finish label ten minutes later for a 10-min fixed-time item", async () => {
+        vi.useFakeTimers({ toFake: ["Date"] });
+        try {
+            vi.setSystemTime(now);
+            await renderProjection(10);
+            fireEvent.click(screen.getByRole("button", { name: /This week/ }));
+            expect(screen.getByText("Weekly projected finish")).toBeInTheDocument();
+            expect(finishLabel()).toBe(finishFormatter.format(petAdjustedFinish));
+        } finally {
+            vi.useRealTimers();
+        }
+    });
 });
 
 describe("TimerPanel today surface", () => {
