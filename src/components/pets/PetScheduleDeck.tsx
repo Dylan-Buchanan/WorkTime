@@ -66,10 +66,13 @@ function busyRange(blocked: PetBlockedBy): string {
     return `busy ${formatClock(blocked.start)}–${formatClock(blocked.end)}`;
 }
 
-/** The two blocked reasons read differently: no room before day end vs a hard interval close. */
+/** Each blocked reason names the limit that stopped the move: day end, interval close, or fixed window close. */
 function blockedCopy(entry: PetScheduleEntry, dayEnd: Date): string {
     const blocked = entry.blockedBy;
     if (!blocked) return "";
+    if (blocked.reason === "fixed-time-window") {
+        return `Can't push past its ${formatClock(entry.end)} window close — ${busyRange(blocked)}`;
+    }
     return blocked.reason === "interval-limit"
         ? `Can't push past its ${formatClock(entry.end)} limit — ${busyRange(blocked)}`
         : `Couldn't fit before ${formatClock(dayEnd)} — ${busyRange(blocked)}`;
@@ -77,18 +80,21 @@ function blockedCopy(entry: PetScheduleEntry, dayEnd: Date): string {
 
 const ScheduleCard: React.FC<{
     entry: PetScheduleEntry;
+    scheduleItems: readonly PetScheduleItem[];
     now: Date;
     dayEnd: Date;
     onCheck(entry: PetScheduleEntry): void;
     onRemove(itemId: string): void;
 }> = ({
     entry,
+    scheduleItems,
     now,
     dayEnd,
     onCheck,
     onRemove,
 }) => {
     const chip = statusChip(entry, now);
+    const durationMinutes = scheduleItems.find((item) => item.id === entry.itemId)?.durationMinutes;
     const due = !entry.fulfilled && !entry.paused && entry.start.getTime() <= now.getTime();
     return (
         <article
@@ -103,6 +109,9 @@ const ScheduleCard: React.FC<{
             <span className="w-12 shrink-0 text-xs font-semibold tabular-nums text-neutral-200">
                 {formatClock(entry.start)}
             </span>
+            {durationMinutes !== undefined && (
+                <span className="shrink-0 text-[11px] tabular-nums text-neutral-400">· {durationMinutes} min</span>
+            )}
             <span aria-hidden="true" className="text-base">{PET_ACTIVITY_META[entry.activityType].icon}</span>
             <div className="min-w-0 flex-1">
                 <p className={`truncate text-xs ${entry.fulfilled ? "text-neutral-400 line-through" : "text-neutral-100"}`}>
@@ -192,6 +201,7 @@ function deckRows(entries: readonly PetScheduleEntry[]): DeckRow[] {
 const BlockedGroup: React.FC<{
     run: PetBlockedBy;
     entries: PetScheduleEntry[];
+    scheduleItems: readonly PetScheduleItem[];
     now: Date;
     dayEnd: Date;
     onCheck(entry: PetScheduleEntry): void;
@@ -199,6 +209,7 @@ const BlockedGroup: React.FC<{
 }> = ({
     run,
     entries,
+    scheduleItems,
     now,
     dayEnd,
     onCheck,
@@ -233,6 +244,7 @@ const BlockedGroup: React.FC<{
                         <ScheduleCard
                             key={cardKey(entry)}
                             entry={entry}
+                            scheduleItems={scheduleItems}
                             now={now}
                             dayEnd={dayEnd}
                             onCheck={onCheck}
@@ -404,6 +416,7 @@ export const PetScheduleDeck: React.FC<PetScheduleDeckProps> = ({
                             key={row.key}
                             run={row.run}
                             entries={row.entries}
+                            scheduleItems={scheduleItems}
                             now={now}
                             dayEnd={schedule.dayEnd}
                             onCheck={onCheck}
@@ -413,6 +426,7 @@ export const PetScheduleDeck: React.FC<PetScheduleDeckProps> = ({
                         <ScheduleCard
                             key={cardKey(row.entry)}
                             entry={row.entry}
+                            scheduleItems={scheduleItems}
                             now={now}
                             dayEnd={schedule.dayEnd}
                             onCheck={onCheck}
