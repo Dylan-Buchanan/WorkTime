@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { addProjectedDuration, addProjectWorkableDuration, combinedProjectFinish } from "./projection";
+import { addProjectedDuration, addProjectWorkableDuration, combinedProjectFinish, extendFinishForBlocks } from "./projection";
 import type { WorkableWeekday } from "../state/types";
 
 function expectLocal(date: Date, year: number, month: number, day: number, hours: number, minutes: number) {
@@ -36,6 +36,61 @@ describe("addProjectedDuration", () => {
     it("treats a midnight cutoff as the following midnight", () => {
         const finish = addProjectedDuration(new Date(2026, 0, 10, 23, 0), 2 * 60 * 60_000, "00:00");
         expectLocal(finish, 2026, 0, 11, 1, 0);
+    });
+});
+
+describe("extendFinishForBlocks", () => {
+    const start = new Date(2026, 0, 10, 10, 0);
+    const finish = new Date(2026, 0, 10, 12, 0);
+    const at = (hours: number, minutes: number) => new Date(2026, 0, 10, hours, minutes);
+
+    it("leaves the finish unchanged with no blocks", () => {
+        expect(extendFinishForBlocks(start, finish, [])).toEqual(finish);
+    });
+
+    it("pushes a finish later by a block that starts before it", () => {
+        const result = extendFinishForBlocks(start, finish, [{ start: at(11, 0), end: at(11, 10) }]);
+        expectLocal(result, 2026, 0, 10, 12, 10);
+    });
+
+    it("ignores a block that starts at the finish", () => {
+        const result = extendFinishForBlocks(start, finish, [{ start: at(12, 0), end: at(12, 10) }]);
+        expect(result).toEqual(finish);
+    });
+
+    it("counts overlapping blocks once", () => {
+        const result = extendFinishForBlocks(start, finish, [
+            { start: at(11, 0), end: at(11, 10) },
+            { start: at(11, 5), end: at(11, 20) },
+        ]);
+        expectLocal(result, 2026, 0, 10, 12, 20);
+    });
+
+    it("pulls in a further block when the finish moves past its start", () => {
+        const result = extendFinishForBlocks(start, finish, [
+            { start: at(11, 0), end: at(11, 10) },
+            { start: at(12, 5), end: at(12, 15) },
+        ]);
+        expectLocal(result, 2026, 0, 10, 12, 20);
+    });
+
+    it("only counts the part of a block after start-of-projection", () => {
+        const result = extendFinishForBlocks(start, finish, [{ start: at(9, 50), end: at(10, 10) }]);
+        expectLocal(result, 2026, 0, 10, 12, 10);
+    });
+
+    it("ignores a block that ends before start-of-projection", () => {
+        const result = extendFinishForBlocks(start, finish, [{ start: at(9, 0), end: at(9, 50) }]);
+        expect(result).toEqual(finish);
+    });
+
+    it("caps the finish at 14 days past start-of-projection", () => {
+        const blocks = Array.from({ length: 15 }, (_, index) => ({
+            start: new Date(start.getTime() + index * 24 * 60 * 60_000),
+            end: new Date(start.getTime() + (index + 1) * 24 * 60 * 60_000),
+        }));
+        const result = extendFinishForBlocks(start, finish, blocks);
+        expect(result.getTime()).toBe(start.getTime() + 14 * 24 * 60 * 60_000);
     });
 });
 

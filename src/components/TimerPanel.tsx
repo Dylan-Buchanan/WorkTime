@@ -18,7 +18,8 @@ import {
 } from "../lib/timer";
 import { useOptionalTodos } from "../state/TodoContext";
 import { isProjectWorkableOnDate } from "../lib/projectSchedule";
-import { addProjectedDuration, combinedProjectFinish } from "../lib/projection";
+import { addProjectedDuration, combinedProjectFinish, extendFinishForBlocks } from "../lib/projection";
+import { projectScheduleItemBlocks } from "../lib/pets/projection";
 import { CalendarDays, CalendarRange, Check, Clock3, Coffee, Info, ListTodo, Target } from "lucide-react";
 import { TodaySurface } from "./TodaySurface";
 import { WaitingBadge } from "./WaitingIndicator";
@@ -37,6 +38,9 @@ import { isWorkWindowLive, workStartOccupation } from "../lib/engine";
 import { useTaskCompletion } from "../state/TaskCompletionContext";
 import { useOptionalResumeMemo } from "../state/ResumeMemoContext";
 import { useOptionalEnergy } from "../state/EnergyContext";
+import { useOptionalPets } from "../state/PetContext";
+import { useOptionalPetActivity } from "../state/PetActivityContext";
+import { useCalendarBusy } from "../state/CalendarBusyContext";
 import type { EnergyRatingPatch } from "../state/types";
 import { getResumeNote } from "../lib/resume";
 import { getTimerPanelVisibility, type TimerPanelVisibility } from "../lib/timerPage";
@@ -277,6 +281,25 @@ export const TimerPanel: React.FC = () => {
     const timer = state?.timer;
     const resumeMemo = useOptionalResumeMemo();
     const energy = useOptionalEnergy();
+    const pets = useOptionalPets();
+    const petActivity = useOptionalPetActivity();
+    const calendar = useCalendarBusy();
+    const petScheduleItemsMap = pets?.state.scheduleItems;
+    const petNapsMap = pets?.state.naps;
+    const petRecordsMap = petActivity?.state.records;
+    const petScheduleItems = useMemo(
+        () => petScheduleItemsMap ? Object.values(petScheduleItemsMap) : [],
+        [petScheduleItemsMap],
+    );
+    const petNaps = useMemo(
+        () => petNapsMap ? Object.values(petNapsMap) : [],
+        [petNapsMap],
+    );
+    const petActivityRecords = useMemo(
+        () => petRecordsMap ? Object.values(petRecordsMap) : [],
+        [petRecordsMap],
+    );
+    const calendarBusyIntervals = calendar.snapshot.intervals;
     const startEnergyPatch = useRef<EnergyRatingPatch>({});
     const startFocus = async () => {
         if (!energy) {
@@ -559,6 +582,17 @@ export const TimerPanel: React.FC = () => {
         const shortBreakMs = (settings.short_break_minutes || 0) * 60000;
         const longBreakMs = (settings.long_break_minutes || 0) * 60000;
         const segmentLength = Math.max(1, settings.segment_length || 1);
+        const blocks = projectScheduleItemBlocks({
+            now: projectionStart,
+            scheduleItems: petScheduleItems,
+            activityRecords: petActivityRecords,
+            naps: petNaps,
+            busyIntervals: calendarBusyIntervals,
+            startOfDay: settings.start_of_day,
+            endOfDay: settings.end_of_day,
+            rangeStart: projectionStart,
+            rangeEnd: new Date(projectionStart.getTime() + 15 * 24 * 60 * 60 * 1000),
+        });
         const eligibleTasks = collectEligibleProjectionTasks({
             pmTasks,
             backendTasks,
@@ -629,6 +663,7 @@ export const TimerPanel: React.FC = () => {
                 const unassignedFinish = addProjectedDuration(projectionStart, totalMs * (unassignedRemaining / totalRemaining), settings.end_of_day);
                 if (unassignedFinish > finishDate) finishDate = unassignedFinish;
             }
+            if (blocks.length > 0) finishDate = extendFinishForBlocks(projectionStart, finishDate, blocks);
             const finishDayKey = toLocalDateKey(finishDate);
             const extendsPastWindow = finishDayKey > windowEndKey;
             const dayLabelFormatter = new Intl.DateTimeFormat(undefined, { weekday: "short", month: "short", day: "numeric" });
@@ -658,7 +693,7 @@ export const TimerPanel: React.FC = () => {
             daily: createProjection(backlogs.daily, todayKey, dailyTimer),
             weekly: createProjection(backlogs.weekly, weekEndKey, timer),
         };
-    }, [state?.settings, state?.tasks, state?.current_cycle_pomodoros, pmState.tasks, pmState.projects, timer, ms, tick, activeWorkPlannedSecs, activeRemainingSecs, activeFractionComplete, linkedTask]);
+    }, [state?.settings, state?.tasks, state?.current_cycle_pomodoros, pmState.tasks, pmState.projects, timer, ms, tick, activeWorkPlannedSecs, activeRemainingSecs, activeFractionComplete, linkedTask, petScheduleItems, petActivityRecords, petNaps, calendarBusyIntervals]);
 
     const activePomodoroSummary = useMemo(() => {
         if (!activeAppTaskId) return null;

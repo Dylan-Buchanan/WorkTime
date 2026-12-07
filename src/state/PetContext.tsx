@@ -412,8 +412,12 @@ export const PetProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     return <PetContext.Provider value={value}>{children}</PetContext.Provider>;
 };
 
+export function useOptionalPets(): PetContextValue | null {
+    return useContext(PetContext) ?? null;
+}
+
 export function usePets(): PetContextValue {
-    const context = useContext(PetContext);
+    const context = useOptionalPets();
     if (!context) throw new Error("usePets must be inside provider");
     return context;
 }
