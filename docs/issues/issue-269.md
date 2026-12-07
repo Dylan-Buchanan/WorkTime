@@ -6,7 +6,7 @@ Build the pure engine that turns the ordered Task queue into **Work blocks** pla
 
 **Issues Required**: #261, #264
 
-**Feature**: F-009 · **Executor**: sonnet-5.5 (trickiest placement logic in the Segment; needs careful handling of time arithmetic, splitting and the break rhythm) · **Covers**: AC-7, AC-8, AC-9, AC-10, AC-11, AC-12, AC-13 (start from now), AC-18
+**Feature**: F-009 · **Executor**: opus-5.5 **Covers**: AC-7, AC-8, AC-9, AC-10, AC-11, AC-12, AC-13 (start from now), AC-18
 
 ## Requirements to Complete the Issue
 
@@ -17,12 +17,12 @@ Build the pure engine that turns the ordered Task queue into **Work blocks** pla
 5. R-5: **Earliest free time**: in sort order, each Task takes the earliest free time within its allowed windows, from the plan start (R-8). Earlier Tasks' blocks and breaks count as occupied for later ones.
 6. R-6: **Remaining work**: `remainingWorkPeriods(task)` (#261) Work periods of `workMinutes` each, so an unfinished Task always needs at least 1.
 7. R-7: **Breaks**:
-   - **Rhythm**: after each Work period comes a short break, or a long break after every `segmentLength`-th Work period.
-   - **Carries on**: the rhythm continues across Tasks while work is back-to-back.
-   - **Restarts**: at each day's start, and after any free gap or anchor at least `longBreakMinutes` long.
-   - **Taken time**: a break occupies time like work.
-   - **Anchor as break**: a break that would start exactly at an anchor's start (or inside one) is dropped. The anchor serves as the break.
-   - **End of day**: a break cut off by the end of the Task's allowed window is dropped.
+    - **Rhythm**: after each Work period comes a short break, or a long break after every `segmentLength`-th Work period.
+    - **Carries on**: the rhythm continues across Tasks while work is back-to-back.
+    - **Restarts**: at each day's start, and after any free gap or anchor at least `longBreakMinutes` long.
+    - **Taken time**: a break occupies time like work.
+    - **Anchor as break**: a break that would start exactly at an anchor's start (or inside one) is dropped. The anchor serves as the break.
+    - **End of day**: a break cut off by the end of the Task's allowed window is dropped.
 8. R-8: **Splitting**: a Work period may split across occupied time or the end of an allowed window. Each piece must be ≥ 10 minutes, so a smaller free gap is skipped. The break comes only after the Work period's full `workMinutes` are placed. Plan start is `now` rounded up to the next 5-minute boundary.
 9. R-9: **Limit**: placement stops at the end of the 13th week after the current week (Monday start). Any Task left over is reported in `cutOff` with how many Work periods remain unplaced.
 10. R-10: **Output**: a list of blocks `{ taskId, start, end, kind: "work" | "break", workPeriodIndex }`, grouped by local date key, plus `horizonWeekStartKey` (the Monday of the week holding the last work block) and `cutOff`. A Work period split into pieces produces one work block per piece, all with the same `workPeriodIndex`.
@@ -30,6 +30,7 @@ Build the pure engine that turns the ordered Task queue into **Work blocks** pla
 ## Testing
 
 New `src/lib/engine/weekPlan.test.ts`, with fixed dates and settings (25/5/15, segment 4):
+
 - one Task with 3 Work periods on an empty day gives work/short/work/short/work, then nothing
 - 5 Work periods give a long break after the 4th
 - a meeting 14:00–14:30 with the plan starting at 13:52 rounds to 13:55. The 5-minute gap is skipped and work starts at 14:30.
@@ -53,8 +54,12 @@ Also run `pnpm install`, `pnpm run build`, and the new test file.
 
 ```ts
 export interface WeekPlanSettings {
-    workMinutes: number; shortBreakMinutes: number; longBreakMinutes: number; segmentLength: number;
-    startOfDay: string; endOfDay: string; // Working hours, "HH:mm"
+    workMinutes: number;
+    shortBreakMinutes: number;
+    longBreakMinutes: number;
+    segmentLength: number;
+    startOfDay: string;
+    endOfDay: string; // Working hours, "HH:mm"
 }
 export interface WeekPlanInput {
     now: Date;
@@ -64,7 +69,13 @@ export interface WeekPlanInput {
     busyIntervals: readonly { start: string | Date; end: string | Date }[];
     scheduleItemBlocks: readonly { start: Date; end: Date }[];
 }
-export interface PlannedBlock { taskId: string; start: Date; end: Date; kind: "work" | "break"; workPeriodIndex: number }
+export interface PlannedBlock {
+    taskId: string;
+    start: Date;
+    end: Date;
+    kind: "work" | "break";
+    workPeriodIndex: number;
+}
 export interface WeekPlan {
     blocksByDay: Record<string, PlannedBlock[]>; // local date key -> blocks sorted by start
     horizonWeekStartKey: string;
