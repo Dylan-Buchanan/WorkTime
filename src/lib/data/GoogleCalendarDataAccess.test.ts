@@ -184,4 +184,21 @@ describe("SupabaseGoogleCalendarDataAccess", () => {
             .rejects.toMatchObject({ code: "GOOGLE_INVALID_RESPONSE" });
     });
 
+    it("parses a pushed-task event's Task id and leaves other events untagged", async () => {
+        const mocks = clientMock({ invokeData: {
+            events: [
+                { id: "primary:event-1", title: "Focus", start: "2026-08-31T13:00:00Z", end: "2026-08-31T13:30:00Z", allDay: false, task_id: "task-1" },
+                { id: "primary:event-2", title: "Team planning", start: "2026-08-31T14:00:00Z", end: "2026-08-31T15:00:00Z", allDay: false },
+                { id: "primary:event-3", title: "Blank tag", start: "2026-08-31T15:00:00Z", end: "2026-08-31T16:00:00Z", allDay: false, task_id: "" },
+            ],
+            sources: [],
+        } });
+        const access = new SupabaseGoogleCalendarDataAccess(mocks.client, "owner-1");
+
+        const result = await access.fetchEvents({ timeMin: "2026-08-31T04:00:00Z", timeMax: "2026-09-07T04:00:00Z" });
+        expect(result.events[0].taskId).toBe("task-1");
+        expect(result.events[1].taskId).toBeUndefined();
+        expect(result.events[2].taskId).toBeUndefined();
+    });
+
 });

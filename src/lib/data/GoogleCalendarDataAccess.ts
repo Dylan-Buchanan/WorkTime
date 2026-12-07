@@ -69,6 +69,7 @@ export interface GoogleCalendarEvent {
     start: string;
     end: string;
     allDay: boolean;
+    taskId?: string;
 }
 
 export interface GoogleCalendarEventList {
@@ -374,6 +375,7 @@ export class SupabaseGoogleCalendarDataAccess implements GoogleCalendarDataAcces
                     throw new GoogleCalendarIntegrationError("GOOGLE_INVALID_RESPONSE", "Google returned invalid calendar events.");
                 }
                 return { id: event.id, title: event.title, start: event.start as string, end: event.end as string, allDay: event.allDay,
+                    ...(typeof event.task_id === "string" && event.task_id ? { taskId: event.task_id } : {}),
                     connectionId: typeof event.connection_id === "string" ? event.connection_id : undefined,
                     accountEmail: typeof event.account_email === "string" ? event.account_email : null };
             }),
