@@ -6,7 +6,7 @@ Build the pure engine that turns the ordered Task queue into **Work blocks** pla
 
 **Issues Required**: #261, #264
 
-**Feature**: F-009 · **Executor**: opus-5.5 **Covers**: AC-7, AC-8, AC-9, AC-10, AC-11, AC-12, AC-13 (start from now), AC-18
+**Feature**: F-009 · **Executor**: gpt-6.2-sol (codex) **Covers**: AC-7, AC-8, AC-9, AC-10, AC-11, AC-12, AC-13 (start from now), AC-18
 
 ## Requirements to Complete the Issue
 
