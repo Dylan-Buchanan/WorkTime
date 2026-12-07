@@ -13,7 +13,7 @@ adrs: []
 
 ## How It Works
 
-A **Schedule item** can have an optional duration: how long the **Care activity** takes. The Daily and Weekly projected finish on the Timer page count that time, so the estimate no longer understates the day (#171). A new projection gives every Schedule item occurrence over a date range. The finish estimates use it now, and the **Week calendar** (F-009) uses it later. A Schedule item with no duration is a marker that blocks no time.
+A **Schedule item** can have an optional duration: how long the **Care activity** takes. The Pet page uses it to fit **Flexible** Schedule items around calendar **Busy time**. The Daily and Weekly projected finish on the Timer page count that time (#171), and the **Week calendar** (F-009) uses the same occurrence projection. Schedule items without a duration contribute no time to that projection.
 
 ## User Flows
 
@@ -37,6 +37,10 @@ A **Schedule item** can have an optional duration: how long the **Care activity*
   - This repeats until no new occurrence falls before the finish.
   - Occurrences after the finish don't count.
 - AC-8: With no Schedule item durations set, both projected finish values are unchanged.
+- AC-9: On the Pet page, a Flexible, unpaused occurrence with a duration uses the full activity time when checking for Busy time. If it collides, it moves to the earliest available slot around Busy time and earlier placements.
+  - A fixed-time occurrence must finish by its window close. An interval occurrence can start up to its resolved interval maximum. Both must finish within Working hours.
+  - If no slot fits, the Pet page keeps the original timing and shows the conflict. If the fixed-time window prevents the move, the message shows that window's close.
+  - A move keeps the original deadline for overdue status and the association with Activity records. The shift explanation includes any prior Nap shift. Occurrences without a duration use their existing timing rules.
 
 ## Edge Cases
 
@@ -53,30 +57,24 @@ A **Schedule item** can have an optional duration: how long the **Care activity*
 
 ## Out of Scope
 
-- Pet placement around calendar Busy time using duration: separate bug #266, outside S-002.
 - Counting calendar Busy time in the projected finish (follow-up idea).
 - Shifting future-day occurrences around meetings. On the Week calendar they may overlap.
 - Per-Care-activity default durations.
 
 ## Decisions
 
-- Duration is optional, from 1 to 240 minutes, with no defaults. Blank means a marker only.
+- Duration is optional, from 1 to 240 minutes, with no defaults.
 - Both the Daily and Weekly finish count it. Only occurrences before the finish count, rather than a flat sum.
 - Today's next occurrence comes from the Pet page schedule, so the Pet page, the finish estimates and the Week calendar agree.
 
 ## Issues
 
-| Order | Issue | Parallel / Sequential |
-|---|---|---|
-| 1 | issue-263 | Parallel with issue-264 |
-| 2 | issue-264 | Parallel with issue-263 |
-| 3 | issue-265 | Sequential (after issue-263 and issue-264) |
-
-## Sketch
-
-1. **Schedule item duration field**: migration, sync function, data access, factory, form field and card text. Covers AC-1 to AC-4.
-2. **Multi-day Schedule item projection**: a pure function in `src/lib/pets/`. Covers AC-5 and AC-6. Can run in parallel with 1.
-3. **Projected finish counts Schedule item time**: Daily and Weekly in `TimerPanel`. Covers AC-7 and AC-8. Needs 1 and 2.
+| Order | Issue | Depends on | Parallel / Sequential |
+|---|---|---|---|
+| 1 | issue-263 | | Parallel with issue-264 |
+| 2 | issue-264 | | Parallel with issue-263 and issue-266 |
+| 3 | issue-265 | issue-263, issue-264 | Parallel with issue-266 |
+| 4 | issue-266 | issue-263 | Parallel with issue-264 and issue-265 |
 
 ## Open Questions
 

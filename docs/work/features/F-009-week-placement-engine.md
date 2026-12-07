@@ -82,7 +82,7 @@ The agenda columns themselves are F-010, and the To-do and Done chips are F-011.
 
 - The agenda columns, navigation and banners (F-010), and the day chips (F-011).
 - Dragging blocks (ADR 0004).
-- Pet placement using duration (#266).
+- Pet placement using duration (F-008, #266).
 
 ## Decisions
 

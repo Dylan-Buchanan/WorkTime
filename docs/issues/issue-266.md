@@ -6,6 +6,8 @@ The Pet page can move **Flexible** **Schedule items** around calendar **Busy tim
 
 **Issues Required**: #263
 
+**Feature**: F-008 · **Executor**: deepseek-v4.1-flash · **Covers**: AC-9
+
 ## Requirements to Complete the Issue
 
 1. **R-1. Detect collisions using the activity duration.** For a Flexible, unpaused occurrence with `durationMinutes`, check the half-open range from its current start through `start + durationMinutes`. A calendar event ending at the candidate start or beginning at the candidate finish leaves the slot free. Keep the existing placement order. Calendar Busy time triggers moves, and each earlier Flexible occurrence that has been placed reserves its occupied time for later moves. Fixed and paused occurrences continue to be skipped by this pass.
@@ -45,4 +47,4 @@ Add a `fixed-time-window` reason to `PetBlockedReason` for a duration-aware fixe
 
 ## Notes
 
-- F-008 Schedule item durations (`docs/work/features/F-008-schedule-item-durations.md`) records this as a follow-up outside S-002. The Nap **Reflow** preview already calls `buildPetSchedule` for the calendar part of its preview in `src/lib/pets/reflow.ts`.
+- The Nap **Reflow** preview already calls `buildPetSchedule` for its Busy time placement in `src/lib/pets/reflow.ts`.

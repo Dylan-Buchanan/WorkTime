@@ -36,7 +36,7 @@ F-007 and F-008 run in parallel. F-009 depends on both. F-010 depends on F-009. 
 - The Week overview shows the Week calendar for the current week by default, with forward-only navigation that ends at the week holding the last Work block.
 - Summary cards and Work blocks come from one placement and never disagree.
 - Project priority can be set and edited in **Project Manager**, and it changes placement order.
-- Schedule item durations can be set on the Pet page, block time on the Week calendar, and count in the Timer page's projected finish. #171 is closed.
+- Schedule item durations can be set on the Pet page, where they guide placement around Busy time. They also block time on the Week calendar and count in the Timer page's projected finish. #171 is closed. See [F-008 Schedule item durations](../features/F-008-schedule-item-durations.md).
 - Every Google Calendar read goes through the cached source. The Week calendar and the integration card behave as below when a refresh fails.
 - The `docs/architecture.md` Local storage table lists the calendar cache key. The Week overview section describes the new placement.
 
@@ -50,16 +50,6 @@ One PR per feature.
 - Blocks can't be dragged in this segment, by choice (ADR 0004).
 - Project priority affects only the Week calendar. **What's next**, **Top pick**, and the **Start-of-Day plan** are unchanged, but the sort is a shared utility they could adopt later.
 - Habits are out of scope.
-
-## Sketch
-
-Each feature is designed in its own file. The files are the source of truth.
-
-1. [F-007 Project priority](../features/F-007-project-priority.md): issues #261–#262.
-2. [F-008 Schedule item durations](../features/F-008-schedule-item-durations.md): issues #263–#265 (#266 is a related bug outside this segment).
-3. [F-009 Week placement engine](../features/F-009-week-placement-engine.md): issues #267–#271.
-4. [F-010 Week calendar agenda](../features/F-010-week-calendar-agenda.md): issues #272–#274.
-5. [F-011 Day chips](../features/F-011-day-chips.md): issues #275–#276.
 
 ## Open Questions
 
