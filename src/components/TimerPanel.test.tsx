@@ -15,7 +15,7 @@ import { InMemoryDataAccess } from "../lib/data/InMemoryDataAccess";
 import { normalizeProjectSchedule } from "../lib/projectSchedule";
 import { toLocalDateKey } from "../lib/timer";
 import { makeActiveTimer, makeAppState } from "../test/mockTauri";
-import type { AppStateData, PMTask, PetScheduleItem, Project, Task } from "../state/types";
+import type { AppStateData, PMTask, PetActivityRecord, PetScheduleItem, Project, Task } from "../state/types";
 import type { Todo } from "../lib/todos";
 import { getAgingTodoDismissals } from "../lib/todos/agingTodoDismissals";
 import { clearTimerPanelVisibility } from "../lib/timerPage";
@@ -125,6 +125,22 @@ const SelectedTaskActions = () => {
         <button onClick={() => updateTask(id, { status: "Done" })}>Complete selected PM task</button>
         <button onClick={() => updateTask(id, { isArchived: true })}>Archive selected PM task</button>
     </> : null;
+};
+
+const PetActivityLogProbe: React.FC<{ taskId: string; onLog: () => void }> = ({ taskId, onLog }) => {
+    const { updateTask } = usePM();
+    return (
+        <button
+            onClick={() => {
+                onLog();
+                // PetActivityContext is mocked, so nudge a live provider to
+                // re-render TimerPanel the way logging an Activity record does.
+                updateTask(taskId, {});
+            }}
+        >
+            Log pet Activity record
+        </button>
+    );
 };
 
 const TodoLinkProbe = () => {
@@ -919,6 +935,41 @@ describe("TimerPanel projected finish with pet Schedule item time", () => {
         try {
             vi.setSystemTime(now);
             await renderProjection();
+            expect(finishLabel()).toBe(finishFormatter.format(workOnlyFinish));
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
+    it("clears the daily block when an Activity record logged this minute fulfils the item", async () => {
+        vi.useFakeTimers({ toFake: ["Date"] });
+        try {
+            const loggedAt = new Date(2026, 7, 15, 10, 0, 30);
+            vi.setSystemTime(loggedAt);
+            const dueNow = scheduleItem(10);
+            dueNow.recurrence = { mode: "fixed-time", time: "10:00", startMinutes: 10 * 60, endMinutes: 10 * 60 + 30 };
+            petMocks.pets = { state: { scheduleItems: { potty: dueNow }, naps: {} } };
+            petMocks.activity = { state: { records: {} } };
+            const data = new InMemoryDataAccess(makeAppState());
+            await data.savePMState({
+                projects: {},
+                tasks: { today: makePMTask({ id: "today", estimatePomos: 1, dueDate: toLocalDateKey(loggedAt) }) },
+                meta: { initializedAt: "2026-01-01T00:00:00.000Z" },
+            });
+            const record: PetActivityRecord = {
+                id: "potty-log",
+                activityType: "potty",
+                timestamp: loggedAt.toISOString(),
+                createdAt: loggedAt.toISOString(),
+            };
+            render(wrap(data, undefined, <PetActivityLogProbe taskId="today" onLog={() => {
+                petMocks.activity = { state: { records: { [record.id]: record } } };
+            }} />));
+            await screen.findByText("Daily projected finish");
+            expect(finishLabel()).toBe(finishFormatter.format(new Date(2026, 7, 15, 10, 35)));
+
+            fireEvent.click(screen.getByRole("button", { name: "Log pet Activity record" }));
+
             expect(finishLabel()).toBe(finishFormatter.format(workOnlyFinish));
         } finally {
             vi.useRealTimers();

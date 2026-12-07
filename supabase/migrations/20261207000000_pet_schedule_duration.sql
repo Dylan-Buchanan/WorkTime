@@ -4,7 +4,8 @@
 --    null for a marker-only item.
 -- 2. private.apply_staged_sync is redefined verbatim from
 --    20261202000000_goal_cadence_edit.sql except that the pet_schedule_items
---    upsert inserts and updates duration_minutes.
+--    upsert inserts and updates duration_minutes; a payload without the key
+--    keeps the stored duration (older clients), while an explicit null clears it.
 
 alter table public.pet_schedule_items
     add column duration_minutes integer null
@@ -660,7 +661,7 @@ begin
         begin
             insert into public.pet_schedule_items(owner_id,id,activity_type,label,flexibility,priority,recurrence,is_active,duration_minutes,created_at,updated_at)
             values(v_owner,(v_row->>'id')::uuid,v_row->>'activity_type',v_row->>'label',v_row->>'flexibility',(v_row->>'priority')::integer,v_row->'recurrence',(v_row->>'is_active')::boolean,(v_row->>'duration_minutes')::integer,(v_row->>'created_at')::timestamptz,(v_row->>'updated_at')::timestamptz)
-            on conflict (owner_id,id) do update set activity_type=excluded.activity_type,label=excluded.label,flexibility=excluded.flexibility,priority=excluded.priority,recurrence=excluded.recurrence,is_active=excluded.is_active,duration_minutes=excluded.duration_minutes,created_at=excluded.created_at,updated_at=excluded.updated_at
+            on conflict (owner_id,id) do update set activity_type=excluded.activity_type,label=excluded.label,flexibility=excluded.flexibility,priority=excluded.priority,recurrence=excluded.recurrence,is_active=excluded.is_active,duration_minutes=case when v_row ? 'duration_minutes' then excluded.duration_minutes else public.pet_schedule_items.duration_minutes end,created_at=excluded.created_at,updated_at=excluded.updated_at
             where excluded.updated_at > public.pet_schedule_items.updated_at;
             get diagnostics v_count = row_count;
             if v_count = 0 then
