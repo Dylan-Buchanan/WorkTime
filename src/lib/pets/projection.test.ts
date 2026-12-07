@@ -247,6 +247,87 @@ describe("projectScheduleItemBlocks day-end handling", () => {
     });
 });
 
+describe("projectScheduleItemBlocks early-review fixes", () => {
+    it("emits no zero-length block when a first occurrence is shifted exactly to day end", () => {
+        const scheduleItems = [intervalItem({ durationMinutes: 0, recurrence: { mode: "interval", minMinutes: 60, maxMinutes: 120 } })];
+        const activityRecords = [activity("potty-1", on(10, 16))];
+        const busyIntervals = [{ start: on(10, 17), end: on(10, 18) }];
+        const input = baseInput({
+            now: on(10, 16, 30),
+            scheduleItems,
+            activityRecords,
+            busyIntervals,
+            rangeEnd: on(10, 18),
+        });
+
+        const entry = buildPetSchedule(input).entries.find((candidate) => candidate.itemId === "potty");
+        expect(entry?.start).toEqual(on(10, 18));
+        expect(projectScheduleItemBlocks(input)).toEqual([]);
+    });
+
+    it("skips zero, negative, and non-finite durations", () => {
+        const blocks = projectScheduleItemBlocks(baseInput({
+            scheduleItems: [
+                intervalItem({ id: "zero", durationMinutes: 0 }),
+                intervalItem({ id: "negative", durationMinutes: -5 }),
+                intervalItem({ id: "nan", durationMinutes: Number.NaN }),
+            ],
+        }));
+
+        expect(blocks).toEqual([]);
+    });
+
+    it("applies the future-day rule to today when now is before Working hours start without skipping or duplicating a day", () => {
+        const blocks = projectScheduleItemBlocks(baseInput({
+            now: on(10, 8),
+            rangeStart: on(10, 8),
+            rangeEnd: on(13, 9),
+            scheduleItems: [fixedItem("12:00")],
+        }));
+
+        expect(spans(blocks)).toEqual([
+            "feed 03-10 12:00-12:15",
+            "feed 03-11 12:00-12:15",
+            "feed 03-12 12:00-12:15",
+        ]);
+    });
+
+    it("keeps a fulfilled interval occurrence out of the projection without an infinite chain", () => {
+        const blocks = projectScheduleItemBlocks(baseInput({
+            now: on(10, 10, 30),
+            rangeEnd: on(10, 18),
+            scheduleItems: [intervalItem({ recurrence: { mode: "interval", minMinutes: 0, maxMinutes: 120 } })],
+            activityRecords: [activity("potty-1", on(10, 10))],
+        }));
+
+        expect(blocks).toEqual([]);
+    });
+
+    it("projects a duration-aware interval at the start Busy time placement chose", () => {
+        const scheduleItems = [intervalItem()];
+        const activityRecords = [activity("potty-1", on(10, 11, 55))];
+        const busyIntervals = [{ start: on(10, 14), end: on(10, 14, 30) }];
+        const input = baseInput({
+            now: on(10, 13),
+            scheduleItems,
+            activityRecords,
+            busyIntervals,
+            rangeEnd: on(11, 18),
+        });
+
+        const entry = buildPetSchedule(input).entries.find((candidate) => candidate.itemId === "potty");
+        expect(entry?.start).toEqual(on(10, 14, 30));
+        expect(spans(projectScheduleItemBlocks(input))).toEqual([
+            "potty 03-10 14:30-14:40",
+            "potty 03-10 16:30-16:40",
+            "potty 03-11 11:00-11:10",
+            "potty 03-11 13:00-13:10",
+            "potty 03-11 15:00-15:10",
+            "potty 03-11 17:00-17:10",
+        ]);
+    });
+});
+
 describe("projectScheduleItemBlocks filtering", () => {
     it("ignores items without a duration and inactive items", () => {
         const blocks = projectScheduleItemBlocks(baseInput({

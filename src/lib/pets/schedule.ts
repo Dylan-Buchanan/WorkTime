@@ -419,12 +419,33 @@ function placeAroundBusyTime(entries: PetScheduleEntry[], input: BuildPetSchedul
     const runs = mergeBusyIntervals(input.busyIntervals ?? [], dayStart, dayEnd)
         .map((run) => ({ start: run.start.getTime(), end: run.end.getTime() }));
     if (runs.length === 0) return;
+    const durations = new Map<string, number>();
+    for (const item of input.scheduleItems) {
+        const duration = item.durationMinutes;
+        if (typeof duration === "number" && Number.isFinite(duration) && duration > 0) durations.set(item.id, duration);
+    }
+    const dayEndMs = dayEnd.getTime();
     const occupied = runs.slice();
     for (const entry of entries) {
         if (entry.flexibility === "fixed" || entry.paused) continue;
+        const durationMinutes = durations.get(entry.itemId);
+        const durationAware = durationMinutes !== undefined;
+        const durationMs = durationAware ? durationMinutes * MS_PER_MINUTE : 0;
         const start = entry.start.getTime();
-        const length = entry.mode === "fixed-time" ? entry.end.getTime() - start : 0;
-        const limit = entry.mode === "fixed-time" ? dayEnd.getTime() - length : entry.end.getTime();
+        // The resolved close drives overdue and attribution; capture it before any move.
+        const close = entry.end.getTime();
+        const length = durationAware
+            ? durationMs
+            : entry.mode === "fixed-time"
+                ? close - start
+                : 0;
+        const limit = durationAware
+            ? entry.mode === "fixed-time"
+                ? Math.min(close, dayEndMs) - durationMs
+                : Math.min(close, dayEndMs - durationMs)
+            : entry.mode === "fixed-time"
+                ? dayEndMs - length
+                : close;
         const hits = (range: { start: number; end: number }, candidate: number): boolean => length > 0
             ? range.start < candidate + length && candidate < range.end
             : range.start <= candidate && candidate < range.end;
@@ -437,16 +458,21 @@ function placeAroundBusyTime(entries: PetScheduleEntry[], input: BuildPetSchedul
             .sort((left, right) => left - right);
         const slot = candidates.find((candidate) => candidate <= limit && !occupied.some((range) => hits(range, candidate)));
         if (slot === undefined) {
+            const reason = durationAware
+                ? entry.mode === "fixed-time"
+                    ? close < dayEndMs ? "fixed-time-window" : "day-end"
+                    : close <= dayEndMs - durationMs ? "interval-limit" : "day-end"
+                : entry.mode === "interval" && close < dayEndMs ? "interval-limit" : "day-end";
             entry.blockedBy = {
                 start: new Date(displacing.start),
                 end: new Date(displacing.end),
-                reason: entry.mode === "interval" && entry.end < dayEnd ? "interval-limit" : "day-end",
+                reason,
             };
             continue;
         }
         entry.start = new Date(slot);
         entry.startMinutes = minutesOfDay(entry.start);
-        if (entry.mode === "fixed-time") {
+        if (!durationAware && entry.mode === "fixed-time") {
             entry.end = new Date(slot + length);
             entry.endMinutes = minutesOfDay(entry.end);
         }

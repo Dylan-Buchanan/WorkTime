@@ -36,12 +36,13 @@ function assertValidDate(date: Date, label: string): Date {
     return date;
 }
 
-/** Only active items with a duration block time; duration is trusted as 1–240. */
+/** Only active items with a finite positive duration block time. */
 function collectDurationItems(scheduleItems: readonly PetScheduleItem[]): Map<string, DurationItem> {
     const items = new Map<string, DurationItem>();
     for (const item of scheduleItems) {
-        if (!item.isActive || item.durationMinutes === undefined) continue;
-        items.set(item.id, { item, durationMinutes: item.durationMinutes });
+        const durationMinutes = item.durationMinutes;
+        if (!item.isActive || durationMinutes === undefined || !Number.isFinite(durationMinutes) || durationMinutes <= 0) continue;
+        items.set(item.id, { item, durationMinutes });
     }
     return items;
 }
@@ -60,6 +61,7 @@ function addBlock(
     input: ProjectScheduleItemBlocksInput,
 ): void {
     const end = blockEnd(start, durationItem.durationMinutes, dayEnd);
+    if (end.getTime() <= start.getTime()) return;
     if (end.getTime() <= input.rangeStart.getTime() || start.getTime() >= input.rangeEnd.getTime()) return;
     target.push({
         itemId: durationItem.item.id,
@@ -91,6 +93,8 @@ function collectTodayBlocks(
 
         const overdue = !entry.fulfilled && entry.start.getTime() < nowMs;
         const firstStart = overdue ? input.now : entry.start;
+        // An occurrence at or past the day's Working hours end blocks nothing.
+        if (firstStart.getTime() >= dayEnd.getTime()) continue;
         if (!entry.fulfilled) addBlock(target, durationItem, firstStart, dayEnd, input);
 
         const recurrence = durationItem.item.recurrence;
@@ -120,6 +124,7 @@ function collectFutureBlocks(
     const base = schedule.dayStart;
     for (let offset = 1; ; offset += 1) {
         const dayStart = new Date(base.getFullYear(), base.getMonth(), base.getDate() + offset, base.getHours(), base.getMinutes());
+        if (Number.isNaN(dayStart.getTime())) return;
         if (dayStart.getTime() >= rangeEndMs) return;
         const { dayEnd } = resolvePetScheduleDay(dayStart, input.startOfDay, input.endOfDay);
         for (const durationItem of items.values()) {
