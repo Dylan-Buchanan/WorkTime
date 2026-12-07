@@ -462,6 +462,7 @@ describe("LocalStagingStore", () => {
                     priority: 0,
                     recurrence: { mode: "interval", minMinutes: 60, maxMinutes: 90 },
                     isActive: true,
+                    durationMinutes: 15,
                     createdAt: "2026-01-01T10:00:00.000000Z",
                     updatedAt: "2026-01-01T10:00:00.000000Z",
                 },
@@ -485,9 +486,35 @@ describe("LocalStagingStore", () => {
         const roundTripped = store.read(OWNER_A);
         expect(roundTripped.petProfile?.name).toBe("Buddy");
         expect(roundTripped.petScheduleItems.s1.recurrence).toEqual({ mode: "interval", minMinutes: 60, maxMinutes: 90 });
+        expect(roundTripped.petScheduleItems.s1.durationMinutes).toBe(15);
         expect(roundTripped.petReminderMarks["s1:2026-01-01T11:00:00.000000Z"]?.itemId).toBe("s1");
         expect(roundTripped.petNapRecords.n1.end).toBeNull();
         expect(roundTripped.petWeightEntries.w1.weight).toBe(4.2);
+    });
+
+    it("rejects a pet schedule item with an out-of-range duration", async () => {
+        const store = new LocalStagingStore(window.localStorage);
+        await seedInitialized(store, OWNER_A);
+        const key = stagingKey(OWNER_A);
+        const raw = JSON.parse(window.localStorage.getItem(key) as string) as Record<string, unknown>;
+        raw.petScheduleItems = {
+            s1: {
+                id: "s1",
+                activityType: "potty",
+                label: "Potty",
+                flexibility: "flexible",
+                priority: 0,
+                recurrence: { mode: "interval", minMinutes: 60, maxMinutes: 90 },
+                isActive: true,
+                durationMinutes: 0,
+                createdAt: "2026-01-01T10:00:00.000000Z",
+                updatedAt: "2026-01-01T10:00:00.000000Z",
+            },
+        };
+        window.localStorage.setItem(key, JSON.stringify(raw));
+
+        expect(() => store.read(OWNER_A)).toThrow(StagingStorageError);
+        expect(() => store.read(OWNER_A)).toThrow(/missing or invalid field "petScheduleItems"/);
     });
 
     it("defaults the pet training/fixation groups on fresh and legacy records", async () => {
@@ -622,6 +649,7 @@ describe("LocalStagingStore", () => {
                     priority: 0,
                     recurrence: { mode: "interval", minMinutes: 60, maxMinutes: 90 },
                     isActive: true,
+                    durationMinutes: 15,
                     createdAt: "2026-01-01T10:00:00.000000Z",
                     updatedAt: "2026-01-01T10:00:00.000000Z",
                 },

@@ -968,13 +968,14 @@ describe("StagedDataAccess", () => {
             now: () => new Date("2026-01-02T00:00:00.000000Z"),
         });
 
-        await seedCollections(data, { petSchedule: [PSI("s1"), PSI("s2", { activityType: "training" })] });
+        await seedCollections(data, { petSchedule: [PSI("s1", { durationMinutes: 10 }), PSI("s2", { activityType: "training" })] });
         await seedCollections(data, { petNaps: [PN("n1", { end: "2026-01-01T13:40:00.000000Z" })] });
         await seedCollections(data, { petWeights: [PW("w1")] });
 
         let record = store.read(OWNER_A);
         expect(sync).not.toHaveBeenCalled();
         expect(record.petScheduleItems.s1.label).toBe("Item s1");
+        expect(record.petScheduleItems.s1.durationMinutes).toBe(10);
         expect(record.petScheduleUpdatedAt.s1).toBe("2026-01-02T00:00:00.000000Z");
         expect(record.petScheduleTombstones).toEqual({});
         expect(record.petNapRecords.n1.end).toBe("2026-01-01T13:40:00.000000Z");
@@ -987,7 +988,7 @@ describe("StagedDataAccess", () => {
         record = store.read(OWNER_A);
         expect(record.petScheduleUpdatedAt.s2).toBeUndefined();
         expect(record.petScheduleTombstones.s2).toEqual({ id: "s2", deletedAt: "2026-01-02T00:00:00.000000Z" });
-        await seedCollections(data, { petSchedule: [PSI("s1"), PSI("s2")] });
+        await seedCollections(data, { petSchedule: [PSI("s1", { durationMinutes: 10 }), PSI("s2")] });
         record = store.read(OWNER_A);
         expect(record.petScheduleTombstones.s2).toBeUndefined();
         await data.applyPetCollectionChanges("nap", { delete: ["n1"] });
@@ -1003,6 +1004,7 @@ describe("StagedDataAccess", () => {
 
         // loadPet* returns fresh clones.
         const items = await data.loadPetScheduleItems();
+        expect(items.find((entry) => entry.id === "s1")?.durationMinutes).toBe(10);
         items[0].label = "Mutated";
         expect((await data.loadPetScheduleItems()).find((entry) => entry.id === items[0].id)?.label).not.toBe("Mutated");
         const naps = await data.loadPetNapRecords();

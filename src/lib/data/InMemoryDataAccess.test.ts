@@ -327,6 +327,7 @@ describe("InMemoryDataAccess", () => {
             priority: 0,
             recurrence: { mode: "interval", minMinutes: 60, maxMinutes: 90 },
             isActive: true,
+            durationMinutes: 10,
             createdAt: "2026-01-01T10:00:00.000Z",
             updatedAt: "2026-01-01T10:00:00.000Z",
         };
@@ -356,7 +357,9 @@ describe("InMemoryDataAccess", () => {
 
         const loadedItems = await data.loadPetScheduleItems();
         loadedItems[0].label = "Mutated";
+        loadedItems[0].durationMinutes = 99;
         expect((await data.loadPetScheduleItems())[0].label).toBe("Potty");
+        expect((await data.loadPetScheduleItems())[0].durationMinutes).toBe(10);
 
         const loadedNaps = await data.loadPetNapRecords();
         loadedNaps[0].end = "2026-01-01T23:59:00.000Z";

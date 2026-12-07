@@ -80,6 +80,17 @@ describe("pet factories", () => {
         ).toThrow(RangeError);
     });
 
+    it("keeps schedule item duration optional and bidirectionally bounded", () => {
+        const base = { activityType: "playtime" as const, label: "Play", flexibility: "flexible" as const, recurrence: { mode: "interval" as const, minMinutes: 60, maxMinutes: 90 } };
+        expect(createPetScheduleItem({ ...base, durationMinutes: 1 }, now, "s1").durationMinutes).toBe(1);
+        expect(createPetScheduleItem({ ...base, durationMinutes: 10 }, now, "s2").durationMinutes).toBe(10);
+        expect(createPetScheduleItem({ ...base, durationMinutes: 240 }, now, "s3").durationMinutes).toBe(240);
+        expect(createPetScheduleItem(base, now, "s4")).not.toHaveProperty("durationMinutes");
+        for (const durationMinutes of [0, 241, 1.5, Number.NaN, -5, Number.POSITIVE_INFINITY]) {
+            expect(() => createPetScheduleItem({ ...base, durationMinutes }, now, "bad")).toThrow(RangeError);
+        }
+    });
+
     it("keeps activity duration optional and non-negative", () => {
         const record = createPetActivityRecord({ activityType: "potty", timestamp: new Date(2026, 8, 17, 10, 0) }, now, "a1");
         expect(record.durationMinutes).toBeUndefined();

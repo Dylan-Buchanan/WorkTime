@@ -52,6 +52,8 @@ export interface NewPetScheduleItemInput {
     priority?: number;
     recurrence: NewPetScheduleRecurrenceInput;
     isActive?: boolean;
+    /** How long the care activity takes, 1–240 min. Undefined = marker only. */
+    durationMinutes?: number;
 }
 
 export interface NewPetActivityRecordInput {

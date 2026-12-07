@@ -292,7 +292,11 @@ describe("SupabaseDataAccess habit transport mapping", () => {
                 { id: "activity", activity_type: "training", occurred_at: t, duration_minutes: null, skill_ids: ["sit", "unknown"], schedule_item_id: "schedule", schedule_occurrence_start: t, created_at: t, updated_at: t },
                 { id: "legacy-activity", activity_type: "training", occurred_at: t, duration_minutes: null, created_at: t, updated_at: t },
             ],
-            pet_schedule_items: [{ id: "schedule", activity_type: "feeding", label: "Breakfast", flexibility: "fixed", priority: 0, recurrence: { mode: "fixed-time", time: "08:00", startMinutes: 480, endMinutes: 510 }, is_active: true, created_at: t, updated_at: t }],
+            pet_schedule_items: [
+                { id: "schedule", activity_type: "feeding", label: "Breakfast", flexibility: "fixed", priority: 0, recurrence: { mode: "fixed-time", time: "08:00", startMinutes: 480, endMinutes: 510 }, is_active: true, duration_minutes: 10, created_at: t, updated_at: t },
+                { id: "legacy-schedule", activity_type: "potty", label: "Potty", flexibility: "flexible", priority: 0, recurrence: { mode: "interval", minMinutes: 60, maxMinutes: 90 }, is_active: true, duration_minutes: null, created_at: t, updated_at: t },
+                { id: "older-schedule", activity_type: "potty", label: "Potty", flexibility: "flexible", priority: 0, recurrence: { mode: "interval", minMinutes: 60, maxMinutes: 90 }, is_active: true, created_at: t, updated_at: t },
+            ],
             pet_nap_records: [{ id: "nap", started_at: t, ended_at: null, created_at: t, updated_at: t }],
             pet_weight_entries: [{ id: "weight", measured_at: t, weight: 5.25, created_at: t, updated_at: t }],
             pet_training_skills: [{ id: "skill", label: "Sit", notes: "", status: "progressing", resolved_at: null, created_at: t, updated_at: t }],
@@ -309,6 +313,9 @@ describe("SupabaseDataAccess habit transport mapping", () => {
         expect(snapshot.petActivityRecords.activity.value).toMatchObject({ scheduleItemId: "schedule", scheduleOccurrenceStart: canonicalTimestamp(t) });
         expect(snapshot.petActivityRecords["legacy-activity"].value).not.toHaveProperty("scheduleItemId");
         expect(snapshot.petScheduleItems.schedule.value.recurrence).toMatchObject({ mode: "fixed-time", startMinutes: 480 });
+        expect(snapshot.petScheduleItems.schedule.value.durationMinutes).toBe(10);
+        expect(snapshot.petScheduleItems["legacy-schedule"].value).not.toHaveProperty("durationMinutes");
+        expect(snapshot.petScheduleItems["older-schedule"].value).not.toHaveProperty("durationMinutes");
         expect(snapshot.petNapRecords.nap.value.end).toBeNull();
         expect(snapshot.petWeightEntries.weight.value.weight).toBe(5.25);
         expect(snapshot.petTrainingSkills.skill.value.status).toBe("progressing");
@@ -410,6 +417,25 @@ describe("SupabaseDataAccess habit transport mapping", () => {
         })).pull(OWNER)).rejects.toThrow(/pet_activity_records/);
     });
 
+    it.each([0, 241, 1.5, "10"])("rejects pet schedule duration %j", async (durationMinutes) => {
+        const t = "2026-01-01T00:00:00.000Z";
+        const settings = { work_minutes: 25, short_break_minutes: 5, long_break_minutes: 20, segment_length: 4 };
+        await expect(new SupabaseDataAccess(pullClient(settings, {
+            pet_schedule_items: [{
+                id: "bad-duration",
+                activity_type: "feeding",
+                label: "Breakfast",
+                flexibility: "fixed",
+                priority: 0,
+                recurrence: { mode: "interval", minMinutes: 60, maxMinutes: 90 },
+                is_active: true,
+                duration_minutes: durationMinutes,
+                created_at: t,
+                updated_at: t,
+            }],
+        })).pull(OWNER)).rejects.toThrow(/pet_schedule_items/);
+    });
+
     it("maps every pet delta to its apply_staged_sync argument", async () => {
         const { client, rpc } = mockClient();
         const data = new SupabaseDataAccess(client);
@@ -424,7 +450,10 @@ describe("SupabaseDataAccess habit transport mapping", () => {
                 { value: { id: "empty-tags-activity", activityType: "training", timestamp: t, skillIds: [], createdAt: t }, updatedAt: t },
             ],
             petActivityTombstones: [{ id: "old-activity", deletedAt: t }],
-            petScheduleUpserts: [{ value: { id: "schedule", activityType: "feeding", label: "Breakfast", flexibility: "fixed", priority: 0, recurrence: { mode: "fixed-time", time: "08:00", startMinutes: 480, endMinutes: 510 }, isActive: true, createdAt: t, updatedAt: t }, updatedAt: t }],
+            petScheduleUpserts: [
+                { value: { id: "schedule", activityType: "feeding", label: "Breakfast", flexibility: "fixed", priority: 0, recurrence: { mode: "fixed-time", time: "08:00", startMinutes: 480, endMinutes: 510 }, isActive: true, durationMinutes: 10, createdAt: t, updatedAt: t }, updatedAt: t },
+                { value: { id: "undurationed-schedule", activityType: "potty", label: "Potty", flexibility: "flexible", priority: 0, recurrence: { mode: "interval", minMinutes: 60, maxMinutes: 90 }, isActive: true, createdAt: t, updatedAt: t }, updatedAt: t },
+            ],
             petScheduleTombstones: [{ id: "old-schedule", deletedAt: t }],
             petNapUpserts: [{ value: { id: "nap", start: t, end: null, createdAt: t, updatedAt: t }, updatedAt: t }],
             petNapTombstones: [{ id: "old-nap", deletedAt: t }],
@@ -445,7 +474,8 @@ describe("SupabaseDataAccess habit transport mapping", () => {
         expect(args.p_pet_activity_upserts[1]).toMatchObject({ schedule_item_id: null, schedule_occurrence_start: null });
         expect(args.p_pet_activity_upserts[1]).not.toHaveProperty("skill_ids");
         expect(args.p_pet_activity_upserts[2]).not.toHaveProperty("skill_ids");
-        expect(args.p_pet_schedule_upserts[0]).toMatchObject({ id: "schedule", activity_type: "feeding", is_active: true });
+        expect(args.p_pet_schedule_upserts[0]).toMatchObject({ id: "schedule", activity_type: "feeding", is_active: true, duration_minutes: 10 });
+        expect(args.p_pet_schedule_upserts[1]).toMatchObject({ id: "undurationed-schedule", duration_minutes: null });
         expect(args.p_pet_nap_upserts[0]).toMatchObject({ id: "nap", started_at: t, ended_at: null });
         expect(args.p_pet_weight_upserts[0]).toMatchObject({ id: "weight", measured_at: t, weight: 5.25 });
         expect(args.p_pet_training_skill_upserts[0]).toMatchObject({ id: "skill", status: "introduced", resolved_at: null });
