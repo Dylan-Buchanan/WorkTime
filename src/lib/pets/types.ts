@@ -21,7 +21,7 @@ export type PetScheduleMode = "fixed-time" | "interval";
 export type PetAgeUnit = "weeks" | "months";
 export type PetShiftReason = "nap" | "post-wake" | "busy";
 export interface PetBusyInterval { start: string | Date; end: string | Date; }
-export type PetBlockedReason = "day-end" | "interval-limit";
+export type PetBlockedReason = "day-end" | "interval-limit" | "fixed-time-window";
 export interface PetBlockedBy { start: Date; end: Date; reason: PetBlockedReason; }
 
 export interface NewPetProfileInput {
@@ -52,6 +52,8 @@ export interface NewPetScheduleItemInput {
     priority?: number;
     recurrence: NewPetScheduleRecurrenceInput;
     isActive?: boolean;
+    /** How long the care activity takes, 1–240 min. Undefined = marker only. */
+    durationMinutes?: number;
 }
 
 export interface NewPetActivityRecordInput {

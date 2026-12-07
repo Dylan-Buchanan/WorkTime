@@ -71,7 +71,7 @@ export function createPetProfile(input: NewPetProfileInput, now: Date, id: strin
 export function createPetScheduleItem(input: NewPetScheduleItemInput, now: Date, id: string): PetScheduleItem {
     const label = input.label?.trim();
     if (!label) throw new RangeError("Pet schedule item requires a label");
-    return {
+    const item: PetScheduleItem = {
         id,
         activityType: input.activityType,
         label,
@@ -82,6 +82,13 @@ export function createPetScheduleItem(input: NewPetScheduleItemInput, now: Date,
         createdAt: now.toISOString(),
         updatedAt: now.toISOString(),
     };
+    if (input.durationMinutes !== undefined) {
+        if (!Number.isInteger(input.durationMinutes) || input.durationMinutes < 1 || input.durationMinutes > 240) {
+            throw new RangeError("Pet schedule item durationMinutes must be a whole number from 1 to 240");
+        }
+        item.durationMinutes = input.durationMinutes;
+    }
+    return item;
 }
 
 export function createPetActivityRecord(input: NewPetActivityRecordInput, now: Date, id: string): PetActivityRecord {

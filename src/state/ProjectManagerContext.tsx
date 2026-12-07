@@ -12,6 +12,7 @@ import { applyWorkStart } from "../lib/pm/workStart";
 import { normalizeWaiting, withWaitingInvariant } from "../lib/pm/waiting";
 import { withCompletionStamp } from "../lib/pm/completion";
 import { reorderChecklistItems, type ChecklistZone } from "../lib/pm/checklistOrder";
+import { normalizeProjectPriority } from "../lib/projectPriority";
 
 // LocalStorage key
 const LS_KEY = "pm_state_v1";
@@ -488,7 +489,10 @@ export const ProjectManagerProvider: React.FC<{
         const p = state.projects[id];
         if (!p) return;
         const merged = { ...p, ...patch };
+        const priority = normalizeProjectPriority(merged.priority);
         const upd: Project = { ...merged, ...normalizeProjectSchedule(merged), updatedAt: now() };
+        if (priority === undefined) delete upd.priority;
+        else upd.priority = priority;
         persist((prev) => ({
             ...prev,
             projects: { ...prev.projects, [id]: upd },
@@ -897,7 +901,8 @@ export function normalizeState(input?: unknown): ProjectManagerState {
         project = record(project) ?? {};
         const createdAt = typeof project.createdAt === "string" && project.createdAt.length > 0 ? project.createdAt : now();
         const updatedAt = typeof project.updatedAt === "string" && project.updatedAt.length > 0 ? project.updatedAt : createdAt;
-        projects[id] = {
+        const priority = normalizeProjectPriority(project.priority);
+        const normalized: Project = {
             ...project,
             name: project.name || "Untitled",
             color: project.color || randomColor(),
@@ -908,6 +913,9 @@ export function normalizeState(input?: unknown): ProjectManagerState {
             createdAt,
             updatedAt,
         };
+        if (priority === undefined) delete normalized.priority;
+        else normalized.priority = priority;
+        projects[id] = normalized;
     });
 
     const tasks: Record<string, PMTask> = {};

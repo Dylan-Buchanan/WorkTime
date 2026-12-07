@@ -1,6 +1,10 @@
 import { DEFAULT_END_OF_DAY, isEndOfDayTime } from "./settings";
 import { normalizeProjectSchedule, type ProjectSchedule } from "./projectSchedule";
 
+const MS_PER_DAY = 24 * 60 * 60 * 1000;
+/** Hard limit on how far Schedule item blocks may push a projected finish. */
+export const FINISH_BLOCK_CAP_DAYS = 14;
+
 function cutoffForDay(day: Date, endMinutes: number): Date {
     const cutoff = new Date(day);
     if (endMinutes === 0) {
@@ -90,6 +94,65 @@ export function addProjectWorkableDuration(start: Date, durationMs: number, inpu
         cursor = nextWorkableStart(cursor, schedule);
     }
     return cursor;
+}
+
+/**
+ * Pushes a work-only finish later by Schedule item blocks that begin before it.
+ * Blocks are clipped to start-of-projection, de-overlapped, and pulled in as the
+ * finish grows. Blocks starting at or after the current finish never count. The
+ * result is capped at `FINISH_BLOCK_CAP_DAYS` past `start` and is never earlier
+ * than the finish it was given.
+ */
+export function extendFinishForBlocks(
+    start: Date,
+    finish: Date,
+    blocks: readonly { start: Date; end: Date }[],
+): Date {
+    const startMs = start.getTime();
+    const capMs = startMs + FINISH_BLOCK_CAP_DAYS * MS_PER_DAY;
+    let finishMs = finish.getTime();
+    // An already capped (or later) finish must stay put rather than shrink back to the cap.
+    if (finishMs >= capMs) return finish;
+
+    const candidates = blocks
+        .map((block) => ({
+            start: Math.max(block.start.getTime(), startMs),
+            end: block.end.getTime(),
+        }))
+        .filter((block) => block.end > startMs && block.end > block.start)
+        .sort((left, right) => left.start - right.start || left.end - right.end);
+
+    let counted = false;
+    // Disjoint, ordered union of the blocks counted so far.
+    const covered: { start: number; end: number }[] = [];
+
+    for (const block of candidates) {
+        if (block.start >= finishMs) break;
+
+        let uncovered = block.end - block.start;
+        // Covered ranges are ordered and disjoint, so stop at the first range
+        // that ends before this block starts instead of scanning all of them.
+        for (let index = covered.length - 1; index >= 0; index -= 1) {
+            const range = covered[index];
+            if (range.end <= block.start) break;
+            if (range.start >= block.end) continue;
+            const overlap = Math.min(range.end, block.end) - Math.max(range.start, block.start);
+            if (overlap > 0) uncovered -= overlap;
+        }
+        if (uncovered > 0) {
+            finishMs += uncovered;
+            counted = true;
+        }
+
+        const last = covered[covered.length - 1];
+        if (last && block.start <= last.end) last.end = Math.max(last.end, block.end);
+        else covered.push({ ...block });
+
+        if (finishMs >= capMs) return new Date(capMs);
+    }
+
+    if (!counted) return finish;
+    return new Date(Math.min(finishMs, capMs));
 }
 
 export interface ScheduledProjectWorkload {

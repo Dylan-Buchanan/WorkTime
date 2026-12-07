@@ -1,6 +1,7 @@
 import type { PMTask, Project, Task, TaskPriority, TaskStatus } from "../state/types";
 import { waitingOf } from "./pm/waiting";
 import { isProjectWorkableOnDate } from "./projectSchedule";
+import { TASK_PRIORITY_RANK, taskPriorityRank } from "./taskOrder";
 import { EPSILON, classifyDueScope, parseDueDateKey } from "./timer";
 
 export type PromotionTier = "top-pick" | "quick-win" | "next-up";
@@ -20,17 +21,7 @@ export interface WhatsNextResult {
 }
 
 /** Matches the task panel's importance ordering so both surfaces agree. */
-export const PRIORITY_RANK: Readonly<Record<TaskPriority, number>> = {
-    High: 0,
-    Medium: 1,
-    Low: 2,
-};
-
-const MISSING_PRIORITY_RANK = 3;
-
-function priorityRank(task: PMTask): number {
-    return PRIORITY_RANK[task.priority] ?? MISSING_PRIORITY_RANK;
-}
+export const PRIORITY_RANK: Readonly<Record<TaskPriority, number>> = TASK_PRIORITY_RANK;
 
 /** Canonical PM status order shared with the board and list views. */
 const STATUS_RANK: Readonly<Record<TaskStatus, number>> = {
@@ -240,7 +231,7 @@ function collectCandidates(input: {
 
 /** Priority, then due date with nulls last, then remaining, sort order, title, id. */
 function compareCandidates(a: RankedCandidate, b: RankedCandidate): number {
-    const priorityDelta = priorityRank(a.task) - priorityRank(b.task);
+    const priorityDelta = taskPriorityRank(a.task) - taskPriorityRank(b.task);
     if (priorityDelta !== 0) return priorityDelta;
 
     if (a.dueKey !== b.dueKey) {

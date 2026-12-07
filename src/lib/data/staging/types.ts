@@ -422,7 +422,12 @@ function isPetScheduleItem(value: unknown): boolean {
         (isPetFixedTimeRecurrence(value.recurrence) || isPetIntervalRecurrence(value.recurrence)) &&
         typeof value.isActive === "boolean" &&
         typeof value.createdAt === "string" &&
-        typeof value.updatedAt === "string"
+        typeof value.updatedAt === "string" &&
+        (value.durationMinutes === undefined ||
+            (isFiniteNumber(value.durationMinutes) &&
+                Number.isInteger(value.durationMinutes) &&
+                value.durationMinutes >= 1 &&
+                value.durationMinutes <= 240))
     );
 }
 
