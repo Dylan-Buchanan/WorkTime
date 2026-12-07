@@ -145,6 +145,17 @@ describe("buildWeekDayChips", () => {
         ]);
     });
 
+    it("shows an aging chip at exactly AGING_TODO_FIRST_DAY whole days", () => {
+        const result = build({
+            todos: [todo({ id: "boundary", title: "Boundary", createdAt: at(2) })],
+        });
+
+        expect(result["2026-12-09"]).toEqual([
+            { kind: "aging", id: "todo:boundary", todoId: "boundary", title: "Boundary",
+                rule: null, estimate: 1, days: 7 },
+        ]);
+    });
+
     it("shows an aging to-do even when it carries a stored dismissal, because dismissals are not an input", () => {
         const dismissed = { ...todo({ id: "dismissed", title: "Dismissed" }), dismissedAt: at(8) } as Todo;
 
@@ -164,6 +175,19 @@ describe("buildWeekDayChips", () => {
         });
 
         expect(chipsOf(result)).toEqual([]);
+    });
+
+    it("keeps a done-todo chip for an archived to-do completed inside the viewed week", () => {
+        const result = build({
+            todos: [todo({ id: "archived-done", title: "Archived errand", dueDate: "2026-12-11", isArchived: true })],
+            todoCompletions: [todoCompletion("archived-done", at(8, 20), "archived-completion")],
+        });
+
+        expect(result["2026-12-08"]).toEqual([
+            { kind: "done-todo", id: "completion:archived-completion", todoId: "archived-done",
+                title: "Archived errand", completedAt: at(8, 20) },
+        ]);
+        expect(chipsOf(result)).toHaveLength(1);
     });
 
     it("shows only a repeating to-do's pending occurrence, not its other weekdays", () => {
@@ -195,6 +219,30 @@ describe("buildWeekDayChips", () => {
                 dueDate: "2026-12-16", rule: null, estimate: 1 },
         ]);
         expect(chipsOf(result)).toHaveLength(1);
+    });
+
+    it("keeps whole-day counts stable across a DST change and returns exactly seven keys", () => {
+        const result = buildWeekDayChips({
+            weekStartKey: "2024-03-11",
+            now: new Date(2024, 2, 13, 10),
+            todos: [
+                todo({ id: "dst-old", title: "Older", dueDate: "2024-03-09" }),
+                todo({ id: "dst-recent", title: "Recent", dueDate: "2024-03-11" }),
+            ],
+            todoCompletions: [],
+            pmTasks: [],
+            backendTasks: {},
+        });
+
+        expect(Object.keys(result)).toEqual([
+            "2024-03-11", "2024-03-12", "2024-03-13", "2024-03-14", "2024-03-15", "2024-03-16", "2024-03-17",
+        ]);
+        expect(result["2024-03-13"]).toEqual([
+            { kind: "overdue", id: "todo:dst-old", todoId: "dst-old", title: "Older",
+                dueDate: "2024-03-09", rule: null, estimate: 1, days: 4 },
+            { kind: "overdue", id: "todo:dst-recent", todoId: "dst-recent", title: "Recent",
+                dueDate: "2024-03-11", rule: null, estimate: 1, days: 2 },
+        ]);
     });
 
     it("uses the backend completion day for a Done Task even when the PM stamp says another day", () => {
@@ -238,6 +286,24 @@ describe("buildWeekDayChips", () => {
             { kind: "done-todo", id: "completion:tuesday", todoId: "plants", title: "Water plants", completedAt: at(8, 20) },
         ]);
         expect(result["2026-12-11"]).toHaveLength(1);
+    });
+
+    it("does not show a Done To-do completed after today within the viewed week", () => {
+        const result = build({
+            todos: [todo({ id: "future-done", title: "Future", createdAt: at(8) })],
+            todoCompletions: [todoCompletion("future-done", at(11, 9), "future")],
+        });
+
+        expect(chipsOf(result)).toEqual([]);
+    });
+
+    it("ignores a completion whose to-do is missing", () => {
+        const result = build({
+            todos: [],
+            todoCompletions: [todoCompletion("missing", at(8), "orphan")],
+        });
+
+        expect(chipsOf(result)).toEqual([]);
     });
 
     it("orders today as overdue, aging, due, then Done by completion time", () => {

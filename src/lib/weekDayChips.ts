@@ -141,6 +141,7 @@ export function buildWeekDayChips(input: BuildWeekDayChipsInput): Record<string,
         });
     }
 
+    // Archived To-dos are intentionally included, because one-off To-dos archive themselves on check-off.
     const todosById = new Map(input.todos.map((todo) => [todo.id, todo]));
     for (const completion of input.todoCompletions) {
         const todo = todosById.get(completion.todoId);
@@ -149,7 +150,7 @@ export function buildWeekDayChips(input: BuildWeekDayChipsInput): Record<string,
         if (Number.isNaN(completed.getTime())) continue;
 
         const dayKey = toLocalDateKey(completed);
-        if (!weekKeys.has(dayKey)) continue;
+        if (!weekKeys.has(dayKey) || dayKey > todayKey) continue;
         push(dayKey, {
             kind: "done-todo", id: `completion:${completion.id}`, todoId: todo.id,
             title: todo.title || "Untitled to-do", completedAt: completion.createdAt,

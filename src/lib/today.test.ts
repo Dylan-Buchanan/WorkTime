@@ -543,6 +543,14 @@ describe("taskCompletedAt", () => {
             .toBe(pmStamp);
         expect(taskCompletedAt(pmTask({ completedAt: pmStamp }), {})).toBe(pmStamp);
         expect(taskCompletedAt(pmTask(), {})).toBeNull();
+        expect(taskCompletedAt(
+            pmTask({ appTaskId: "app-task", completedAt: pmStamp }),
+            { "app-task": backendTask({ completed_at: "" }) },
+        )).toBe(pmStamp);
+        expect(taskCompletedAt(
+            pmTask({ appTaskId: "", completedAt: pmStamp }),
+            { "": backend },
+        )).toBe(pmStamp);
     });
 });
 
