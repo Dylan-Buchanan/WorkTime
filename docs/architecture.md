@@ -43,6 +43,7 @@ Keep these Surface-local keys outside sync, `Settings`, and the staging store.
 | Aging to-do banner dismissals | `worktime:todo-banner:v1` | `src/lib/todos/agingTodoDismissals.ts` |
 | Timer panel project-group order | `worktime:task-panel-project-order:v1` | `src/lib/pm/taskPanelProjectOrder.ts` |
 | Timer page panel visibility | `worktime:timer-panels:v1` | `src/lib/timerPage/` |
+| Google Calendar busy time and events cache | `worktime:calendar-cache:v1` | `src/lib/calendar/calendarCache.ts` |
 
 ## Sync
 
