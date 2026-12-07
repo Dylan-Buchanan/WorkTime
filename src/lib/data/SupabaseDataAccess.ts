@@ -217,7 +217,7 @@ function petProfileRow(value: PetProfile, updatedAt: string) {
     return { id: value.id, name: value.name, birth_date: value.birthDate, created_at: value.createdAt, updated_at: updatedAt };
 }
 function petScheduleRow(value: PetScheduleItem, updatedAt: string) {
-    return { id: value.id, activity_type: value.activityType, label: value.label, flexibility: value.flexibility, priority: value.priority, recurrence: value.recurrence, is_active: value.isActive, created_at: value.createdAt, updated_at: updatedAt };
+    return { id: value.id, activity_type: value.activityType, label: value.label, flexibility: value.flexibility, priority: value.priority, recurrence: value.recurrence, is_active: value.isActive, duration_minutes: value.durationMinutes ?? null, created_at: value.createdAt, updated_at: updatedAt };
 }
 function petNapRow(value: PetNapRecord, updatedAt: string) {
     return { id: value.id, started_at: value.start, ended_at: value.end, created_at: value.createdAt, updated_at: updatedAt };
@@ -550,11 +550,13 @@ export class SupabaseDataAccess implements SyncRemote {
     private validatePetSchedule(row: any): PetScheduleItem {
         this.validPetBase("pet_schedule_items", row);
         const recurrence = row.recurrence;
+        const durationMissing = row.duration_minutes === null || row.duration_minutes === undefined;
         const validRecurrence = isRecord(recurrence) && ((recurrence.mode === "fixed-time" && typeof recurrence.time === "string" && typeof recurrence.startMinutes === "number" && typeof recurrence.endMinutes === "number") ||
             (recurrence.mode === "interval" && typeof recurrence.minMinutes === "number" && typeof recurrence.maxMinutes === "number"));
         if (!["potty", "training", "playtime", "feeding"].includes(row.activity_type) || typeof row.label !== "string" ||
-            !["fixed", "flexible"].includes(row.flexibility) || typeof row.priority !== "number" || typeof row.is_active !== "boolean" || !validRecurrence) this.fail("pet_schedule_items", new Error(`invalid row for ${row.id}`));
-        return { id: row.id, activityType: row.activity_type, label: row.label, flexibility: row.flexibility, priority: row.priority, recurrence: clone(recurrence) as unknown as PetScheduleItem["recurrence"], isActive: row.is_active, createdAt: row.created_at, updatedAt: row.updated_at };
+            !["fixed", "flexible"].includes(row.flexibility) || typeof row.priority !== "number" || typeof row.is_active !== "boolean" || !validRecurrence ||
+            (!durationMissing && (!Number.isInteger(row.duration_minutes) || row.duration_minutes < 1 || row.duration_minutes > 240))) this.fail("pet_schedule_items", new Error(`invalid row for ${row.id}`));
+        return { id: row.id, activityType: row.activity_type, label: row.label, flexibility: row.flexibility, priority: row.priority, recurrence: clone(recurrence) as unknown as PetScheduleItem["recurrence"], isActive: row.is_active, ...(durationMissing ? {} : { durationMinutes: row.duration_minutes }), createdAt: row.created_at, updatedAt: row.updated_at };
     }
     private validatePetNap(row: any): PetNapRecord {
         this.validPetBase("pet_nap_records", row);

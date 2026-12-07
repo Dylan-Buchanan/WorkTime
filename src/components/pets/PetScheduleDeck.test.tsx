@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import { fireEvent, render, screen, within } from "@testing-library/react";
 import type { CalendarBusyContextValue, CalendarBusyStatus } from "../../state/CalendarBusyContext";
 import type { PetActivityCounts, PetBlockedBy, PetDaySchedule, PetScheduleEntry } from "../../lib/pets";
+import type { PetScheduleItem } from "../../state/types";
 import { PetScheduleDeck } from "./PetScheduleDeck";
 
 /** Pinned reference time: 2026-09-17 15:00 local. */
@@ -70,6 +71,21 @@ function makeSchedule(entries: PetScheduleEntry[], overrides: Partial<PetDaySche
     };
 }
 
+function scheduleItem(id: string, overrides: Partial<PetScheduleItem> = {}): PetScheduleItem {
+    return {
+        id,
+        activityType: "playtime",
+        label: `Item ${id}`,
+        flexibility: "flexible",
+        priority: 0,
+        recurrence: { mode: "interval", minMinutes: 60, maxMinutes: 90 },
+        isActive: true,
+        createdAt: "2026-01-01T10:00:00.000Z",
+        updatedAt: "2026-01-01T10:00:00.000Z",
+        ...overrides,
+    };
+}
+
 function calendarProp(
     status: CalendarBusyStatus,
     refreshedAt: Date | null = null,
@@ -89,6 +105,7 @@ function calendarProp(
 
 interface DeckOptions {
     entries: PetScheduleEntry[];
+    items?: PetScheduleItem[];
     now?: Date;
     expanded?: boolean;
     calendar?: CalendarBusyContextValue;
@@ -101,7 +118,7 @@ function deck(options: DeckOptions) {
     return (
         <PetScheduleDeck
             schedule={makeSchedule(options.entries, { now })}
-            scheduleItems={[]}
+            scheduleItems={options.items ?? []}
             excludedFixedCount={0}
             doneCounts={EMPTY_COUNTS}
             todayNaps={[]}
@@ -320,5 +337,24 @@ describe("PetScheduleDeck markers", () => {
                 view.unmount();
             }
         });
+    });
+});
+
+describe("PetScheduleDeck durations", () => {
+    it("appends · N min after the clock when the matching schedule item has a duration", () => {
+        const entry = makeEntry({ itemId: "walk", label: "Walk", start: at(10) });
+        render(deck({ entries: [entry], items: [scheduleItem("walk", { durationMinutes: 10 })] }));
+
+        const card = screen.getByText("Walk").closest("article")!;
+        expect(card).toHaveTextContent("10:00 AM · 10 min");
+    });
+
+    it("shows no duration text when the matching schedule item has none", () => {
+        const entry = makeEntry({ itemId: "walk", label: "Walk", start: at(10) });
+        render(deck({ entries: [entry], items: [scheduleItem("walk")] }));
+
+        const card = screen.getByText("Walk").closest("article")!;
+        expect(card).toHaveTextContent("10:00 AM");
+        expect(card).not.toHaveTextContent("min");
     });
 });
