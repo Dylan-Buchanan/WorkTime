@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from "react";
+import { normalizeProjectPriority } from "../../lib/projectPriority";
 import { usePM } from "../../state/ProjectManagerContext";
 import { useSounds } from "../../hooks/useSounds";
 // import { SidebarProjectSkeleton } from './Skeletons';
@@ -145,11 +146,49 @@ export const ProjectsSidebar: React.FC<{ onSelectProject?: () => void }> = ({ on
     const [newProjectColor, setNewProjectColor] = useState<string>(getRandomPresetColor);
     const nameInputRef = useRef<HTMLInputElement>(null);
 
+    const storedPriority = normalizeProjectPriority(activeProject?.priority);
+    const priorityKey = activeProjectId === null ? "" : `${activeProjectId}:${storedPriority ?? ""}`;
+    const [priorityDraft, setPriorityDraft] = useState("");
+    const [priorityKeyState, setPriorityKeyState] = useState<string | null>(null);
+
+    if (priorityKeyState !== priorityKey) {
+        setPriorityKeyState(priorityKey);
+        setPriorityDraft(storedPriority === undefined ? "" : String(storedPriority));
+    }
+
     useEffect(() => {
         if (showCreateForm) {
             nameInputRef.current?.focus();
         }
     }, [showCreateForm]);
+
+    const resetPriorityDraft = () => {
+        setPriorityDraft(storedPriority === undefined ? "" : String(storedPriority));
+    };
+
+    const handlePriorityChange = (event: React.ChangeEvent<HTMLInputElement>) => {
+        if (!activeProject) return;
+        const raw = event.target.value;
+        setPriorityDraft(raw);
+        if (raw.trim() === "") {
+            // A number input reports an empty value while the user is part-way
+            // through a non-numeric entry (for example a lone minus sign).
+            // Keep the stored value until blur in that case.
+            if (event.target.validity?.badInput) return;
+            updateProject(activeProject.id, { priority: undefined });
+            return;
+        }
+        const priority = normalizeProjectPriority(Number(raw));
+        if (priority === undefined) return;
+        updateProject(activeProject.id, { priority });
+    };
+
+    const clearPriority = () => {
+        if (!activeProject) return;
+        updateProject(activeProject.id, { priority: undefined });
+        setPriorityDraft("");
+        play("pressSide");
+    };
 
     const openCreateForm = () => {
         setNewProjectName("");
@@ -331,6 +370,35 @@ export const ProjectsSidebar: React.FC<{ onSelectProject?: () => void }> = ({ on
                                 })}
                             </div>
                         </div>
+                        <div>
+                            <p className="text-[10px] uppercase tracking-wide text-neutral-500">Priority</p>
+                            <div className="mt-1 flex items-center gap-1.5">
+                                <input
+                                    type="number"
+                                    min={0}
+                                    max={99}
+                                    step={1}
+                                    aria-label="Project priority"
+                                    value={priorityDraft}
+                                    onChange={handlePriorityChange}
+                                    onBlur={resetPriorityDraft}
+                                    className="w-16 rounded-lg border border-neutral-700 bg-neutral-950 px-2 py-1 text-[11px] font-medium text-neutral-100 outline-none transition hover:border-neutral-600 focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/20"
+                                />
+                                {storedPriority !== undefined && (
+                                    <button
+                                        type="button"
+                                        aria-label="Clear project priority"
+                                        title="Clear priority"
+                                        onMouseEnter={() => play("hover")}
+                                        onClick={clearPriority}
+                                        className="flex h-6 w-6 items-center justify-center rounded border border-neutral-700 text-xs text-neutral-400 transition hover:border-neutral-600 hover:text-neutral-100"
+                                    >
+                                        ×
+                                    </button>
+                                )}
+                            </div>
+                            <p className="mt-1 text-[11px] text-neutral-500">Lower goes first on the Week calendar. Blank = after all prioritised projects.</p>
+                        </div>
                     </div>
                     <div className="grid grid-cols-3 gap-2 text-[11px]">
                         <button
@@ -396,7 +464,7 @@ export const ProjectsSidebar: React.FC<{ onSelectProject?: () => void }> = ({ on
                     />
                 </div>
             </div>
-            <div className="flex-1 overflow-y-auto app-scrollbar pr-1 space-y-1 text-xs">
+            <div className="flex-1 overflow-y-auto app-scrollbar pr-1 space-y-1 text-xs" data-testid="project-list">
                 {filtered.length === 0 && projects.length === 0 && (
                     <EmptyState
                         title="Create your first project"
@@ -416,6 +484,7 @@ export const ProjectsSidebar: React.FC<{ onSelectProject?: () => void }> = ({ on
                     const tasks = Object.values(state.tasks).filter((t) => t.projectId === p.id && !t.isArchived);
                     const done = tasks.filter((t) => t.status === "Done").length;
                     const progress = tasks.length ? Math.round((done / tasks.length) * 100) : 0;
+                    const priority = normalizeProjectPriority(p.priority);
                     return (
                         <button
                             onMouseEnter={() => play("hover")}
@@ -430,6 +499,7 @@ export const ProjectsSidebar: React.FC<{ onSelectProject?: () => void }> = ({ on
                             <div className="flex items-center gap-2">
                                 <span className="w-2.5 h-2.5 rounded-full" style={{ background: p.color }} />
                                 <span className="flex-1 truncate">{p.name}</span>
+                                {priority !== undefined && <span className="text-[10px] font-medium text-neutral-500">P{priority}</span>}
                                 <span className="text-[10px] opacity-60">
                                     {done}/{tasks.length}
                                 </span>
