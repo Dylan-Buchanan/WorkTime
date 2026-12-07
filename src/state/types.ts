@@ -229,6 +229,8 @@ export interface PetScheduleItem {
     isActive: boolean;
     createdAt: string;
     updatedAt: string;
+    /** How long the care activity takes, 1–240 min. Undefined = marker only. */
+    durationMinutes?: number;
 }
 
 /** Local persisted dedup marker for one resolved pet schedule occurrence. */
