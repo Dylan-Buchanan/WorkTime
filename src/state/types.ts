@@ -21,6 +21,8 @@ export interface Project {
     name: string;
     color: string; // hex
     description?: string;
+    /** Project priority, 0–99, lower first. Undefined = none. */
+    priority?: number;
     /** Local wall-clock project availability in 24-hour HH:mm form. */
     workableStart: string;
     workableEnd: string;
