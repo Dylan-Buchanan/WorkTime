@@ -35,6 +35,18 @@ interface OwnerCache {
 
 const RESERVED_OWNER_IDS = new Set(["__proto__", "constructor", "prototype"]);
 
+/**
+ * Bumped whenever an account's cache is dropped. A fetch that started under an
+ * older epoch must not repopulate memory or storage, even when the store was
+ * not the one that cleared it (sign-out clears storage directly).
+ */
+const ownerEpochs = new Map<string, number>();
+
+/** The current cache epoch for one account; starts at 0 and changes on `clearCalendarCache`. */
+export function calendarCacheEpoch(ownerId: string): number {
+    return ownerEpochs.get(ownerId) ?? 0;
+}
+
 function defaultStorage(): CalendarCacheStorage | undefined {
     try {
         return typeof localStorage === "undefined" ? undefined : localStorage;
@@ -94,6 +106,7 @@ function parseEvent(value: unknown): GoogleCalendarEvent | null {
         allDay: value.allDay,
         ...(typeof value.connectionId === "string" ? { connectionId: value.connectionId } : {}),
         ...(typeof value.accountEmail === "string" || value.accountEmail === null ? { accountEmail: value.accountEmail } : {}),
+        ...(typeof value.taskId === "string" ? { taskId: value.taskId } : {}),
     };
 }
 
@@ -130,7 +143,7 @@ function readAll(storage: CalendarCacheStorage | undefined): Record<string, Owne
     }
     if (!isPlainObject(parsed)) return {};
 
-    const all: Record<string, OwnerCache> = {};
+    const all: Record<string, OwnerCache> = Object.create(null) as Record<string, OwnerCache>;
     for (const [ownerId, value] of Object.entries(parsed)) {
         if (!isValidOwnerId(ownerId) || !isPlainObject(value)) continue;
         all[ownerId] = {
@@ -152,7 +165,8 @@ function writeAll(storage: CalendarCacheStorage, all: Record<string, OwnerCache>
 /** The cached busy ranges and event weeks for one account; empty when there is nothing readable. */
 export function readCalendarCache(ownerId: string): { busy: CachedBusyRange[]; events: CachedEventWeek[] } {
     if (!isValidOwnerId(ownerId)) return emptyOwner();
-    const entry = readAll(defaultStorage())[ownerId];
+    const all = readAll(defaultStorage());
+    const entry = Object.prototype.hasOwnProperty.call(all, ownerId) ? all[ownerId] : undefined;
     return entry ? { busy: entry.busy, events: entry.events } : emptyOwner();
 }
 
@@ -168,7 +182,7 @@ function writeOwner(ownerId: string, update: (entry: OwnerCache, now: Date) => v
     const storage = defaultStorage();
     if (!storage || !isValidOwnerId(ownerId)) return;
     const all = readAll(storage);
-    const entry = all[ownerId] ?? emptyOwner();
+    const entry = Object.prototype.hasOwnProperty.call(all, ownerId) ? all[ownerId] : emptyOwner();
     update(entry, now);
     prune(entry, now);
     all[ownerId] = entry;
@@ -193,10 +207,11 @@ export function writeEventWeek(ownerId: string, week: CachedEventWeek, now: Date
 
 /** Drops one account's cached busy time and events; other accounts keep theirs. */
 export function clearCalendarCache(ownerId: string): void {
+    ownerEpochs.set(ownerId, calendarCacheEpoch(ownerId) + 1);
     const storage = defaultStorage();
     if (!storage || !isValidOwnerId(ownerId)) return;
     const all = readAll(storage);
-    if (!(ownerId in all)) return;
+    if (!Object.prototype.hasOwnProperty.call(all, ownerId)) return;
     delete all[ownerId];
     writeAll(storage, all);
 }
