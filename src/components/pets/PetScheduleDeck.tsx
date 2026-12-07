@@ -66,10 +66,13 @@ function busyRange(blocked: PetBlockedBy): string {
     return `busy ${formatClock(blocked.start)}–${formatClock(blocked.end)}`;
 }
 
-/** The two blocked reasons read differently: no room before day end vs a hard interval close. */
+/** Each blocked reason names the limit that stopped the move: day end, interval close, or fixed window close. */
 function blockedCopy(entry: PetScheduleEntry, dayEnd: Date): string {
     const blocked = entry.blockedBy;
     if (!blocked) return "";
+    if (blocked.reason === "fixed-time-window") {
+        return `Can't push past its ${formatClock(entry.end)} window close — ${busyRange(blocked)}`;
+    }
     return blocked.reason === "interval-limit"
         ? `Can't push past its ${formatClock(entry.end)} limit — ${busyRange(blocked)}`
         : `Couldn't fit before ${formatClock(dayEnd)} — ${busyRange(blocked)}`;
@@ -105,8 +108,10 @@ const ScheduleCard: React.FC<{
         >
             <span className="w-12 shrink-0 text-xs font-semibold tabular-nums text-neutral-200">
                 {formatClock(entry.start)}
-                {durationMinutes !== undefined && ` · ${durationMinutes} min`}
             </span>
+            {durationMinutes !== undefined && (
+                <span className="shrink-0 text-[11px] tabular-nums text-neutral-400">· {durationMinutes} min</span>
+            )}
             <span aria-hidden="true" className="text-base">{PET_ACTIVITY_META[entry.activityType].icon}</span>
             <div className="min-w-0 flex-1">
                 <p className={`truncate text-xs ${entry.fulfilled ? "text-neutral-400 line-through" : "text-neutral-100"}`}>
