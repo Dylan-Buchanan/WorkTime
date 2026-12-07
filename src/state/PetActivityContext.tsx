@@ -339,8 +339,12 @@ export const PetActivityProvider: React.FC<{ children: React.ReactNode }> = ({ c
     return <PetActivityContext.Provider value={value}>{children}</PetActivityContext.Provider>;
 };
 
+export function useOptionalPetActivity(): PetActivityContextValue | null {
+    return useContext(PetActivityContext) ?? null;
+}
+
 export function usePetActivity(): PetActivityContextValue {
-    const context = useContext(PetActivityContext);
+    const context = useOptionalPetActivity();
     if (!context) throw new Error("usePetActivity must be inside provider");
     return context;
 }

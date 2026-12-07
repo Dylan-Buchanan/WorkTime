@@ -15,7 +15,7 @@ import { InMemoryDataAccess } from "../lib/data/InMemoryDataAccess";
 import { normalizeProjectSchedule } from "../lib/projectSchedule";
 import { toLocalDateKey } from "../lib/timer";
 import { makeActiveTimer, makeAppState } from "../test/mockTauri";
-import type { AppStateData, PMTask, Project, Task } from "../state/types";
+import type { AppStateData, PMTask, PetScheduleItem, Project, Task } from "../state/types";
 import type { Todo } from "../lib/todos";
 import { getAgingTodoDismissals } from "../lib/todos/agingTodoDismissals";
 import { clearTimerPanelVisibility } from "../lib/timerPage";
@@ -33,6 +33,24 @@ import { seedCollections } from "../test/seedCollections";
 vi.mock("../hooks/useSounds", () => ({
     useSounds: () => ({ play: () => {} }),
 }));
+
+// CalendarBusyContext imports the production Supabase client at module load.
+vi.mock("../lib/supabase", () => ({ supabase: {} }));
+
+const petMocks = vi.hoisted(() => ({
+    pets: null as any,
+    activity: null as any,
+}));
+
+vi.mock("../state/PetContext", async (importOriginal) => {
+    const actual = await importOriginal<typeof import("../state/PetContext")>();
+    return { ...actual, useOptionalPets: () => petMocks.pets };
+});
+
+vi.mock("../state/PetActivityContext", async (importOriginal) => {
+    const actual = await importOriginal<typeof import("../state/PetActivityContext")>();
+    return { ...actual, useOptionalPetActivity: () => petMocks.activity };
+});
 
 const OWNER = "timer-panel-owner";
 const DAILY_RULES = "Includes no due date and due today/overdue. Projects must be workable today. Unfinished tasks at or over estimate count as 1p remaining. Excludes future-due, Done, archived, and no-estimate.";
@@ -166,6 +184,8 @@ beforeEach(() => {
     localStorage.clear();
     clearTimerPanelVisibility();
     resetQuickAddSession();
+    petMocks.pets = null;
+    petMocks.activity = null;
 });
 
 async function setupMemoTimer(zeroElapsed = false) {
@@ -839,6 +859,70 @@ describe("TimerPanel projected finish", () => {
         );
         expect(card).toBeInTheDocument();
         expect(screen.getByText("READY")).toBeInTheDocument();
+    });
+});
+
+describe("TimerPanel projected finish with pet Schedule item time", () => {
+    const now = new Date(2026, 7, 15, 10, 0, 0);
+    const workOnlyFinish = new Date(2026, 7, 15, 10, 25);
+    const petAdjustedFinish = new Date(2026, 7, 15, 10, 35);
+    const finishFormatter = new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit" });
+
+    function scheduleItem(durationMinutes?: number): PetScheduleItem {
+        return {
+            id: "potty",
+            activityType: "potty",
+            label: "Potty",
+            flexibility: "fixed",
+            priority: 0,
+            recurrence: { mode: "fixed-time", time: "10:10", startMinutes: 10 * 60 + 10, endMinutes: 10 * 60 + 30 },
+            isActive: true,
+            createdAt: "2026-08-15T00:00:00.000Z",
+            updatedAt: "2026-08-15T00:00:00.000Z",
+            ...(durationMinutes === undefined ? {} : { durationMinutes }),
+        };
+    }
+
+    function mockPet(durationMinutes?: number) {
+        petMocks.pets = { state: { scheduleItems: { potty: scheduleItem(durationMinutes) }, naps: {} } };
+        petMocks.activity = { state: { records: {} } };
+    }
+
+    function finishLabel(): string | null {
+        const card = screen.getByText("Finish by").parentElement;
+        const label = card?.querySelector(".text-3xl");
+        return label?.textContent ?? null;
+    }
+
+    async function renderProjection(durationMinutes?: number) {
+        mockPet(durationMinutes);
+        await renderWithTasks({
+            today: makePMTask({ id: "today", estimatePomos: 1, dueDate: toLocalDateKey(now) }),
+        });
+        await screen.findByText("Daily projected finish");
+    }
+
+    it("moves the daily finish label ten minutes later for a 10-min fixed-time item", async () => {
+        vi.useFakeTimers({ toFake: ["Date"] });
+        try {
+            vi.setSystemTime(now);
+            await renderProjection(10);
+            expect(finishLabel()).toBe(finishFormatter.format(petAdjustedFinish));
+            expect(finishLabel()).not.toBe(finishFormatter.format(workOnlyFinish));
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
+    it("leaves the daily finish label unchanged when no duration is set", async () => {
+        vi.useFakeTimers({ toFake: ["Date"] });
+        try {
+            vi.setSystemTime(now);
+            await renderProjection();
+            expect(finishLabel()).toBe(finishFormatter.format(workOnlyFinish));
+        } finally {
+            vi.useRealTimers();
+        }
     });
 });
 
