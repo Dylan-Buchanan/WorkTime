@@ -569,22 +569,24 @@ export const TimerPanel: React.FC = () => {
 
     // Schedule item blocks only change once a minute, so they are memoized on a
     // minute bucket instead of being rebuilt on every one-second timer tick.
+    // The clock is still read inside the memo: a record logged this minute must
+    // fulfil its item on the next render instead of waiting for the bucket roll.
     const blockMinute = Math.floor(Date.now() / 60000);
     const projectionStartOfDay = state?.settings?.start_of_day;
     const projectionEndOfDay = state?.settings?.end_of_day;
     const petBlocks = useMemo(() => {
         if (!projectionStartOfDay || !projectionEndOfDay) return [];
-        const bucketStart = new Date(blockMinute * 60000);
+        const now = new Date();
         return projectScheduleItemBlocks({
-            now: bucketStart,
+            now,
             scheduleItems: petScheduleItems,
             activityRecords: petActivityRecords,
             naps: petNaps,
             busyIntervals: calendarBusyIntervals,
             startOfDay: projectionStartOfDay,
             endOfDay: projectionEndOfDay,
-            rangeStart: bucketStart,
-            rangeEnd: new Date(bucketStart.getTime() + (FINISH_BLOCK_CAP_DAYS + 1) * 24 * 60 * 60 * 1000),
+            rangeStart: now,
+            rangeEnd: new Date(now.getTime() + (FINISH_BLOCK_CAP_DAYS + 1) * 24 * 60 * 60 * 1000),
         });
     }, [blockMinute, petScheduleItems, petActivityRecords, petNaps, calendarBusyIntervals, projectionStartOfDay, projectionEndOfDay]);
 
