@@ -25,7 +25,7 @@ import { useHabits } from "../../state/HabitContext";
 import type { TaskChange } from "../../lib/engine/diffEngine";
 import { AgentApprovalCard } from "./AgentApprovalCard";
 import { GoogleCalendarIntegrationError, type GoogleCalendarConnection, type GoogleCalendarDataAccess, type GoogleCalendarInterval, type GoogleCalendarSource } from "../../lib/data/GoogleCalendarDataAccess";
-import { useCalendarRanges, type CalendarBusyData } from "../../state/CalendarBusyContext";
+import { useCalendarRanges, type CalendarBusyData } from "../../state/CalendarRangesContext";
 import { googleAccountLabel } from "../../lib/integrations";
 import { resolvePlannerWorkUntil } from "../../lib/engine/plannerContext";
 

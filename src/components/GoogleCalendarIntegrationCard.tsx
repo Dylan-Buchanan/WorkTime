@@ -7,7 +7,7 @@ import type {
     GoogleCalendarEvent,
 } from "../lib/data/GoogleCalendarDataAccess";
 import { GoogleCalendarIntegrationError } from "../lib/data/GoogleCalendarDataAccess";
-import { useCalendarRanges, type CalendarEventsData, type CalendarRead } from "../state/CalendarBusyContext";
+import { useCalendarRanges, type CalendarEventsData, type CalendarRead } from "../state/CalendarRangesContext";
 import { weekStartKey } from "../lib/calendar/calendarWeek";
 import { consumeGoogleCalendarOAuthReturn, googleAccountInitial, googleAccountLabel } from "../lib/integrations";
 

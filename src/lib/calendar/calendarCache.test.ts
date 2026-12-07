@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
     CALENDAR_CACHE_KEY,
+    calendarCacheEpoch,
     clearCalendarCache,
     readCalendarCache,
     writeBusyRange,
@@ -93,6 +94,34 @@ describe("calendarCache", () => {
         const cache = readCalendarCache("owner");
         expect(cache.busy).toHaveLength(1);
         expect(cache.events).toHaveLength(0);
+    });
+
+    it("keeps a pushed task id when it is a string", () => {
+        const week = eventWeek("2026-12-07");
+        week.events = [{ ...week.events[0], taskId: "task-42" }];
+        writeEventWeek("owner", week, NOW);
+
+        const events = readCalendarCache("owner").events[0].events;
+        expect(events[0].taskId).toBe("task-42");
+    });
+
+    it("treats prototype-named owners as plain storage keys", () => {
+        const range = busyRange(new Date(2026, 11, 7, 8, 0), new Date(2026, 11, 7, 9, 0));
+        writeBusyRange("toString", range, NOW);
+
+        expect(readCalendarCache("toString")).toEqual({ busy: [range], events: [] });
+        expect(readCalendarCache("hasOwnProperty")).toEqual({ busy: [], events: [] });
+        expect(readCalendarCache("__proto__")).toEqual({ busy: [], events: [] });
+
+        clearCalendarCache("toString");
+        expect(readCalendarCache("toString")).toEqual({ busy: [], events: [] });
+    });
+
+    it("changes the owner epoch when the cache is cleared", () => {
+        const before = calendarCacheEpoch("epoch-owner");
+        clearCalendarCache("epoch-owner");
+        expect(calendarCacheEpoch("epoch-owner")).toBe(before + 1);
+        expect(calendarCacheEpoch("other-epoch-owner")).toBe(0);
     });
 
     it("treats corrupt JSON as empty", () => {
