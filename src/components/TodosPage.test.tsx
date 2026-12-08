@@ -221,6 +221,28 @@ describe("TodosPage", () => {
         expect((await data.loadTodos()).todos).toHaveLength(0);
     });
 
+    it("keeps the recurrence date-match validation", async () => {
+        const data = new InMemoryDataAccess(makeAppState());
+        const user = userEvent.setup();
+        render(wrap(data));
+        await screen.findByText("Nothing on your list yet");
+        await user.click(screen.getByRole("button", { name: "Add to-do" }));
+        await user.type(screen.getByLabelText("Title"), "Mismatched recurrence");
+        await user.selectOptions(screen.getByLabelText("Schedule"), "weekly");
+        await user.click(screen.getByRole("checkbox", { name: "Monday" }));
+
+        const today = new Date();
+        let target = localDateAtNoon(today.getFullYear(), today.getMonth(), 1);
+        if (target.getDay() === 1) target = localDateAtNoon(today.getFullYear(), today.getMonth(), 2);
+
+        await user.click(screen.getByLabelText("First due date"));
+        await user.click(screen.getByRole("button", { name: fullDayLabel(target) }));
+        await user.click(screen.getByRole("button", { name: "Create to-do" }));
+
+        expect(await screen.findByRole("alert")).toHaveTextContent("The first due date must match the recurrence schedule.");
+        expect((await data.loadTodos()).todos).toHaveLength(0);
+    });
+
     it("expands Archived when navigation selects an archived To-do before mount", async () => {
         const data = new InMemoryDataAccess(makeAppState());
         await seedCollections(data, { todos: [
