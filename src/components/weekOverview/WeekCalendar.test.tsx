@@ -164,12 +164,13 @@ describe("WeekCalendar", () => {
 
         const button = screen.getByRole("button", { name: "Write spec, 09:00–10:15" });
         expect(within(button).getByText("09:00–10:15 · 3.0 WP")).toBeInTheDocument();
-        expect(within(button).getByText("Write spec")).toHaveStyle({ color: "#6366f1" });
+        expect(within(button).getByText("Write spec")).not.toHaveStyle({ color: "#6366f1" });
         expect(button).toHaveStyle({ borderLeftColor: "#6366f1" });
     });
 
     it("renders Late, Pinned and Now markers on a Work block", () => {
-        harness.tasks = { t1: pmTask("t1", "Marker task") };
+        harness.tasks = { t1: pmTask("t1", "Marker task", { projectId: "p1" }) };
+        harness.projects = { p1: project("p1", "#6366f1") };
         renderCalendar(week([
             day(MON, {
                 items: [work("w1", "t1", at(7, 9), at(7, 9, 25), { late: true, pinned: true, running: true })],
@@ -177,7 +178,7 @@ describe("WeekCalendar", () => {
         ]));
 
         expect(screen.getByText("Late")).toBeInTheDocument();
-        expect(screen.getByLabelText("Pinned")).toBeInTheDocument();
+        expect(screen.getByLabelText("Pinned")).not.toHaveStyle({ color: "#6366f1" });
         expect(screen.getByText("Now")).toBeInTheDocument();
     });
 
