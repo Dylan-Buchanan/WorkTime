@@ -79,11 +79,16 @@ function project(overrides: Partial<Project> = {}): Project {
     };
 }
 
-/** Stores a baseline and a PM state carrying `project`, then reads it back through serialization. */
+/**
+ * Stores a PM state carrying `project`, then reads it back through serialization.
+ * Pass `lastSynced` to seed the baseline the push plan compares against; omitting
+ * it leaves an empty snapshot, as a first sync would.
+ */
 async function storeProject(
     storage: StorageLike,
     value: Project,
     pmUpdatedAt: string,
+    lastSynced?: { value: Project; updatedAt: string },
 ): Promise<ReturnType<LocalStagingStore["read"]>> {
     const store = new LocalStagingStore(storage);
     await store.update(OWNER, (record) => ({
@@ -92,7 +97,19 @@ async function storeProject(
         state: defaultAppState(),
         settingsUpdatedAt: T1,
         timerUpdatedAt: T1,
-        lastSynced: snapshot(),
+        lastSynced:
+            lastSynced === undefined
+                ? snapshot()
+                : snapshot({
+                      pmState: {
+                          value: {
+                              projects: { [lastSynced.value.id]: lastSynced.value },
+                              tasks: {},
+                              meta: { initializedAt: T1 },
+                          },
+                          updatedAt: lastSynced.updatedAt,
+                      },
+                  }),
         pmState: { projects: { [value.id]: value }, tasks: {}, meta: { initializedAt: T1 } },
         pmUpdatedAt,
     }));
@@ -118,12 +135,17 @@ describe("Project priority sync serialization", () => {
 
     it("round-trips a cleared priority as an absent field", async () => {
         const storage = memoryStorage();
-        await storeProject(storage, project({ priority: 7 }), T2);
-
+        // The server already holds this Project at priority 7, so the clear must
+        // be the only reason a push is planned.
         const cleared = project();
         delete cleared.priority;
-        const record = await storeProject(storage, cleared, T3);
+        const record = await storeProject(storage, cleared, T3, {
+            value: project({ priority: 7 }),
+            updatedAt: T2,
+        });
 
+        // The seeded baseline really carries the priority the server holds.
+        expect(record.lastSynced?.pmState.value?.projects.p1.priority).toBe(7);
         expect(record.pmState?.projects.p1).not.toHaveProperty("priority");
         expect(deepValuesEqual(record.pmState?.projects.p1, project())).toBe(true);
 
