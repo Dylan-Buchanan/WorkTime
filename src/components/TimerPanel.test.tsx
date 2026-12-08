@@ -988,6 +988,20 @@ describe("TimerPanel projected finish with pet Schedule item time", () => {
             vi.useRealTimers();
         }
     });
+
+    it("leaves the weekly finish label unchanged when the item has no duration", async () => {
+        vi.useFakeTimers({ toFake: ["Date"] });
+        try {
+            vi.setSystemTime(now);
+            await renderProjection();
+            fireEvent.click(screen.getByRole("button", { name: /This week/ }));
+            expect(screen.getByText("Weekly projected finish")).toBeInTheDocument();
+            expect(finishLabel()).toBe(finishFormatter.format(workOnlyFinish));
+            expect(finishLabel()).not.toBe(finishFormatter.format(petAdjustedFinish));
+        } finally {
+            vi.useRealTimers();
+        }
+    });
 });
 
 describe("TimerPanel today surface", () => {
