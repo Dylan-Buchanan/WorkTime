@@ -28,7 +28,7 @@ function access(overrides: Partial<GoogleCalendarDataAccess> = {}): GoogleCalend
         listCalendars: vi.fn().mockResolvedValue({ calendars: [], sources: [] }),
         updateSelectedCalendars: vi.fn().mockResolvedValue(undefined),
         fetchEvents: vi.fn().mockResolvedValue({ events: [], sources: [] }),
-        fetchBusyIntervals: vi.fn(), loadTaskLink: vi.fn(), pushTask: vi.fn(), resyncTask: vi.fn(), unpushTask: vi.fn(),
+        fetchBusyIntervals: vi.fn(), loadTaskLink: vi.fn(), loadTaskLinks: vi.fn().mockResolvedValue([]), pushTask: vi.fn(), resyncTask: vi.fn(), unpushTask: vi.fn(),
         disconnect: vi.fn().mockResolvedValue(undefined),
         ...overrides,
     };

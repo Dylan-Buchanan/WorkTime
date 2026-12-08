@@ -30,8 +30,6 @@ export {
     validateStartOfDayPlan,
 } from "./startOfDay";
 
-export { buildWeekOverview } from "./weekOverview";
-export type { BuildWeekOverviewInput, WeekOverview, WeekOverviewDay } from "./weekOverview";
 export { buildWeekPlan } from "./weekPlan";
 export type {
     PlannedBlock,
