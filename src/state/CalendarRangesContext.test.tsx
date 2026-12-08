@@ -260,6 +260,107 @@ describe("calendar range store", () => {
         expect(access.fetchBusyIntervals).toHaveBeenCalledTimes(1);
     });
 
+    it("lets a newer slice clear Busy time an older overlapping slice still holds", async () => {
+        const at = (hours: number, minutes = 0) => new Date(2026, 11, 8, hours, minutes);
+        const access = busyAccess();
+        access.fetchBusyIntervals
+            .mockResolvedValueOnce(busyResult([{ start: at(9).toISOString(), end: at(12).toISOString() }]))
+            .mockResolvedValueOnce(busyResult([]));
+        const store = createRangeStore({ dataAccess: access });
+
+        await store.refreshBusy(at(8), at(12));
+        vi.setSystemTime(NOW.getTime() + 60_000);
+        await store.refreshBusy(at(10), at(14));
+
+        const wide = store.peekBusy(at(8), at(14));
+        expect(wide.data?.intervals).toEqual([{ start: at(9).toISOString(), end: at(10).toISOString() }]);
+        expect(wide.status).toBe("fresh");
+    });
+
+    describe("a failed wide busy request", () => {
+        const at = (hours: number, minutes = 0) => new Date(2026, 11, 8, hours, minutes);
+        const failure = new GoogleCalendarIntegrationError("NETWORK_ERROR", "offline");
+
+        it("no longer reports its error once newer slice refreshes cover its range", async () => {
+            const access = busyAccess();
+            access.fetchBusyIntervals
+                .mockRejectedValueOnce(failure)
+                .mockResolvedValue(busyResult([]));
+            const store = createRangeStore({ dataAccess: access });
+
+            await expect(store.refreshBusy(at(8), at(14))).rejects.toBe(failure);
+            await store.refreshBusy(at(8), at(11));
+            await store.refreshBusy(at(11), at(14));
+
+            const read = store.peekBusy(at(8), at(14));
+            expect(read.error).toBeNull();
+            expect(read.status).toBe("fresh");
+        });
+
+        it("does not apply its error over slices that started later and settled first", async () => {
+            const wide = deferred<GoogleCalendarBusyResult>();
+            const access = busyAccess();
+            access.fetchBusyIntervals
+                .mockReturnValueOnce(wide.promise)
+                .mockResolvedValue(busyResult([]));
+            const store = createRangeStore({ dataAccess: access });
+
+            const wideRead = store.refreshBusy(at(8), at(14));
+            await flush();
+            await store.refreshBusy(at(8), at(11));
+            await store.refreshBusy(at(11), at(14));
+            wide.reject(failure);
+            await expect(wideRead).rejects.toBe(failure);
+
+            const read = store.peekBusy(at(8), at(14));
+            expect(read.error).toBeNull();
+            expect(read.status).toBe("fresh");
+        });
+
+        it("keeps its error only on the parts no newer refresh covers", async () => {
+            const access = busyAccess();
+            access.fetchBusyIntervals
+                .mockRejectedValueOnce(failure)
+                .mockResolvedValue(busyResult([]));
+            const store = createRangeStore({ dataAccess: access });
+
+            await expect(store.refreshBusy(at(8), at(14))).rejects.toBe(failure);
+            await store.refreshBusy(at(8), at(11));
+
+            expect(store.peekBusy(at(8), at(11)).error).toBeNull();
+            expect(store.peekBusy(at(8), at(14)).error).toBe(failure);
+        });
+    });
+
+    it("refreshes a stale cached range around a request already in flight", async () => {
+        const at = (hours: number, minutes = 0) => new Date(2026, 11, 8, hours, minutes);
+        writeBusyRange(OWNER, {
+            start: at(8).toISOString(),
+            end: at(14).toISOString(),
+            intervals: [],
+            refreshedAt: new Date(NOW.getTime() - 20 * 60_000).toISOString(),
+        }, NOW);
+        const pending = deferred<GoogleCalendarBusyResult>();
+        const access = busyAccess();
+        access.fetchBusyIntervals
+            .mockReturnValueOnce(pending.promise)
+            .mockResolvedValue(busyResult([]));
+        const store = createRangeStore({ dataAccess: access, ownerId: OWNER });
+
+        const inFlight = store.forceBusy(at(10), at(12));
+        await flush();
+        expect(store.readBusy(at(8), at(14)).status).toBe("stale");
+        await flush();
+
+        expect(access.fetchBusyIntervals.mock.calls.map(([range]) => range)).toEqual([
+            { timeMin: at(10).toISOString(), timeMax: at(12).toISOString() },
+            { timeMin: at(8).toISOString(), timeMax: at(10).toISOString() },
+            { timeMin: at(12).toISOString(), timeMax: at(14).toISOString() },
+        ]);
+        pending.resolve(busyResult([]));
+        await inFlight;
+    });
+
     describe("busy fetches that settle out of order", () => {
         const start = new Date(2026, 11, 10, 9, 0);
         const end = new Date(2026, 11, 10, 17, 0);

@@ -73,8 +73,11 @@ interface BusyEntry {
     refreshedAt: string | null;
     /** Local time of the successful fetch, used for staleness. */
     fetchedAt: number;
+    /** Set only on an entry that records a failure; such entries carry no data. */
     error: unknown | null;
     lastAttemptAt: number;
+    /** Fetch sequence that produced this entry; 0 for entries loaded from storage. */
+    sequence: number;
     dataByRange: Map<string, CalendarBusyData>;
 }
 
@@ -125,6 +128,20 @@ function clipped(intervals: ReadonlyArray<{ start: string; end: string }>, start
     return overlaps(intervals, startMs, endMs).map((interval) => ({
         start: Date.parse(interval.start) < startMs ? new Date(startMs).toISOString() : interval.start,
         end: Date.parse(interval.end) > endMs ? new Date(endMs).toISOString() : interval.end,
+    }));
+}
+
+/** The parts of an interval outside every `newer` range, keeping its own text where an edge is unchanged. */
+function outsideNewer(
+    interval: { start: string; end: string },
+    newer: ReadonlyArray<{ start: number; end: number }>,
+): { start: string; end: string }[] {
+    if (newer.length === 0) return [interval];
+    const start = Date.parse(interval.start);
+    const end = Date.parse(interval.end);
+    return subtractRanges([{ start, end }], newer).map((piece) => ({
+        start: piece.start === start ? interval.start : new Date(piece.start).toISOString(),
+        end: piece.end === end ? interval.end : new Date(piece.end).toISOString(),
     }));
 }
 
@@ -238,6 +255,7 @@ export function createRangeStore(options: { dataAccess?: CalendarDataAccess; own
                 fetchedAt: Number.isFinite(fetchedAt) ? fetchedAt : 0,
                 error: null,
                 lastAttemptAt: 0,
+                sequence: 0,
                 dataByRange: new Map(),
             });
         }
@@ -257,6 +275,7 @@ export function createRangeStore(options: { dataAccess?: CalendarDataAccess; own
     function findBusyEntry(startMs: number, endMs: number): BusyEntry | undefined {
         let best: BusyEntry | undefined;
         for (const entry of busyEntries) {
+            if (entry.refreshedAt === null) continue;
             if (entry.start > startMs || entry.end < endMs) continue;
             if (!best || entry.fetchedAt > best.fetchedAt || (entry.fetchedAt === best.fetchedAt && entry.end - entry.start < best.end - best.start)) {
                 best = entry;
@@ -294,13 +313,16 @@ export function createRangeStore(options: { dataAccess?: CalendarDataAccess; own
 
     /**
      * Reads every cached slice overlapping the request, newest first, and
-     * combines the parts each slice newly covers. A range covered only in
-     * pieces is still usable; the gaps stay uncovered for the caller to fetch.
+     * combines the parts each slice newly covers. Where a newer slice covers
+     * time, an older slice's Busy time is cut away there, so a refresh that
+     * cleared a meeting wins. A range covered only in pieces is still usable;
+     * the gaps stay uncovered for the caller to fetch.
      */
     function readBusyFromCache(startMs: number, endMs: number): CalendarRead<CalendarBusyData> {
         const candidates = dataBusyEntries(startMs, endMs)
             .slice()
             .sort((left, right) => right.fetchedAt - left.fetchedAt
+                || right.sequence - left.sequence
                 || (left.end - left.start) - (right.end - right.start));
         if (candidates.length === 0) {
             return { data: null, refreshedAt: null, status: "missing", error: failureEntryError(startMs, endMs) };
@@ -314,22 +336,31 @@ export function createRangeStore(options: { dataAccess?: CalendarDataAccess; own
         const seenSources = new Set<string>();
         let refreshedAt: string | null = null;
         let allFresh = true;
-        let error: unknown = null;
+        const newer: { start: number; end: number }[] = [];
         for (const entry of candidates) {
             const contribution = subtractRanges(
                 [{ start: Math.max(entry.start, startMs), end: Math.min(entry.end, endMs) }],
                 covered,
             );
-            if (contribution.length === 0) continue;
+            const entryRange = { start: entry.start, end: entry.end };
+            if (contribution.length === 0) {
+                newer.push(entryRange);
+                continue;
+            }
             covered.push(...contribution);
-            for (const segment of contribution) {
-                for (const interval of overlaps(entry.data.intervals, segment.start, segment.end)) {
-                    const key = `${interval.start}|${interval.end}`;
+            for (const interval of overlaps(entry.data.intervals, startMs, endMs)) {
+                for (const piece of outsideNewer(interval, newer)) {
+                    const pieceStart = Date.parse(piece.start);
+                    const pieceEnd = Date.parse(piece.end);
+                    if (!contribution.some((segment) => pieceStart < segment.end && pieceEnd > segment.start)) continue;
+                    const key = `${piece.start}|${piece.end}`;
                     if (seenIntervals.has(key)) continue;
+                    if (intervals.some((kept) => Date.parse(kept.start) <= pieceStart && Date.parse(kept.end) >= pieceEnd)) continue;
                     seenIntervals.add(key);
-                    intervals.push(interval);
+                    intervals.push(piece);
                 }
             }
+            newer.push(entryRange);
             for (const source of entry.data.sources) {
                 if (seenSources.has(source.connectionId)) continue;
                 seenSources.add(source.connectionId);
@@ -340,11 +371,10 @@ export function createRangeStore(options: { dataAccess?: CalendarDataAccess; own
                 refreshedAt = entry.refreshedAt;
             }
             if (!isFresh(entry.fetchedAt, now)) allFresh = false;
-            if (error === null && entry.error !== null) error = entry.error;
         }
 
         const uncovered = subtractRanges([{ start: startMs, end: endMs }], covered);
-        if (error === null) error = failureEntryError(startMs, endMs);
+        const error = failureEntryError(startMs, endMs);
         // A partly cached range keeps its cached data and reports stale, not
         // missing: something is cached, but the range is not fully known yet.
         const status: CalendarReadStatus = isNotConfigured(error)
@@ -362,8 +392,10 @@ export function createRangeStore(options: { dataAccess?: CalendarDataAccess; own
         sources: GoogleCalendarSource[],
         refreshedAt: string,
         fetchedAt: number,
+        sequence: number,
     ): void {
-        const index = busyEntries.findIndex((entry) => entry.start === startMs && entry.end === endMs);
+        const index = busyEntries.findIndex((entry) =>
+            entry.refreshedAt !== null && entry.start === startMs && entry.end === endMs);
         const entry: BusyEntry = {
             start: startMs,
             end: endMs,
@@ -372,30 +404,64 @@ export function createRangeStore(options: { dataAccess?: CalendarDataAccess; own
             fetchedAt,
             error: null,
             lastAttemptAt: 0,
+            sequence,
             dataByRange: new Map(),
         };
         if (index >= 0) busyEntries[index] = entry;
         else busyEntries.push(entry);
+        // This refresh supersedes the failures of requests that started before it.
+        trimFailures({ start: startMs, end: endMs }, (failure) => failure.sequence < sequence);
     }
 
-    function recordBusyFailure(startMs: number, endMs: number, error: unknown): void {
-        const attemptedAt = Date.now();
-        const existing = findBusyEntry(startMs, endMs);
-        if (existing) {
-            existing.error = error;
-            existing.lastAttemptAt = attemptedAt;
-            return;
+    /** Cuts `range` out of the failure entries `matches` selects, dropping any left empty. */
+    function trimFailures(range: { start: number; end: number }, matches: (failure: BusyEntry) => boolean): void {
+        for (let index = busyEntries.length - 1; index >= 0; index -= 1) {
+            const failure = busyEntries[index];
+            if (failure.refreshedAt !== null || !matches(failure)) continue;
+            if (failure.start >= range.end || failure.end <= range.start) continue;
+            const pieces = subtractRanges([failure], [range]).map((piece) => ({
+                ...failure,
+                start: piece.start,
+                end: piece.end,
+                dataByRange: new Map<string, CalendarBusyData>(),
+            }));
+            busyEntries.splice(index, 1, ...pieces);
         }
-        busyEntries.push({
-            start: startMs,
-            end: endMs,
-            data: { intervals: [], sources: [] },
-            refreshedAt: null,
-            fetchedAt: 0,
-            error,
-            lastAttemptAt: attemptedAt,
-            dataByRange: new Map(),
-        });
+    }
+
+    /**
+     * Records a failed request only over the parts no newer successful refresh
+     * covers, so a later slice refresh is never reported as failed.
+     */
+    function recordBusyFailure(startMs: number, endMs: number, error: unknown, sequence: number): void {
+        const attemptedAt = Date.now();
+        const newerSuccesses = busyEntries
+            .filter((entry) => entry.refreshedAt !== null && entry.sequence > sequence)
+            .map((entry) => ({ start: entry.start, end: entry.end }));
+        for (const piece of subtractRanges([{ start: startMs, end: endMs }], newerSuccesses)) {
+            trimFailures(piece, () => true);
+            busyEntries.push({
+                start: piece.start,
+                end: piece.end,
+                data: { intervals: [], sources: [] },
+                refreshedAt: null,
+                fetchedAt: 0,
+                error,
+                lastAttemptAt: attemptedAt,
+                sequence,
+                dataByRange: new Map(),
+            });
+        }
+    }
+
+    /** True when failures in the last `CALENDAR_STALE_MS` together cover the whole segment. */
+    function recentlyFailed(segment: { start: number; end: number }, now: number): boolean {
+        const failures = busyEntries
+            .filter((entry) => entry.refreshedAt === null
+                && entry.lastAttemptAt > 0
+                && now - entry.lastAttemptAt < CALENDAR_STALE_MS)
+            .map((entry) => ({ start: entry.start, end: entry.end }));
+        return subtractRanges([segment], failures).length === 0;
     }
 
     /**
@@ -426,7 +492,7 @@ export function createRangeStore(options: { dataAccess?: CalendarDataAccess; own
         if (!currentAccess) {
             const error = new GoogleCalendarIntegrationError("GOOGLE_CALENDAR_NOT_CONFIGURED", "Google Calendar is not connected.");
             if (mayRecord()) {
-                recordBusyFailure(startMs, endMs, error);
+                recordBusyFailure(startMs, endMs, error, sequence);
                 emit();
             }
             throw error;
@@ -439,7 +505,7 @@ export function createRangeStore(options: { dataAccess?: CalendarDataAccess; own
             const fetchedAt = Date.now();
             const sources = result.sources ?? [];
             if (mayRecord()) {
-                recordBusySuccess(startMs, endMs, result.intervals, sources, result.refreshedAt, fetchedAt);
+                recordBusySuccess(startMs, endMs, result.intervals, sources, result.refreshedAt, fetchedAt, sequence);
                 if (ownerId) {
                     writeBusyRange(ownerId, {
                         start: new Date(startMs).toISOString(),
@@ -460,7 +526,7 @@ export function createRangeStore(options: { dataAccess?: CalendarDataAccess; own
             return { data: { intervals: result.intervals, sources }, refreshedAt: result.refreshedAt, status: "fresh", error: null };
         } catch (error) {
             if (mayRecord()) {
-                recordBusyFailure(startMs, endMs, error);
+                recordBusyFailure(startMs, endMs, error, sequence);
                 emit();
             }
             throw error;
@@ -496,55 +562,37 @@ export function createRangeStore(options: { dataAccess?: CalendarDataAccess; own
     function queueBusyRefresh(startMs: number, endMs: number): void {
         const now = Date.now();
         const dataEntries = dataBusyEntries(startMs, endMs);
+        const flights = busyFlights.map((flight) => ({ start: flight.start, end: flight.end }));
+        // Fetches the parts of a range no in-flight request covers and no
+        // recent failure throttles.
+        const fetchAround = (range: { start: number; end: number }) => {
+            for (const segment of subtractRanges([range], flights)) {
+                if (recentlyFailed(segment, now)) continue;
+                void beginBusyFlight(segment.start, segment.end).catch(() => undefined);
+            }
+        };
         // Reuse every covered slice; fetch only what cached entries and
         // in-flight requests leave uncovered.
         const uncovered = subtractRanges(
             [{ start: startMs, end: endMs }],
-            [
-                ...dataEntries.map((entry) => ({ start: entry.start, end: entry.end })),
-                ...busyFlights.map((flight) => ({ start: flight.start, end: flight.end })),
-            ],
+            dataEntries.map((entry) => ({ start: entry.start, end: entry.end })),
         );
         if (uncovered.length > 0) {
-            for (const segment of uncovered) {
-                const recentlyFailed = busyEntries.some((entry) =>
-                    entry.refreshedAt === null
-                    && entry.error !== null
-                    && entry.lastAttemptAt > 0
-                    && now - entry.lastAttemptAt < CALENDAR_STALE_MS
-                    && entry.start <= segment.start
-                    && entry.end >= segment.end);
-                if (recentlyFailed) continue;
-                void beginBusyFlight(segment.start, segment.end).catch(() => undefined);
-            }
+            for (const segment of uncovered) fetchAround(segment);
             return;
         }
 
         const entry = findBusyEntry(startMs, endMs);
         if (entry) {
-            if (entry.refreshedAt !== null && isFresh(entry.fetchedAt, now) && entry.error === null) return;
-            if (entry.lastAttemptAt > 0 && now - entry.lastAttemptAt < CALENDAR_STALE_MS) return;
-            void beginBusyFlight(startMs, endMs).catch(() => undefined);
+            if (!isFresh(entry.fetchedAt, now)) fetchAround({ start: startMs, end: endMs });
             return;
         }
 
         // Adjacent cached slices cover the whole request without one entry
         // covering it: refresh only the stale slices, not the whole request.
         for (const slice of dataEntries) {
-            if (isFresh(slice.fetchedAt, now) && slice.error === null) continue;
-            const refreshSlices = subtractRanges(
-                [{ start: Math.max(slice.start, startMs), end: Math.min(slice.end, endMs) }],
-                busyFlights.map((flight) => ({ start: flight.start, end: flight.end })),
-            );
-            for (const segment of refreshSlices) {
-                const recentlyTried = busyEntries.some((value) =>
-                    value.lastAttemptAt > 0
-                    && now - value.lastAttemptAt < CALENDAR_STALE_MS
-                    && value.start <= segment.start
-                    && value.end >= segment.end);
-                if (recentlyTried) continue;
-                void beginBusyFlight(segment.start, segment.end).catch(() => undefined);
-            }
+            if (isFresh(slice.fetchedAt, now)) continue;
+            fetchAround({ start: Math.max(slice.start, startMs), end: Math.min(slice.end, endMs) });
         }
     }
 
