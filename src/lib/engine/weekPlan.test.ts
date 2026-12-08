@@ -85,6 +85,15 @@ function workBlocks(plan: WeekPlan) {
     return Object.values(plan.blocksByDay).flat().filter((block) => block.kind === "work");
 }
 
+/** Asserts that no two Work blocks in the whole plan overlap in time. */
+function expectNoOverlappingWork(plan: WeekPlan): void {
+    const blocks = workBlocks(plan).sort((left, right) =>
+        left.start.getTime() - right.start.getTime() || left.end.getTime() - right.end.getTime());
+    for (let index = 1; index < blocks.length; index += 1) {
+        expect(blocks[index].start.getTime()).toBeGreaterThanOrEqual(blocks[index - 1].end.getTime());
+    }
+}
+
 describe("buildWeekPlan: break rhythm", () => {
     it("alternates work and short breaks and ends on work", () => {
         const plan = buildWeekPlan(input({ tasks: [task("a", 3)] }));
@@ -815,5 +824,81 @@ describe("buildWeekPlan: early-review fixes", () => {
         expect(plan.cutOff).toEqual([{ taskId: "a", remainingWorkPeriods: 1 }]);
         expect(plan.unplaced).toEqual([]);
         expect(plan.lateTaskIds).toEqual([]);
+    });
+});
+
+describe("buildWeekPlan: fixed blocks stay non-overlapping", () => {
+    it("clips a pin around the running Work period and continues after both", () => {
+        const plan = buildWeekPlan(input({
+            now: at(7, 10, 10),
+            tasks: [task("t", 4)],
+            pins: [{ taskId: "t", start: at(7, 10), end: at(7, 11) }],
+            activeWork: { taskId: "t", start: at(7, 10), end: at(7, 10, 25) },
+        }));
+
+        expect(rows(plan)).toEqual([
+            "10:10-10:25 t W0",
+            "10:25-11:00 t W0",
+            "11:00-11:25 t W1",
+            "11:25-11:30 t B1",
+            "11:30-11:55 t W2",
+        ]);
+        expect(plan.blocksByDay[MON][0].pinned).toBeUndefined();
+        expect(plan.blocksByDay[MON][1].pinned).toBe(true);
+        expectNoOverlappingWork(plan);
+    });
+
+    it("clips a later pin away from earlier pins", () => {
+        const plan = buildWeekPlan(input({
+            now: at(7, 8),
+            tasks: [task("a", 4, { sortOrder: 1 }), task("b", 4, { sortOrder: 2 })],
+            pins: [
+                { taskId: "a", start: at(7, 9), end: at(7, 10) },
+                { taskId: "b", start: at(7, 9, 30), end: at(7, 10, 30) },
+            ],
+        }));
+
+        const pinned = (plan.blocksByDay[MON] ?? [])
+            .filter((block) => block.pinned)
+            .map((block) => `${clock(block.start)}-${clock(block.end)} ${block.taskId} W${block.workPeriodIndex}`);
+        expect(pinned).toEqual(["09:00-10:00 a W0", "10:00-10:30 b W0"]);
+        expectNoOverlappingWork(plan);
+    });
+
+    it("gives a pin fully inside an earlier pin of the same Task nothing", () => {
+        const plan = buildWeekPlan(input({
+            now: at(7, 8),
+            tasks: [task("a", 4)],
+            pins: [
+                { taskId: "a", start: at(7, 9), end: at(7, 10) },
+                { taskId: "a", start: at(7, 9, 30), end: at(7, 9, 45) },
+            ],
+        }));
+
+        const pinned = (plan.blocksByDay[MON] ?? [])
+            .filter((block) => block.pinned)
+            .map((block) => `${clock(block.start)}-${clock(block.end)} ${block.taskId} W${block.workPeriodIndex}`);
+        expect(pinned).toEqual(["09:00-10:00 a W0"]);
+        // Coverage stays 2.4, so two ordinary Work periods remain.
+        expect(workBlocks(plan).filter((block) => block.taskId === "a" && !block.pinned)).toHaveLength(2);
+        expectNoOverlappingWork(plan);
+    });
+
+    it("drops a later pin fully covered by an earlier pin of another Task", () => {
+        const plan = buildWeekPlan(input({
+            now: at(7, 8),
+            tasks: [task("b", 5, { sortOrder: 1 }), task("a", 4, { sortOrder: 2 })],
+            pins: [
+                { taskId: "b", start: at(7, 9), end: at(7, 11) },
+                { taskId: "a", start: at(7, 9, 30), end: at(7, 10) },
+            ],
+        }));
+
+        const pinned = (plan.blocksByDay[MON] ?? [])
+            .filter((block) => block.pinned)
+            .map((block) => `${clock(block.start)}-${clock(block.end)} ${block.taskId} W${block.workPeriodIndex}`);
+        expect(pinned).toEqual(["09:00-11:00 b W0"]);
+        expect(workBlocks(plan).some((block) => block.taskId === "a" && !block.pinned)).toBe(true);
+        expectNoOverlappingWork(plan);
     });
 });
