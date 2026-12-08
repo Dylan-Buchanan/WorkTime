@@ -134,15 +134,22 @@ export function useWeekPlan(viewedWeekStartKey: string, options?: UseWeekPlanOpt
 
     // The clock is read again whenever data the plan depends on changes, so an
     // Activity record or timer change is never judged against a stale minute.
+    // Calendar reads arrive through the range source's identity: it moves with
+    // the cache version, covering Busy time and event reads without depending on
+    // the week chunks this clock itself resolves.
     const now = useMemo(() => {
         void minute;
         void pmState.tasks;
+        void projects;
+        void settings;
         void timer;
+        void ranges;
         void scheduleItems;
         void naps;
         void activityRecords;
+        void links;
         return fixedNow ? new Date(fixedNow) : new Date();
-    }, [fixedNow, minute, pmState.tasks, timer, scheduleItems, naps, activityRecords]);
+    }, [fixedNow, minute, pmState.tasks, projects, settings, timer, ranges, scheduleItems, naps, activityRecords, links]);
     const nowMs = now.getTime();
 
     const planSettings = useMemo(() => ({

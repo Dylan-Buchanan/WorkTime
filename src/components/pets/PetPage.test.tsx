@@ -251,7 +251,7 @@ describe("PetPage", () => {
     it("waits for configured hours before rendering the Today schedule", async () => {
         vi.setSystemTime(at(23));
         const data = new InMemoryDataAccess(makeAppState());
-        await data.updateSettings({ ...makeAppState().settings, start_of_day: "20:00", end_of_day: "08:00" });
+        await data.updateSettings({ ...makeAppState().settings, start_of_day: "22:00", end_of_day: "00:00" });
         await data.savePetProfile(profileRow());
         await seedCollections(data, { petSchedule: [fixedItem("lunch", "feeding", "Lunch", "12:00")] });
         const fetchState = data.fetchState.bind(data);
@@ -265,23 +265,23 @@ describe("PetPage", () => {
         expect(screen.getByText(/1 fixed-time item is outside this window/)).toBeInTheDocument();
     });
 
-    it("renders and reflows within a configured overnight window", async () => {
+    it("renders and reflows within a late configured window", async () => {
         vi.setSystemTime(at(23));
         const data = new InMemoryDataAccess(makeAppState());
-        await data.updateSettings({ ...makeAppState().settings, start_of_day: "20:00", end_of_day: "08:00" });
+        await data.updateSettings({ ...makeAppState().settings, start_of_day: "20:00", end_of_day: "00:00" });
         await data.savePetProfile(profileRow());
         await seedCollections(data, { petSchedule: [
-            fixedItem("walk", "playtime", "Night walk", "23:30", { flexibility: "flexible" }),
+            fixedItem("walk", "playtime", "Night walk", "23:00", { flexibility: "flexible" }),
             fixedItem("lunch", "feeding", "Lunch", "12:00"),
         ] });
-        await seedCollections(data, { petNaps: [napRow("night", at(22), null)] });
+        await seedCollections(data, { petNaps: [napRow("night", at(22, 30), null)] });
         render(wrap(data));
 
-        await waitFor(() => expect(screen.getByText("11:30 PM")).toBeInTheDocument());
+        await waitFor(() => expect(screen.getByText("11:00 PM")).toBeInTheDocument());
         expect(screen.getByText(/1 fixed-time item is outside this window/)).toBeInTheDocument();
         expect(screen.queryByText("Lunch")).toBeNull();
         fireEvent.click(screen.getByRole("button", { name: /Napping/ }));
-        expect(await screen.findByRole("dialog", { name: "Nap reflow suggestion" })).toHaveTextContent("12:30 AM");
+        expect(await screen.findByRole("dialog", { name: "Nap reflow suggestion" })).toHaveTextContent("11:30 PM");
     });
 
     it("explains a wake after the configured schedule day ends", async () => {

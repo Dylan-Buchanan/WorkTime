@@ -1,10 +1,9 @@
 import type { PetActivityType, PetScheduleItem } from "../../state/types";
-import { DEFAULT_END_OF_DAY, DEFAULT_START_OF_DAY } from "../settings";
 import {
     buildPetSchedule,
-    parsePetScheduleTime,
     resolveFixedTimeInScheduleDay,
     resolvePetScheduleDay,
+    resolvePetWorkingTimes,
 } from "./schedule";
 import type { BuildPetScheduleInput, PetDaySchedule } from "./types";
 
@@ -118,8 +117,7 @@ function collectFutureBlocks(
     schedule: PetDaySchedule,
     input: ProjectScheduleItemBlocksInput,
 ): void {
-    const configuredStartMinute = parsePetScheduleTime(input.startOfDay, DEFAULT_START_OF_DAY);
-    const configuredEndMinute = parsePetScheduleTime(input.endOfDay, DEFAULT_END_OF_DAY);
+    const { startMinute: configuredStartMinute } = resolvePetWorkingTimes(input.startOfDay, input.endOfDay);
     const startHour = Math.floor(configuredStartMinute / 60);
     const startMinuteOfHour = configuredStartMinute % 60;
     const rangeEndMs = input.rangeEnd.getTime();
@@ -134,7 +132,7 @@ function collectFutureBlocks(
         for (const durationItem of items.values()) {
             const recurrence = durationItem.item.recurrence;
             if (recurrence.mode === "fixed-time") {
-                const start = resolveFixedTimeInScheduleDay(dayStart, recurrence.startMinutes, dayEnd, configuredStartMinute, configuredEndMinute);
+                const start = resolveFixedTimeInScheduleDay(dayStart, recurrence.startMinutes, dayEnd, configuredStartMinute);
                 if (start) addBlock(target, durationItem, start, dayEnd, input);
                 continue;
             }

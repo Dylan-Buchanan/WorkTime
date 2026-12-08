@@ -142,11 +142,21 @@ describe("applyNapReflow", () => {
         expect(next.find((entry) => entry.id === "potty")).toEqual(items[0]);
     });
 
-    it("wraps a shift that crosses midnight within an overnight schedule day", () => {
+    it("does not treat stored hours that end before they start as an overnight schedule day", () => {
         const items = [item("walk", "playtime", "flexible", { mode: "fixed-time", time: "23:40", startMinutes: 1420, endMinutes: 1450 })];
         const overnightNap = nap("overnight", at(22, 0), at(22, 40));
         const proposal = proposeNapReflow({ nap: overnightNap, now: at(22, 45), startOfDay: "20:00", endOfDay: "08:00",
             scheduleItems: items, activityRecords: [], naps: [overnightNap] });
+        expect(proposal.changes).toEqual([]);
+        expect(applyNapReflow(items, proposal, at(22, 46))).toEqual(items);
+    });
+
+    it("wraps a shift that crosses midnight within the local day", () => {
+        const items = [item("walk", "playtime", "flexible", { mode: "fixed-time", time: "23:40", startMinutes: 1420, endMinutes: 1450 })];
+        const overnightNap = nap("overnight", at(22, 0), at(22, 40));
+        const proposal = { nap: overnightNap, napMinutes: 40, shifts: [],
+            changes: [{ itemId: "walk", activityType: "playtime" as const, label: "Walk", from: at(23, 40),
+                to: new Date(2026, 8, 18, 0, 20), deltaMinutes: 40, reason: "nap" as const }] };
         const next = applyNapReflow(items, proposal, at(22, 46));
         expect(next[0].recurrence).toEqual({ mode: "fixed-time", time: "00:20", startMinutes: 20, endMinutes: 50 });
     });

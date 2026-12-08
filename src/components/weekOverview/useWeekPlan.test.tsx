@@ -2,7 +2,7 @@ import { act, renderHook, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ActiveTimer, PMTask, PetScheduleItem } from "../../state/types";
 import type { CalendarRead } from "../../state/CalendarRangesContext";
-import type { GoogleCalendarEvent, GoogleCalendarTaskLink } from "../../lib/data/GoogleCalendarDataAccess";
+import type { GoogleCalendarDataAccess, GoogleCalendarEvent, GoogleCalendarTaskLink } from "../../lib/data/GoogleCalendarDataAccess";
 import { GoogleCalendarIntegrationError } from "../../lib/data/GoogleCalendarDataAccess";
 import { dateKey } from "../../lib/calendar/calendarWeek";
 import { useWeekPlan } from "./useWeekPlan";
@@ -142,6 +142,7 @@ beforeEach(() => {
     };
     harness.busy.mockReset();
     harness.events.mockReset();
+    harness.ranges = { getBusy: harness.busy, getEvents: harness.events, clear: () => undefined };
     harness.autoRefresh.mockReset();
     harness.projection.mockReset();
     harness.projection.mockReturnValue([]);
@@ -508,6 +509,73 @@ describe("useWeekPlan", () => {
         rerender();
 
         expect(result.current.now).toEqual(new Date(at(7, 9).getTime() + 30_000));
+    });
+
+    it("reads a fresh now when the calendar cache changes between minute ticks", () => {
+        vi.useFakeTimers();
+        vi.setSystemTime(at(7, 9));
+        const { result, rerender } = renderHook(() => useWeekPlan(MON));
+        expect(result.current.now).toEqual(at(7, 9));
+
+        vi.setSystemTime(new Date(at(7, 9).getTime() + 40_000));
+        // A cache write hands out a new range source, as the store version does.
+        harness.ranges = { ...harness.ranges };
+        rerender();
+
+        const fresh = new Date(at(7, 9).getTime() + 40_000);
+        expect(result.current.now).toEqual(fresh);
+        expect(harness.planInputs.at(-1)).toMatchObject({ now: fresh });
+    });
+
+    it("reads a fresh now when a Project or Settings change lands between minute ticks", () => {
+        vi.useFakeTimers();
+        vi.setSystemTime(at(7, 9));
+        const { result, rerender } = renderHook(() => useWeekPlan(MON));
+        const settings = (harness.app.state as { settings: Record<string, unknown> }).settings;
+
+        vi.setSystemTime(new Date(at(7, 9).getTime() + 20_000));
+        harness.pm.projects = {};
+        rerender();
+        expect(result.current.now).toEqual(new Date(at(7, 9).getTime() + 20_000));
+
+        vi.setSystemTime(new Date(at(7, 9).getTime() + 50_000));
+        harness.app.state = { ...(harness.app.state as object), settings: { ...settings, work_minutes: 30 } };
+        rerender();
+        expect(result.current.now).toEqual(new Date(at(7, 9).getTime() + 50_000));
+        expect(result.current.settings.workMinutes).toBe(30);
+    });
+
+    it("reads a fresh now when pins load between minute ticks", async () => {
+        vi.useFakeTimers();
+        vi.setSystemTime(at(7, 9));
+        harness.pm.tasks = tasksRecord(task("pm-a"));
+        type LinkSource = Pick<GoogleCalendarDataAccess, "loadTaskLinks">;
+        const { result, rerender } = renderHook(
+            ({ taskLinks }: { taskLinks?: LinkSource }) => useWeekPlan(MON, { taskLinks }),
+            { initialProps: {} as { taskLinks?: LinkSource } },
+        );
+        expect(result.current.now).toEqual(at(7, 9));
+
+        vi.setSystemTime(new Date(at(7, 9).getTime() + 40_000));
+        const link: GoogleCalendarTaskLink = {
+            taskId: "pm-a",
+            calendarId: "calendar-1",
+            eventId: "event-1",
+            scheduledStart: at(7, 14).toISOString(),
+            scheduledEnd: at(7, 14, 50).toISOString(),
+            estimatePomos: 1,
+            workMinutes: 25,
+            updatedAt: "2026-12-01T00:00:00.000Z",
+        };
+        rerender({ taskLinks: { loadTaskLinks: vi.fn().mockResolvedValue([link]) } });
+        await act(async () => {
+            await Promise.resolve();
+            await Promise.resolve();
+        });
+
+        const fresh = new Date(at(7, 9).getTime() + 40_000);
+        expect(harness.planInputs.at(-1)).toMatchObject({ pins: [expect.objectContaining({ taskId: "pm-a" })] });
+        expect(result.current.now).toEqual(fresh);
     });
 
     it("keeps the injected test clock when data changes", () => {

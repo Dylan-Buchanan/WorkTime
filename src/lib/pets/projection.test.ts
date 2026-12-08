@@ -227,6 +227,21 @@ describe("projectScheduleItemBlocks interval occurrences", () => {
 });
 
 describe("projectScheduleItemBlocks day-end handling", () => {
+    it("uses the default window when stored hours end before they start", () => {
+        const blocks = projectScheduleItemBlocks(baseInput({
+            now: on(10, 9),
+            startOfDay: "17:00",
+            endOfDay: "09:00",
+            scheduleItems: [fixedItem("10:00")],
+            rangeEnd: on(11, 18),
+        }));
+
+        expect(spans(blocks)).toEqual([
+            "feed 03-10 10:00-10:15",
+            "feed 03-11 10:00-10:15",
+        ]);
+    });
+
     it("clips an occurrence that runs past day end and stops the chain", () => {
         const blocks = projectScheduleItemBlocks(baseInput({
             scheduleItems: [intervalItem({ durationMinutes: 45 })],
