@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import { useAuth } from "../auth/AuthContext";
 import { SupabaseGoogleCalendarDataAccess } from "../lib/data/GoogleCalendarDataAccess";
 import { supabase } from "../lib/supabase";
@@ -57,6 +57,12 @@ function workPeriodsPlaced(plan: WeekPlan, weekStartKeyValue: string, workMinute
     return Math.round((workMs / 60_000 / workMinutes) * 10) / 10;
 }
 
+/** The viewed week kept within [current week, horizon week]; the current week wins if they cross. */
+function clampViewedWeek(key: string, currentWeekKey: string, horizonWeekKey: string): string {
+    if (key > horizonWeekKey) return horizonWeekKey > currentWeekKey ? horizonWeekKey : currentWeekKey;
+    return key < currentWeekKey ? currentWeekKey : key;
+}
+
 export const WeekOverviewPage: React.FC<{ viewedWeekStartKey?: string }> = ({ viewedWeekStartKey: initialWeekStartKey }) => {
     const { session } = useAuth();
     const taskLinks = useMemo(
@@ -67,6 +73,13 @@ export const WeekOverviewPage: React.FC<{ viewedWeekStartKey?: string }> = ({ vi
         () => initialWeekStartKey ?? weekStartKey(new Date()),
     );
     const view = useWeekPlan(viewedWeekStartKey, { taskLinks });
+    const currentWeekKey = weekStartKey(view.now);
+    const horizonWeekKey = view.plan.horizonWeekStartKey;
+    // Replanning can pull the horizon in, and the Monday rollover moves the
+    // current week on; either way the viewed week stays between them.
+    useEffect(() => {
+        setViewedWeekStartKey((key) => clampViewedWeek(key, currentWeekKey, horizonWeekKey));
+    }, [currentWeekKey, horizonWeekKey]);
     const workMinutes = useAppState().state?.settings.work_minutes ?? 0;
     const openTaskInProjects = useOpenTaskInProjects();
     return (
@@ -111,6 +124,7 @@ export const WeekOverviewContent: React.FC<{
             now: view.now,
             plan: view.plan,
             events: view.eventsForWeek,
+            busyIntervals: view.busyIntervals,
             scheduleItemBlocks: view.scheduleItemBlocks,
             scheduleItemMarkers: view.scheduleItemMarkers,
             activeWork: view.activeWork,
@@ -123,6 +137,7 @@ export const WeekOverviewContent: React.FC<{
             view.now,
             view.plan,
             view.eventsForWeek,
+            view.busyIntervals,
             view.scheduleItemBlocks,
             view.scheduleItemMarkers,
             view.activeWork,
