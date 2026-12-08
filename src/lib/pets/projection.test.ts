@@ -328,6 +328,36 @@ describe("projectScheduleItemBlocks early-review fixes", () => {
     });
 });
 
+describe("projectScheduleItemBlocks daylight-saving boundaries", () => {
+    it("resolves each future day from the configured wall-clock start after spring forward", () => {
+        const previousTZ = process.env.TZ;
+        process.env.TZ = "America/New_York";
+        try {
+            const potty = intervalItem({
+                createdAt: new Date(2026, 2, 1, 8, 0, 0, 0).toISOString(),
+                durationMinutes: 10,
+                recurrence: { mode: "interval", minMinutes: 60, maxMinutes: 120 },
+            });
+            const blocks = projectScheduleItemBlocks(baseInput({
+                now: on(8, 10),
+                startOfDay: "02:30",
+                endOfDay: "22:00",
+                scheduleItems: [potty],
+                rangeStart: on(9, 0),
+                rangeEnd: on(9, 5),
+            }));
+
+            expect(spans(blocks)).toEqual([
+                "potty 03-09 03:30-03:40",
+                "potty 03-09 04:30-04:40",
+            ]);
+        } finally {
+            if (previousTZ === undefined) delete process.env.TZ;
+            else process.env.TZ = previousTZ;
+        }
+    });
+});
+
 describe("projectScheduleItemBlocks filtering", () => {
     it("ignores items without a duration and inactive items", () => {
         const blocks = projectScheduleItemBlocks(baseInput({

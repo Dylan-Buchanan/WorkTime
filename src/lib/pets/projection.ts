@@ -120,10 +120,14 @@ function collectFutureBlocks(
 ): void {
     const configuredStartMinute = parsePetScheduleTime(input.startOfDay, DEFAULT_START_OF_DAY);
     const configuredEndMinute = parsePetScheduleTime(input.endOfDay, DEFAULT_END_OF_DAY);
+    const startHour = Math.floor(configuredStartMinute / 60);
+    const startMinuteOfHour = configuredStartMinute % 60;
     const rangeEndMs = input.rangeEnd.getTime();
     const base = schedule.dayStart;
     for (let offset = 1; ; offset += 1) {
-        const dayStart = new Date(base.getFullYear(), base.getMonth(), base.getDate() + offset, base.getHours(), base.getMinutes());
+        // Each date is resolved from the configured wall-clock start, so a shift
+        // that normalised today's start (a spring-forward gap) never carries over.
+        const dayStart = new Date(base.getFullYear(), base.getMonth(), base.getDate() + offset, startHour, startMinuteOfHour);
         if (Number.isNaN(dayStart.getTime())) return;
         if (dayStart.getTime() >= rangeEndMs) return;
         const { dayEnd } = resolvePetScheduleDay(dayStart, input.startOfDay, input.endOfDay);
