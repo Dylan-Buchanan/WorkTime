@@ -246,6 +246,56 @@ describe("computeDayTotals", () => {
         expect(totals["2026-12-09"].freeMinutes).toBe(420);
         expect(totals["2026-12-10"].freeMinutes).toBe(480);
     });
+
+    it("counts Working hours ending at 00:00 until midnight", () => {
+        const totals = computeDayTotals({
+            plan: planWith({}),
+            weekStartKey: MON,
+            now: at(7, 8),
+            startOfDay: "09:00",
+            endOfDay: "00:00",
+            workMinutes: 25,
+            anchors: [{ start: at(7, 23), end: at(8, 1) }],
+        });
+
+        expect(totals[MON].freeMinutes).toBe(14 * 60);
+        expect(totals[TUE].freeMinutes).toBe(15 * 60);
+    });
+
+    it.each([
+        ["17:00", "09:00"],
+        ["09:00", "09:00"],
+    ])("falls back to 09:00-17:00 for Working hours %s-%s", (startOfDay, endOfDay) => {
+        const totals = computeDayTotals({
+            plan: planWith({}),
+            weekStartKey: MON,
+            now: at(7, 8),
+            startOfDay,
+            endOfDay,
+            workMinutes: 25,
+            anchors: [],
+        });
+
+        expect(totals[MON].freeMinutes).toBe(480);
+        expect(totals[TUE].freeMinutes).toBe(480);
+    });
+
+    it("counts a reserved break before a meeting as not free", () => {
+        const meeting = { start: at(7, 9, 30), end: at(7, 10) };
+        const plan = buildWeekPlan(input({ tasks: [task("a")], busyIntervals: [meeting] }));
+        const totals = computeDayTotals({
+            plan,
+            weekStartKey: MON,
+            now: at(7, 9),
+            startOfDay: "09:00",
+            endOfDay: "17:00",
+            workMinutes: 25,
+            anchors: [meeting],
+        });
+
+        // 480 minutes less 25 of work, 5 of break and 30 of meeting.
+        expect(totals[MON].freeMinutes).toBe(420);
+    });
 });
 
 describe("summarizeWeekPlan", () => {

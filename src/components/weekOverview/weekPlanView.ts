@@ -4,6 +4,7 @@ import { GoogleCalendarIntegrationError } from "../../lib/data/GoogleCalendarDat
 import type { CalendarRead } from "../../state/CalendarRangesContext";
 import type { WeekPlan, WeekPlanActiveWork, WeekPlanPin } from "../../lib/engine/weekPlan";
 import { dateKey, weekStartDate } from "../../lib/calendar/calendarWeek";
+import { resolveWorkingWindow } from "../../lib/workingHours";
 
 export interface WeekPlanDayTotals {
     workPeriods: number;
@@ -26,8 +27,7 @@ const DAYS_PER_WEEK = 7;
 const CHUNK_WEEKS = 4;
 const MAX_CHUNKS = 4;
 const HORIZON_WEEKS = 14;
-const DEFAULT_START_OF_DAY = "09:00";
-const DEFAULT_END_OF_DAY = "17:00";
+const DEFAULT_WORKING_HOURS = { startOfDay: "09:00", endOfDay: "17:00" } as const;
 
 interface Span {
     start: number;
@@ -128,14 +128,6 @@ export function calendarStatusOf(reads: readonly CalendarRead<unknown>[]): Calen
     return { calendarStatus: "fresh", refreshedAt };
 }
 
-function wallClockMs(day: Date, time: string, fallback: string): number {
-    const value = /^\d{1,2}:\d{2}$/.test(time) ? time : fallback;
-    const [hours, minutes] = value.split(":").map(Number);
-    const moment = new Date(day);
-    moment.setHours(hours, minutes, 0, 0);
-    return moment.getTime();
-}
-
 function toSpan(value: { start: Date | string; end: Date | string }): Span | null {
     const start = new Date(value.start).getTime();
     const end = new Date(value.end).getTime();
@@ -158,7 +150,10 @@ function mergedLength(spans: readonly Span[], from: number, to: number): number 
     return total;
 }
 
-/** Planned Work periods and open Working-hours time for each day of the viewed week. */
+/**
+ * Planned Work periods and open Working-hours time for each day of the viewed
+ * week. Work blocks and the breaks the plan reserves both count as taken.
+ */
 export function computeDayTotals(input: {
     plan: WeekPlan;
     weekStartKey: string;
@@ -186,8 +181,12 @@ export function computeDayTotals(input: {
             continue;
         }
 
-        const windowStart = wallClockMs(day, input.startOfDay, DEFAULT_START_OF_DAY);
-        const windowEnd = wallClockMs(day, input.endOfDay, DEFAULT_END_OF_DAY);
+        const { start: windowStart, end: windowEnd } = resolveWorkingWindow(
+            day,
+            input.startOfDay,
+            input.endOfDay,
+            DEFAULT_WORKING_HOURS,
+        );
         const from = key === todayKey ? Math.max(windowStart, input.now.getTime()) : windowStart;
         if (from >= windowEnd) {
             totals[key] = { workPeriods, freeMinutes: 0 };

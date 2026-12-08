@@ -142,6 +142,49 @@ describe("SettingsPanel reset scope", () => {
         await waitFor(() => expect(updateSpy).toHaveBeenCalledWith(expect.objectContaining({ start_of_day: "07:30", end_of_day: "22:00" })));
     });
 
+    it("refuses to save Working hours that end before they start", async () => {
+        const data = new InMemoryDataAccess(makeAppState());
+        const updateSpy = vi.spyOn(data, "updateSettings");
+        render(wrap(data, <SettingsPanel />));
+
+        expandSection("Day hour settings");
+        const hour = await screen.findByLabelText("Start of day hour");
+        await act(async () => {});
+        expect(screen.queryByText("Working hours must end after they start.")).not.toBeInTheDocument();
+
+        fireEvent.change(hour, { target: { value: "11" } });
+        fireEvent.blur(hour);
+        fireEvent.click(screen.getAllByRole("button", { name: "PM" })[0]);
+
+        expect(await screen.findByText("Working hours must end after they start.")).toBeInTheDocument();
+        const save = screen.getByRole("button", { name: "Save" });
+        expect(save).toBeDisabled();
+        fireEvent.click(save);
+        expect(updateSpy).not.toHaveBeenCalled();
+    });
+
+    it("refuses equal Working hours from stored Settings and saves an End of day of 12:00 AM", async () => {
+        const data = new InMemoryDataAccess(makeAppState({ settings: { ...makeAppState().settings, start_of_day: "09:00", end_of_day: "09:00" } }));
+        const updateSpy = vi.spyOn(data, "updateSettings");
+        render(wrap(data, <SettingsPanel />));
+
+        expandSection("Day hour settings");
+        const hour = await screen.findByLabelText("End of day hour");
+        await act(async () => {});
+        expect(screen.getByText("Working hours must end after they start.")).toBeInTheDocument();
+        expect(screen.getByRole("button", { name: "Save" })).toBeDisabled();
+
+        fireEvent.change(hour, { target: { value: "12" } });
+        fireEvent.blur(hour);
+
+        await waitFor(() => expect(screen.queryByText("Working hours must end after they start.")).not.toBeInTheDocument());
+        const save = screen.getByRole("button", { name: "Save" });
+        expect(save).toBeEnabled();
+        fireEvent.click(save);
+
+        await waitFor(() => expect(updateSpy).toHaveBeenCalledWith(expect.objectContaining({ start_of_day: "09:00", end_of_day: "00:00" })));
+    });
+
     it("resets timer data once, keeps PM, and describes the scoped deletion", async () => {
         const data = new InMemoryDataAccess(makeAppState({
             tasks: { t1: { id: "t1", name: "Doomed", target_pomodoros: 2, completed_pomodoros: 0, created_at: "2026-01-01T00:00:00Z", completed_at: null, break_skips: 0, archived: false } },

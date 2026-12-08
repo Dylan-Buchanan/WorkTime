@@ -72,6 +72,8 @@ The agenda columns themselves are F-010, and the To-do and Done chips are F-011.
 - A due date of today with blocks only tomorrow is late.
 - With no calendar connected, there are no events and no banner beyond F-4's "unavailable" note.
 - A pushed event that ends after Working hours still pins in full.
+- Working hours must end after they start. An End of day of 00:00 means midnight at the end of the day, so 09:00–00:00 is a 15-hour window. Settings won't save any other End of day at or before Start of day and shows "Working hours must end after they start." Working hours already stored or synced like that are planned like unreadable times, using the default window, never as an empty day.
+- A pin that starts before its Task's Prerequisites are finished isn't Work. Its time stays Busy, the Task gets no credit for it, and the Task's Work periods follow its Prerequisites as usual (AC-15). If a Prerequisite is Blocked or Waiting, the pin's time also stays Busy and the Task goes to the Unplaced tray. A Prerequisite is finished when it is ignored under AC-15, or when the pin starts at or after its last Work block.
 
 ## UI and Behavior Details
 
