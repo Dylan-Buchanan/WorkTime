@@ -458,6 +458,9 @@ function placeAroundBusyTime(entries: PetScheduleEntry[], input: BuildPetSchedul
             .sort((left, right) => left - right);
         const slot = candidates.find((candidate) => candidate <= limit && !occupied.some((range) => hits(range, candidate)));
         if (slot === undefined) {
+            // A retained occurrence keeps its original timing, so its activity
+            // time stays reserved for the occurrences placed after it.
+            if (length > 0) occupied.push({ start, end: start + length });
             const reason = durationAware
                 ? entry.mode === "fixed-time"
                     ? close < dayEndMs ? "fixed-time-window" : "day-end"

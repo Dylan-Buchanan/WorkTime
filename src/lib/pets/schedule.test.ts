@@ -840,6 +840,19 @@ describe("buildPetSchedule calendar busy placement", () => {
         });
     });
 
+    it("reserves the interval of a duration-aware occurrence that cannot move", () => {
+        const blocked = { ...fixedItem("feed", "feeding", "10:00", "flexible", 0), durationMinutes: 20 };
+        const later = { ...fixedItem("training", "training", "10:05", "flexible", 60), durationMinutes: 20 };
+        const entries = buildPetSchedule({ ...base, now: at(11), scheduleItems: [blocked, later],
+            busyIntervals: busy(at(9, 50), at(10, 10)) }).entries;
+        const retained = entries.find((entry) => entry.itemId === "feed");
+        const moved = entries.find((entry) => entry.itemId === "training");
+        expect(retained).toMatchObject({ start: at(10), shift: null,
+            blockedBy: { start: at(9, 50), end: at(10, 10), reason: "fixed-time-window" } });
+        expect(moved).toMatchObject({ start: at(10, 20), blockedBy: null,
+            shift: { reason: "busy", deltaMinutes: 15, description: "training +15m — busy 9:50 AM–10:10 AM" } });
+    });
+
     it("preserves ordered non-overlapping epoch lengths across the US fall-back night in any host timezone", () => {
         const previousTZ = process.env.TZ;
         process.env.TZ = "America/New_York";
