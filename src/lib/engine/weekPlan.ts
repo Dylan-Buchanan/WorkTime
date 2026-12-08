@@ -56,6 +56,12 @@ export interface WeekPlan {
     cutOff: { taskId: string; remainingWorkPeriods: number }[];
     unplaced: { taskId: string; reason: WeekPlanUnplacedReason }[];
     lateTaskIds: string[];
+    /**
+     * Time held by pins that do not count as Work (D2): a pin that starts before
+     * its Task's Prerequisites are finished, or a pin of a Task waiting on a
+     * Blocked or Waiting Prerequisite. Merged and sorted; occupied like Busy time.
+     */
+    heldBusy?: { start: Date; end: Date }[];
 }
 
 const MINUTE_MS = 60_000;
@@ -66,6 +72,8 @@ const HORIZON_WEEKS = 14;
 const DEFAULT_WORKING_HOURS = { startOfDay: "09:00", endOfDay: "17:00" } as const;
 const NO_PROJECT_WEEKDAYS: readonly number[] = [1, 2, 3, 4, 5];
 const EPSILON = 1e-9;
+/** Planning passes tried for held-back pin conflicts before falling back to the first. */
+const MAX_PIN_PASSES = 4;
 
 /** A half-open span of time in epoch milliseconds. */
 interface Span {
@@ -129,9 +137,22 @@ interface RemainingWork {
 
 /** A pin of a Task with open Prerequisites, held until they are placed. */
 interface DeferredPin {
+    /** The pin's index in start order, stable across planning passes. */
+    order: number;
     start: number;
     spans: Span[];
     reservation: object;
+}
+
+/** A held-back pin's outcome: its credited spans, or null when it stays Busy time (D2). */
+type DeferredOutcome = Span[] | null;
+
+/** The pinned time a planning pass assumes each held-back pin will credit, by pin order. */
+type DeferredPrediction = ReadonlyMap<number, readonly Span[]>;
+
+interface PlanPass {
+    plan: WeekPlan;
+    outcomes: Map<number, DeferredOutcome>;
 }
 
 interface TaskState {
@@ -259,8 +280,9 @@ function carveAnchors(day: PlanDay, startMs: number, endMs: number): void {
             kept.push(entry);
             continue;
         }
-        if (entry.start < startMs) kept.push({ kind: "anchor", start: entry.start, end: startMs });
-        if (entry.end > endMs) kept.push({ kind: "anchor", start: endMs, end: entry.end });
+        // Trimmed pieces keep their reservation, so releasing it still frees them.
+        if (entry.start < startMs) kept.push({ ...entry, end: startMs });
+        if (entry.end > endMs) kept.push({ ...entry, start: endMs });
     }
     day.occupied = kept;
 }
@@ -268,6 +290,20 @@ function carveAnchors(day: PlanDay, startMs: number, endMs: number): void {
 function occupyFixed(day: PlanDay, entry: Occupancy): void {
     carveAnchors(day, entry.start, entry.end);
     occupy(day, entry);
+}
+
+/** Removes or trims the time other held-back pins reserve inside [startMs, endMs). */
+function carveReservations(day: PlanDay, startMs: number, endMs: number): void {
+    const kept: Occupancy[] = [];
+    for (const entry of day.occupied) {
+        if (entry.kind !== "anchor" || !entry.reservation || entry.end <= startMs || entry.start >= endMs) {
+            kept.push(entry);
+            continue;
+        }
+        if (entry.start < startMs) kept.push({ ...entry, end: startMs });
+        if (entry.end > endMs) kept.push({ ...entry, start: endMs });
+    }
+    day.occupied = kept;
 }
 
 /** Merges spans into a sorted, non-overlapping run. */
@@ -608,6 +644,11 @@ function dayBlocks(
  * minutes, so credited and planned time add up to the workload. A remainder
  * under a minute is treated as done.
  */
+function sameSpans(left: readonly Span[], right: readonly Span[]): boolean {
+    return left.length === right.length
+        && left.every((span, index) => span.start === right[index].start && span.end === right[index].end);
+}
+
 function remainingWorkOf(totalMs: number, creditedMs: number, workMs: number): RemainingWork {
     const durations: number[] = [];
     if (workMs <= 0) return { startIndex: 0, durations };
@@ -644,8 +685,6 @@ export function buildWeekPlan(input: WeekPlanInput): WeekPlan {
         new Date(planStartMs),
         horizonEnd,
     );
-    const days = createPlanDays(now, horizonEnd, anchors);
-
     const taskById = new Map(input.tasks.map((task) => [task.id, task]));
     const open = input.tasks.filter((task) => !task.isArchived && task.status !== "Done");
     const sortedOpen = sortTasksForWeek(open, projects);
@@ -696,15 +735,9 @@ export function buildWeekPlan(input: WeekPlanInput): WeekPlan {
     const workMs = settings.workMinutes * MINUTE_MS;
     const workloadMsOf = (task: PMTask): number => remainingWorkPeriods(task) * workMs;
 
-    const placementStates = new Map<string, TaskState>();
-    const stateOf = (taskId: string): TaskState => {
-        let state = placementStates.get(taskId);
-        if (!state) {
-            state = { pinnedMs: 0, lastWorkEnd: null, cutOff: 0, blockedByCutOff: false };
-            placementStates.set(taskId, state);
-        }
-        return state;
-    };
+    const sortedPrerequisitesOf = (task: PMTask): PMTask[] => effectivePrerequisitesOf(task)
+        .slice()
+        .sort((left, right) => (sortedIndex.get(left.id) ?? 0) - (sortedIndex.get(right.id) ?? 0));
 
     const allowedByTask = new Map<string, AllowedWindow>();
     const allowedOf = (task: PMTask): AllowedWindow => {
@@ -724,72 +757,21 @@ export function buildWeekPlan(input: WeekPlanInput): WeekPlan {
         const runningEnd = activeWork.end.getTime();
         if (runningEnd > runningStart) runningSpan = { start: runningStart, end: runningEnd };
     }
+    const runningTask = activeWork && runningSpan ? taskById.get(activeWork.taskId) : undefined;
+    const runningPlaceable = runningTask !== undefined
+        && !runningTask.isArchived
+        && runningTask.status !== "Done"
+        && unplacedReasonOf(runningTask) === null;
+    /** Work the running Work period already credits to a Task: one whole Work period. */
+    const runningCreditMsOf = (task: PMTask): number =>
+        (runningPlaceable && runningTask?.id === task.id ? workMs : 0);
 
-    /** Holds the free parts of the spans as anchors, tagged when the hold may be released. */
-    const reserve = (spans: readonly Span[], reservation?: object): void => {
-        for (const span of spans) {
-            for (const piece of splitByLocalDay(span.start, span.end)) {
-                const day = dayContaining(days, piece.start);
-                if (!day) continue;
-                for (const gap of freeGaps(day, piece.start, piece.end)) {
-                    occupy(day, { kind: "anchor", start: gap.start, end: gap.end, ...(reservation ? { reservation } : {}) });
-                }
-            }
-        }
-    };
-
-    const release = (spans: readonly Span[], reservation: object): void => {
-        const touched = new Set<PlanDay>();
-        for (const span of spans) {
-            for (const piece of splitByLocalDay(span.start, span.end)) {
-                const day = dayContaining(days, piece.start);
-                if (day) touched.add(day);
-            }
-        }
-        for (const day of touched) {
-            day.occupied = day.occupied.filter((entry) => entry.kind !== "anchor" || entry.reservation !== reservation);
-        }
-    };
-
-    /**
-     * Credits a pin's free spans to its Task as pinned Work blocks, up to the
-     * Task's remaining work, and returns the placed pieces.
-     */
-    const creditPin = (task: PMTask, available: readonly Span[]): Span[] => {
-        const state = stateOf(task.id);
-        let remainingMs = workloadMsOf(task) - state.pinnedMs;
-        if (remainingMs <= 0) return [];
-        const capped: Span[] = [];
-        for (const piece of available) {
-            if (remainingMs <= 0) break;
-            const length = Math.min(piece.end - piece.start, remainingMs);
-            if (length <= 0) continue;
-            capped.push({ start: piece.start, end: piece.start + length });
-            remainingMs -= length;
-        }
-        if (capped.length === 0) return [];
-
-        const workPeriodIndex = workMs > 0 ? Math.floor(state.pinnedMs / workMs + EPSILON) : 0;
-        const placed = capped.flatMap((piece) =>
-            placeFixedWork(days, task.id, piece.start, piece.end, workPeriodIndex, true));
-        const placedMs = placed.reduce((total, piece) => total + (piece.end - piece.start), 0);
-        if (placedMs <= 0) return [];
-
-        state.pinnedMs += placedMs;
-        const lastEnd = Math.max(...placed.map((piece) => piece.end));
-        state.lastWorkEnd = state.lastWorkEnd === null ? lastEnd : Math.max(state.lastWorkEnd, lastEnd);
-        return placed.map((piece) => ({ start: piece.start, end: piece.end }));
-    };
-
-    // (a) Pins. They are fixed, so they may overlap anchors and Working hours.
-    // Each pin gives up the running Work period and the time taken by earlier
-    // pins, so every pin's output and the occupancy list stay non-overlapping.
-    // A pin only counts as Work once its Task's Prerequisites are finished, so
+    // Pins only count as Work once their Task's Prerequisites are finished, so
     // the pins of a Task with open Prerequisites hold their time until those
     // are placed, and a Task waiting on a Blocked or Waiting Prerequisite keeps
-    // its pins as Busy time.
+    // its pins as Busy time (D2).
     const pinEntries = (input.pins ?? [])
-        .map((pin, order) => ({ pin, start: pin.start.getTime(), end: pin.end.getTime(), order }))
+        .map((pin, inputOrder) => ({ pin, start: pin.start.getTime(), end: pin.end.getTime(), inputOrder }))
         .filter(({ pin, end }) => {
             if (end <= nowMs) return false;
             const task = taskById.get(pin.taskId);
@@ -801,183 +783,326 @@ export function buildWeekPlan(input: WeekPlanInput): WeekPlan {
             left.start - right.start
             || left.end - right.end
             || (left.pin.taskId === right.pin.taskId ? 0 : left.pin.taskId < right.pin.taskId ? -1 : 1)
-            || left.order - right.order);
+            || left.inputOrder - right.inputOrder);
 
-    const deferredPins = new Map<string, DeferredPin[]>();
-    const pinTaken: Span[] = [];
-    for (const { pin, start, end } of pinEntries) {
-        const task = taskById.get(pin.taskId)!;
-        const waitsOnPrerequisite = unplacedReasonOf(task) === "prerequisite";
-        const hasOpenPrerequisites = effectivePrerequisitesOf(task).length > 0;
-        if (!waitsOnPrerequisite && workloadMsOf(task) - stateOf(task.id).pinnedMs <= 0) continue;
-        const blockStart = Math.max(start, nowMs);
-        if (end <= blockStart) continue;
-        const taken = mergeSpans(runningSpan ? [...pinTaken, runningSpan] : pinTaken);
-        const available = subtractSpans(blockStart, end, taken);
-        if (available.length === 0) continue;
-
-        if (waitsOnPrerequisite) {
-            reserve(available);
-            pinTaken.push(...available);
-            continue;
-        }
-        if (hasOpenPrerequisites) {
-            const reservation = {};
-            reserve(available, reservation);
-            pinTaken.push(...available);
-            const pending = deferredPins.get(task.id) ?? [];
-            pending.push({ start: blockStart, spans: available, reservation });
-            deferredPins.set(task.id, pending);
-            continue;
-        }
-        pinTaken.push(...creditPin(task, available));
-    }
+    /** Whether a pin after `order` overlaps it, so its outcome can change another pin. */
+    const overlapsLaterPin = (order: number): boolean => {
+        const entry = pinEntries[order];
+        const startMs = Math.max(entry.start, nowMs);
+        return pinEntries.some((other, otherOrder) =>
+            otherOrder > order && other.start < entry.end && other.end > startMs);
+    };
 
     /**
-     * Decides the held pins of a Task once its Prerequisites are placed. A pin
-     * that starts at or after `finishedAt` is credited as Work; an earlier pin,
-     * or every pin when a Prerequisite is cut off, stays Busy time.
+     * One planning pass. A held-back pin's credit is only known once its
+     * Prerequisites are placed, but later pins are applied before that, so
+     * the pass takes a prediction of what each held-back pin will credit:
+     * later pins give up only the predicted credited spans of a held-back pin,
+     * or its whole time when the prediction says it stays Busy (no entry).
      */
-    const resolveDeferredPins = (task: PMTask, finishedAt: number | null): void => {
-        const pending = deferredPins.get(task.id);
-        if (!pending) return;
-        deferredPins.delete(task.id);
-        for (const pin of pending) {
-            if (finishedAt === null || pin.start < finishedAt) continue;
-            release(pin.spans, pin.reservation);
-            creditPin(task, pin.spans);
-        }
-    };
+    const planPass = (predicted: DeferredPrediction): PlanPass => {
+        const days = createPlanDays(now, horizonEnd, anchors);
+        const outcomes = new Map<number, DeferredOutcome>();
+        const held: Span[] = [];
 
-    const cutOff: WeekPlan["cutOff"] = [];
-    const placedTaskIds = new Set<string>();
-
-    const recordPlacement = (task: PMTask, result: PlacementResult): void => {
-        const state = stateOf(task.id);
-        if (result.lastWorkEnd !== null) {
-            state.lastWorkEnd = state.lastWorkEnd === null
-                ? result.lastWorkEnd
-                : Math.max(state.lastWorkEnd, result.lastWorkEnd);
-        }
-        if (result.unplaced > 0) {
-            state.cutOff += result.unplaced;
-            state.blockedByCutOff = true;
-            cutOff.push({ taskId: task.id, remainingWorkPeriods: result.unplaced });
-        }
-    };
-
-    const cutOffAll = (task: PMTask, count: number): void => {
-        const state = stateOf(task.id);
-        state.blockedByCutOff = true;
-        state.cutOff += count;
-        if (count > 0) cutOff.push({ taskId: task.id, remainingWorkPeriods: count });
-    };
-
-    const sortedPrerequisitesOf = (task: PMTask): PMTask[] => effectivePrerequisitesOf(task)
-        .slice()
-        .sort((left, right) => (sortedIndex.get(left.id) ?? 0) - (sortedIndex.get(right.id) ?? 0));
-
-    /**
-     * After a Task's Prerequisites are placed: the earliest time its ordinary
-     * Work periods may start, or null when a Prerequisite is blocked by cut-off.
-     */
-    const prerequisiteGate = (prerequisites: readonly PMTask[], floor: number): number | null => {
-        let gate = floor;
-        for (const prerequisite of prerequisites) {
-            const prerequisiteState = stateOf(prerequisite.id);
-            if (prerequisiteState.cutOff > 0 || prerequisiteState.blockedByCutOff) return null;
-            if (prerequisiteState.lastWorkEnd !== null) gate = Math.max(gate, prerequisiteState.lastWorkEnd);
-        }
-        return gate;
-    };
-
-    // The sorted queue places each Task's Prerequisites first.
-    const placeInQueue = (task: PMTask): void => {
-        if (placedTaskIds.has(task.id) || unplacedReasonOf(task) !== null) return;
-        const prerequisites = sortedPrerequisitesOf(task);
-        for (const prerequisite of prerequisites) placeInQueue(prerequisite);
-        if (placedTaskIds.has(task.id)) return;
-        placedTaskIds.add(task.id);
-        resolveDeferredPins(task, prerequisiteGate(prerequisites, Number.NEGATIVE_INFINITY));
-
-        const state = stateOf(task.id);
-        const remaining = remainingWorkOf(workloadMsOf(task), state.pinnedMs, workMs);
-        const ownFloor = state.lastWorkEnd === null ? planStartMs : Math.max(planStartMs, state.lastWorkEnd);
-        const from = prerequisiteGate(prerequisites, ownFloor);
-        if (from === null) {
-            cutOffAll(task, remaining.durations.length);
-            return;
-        }
-
-        const result = placeTask(days, task, allowedOf(task), from, remaining, settings);
-        recordPlacement(task, result);
-    };
-
-    // (b) The running Work period, then (c) its Task's continuation.
-    if (activeWork && runningSpan) {
-        const task = taskById.get(activeWork.taskId);
-        const startMs = runningSpan.start;
-        const endMs = runningSpan.end;
-        const placeable = task !== undefined
-            && !task.isArchived
-            && task.status !== "Done"
-            && unplacedReasonOf(task) === null;
-
-        if (!task || !placeable) {
-            // Time that cannot be credited stays occupied but is not output.
-            for (const piece of splitByLocalDay(startMs, endMs)) {
-                const day = dayContaining(days, piece.start);
-                if (day) occupyFixed(day, { kind: "anchor", start: piece.start, end: piece.end });
+        const placementStates = new Map<string, TaskState>();
+        const stateOf = (taskId: string): TaskState => {
+            let state = placementStates.get(taskId);
+            if (!state) {
+                state = { pinnedMs: 0, lastWorkEnd: null, cutOff: 0, blockedByCutOff: false };
+                placementStates.set(taskId, state);
             }
-        } else {
-            placedTaskIds.add(task.id);
-            const pieces = placeFixedWork(days, task.id, startMs, endMs, 0, false);
-            const last = pieces[pieces.length - 1];
-            if (last) {
-                const window = allowedOf(task)(last.day);
-                if (window) placeBreak({ day: last.day, window, start: last.start, end: last.end }, task.id, 0, settings);
+            return state;
+        };
+
+        /**
+         * Holds the spans as anchors, tagged when the hold may be released. The
+         * spans already exclude every earlier pin's claim, so any reservation of
+         * a held-back pin inside them is time that pin is predicted not to credit.
+         */
+        const reserve = (spans: readonly Span[], reservation?: object): void => {
+            for (const span of spans) {
+                for (const piece of splitByLocalDay(span.start, span.end)) {
+                    const day = dayContaining(days, piece.start);
+                    if (!day) continue;
+                    carveReservations(day, piece.start, piece.end);
+                    for (const gap of freeGaps(day, piece.start, piece.end)) {
+                        occupy(day, { kind: "anchor", start: gap.start, end: gap.end, ...(reservation ? { reservation } : {}) });
+                    }
+                }
             }
+        };
+
+        const release = (spans: readonly Span[], reservation: object): void => {
+            const touched = new Set<PlanDay>();
+            for (const span of spans) {
+                for (const piece of splitByLocalDay(span.start, span.end)) {
+                    const day = dayContaining(days, piece.start);
+                    if (day) touched.add(day);
+                }
+            }
+            for (const day of touched) {
+                day.occupied = day.occupied.filter((entry) => entry.kind !== "anchor" || entry.reservation !== reservation);
+            }
+        };
+
+        /** Work a Task's pins may still be credited, after the running Work period and earlier pins. */
+        const pinCreditLeftMs = (task: PMTask): number =>
+            workloadMsOf(task) - runningCreditMsOf(task) - stateOf(task.id).pinnedMs;
+
+        /**
+         * Credits a pin's free spans to its Task as pinned Work blocks, up to the
+         * Task's remaining work, and returns the placed pieces.
+         */
+        const creditPin = (task: PMTask, available: readonly Span[]): Span[] => {
             const state = stateOf(task.id);
-            state.lastWorkEnd = state.lastWorkEnd === null ? endMs : Math.max(state.lastWorkEnd, endMs);
+            let remainingMs = pinCreditLeftMs(task);
+            if (remainingMs <= 0) return [];
+            const capped: Span[] = [];
+            for (const piece of available) {
+                if (remainingMs <= 0) break;
+                const length = Math.min(piece.end - piece.start, remainingMs);
+                if (length <= 0) continue;
+                capped.push({ start: piece.start, end: piece.start + length });
+                remainingMs -= length;
+            }
+            if (capped.length === 0) return [];
 
+            const creditedMs = runningCreditMsOf(task) + state.pinnedMs;
+            const workPeriodIndex = workMs > 0 ? Math.floor(creditedMs / workMs + EPSILON) : 0;
+            const placed = capped.flatMap((piece) =>
+                placeFixedWork(days, task.id, piece.start, piece.end, workPeriodIndex, true));
+            const placedMs = placed.reduce((total, piece) => total + (piece.end - piece.start), 0);
+            if (placedMs <= 0) return [];
+
+            state.pinnedMs += placedMs;
+            const lastEnd = Math.max(...placed.map((piece) => piece.end));
+            state.lastWorkEnd = state.lastWorkEnd === null ? lastEnd : Math.max(state.lastWorkEnd, lastEnd);
+            return placed.map((piece) => ({ start: piece.start, end: piece.end }));
+        };
+
+        // (a) Pins. They are fixed, so they may overlap anchors and Working hours.
+        // Each pin gives up the running Work period and the time taken by earlier
+        // pins, so every pin's output and the occupancy list stay non-overlapping.
+        const deferredPins = new Map<string, DeferredPin[]>();
+        const pinTaken: Span[] = [];
+        /** The time each pin claims, by pin order, so a held-back pin credits none of another's. */
+        const claims: { order: number; span: Span }[] = [];
+        pinEntries.forEach(({ pin, start, end }, order) => {
+            const task = taskById.get(pin.taskId)!;
+            const waitsOnPrerequisite = unplacedReasonOf(task) === "prerequisite";
+            const hasOpenPrerequisites = effectivePrerequisitesOf(task).length > 0;
+            if (!waitsOnPrerequisite && pinCreditLeftMs(task) <= 0) return;
+            const blockStart = Math.max(start, nowMs);
+            if (end <= blockStart) return;
+            const taken = mergeSpans(runningSpan ? [...pinTaken, runningSpan] : pinTaken);
+            const available = subtractSpans(blockStart, end, taken);
+            if (available.length === 0) return;
+
+            if (waitsOnPrerequisite) {
+                reserve(available);
+                pinTaken.push(...available);
+                held.push(...available);
+                claims.push(...available.map((span) => ({ order, span })));
+                return;
+            }
+            if (hasOpenPrerequisites) {
+                const reservation = {};
+                reserve(available, reservation);
+                pinTaken.push(...(predicted.get(order) ?? available));
+                claims.push(...available.map((span) => ({ order, span })));
+                const pending = deferredPins.get(task.id) ?? [];
+                pending.push({ order, start: blockStart, spans: available, reservation });
+                deferredPins.set(task.id, pending);
+                return;
+            }
+            const credited = creditPin(task, available);
+            pinTaken.push(...credited);
+            claims.push(...credited.map((span) => ({ order, span })));
+        });
+
+        /**
+         * Decides the held pins of a Task once its Prerequisites are placed. A pin
+         * that starts at or after `finishedAt` is credited as Work, except for
+         * time a later pin claimed; an earlier pin, or every pin when a
+         * Prerequisite is cut off, stays Busy time.
+         */
+        const resolveDeferredPins = (task: PMTask, finishedAt: number | null): void => {
+            const pending = deferredPins.get(task.id);
+            if (!pending) return;
+            deferredPins.delete(task.id);
+            for (const pin of pending) {
+                const others = mergeSpans(claims.filter((claim) => claim.order !== pin.order).map((claim) => claim.span));
+                const own = pin.spans.flatMap((span) => subtractSpans(span.start, span.end, others));
+                if (finishedAt === null || pin.start < finishedAt) {
+                    held.push(...own);
+                    outcomes.set(pin.order, null);
+                    continue;
+                }
+                release(pin.spans, pin.reservation);
+                outcomes.set(pin.order, creditPin(task, own));
+            }
+        };
+
+        const cutOff: WeekPlan["cutOff"] = [];
+        const placedTaskIds = new Set<string>();
+
+        const recordPlacement = (task: PMTask, result: PlacementResult): void => {
+            const state = stateOf(task.id);
+            if (result.lastWorkEnd !== null) {
+                state.lastWorkEnd = state.lastWorkEnd === null
+                    ? result.lastWorkEnd
+                    : Math.max(state.lastWorkEnd, result.lastWorkEnd);
+            }
+            if (result.unplaced > 0) {
+                state.cutOff += result.unplaced;
+                state.blockedByCutOff = true;
+                cutOff.push({ taskId: task.id, remainingWorkPeriods: result.unplaced });
+            }
+        };
+
+        const cutOffAll = (task: PMTask, count: number): void => {
+            const state = stateOf(task.id);
+            state.blockedByCutOff = true;
+            state.cutOff += count;
+            if (count > 0) cutOff.push({ taskId: task.id, remainingWorkPeriods: count });
+        };
+
+        /**
+         * After a Task's Prerequisites are placed: the earliest time its ordinary
+         * Work periods may start, or null when a Prerequisite is blocked by cut-off.
+         */
+        const prerequisiteGate = (prerequisites: readonly PMTask[], floor: number): number | null => {
+            let gate = floor;
+            for (const prerequisite of prerequisites) {
+                const prerequisiteState = stateOf(prerequisite.id);
+                if (prerequisiteState.cutOff > 0 || prerequisiteState.blockedByCutOff) return null;
+                if (prerequisiteState.lastWorkEnd !== null) gate = Math.max(gate, prerequisiteState.lastWorkEnd);
+            }
+            return gate;
+        };
+
+        // The sorted queue places each Task's Prerequisites first.
+        const placeInQueue = (task: PMTask): void => {
+            if (placedTaskIds.has(task.id) || unplacedReasonOf(task) !== null) return;
             const prerequisites = sortedPrerequisitesOf(task);
             for (const prerequisite of prerequisites) placeInQueue(prerequisite);
+            if (placedTaskIds.has(task.id)) return;
+            placedTaskIds.add(task.id);
             resolveDeferredPins(task, prerequisiteGate(prerequisites, Number.NEGATIVE_INFINITY));
 
-            // The running Work period counts as one whole Work period.
-            const remaining = remainingWorkOf(workloadMsOf(task), workMs + state.pinnedMs, workMs);
-            const from = prerequisiteGate(prerequisites, Math.max(endMs, state.lastWorkEnd));
+            const state = stateOf(task.id);
+            const remaining = remainingWorkOf(workloadMsOf(task), state.pinnedMs, workMs);
+            const ownFloor = state.lastWorkEnd === null ? planStartMs : Math.max(planStartMs, state.lastWorkEnd);
+            const from = prerequisiteGate(prerequisites, ownFloor);
             if (from === null) {
                 cutOffAll(task, remaining.durations.length);
+                return;
+            }
+
+            const result = placeTask(days, task, allowedOf(task), from, remaining, settings);
+            recordPlacement(task, result);
+        };
+
+        // (b) The running Work period, then (c) its Task's continuation.
+        if (activeWork && runningSpan) {
+            const task = runningTask;
+            const startMs = runningSpan.start;
+            const endMs = runningSpan.end;
+
+            if (!task || !runningPlaceable) {
+                // Time that cannot be credited stays occupied but is not output.
+                for (const piece of splitByLocalDay(startMs, endMs)) {
+                    const day = dayContaining(days, piece.start);
+                    if (day) occupyFixed(day, { kind: "anchor", start: piece.start, end: piece.end });
+                }
             } else {
-                recordPlacement(task, placeTask(days, task, allowedOf(task), from, remaining, settings));
+                placedTaskIds.add(task.id);
+                const pieces = placeFixedWork(days, task.id, startMs, endMs, 0, false);
+                const last = pieces[pieces.length - 1];
+                if (last) {
+                    const window = allowedOf(task)(last.day);
+                    if (window) placeBreak({ day: last.day, window, start: last.start, end: last.end }, task.id, 0, settings);
+                }
+                const state = stateOf(task.id);
+                state.lastWorkEnd = state.lastWorkEnd === null ? endMs : Math.max(state.lastWorkEnd, endMs);
+
+                const prerequisites = sortedPrerequisitesOf(task);
+                for (const prerequisite of prerequisites) placeInQueue(prerequisite);
+                resolveDeferredPins(task, prerequisiteGate(prerequisites, Number.NEGATIVE_INFINITY));
+
+                // The running Work period counts as one whole Work period.
+                const remaining = remainingWorkOf(workloadMsOf(task), runningCreditMsOf(task) + state.pinnedMs, workMs);
+                const from = prerequisiteGate(prerequisites, Math.max(endMs, state.lastWorkEnd));
+                if (from === null) {
+                    cutOffAll(task, remaining.durations.length);
+                } else {
+                    recordPlacement(task, placeTask(days, task, allowedOf(task), from, remaining, settings));
+                }
             }
         }
-    }
 
-    for (const task of sortedOpen) placeInQueue(task);
+        for (const task of sortedOpen) placeInQueue(task);
 
-    const windowOf = (taskId: string, day: PlanDay): Span | null => {
-        const task = taskById.get(taskId);
-        return task ? allowedOf(task)(day) : null;
+        const windowOf = (taskId: string, day: PlanDay): Span | null => {
+            const task = taskById.get(taskId);
+            return task ? allowedOf(task)(day) : null;
+        };
+
+        const blocksByDay: WeekPlan["blocksByDay"] = {};
+        const lateTaskIds: string[] = [];
+        const lateSeen = new Set<string>();
+        let horizonWeekStartKey = getLocalWeekWindow(now).startKey;
+        for (const day of days) {
+            reconcileBreaks(day, windowOf, settings);
+            const blocks = dayBlocks(day, settings.longBreakMinutes * MINUTE_MS, dueEndByTask);
+            if (blocks.length === 0) continue;
+            blocksByDay[toLocalDateKey(day.date)] = blocks;
+            for (const block of blocks) {
+                if (block.late && !lateSeen.has(block.taskId)) {
+                    lateSeen.add(block.taskId);
+                    lateTaskIds.push(block.taskId);
+                }
+            }
+            horizonWeekStartKey = getLocalWeekWindow(day.date).startKey;
+        }
+        const heldBusy = mergeSpans(held).map((span) => ({ start: new Date(span.start), end: new Date(span.end) }));
+        return {
+            plan: { blocksByDay, horizonWeekStartKey, cutOff, unplaced, lateTaskIds, heldBusy },
+            outcomes,
+        };
     };
 
-    const blocksByDay: WeekPlan["blocksByDay"] = {};
-    const lateTaskIds: string[] = [];
-    const lateSeen = new Set<string>();
-    let horizonWeekStartKey = getLocalWeekWindow(now).startKey;
-    for (const day of days) {
-        reconcileBreaks(day, windowOf, settings);
-        const blocks = dayBlocks(day, settings.longBreakMinutes * MINUTE_MS, dueEndByTask);
-        if (blocks.length === 0) continue;
-        blocksByDay[toLocalDateKey(day.date)] = blocks;
-        for (const block of blocks) {
-            if (block.late && !lateSeen.has(block.taskId)) {
-                lateSeen.add(block.taskId);
-                lateTaskIds.push(block.taskId);
-            }
+    /** Whether every held-back pin that could change another pin ended as predicted. */
+    const settled = (predicted: DeferredPrediction, outcomes: ReadonlyMap<number, DeferredOutcome>): boolean => {
+        for (const [order, outcome] of outcomes) {
+            const prediction = predicted.get(order);
+            const matches = outcome === null ? prediction === undefined : prediction !== undefined && sameSpans(prediction, outcome);
+            if (!matches && overlapsLaterPin(order)) return false;
         }
-        horizonWeekStartKey = getLocalWeekWindow(day.date).startKey;
+        return true;
+    };
+
+    // Held-back pin conflicts. The first pass predicts that every held-back
+    // pin stays Busy, so later pins avoid all of its time. When a held-back pin
+    // is credited instead and a later pin overlaps it, the plan is rebuilt
+    // with each held-back pin's actual credited spans as the prediction, so
+    // later pins are kept out only by credited spans and time that stays Busy
+    // (D2). Rebuilding stops once the outcomes match the prediction. Placement
+    // can move a Prerequisite and flip an outcome back, so after a few passes
+    // without agreement the first pass is used: it never lets a pin take time
+    // that a held-back pin keeps.
+    const first = planPass(new Map());
+    let current = first;
+    let predicted: DeferredPrediction = new Map();
+    for (let pass = 1; pass < MAX_PIN_PASSES; pass += 1) {
+        if (settled(predicted, current.outcomes)) return current.plan;
+        const next = new Map<number, Span[]>();
+        for (const [order, outcome] of current.outcomes) {
+            if (outcome !== null) next.set(order, outcome);
+        }
+        predicted = next;
+        current = planPass(predicted);
     }
-    return { blocksByDay, horizonWeekStartKey, cutOff, unplaced, lateTaskIds };
+    return settled(predicted, current.outcomes) ? current.plan : first.plan;
 }

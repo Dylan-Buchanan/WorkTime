@@ -304,7 +304,9 @@ export function buildWeekAgenda(input: BuildWeekAgendaInput): AgendaDay[] {
         const span = toSpan(block);
         return span ? [{ block, span }] : [];
     });
-    const busySpans = input.busyIntervals.flatMap((interval) => {
+    // Pins held as Busy time under D2 occupy time like Busy time: Google Busy
+    // reads leave out the events pushed for them.
+    const busySpans = [...input.busyIntervals, ...(input.plan.heldBusy ?? [])].flatMap((interval) => {
         const span = toSpan(interval);
         return span ? [span] : [];
     });
@@ -378,8 +380,8 @@ export function buildWeekAgenda(input: BuildWeekAgendaInput): AgendaDay[] {
             const from = dayKey === todayKey ? Math.max(windowStart, nowMs) : windowStart;
             if (from < windowEnd) {
                 // The same occupied time as the plan and the day totals: Busy
-                // time, Schedule item blocks, the day's Work blocks and reserved
-                // breaks, and the running Work period.
+                // time, pins held as Busy time, Schedule item blocks, the day's
+                // Work blocks and reserved breaks, and the running Work period.
                 const occupied: Span[] = [
                     ...busySpans,
                     ...scheduleBlocks.map(({ span }) => span),

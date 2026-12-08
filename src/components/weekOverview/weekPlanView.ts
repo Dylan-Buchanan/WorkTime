@@ -106,7 +106,18 @@ function isNotConfigured(error: unknown): boolean {
     return error instanceof GoogleCalendarIntegrationError && error.code === "GOOGLE_CALENDAR_NOT_CONFIGURED";
 }
 
-/** Combines every calendar read the page makes into one status and an oldest refresh time. */
+/** True for a read that carries Busy intervals, even when they only cover part of its range. */
+function hasBusyData(read: CalendarRead<unknown>): boolean {
+    const data = read.data as { intervals?: unknown } | null;
+    return data !== null && typeof data === "object" && Array.isArray(data.intervals);
+}
+
+/**
+ * Combines every calendar read the page makes into one status and an oldest
+ * refresh time. A read with no data makes the status `missing` only when no
+ * read has usable Busy time: the plan still avoids the cached Busy time, so a
+ * partly cached range, or event titles with no cache, report `stale`.
+ */
 export function calendarStatusOf(reads: readonly CalendarRead<unknown>[]): CalendarStatusResult {
     let refreshedAt: string | null = null;
     for (const read of reads) {
@@ -120,7 +131,7 @@ export function calendarStatusOf(reads: readonly CalendarRead<unknown>[]): Calen
         return { calendarStatus: "not-connected", refreshedAt };
     }
     if (reads.some((read) => read.data === null)) {
-        return { calendarStatus: "missing", refreshedAt };
+        return { calendarStatus: reads.some(hasBusyData) ? "stale" : "missing", refreshedAt };
     }
     if (reads.some((read) => read.status === "stale" || read.error !== null)) {
         return { calendarStatus: "stale", refreshedAt };
@@ -152,7 +163,8 @@ function mergedLength(spans: readonly Span[], from: number, to: number): number 
 
 /**
  * Planned Work periods and open Working-hours time for each day of the viewed
- * week. Work blocks and the breaks the plan reserves both count as taken.
+ * week. Work blocks, the breaks the plan reserves, and pins the plan holds as
+ * Busy time all count as taken.
  */
 export function computeDayTotals(input: {
     plan: WeekPlan;
@@ -194,7 +206,8 @@ export function computeDayTotals(input: {
         }
 
         const occupied: Span[] = [];
-        for (const anchor of input.anchors) {
+        // Pins held as Busy time under D2 are occupied like any anchor.
+        for (const anchor of [...input.anchors, ...(input.plan.heldBusy ?? [])]) {
             const span = toSpan(anchor);
             if (span) occupied.push(span);
         }
