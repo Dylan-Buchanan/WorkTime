@@ -417,7 +417,7 @@ describe("buildWeekAgenda", () => {
 
         it("counts Free minutes that equal the day totals for the same inputs", () => {
             const now = at(7, 8);
-            const plan = planWith({
+            const basePlan = planWith({
                 [TUE]: [
                     block("a", "work", at(8, 11), at(8, 11, 25)),
                     // A reserved break before a different item still takes time.
@@ -434,7 +434,9 @@ describe("buildWeekAgenda", () => {
                 { itemId: "walk", activityType: "playtime" as const, label: "Walk", start: at(8, 15), end: at(8, 15, 30) },
             ];
             const activeWork = { taskId: "x", start: at(7, 9), end: at(7, 9, 25) };
-            for (const endOfDay of ["17:00", "00:00"]) {
+            // A pin held as Busy time under D2, with no Busy interval of its own.
+            const heldPlan: WeekPlan = { ...basePlan, heldBusy: [{ start: at(9, 15), end: at(9, 16) }] };
+            for (const [endOfDay, plan] of [["17:00", basePlan], ["00:00", basePlan], ["17:00", heldPlan]] as const) {
                 const days = buildWeekAgenda({
                     weekStartKey: MON,
                     now,
@@ -465,6 +467,32 @@ describe("buildWeekAgenda", () => {
                         .toEqual({ day: agendaDay.dateKey, endOfDay, freeMinutes: totals[agendaDay.dateKey].freeMinutes });
                 }
             }
+        });
+    });
+
+    describe("pins held as Busy time", () => {
+        it("shows no Free row inside a pin held Busy before its Prerequisite finishes", () => {
+            // Google Busy reads leave out pushed events, so the pin's time is only in heldBusy.
+            const pushed = event("focus", "Focus", at(8, 9), at(8, 10), { taskId: "b" });
+            const plan: WeekPlan = { ...planWith({}), heldBusy: [{ start: at(8, 9), end: at(8, 10) }] };
+            const days = build({ events: [pushed], busyIntervals: [], plan });
+
+            expect(entriesOn(days, TUE, "event")).toEqual([
+                expect.objectContaining({ id: `event:focus:${TUE}`, start: at(8, 9), end: at(8, 10) }),
+            ]);
+            expect(entriesOn(days, TUE, "free")).toEqual([
+                expect.objectContaining({ start: at(8, 10), end: at(8, 17), minutes: 420 }),
+            ]);
+            const totals = computeDayTotals({
+                plan,
+                weekStartKey: MON,
+                now: at(7, 8),
+                startOfDay: "09:00",
+                endOfDay: "17:00",
+                workMinutes: 25,
+                anchors: [],
+            });
+            expect(totals[TUE].freeMinutes).toBe(420);
         });
     });
 

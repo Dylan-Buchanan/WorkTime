@@ -199,6 +199,24 @@ describe("calendarStatusOf", () => {
         expect(calendarStatusOf([read({ error: new Error("offline") })])).toMatchObject({ calendarStatus: "stale" });
     });
 
+    it("keeps stale when Busy time is partly cached and event titles have no cache", () => {
+        const busy = read({
+            data: { intervals: [{ start: "2026-12-07T10:00:00.000Z", end: "2026-12-07T11:00:00.000Z" }], sources: [] },
+            status: "stale",
+        });
+        const events = read({ data: null, refreshedAt: null, status: "missing" });
+
+        expect(calendarStatusOf([busy, events])).toEqual({ calendarStatus: "stale", refreshedAt: "2026-12-07T09:00:00.000Z" });
+        expect(calendarStatusOf([busy, read({ data: null, refreshedAt: null, status: "missing" }), events]))
+            .toMatchObject({ calendarStatus: "stale" });
+    });
+
+    it("reports missing when no read has usable Busy time", () => {
+        const events = read({ data: { events: [], sources: [] }, status: "fresh" });
+        expect(calendarStatusOf([read({ data: null, refreshedAt: null, status: "missing" }), events]))
+            .toMatchObject({ calendarStatus: "missing" });
+    });
+
     it("reports not-connected for a missing Google Calendar configuration", () => {
         const error = new GoogleCalendarIntegrationError("GOOGLE_CALENDAR_NOT_CONFIGURED", "Not connected.");
         expect(calendarStatusOf([read({ data: null, refreshedAt: null, status: "missing", error })]))
