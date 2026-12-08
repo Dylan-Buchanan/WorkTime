@@ -1,8 +1,9 @@
 import type { PMTask, Project } from "../../state/types";
 import { waitingOf } from "../pm/waiting";
-import { isWallClockTime, normalizeProjectSchedule } from "../projectSchedule";
+import { normalizeProjectSchedule } from "../projectSchedule";
 import { remainingWorkPeriods, sortTasksForWeek } from "../taskOrder";
 import { getLocalWeekWindow, parseDueDateKey, toLocalDateKey } from "../timer";
+import { resolveWorkingWindow } from "../workingHours";
 import { mergeBusyIntervals } from "./busyIntervals";
 
 export interface WeekPlanSettings {
@@ -62,8 +63,7 @@ const PLAN_START_STEP_MS = 5 * MINUTE_MS;
 const MIN_PIECE_MS = 10 * MINUTE_MS;
 /** The current week plus the 13 weeks after it. */
 const HORIZON_WEEKS = 14;
-const DEFAULT_START_OF_DAY = "09:00";
-const DEFAULT_END_OF_DAY = "17:00";
+const DEFAULT_WORKING_HOURS = { startOfDay: "09:00", endOfDay: "17:00" } as const;
 const NO_PROJECT_WEEKDAYS: readonly number[] = [1, 2, 3, 4, 5];
 const EPSILON = 1e-9;
 
@@ -75,6 +75,8 @@ interface Span {
 
 interface AnchorEntry extends Span {
     kind: "anchor";
+    /** Set while the time is held for a pin whose credit is not decided yet. */
+    reservation?: object;
 }
 
 interface WorkEntry extends Span {
@@ -117,9 +119,24 @@ interface PlacementResult {
     lastWorkEnd: number | null;
 }
 
+/** The Work periods still to place for a Task, after the time already credited. */
+interface RemainingWork {
+    /** Index of the first Work period to place. */
+    startIndex: number;
+    /** Milliseconds to place for each Work period; only the first and last can be partial. */
+    durations: number[];
+}
+
+/** A pin of a Task with open Prerequisites, held until they are placed. */
+interface DeferredPin {
+    start: number;
+    spans: Span[];
+    reservation: object;
+}
+
 interface TaskState {
-    /** Work periods covered by this Task's already placed pins. */
-    coveredByPins: number;
+    /** Milliseconds of work credited to this Task's placed pins. */
+    pinnedMs: number;
     /** End of the Task's last placed Work block, including pins and the running block. */
     lastWorkEnd: number | null;
     /** Work periods that did not fit before the horizon. */
@@ -309,18 +326,16 @@ function allowedWindowFor(
     projects: Readonly<Record<string, Project>>,
     settings: WeekPlanSettings,
 ): AllowedWindow {
-    const startOfDay = isWallClockTime(settings.startOfDay) ? settings.startOfDay : DEFAULT_START_OF_DAY;
-    const endOfDay = isWallClockTime(settings.endOfDay) ? settings.endOfDay : DEFAULT_END_OF_DAY;
     const project = task.projectId ? projects[task.projectId] : undefined;
-    const schedule = project
-        ? normalizeProjectSchedule(project)
-        : { workableStart: startOfDay, workableEnd: endOfDay, workableDays: NO_PROJECT_WEEKDAYS };
-    const weekdays: readonly number[] = schedule.workableDays;
+    const schedule = project ? normalizeProjectSchedule(project) : null;
+    const weekdays: readonly number[] = schedule ? schedule.workableDays : NO_PROJECT_WEEKDAYS;
 
     return (day) => {
         if (!weekdays.includes(day.date.getDay())) return null;
-        const start = Math.max(wallClockMs(day.date, startOfDay), wallClockMs(day.date, schedule.workableStart));
-        const end = Math.min(wallClockMs(day.date, endOfDay), wallClockMs(day.date, schedule.workableEnd));
+        const working = resolveWorkingWindow(day.date, settings.startOfDay, settings.endOfDay, DEFAULT_WORKING_HOURS);
+        if (!schedule) return working.end > working.start ? working : null;
+        const start = Math.max(working.start, wallClockMs(day.date, schedule.workableStart));
+        const end = Math.min(working.end, wallClockMs(day.date, schedule.workableEnd));
         return end > start ? { start, end } : null;
     };
 }
@@ -377,10 +392,6 @@ function completedBefore(day: PlanDay, workStart: number, longBreakMs: number): 
  * Takes the break after a completed Work period. It is clipped at the next
  * occupied time, and dropped when that leaves nothing or when the end of the
  * allowed window would cut it.
- *
- * Known limitation: a break's length is decided when its Work period is placed.
- * A lower-ranked Task that later backfills earlier time does not re-label an
- * earlier break, because placed blocks never change.
  */
 function placeBreak(last: Piece, taskId: string, workPeriodIndex: number, settings: WeekPlanSettings): void {
     const { day, window } = last;
@@ -394,27 +405,24 @@ function placeBreak(last: Piece, taskId: string, workPeriodIndex: number, settin
 }
 
 /**
- * Places `count` Work periods of a Task in order, starting at `from` and at
- * `startIndex`, and returns how many did not fit.
- *
- * Known limitation: break lengths are decided here, when each Work period is
- * placed. A lower-ranked Task that later backfills earlier time does not
- * re-label the breaks already placed, because placed blocks never change.
+ * Places a Task's remaining Work periods in order, starting at `from`, and
+ * returns how many did not fit. Breaks placed here hold time while later Tasks
+ * are placed; `reconcileBreaks` re-times them once every Work block is known.
  */
 function placeTask(
     days: readonly PlanDay[],
     task: PMTask,
     allowed: AllowedWindow,
     from: number,
-    startIndex: number,
-    count: number,
+    remaining: RemainingWork,
     settings: WeekPlanSettings,
 ): PlacementResult {
     let cursor = from;
     let lastWorkEnd: number | null = null;
+    const count = remaining.durations.length;
     for (let offset = 0; offset < count; offset += 1) {
-        const workPeriodIndex = startIndex + offset;
-        const pieces = findPieces(days, allowed, cursor, settings.workMinutes * MINUTE_MS);
+        const workPeriodIndex = remaining.startIndex + offset;
+        const pieces = findPieces(days, allowed, cursor, remaining.durations[offset]);
         if (!pieces) return { unplaced: count - offset, lastWorkEnd };
         const last = pieces[pieces.length - 1];
         for (const piece of pieces) {
@@ -549,9 +557,30 @@ function toPlannedBlock(entry: WorkEntry | BreakEntry, dueEndByTask: ReadonlyMap
 }
 
 /**
- * A day's blocks without trailing breaks: a break stays only when work starts
- * within a long break of its end. Pins are output but, like anchors, neither
- * count as work for the rhythm nor keep a break.
+ * Re-takes a day's breaks in time order once every Work block is placed, so the
+ * short and long break rhythm follows the day's actual order of Work periods
+ * even where a lower-ranked Task backfilled earlier time. Work blocks keep
+ * their time: a break is clipped at the next occupied time, as when placed.
+ */
+function reconcileBreaks(
+    day: PlanDay,
+    windowOf: (taskId: string, day: PlanDay) => Span | null,
+    settings: WeekPlanSettings,
+): void {
+    day.occupied = day.occupied.filter((entry) => entry.kind !== "break");
+    const completed = day.occupied.filter((entry): entry is WorkEntry =>
+        entry.kind === "work" && entry.completesPeriod && !entry.pinned);
+    for (const entry of completed) {
+        const window = windowOf(entry.taskId, day);
+        if (window) placeBreak({ day, window, start: entry.start, end: entry.end }, entry.taskId, entry.workPeriodIndex, settings);
+    }
+}
+
+/**
+ * A day's blocks without trailing breaks: a break stays only when another
+ * item (a Work block, a pin, or an anchor such as a meeting) starts within a
+ * long break of its end. Pins are output but, like anchors, neither count as
+ * work for the rhythm nor keep a break.
  */
 function dayBlocks(
     day: PlanDay,
@@ -559,19 +588,44 @@ function dayBlocks(
     dueEndByTask: ReadonlyMap<string, number | null>,
 ): PlannedBlock[] {
     const blocks: PlannedBlock[] = [];
-    let nextWorkStart = Number.POSITIVE_INFINITY;
+    let nextItemStart = Number.POSITIVE_INFINITY;
     for (let index = day.occupied.length - 1; index >= 0; index -= 1) {
         const entry = day.occupied[index];
-        if (entry.kind === "anchor") continue;
-        if (entry.kind === "work" && entry.pinned) {
-            blocks.push(toPlannedBlock(entry, dueEndByTask));
+        if (entry.kind === "anchor") {
+            nextItemStart = entry.start;
             continue;
         }
-        if (entry.kind === "work") nextWorkStart = entry.start;
-        else if (nextWorkStart - entry.end > longBreakMs) continue;
+        if (entry.kind === "work") nextItemStart = entry.start;
+        else if (nextItemStart - entry.end > longBreakMs) continue;
         blocks.push(toPlannedBlock(entry, dueEndByTask));
     }
     return blocks.reverse();
+}
+
+/**
+ * What is left of a Task's workload after `creditedMs` of work, as Work
+ * periods. A partly credited Work period continues with only its missing
+ * minutes, so credited and planned time add up to the workload. A remainder
+ * under a minute is treated as done.
+ */
+function remainingWorkOf(totalMs: number, creditedMs: number, workMs: number): RemainingWork {
+    const durations: number[] = [];
+    if (workMs <= 0) return { startIndex: 0, durations };
+    let remainingMs = totalMs - creditedMs;
+    if (remainingMs < MINUTE_MS) return { startIndex: 0, durations };
+    let startIndex = Math.floor(creditedMs / workMs + EPSILON);
+    let periodLeft = (startIndex + 1) * workMs - creditedMs;
+    if (periodLeft < MINUTE_MS) {
+        startIndex += 1;
+        periodLeft = workMs;
+    }
+    while (remainingMs >= MINUTE_MS) {
+        const duration = Math.min(periodLeft, remainingMs);
+        durations.push(duration);
+        remainingMs -= duration;
+        periodLeft = workMs;
+    }
+    return { startIndex, durations };
 }
 
 /**
@@ -639,14 +693,27 @@ export function buildWeekPlan(input: WeekPlanInput): WeekPlan {
     const dueEndByTask = new Map<string, number | null>();
     for (const task of input.tasks) dueEndByTask.set(task.id, dueEndMsOf(task));
 
+    const workMs = settings.workMinutes * MINUTE_MS;
+    const workloadMsOf = (task: PMTask): number => remainingWorkPeriods(task) * workMs;
+
     const placementStates = new Map<string, TaskState>();
     const stateOf = (taskId: string): TaskState => {
         let state = placementStates.get(taskId);
         if (!state) {
-            state = { coveredByPins: 0, lastWorkEnd: null, cutOff: 0, blockedByCutOff: false };
+            state = { pinnedMs: 0, lastWorkEnd: null, cutOff: 0, blockedByCutOff: false };
             placementStates.set(taskId, state);
         }
         return state;
+    };
+
+    const allowedByTask = new Map<string, AllowedWindow>();
+    const allowedOf = (task: PMTask): AllowedWindow => {
+        let allowed = allowedByTask.get(task.id);
+        if (!allowed) {
+            allowed = allowedWindowFor(task, projects, settings);
+            allowedByTask.set(task.id, allowed);
+        }
+        return allowed;
     };
 
     // The running Work period's span is known first: pins must not overlap it.
@@ -658,16 +725,77 @@ export function buildWeekPlan(input: WeekPlanInput): WeekPlan {
         if (runningEnd > runningStart) runningSpan = { start: runningStart, end: runningEnd };
     }
 
+    /** Holds the free parts of the spans as anchors, tagged when the hold may be released. */
+    const reserve = (spans: readonly Span[], reservation?: object): void => {
+        for (const span of spans) {
+            for (const piece of splitByLocalDay(span.start, span.end)) {
+                const day = dayContaining(days, piece.start);
+                if (!day) continue;
+                for (const gap of freeGaps(day, piece.start, piece.end)) {
+                    occupy(day, { kind: "anchor", start: gap.start, end: gap.end, ...(reservation ? { reservation } : {}) });
+                }
+            }
+        }
+    };
+
+    const release = (spans: readonly Span[], reservation: object): void => {
+        const touched = new Set<PlanDay>();
+        for (const span of spans) {
+            for (const piece of splitByLocalDay(span.start, span.end)) {
+                const day = dayContaining(days, piece.start);
+                if (day) touched.add(day);
+            }
+        }
+        for (const day of touched) {
+            day.occupied = day.occupied.filter((entry) => entry.kind !== "anchor" || entry.reservation !== reservation);
+        }
+    };
+
+    /**
+     * Credits a pin's free spans to its Task as pinned Work blocks, up to the
+     * Task's remaining work, and returns the placed pieces.
+     */
+    const creditPin = (task: PMTask, available: readonly Span[]): Span[] => {
+        const state = stateOf(task.id);
+        let remainingMs = workloadMsOf(task) - state.pinnedMs;
+        if (remainingMs <= 0) return [];
+        const capped: Span[] = [];
+        for (const piece of available) {
+            if (remainingMs <= 0) break;
+            const length = Math.min(piece.end - piece.start, remainingMs);
+            if (length <= 0) continue;
+            capped.push({ start: piece.start, end: piece.start + length });
+            remainingMs -= length;
+        }
+        if (capped.length === 0) return [];
+
+        const workPeriodIndex = workMs > 0 ? Math.floor(state.pinnedMs / workMs + EPSILON) : 0;
+        const placed = capped.flatMap((piece) =>
+            placeFixedWork(days, task.id, piece.start, piece.end, workPeriodIndex, true));
+        const placedMs = placed.reduce((total, piece) => total + (piece.end - piece.start), 0);
+        if (placedMs <= 0) return [];
+
+        state.pinnedMs += placedMs;
+        const lastEnd = Math.max(...placed.map((piece) => piece.end));
+        state.lastWorkEnd = state.lastWorkEnd === null ? lastEnd : Math.max(state.lastWorkEnd, lastEnd);
+        return placed.map((piece) => ({ start: piece.start, end: piece.end }));
+    };
+
     // (a) Pins. They are fixed, so they may overlap anchors and Working hours.
     // Each pin gives up the running Work period and the time taken by earlier
     // pins, so every pin's output and the occupancy list stay non-overlapping.
+    // A pin only counts as Work once its Task's Prerequisites are finished, so
+    // the pins of a Task with open Prerequisites hold their time until those
+    // are placed, and a Task waiting on a Blocked or Waiting Prerequisite keeps
+    // its pins as Busy time.
     const pinEntries = (input.pins ?? [])
         .map((pin, order) => ({ pin, start: pin.start.getTime(), end: pin.end.getTime(), order }))
         .filter(({ pin, end }) => {
             if (end <= nowMs) return false;
             const task = taskById.get(pin.taskId);
             if (!task || task.isArchived || task.status === "Done") return false;
-            return unplacedReasonOf(task) === null;
+            const reason = unplacedReasonOf(task);
+            return reason === null || reason === "prerequisite";
         })
         .sort((left, right) =>
             left.start - right.start
@@ -675,40 +803,51 @@ export function buildWeekPlan(input: WeekPlanInput): WeekPlan {
             || (left.pin.taskId === right.pin.taskId ? 0 : left.pin.taskId < right.pin.taskId ? -1 : 1)
             || left.order - right.order);
 
+    const deferredPins = new Map<string, DeferredPin[]>();
     const pinTaken: Span[] = [];
     for (const { pin, start, end } of pinEntries) {
         const task = taskById.get(pin.taskId)!;
-        const state = stateOf(task.id);
-        const left = remainingWorkPeriods(task) - state.coveredByPins;
-        if (left <= EPSILON) continue;
+        const waitsOnPrerequisite = unplacedReasonOf(task) === "prerequisite";
+        const hasOpenPrerequisites = effectivePrerequisitesOf(task).length > 0;
+        if (!waitsOnPrerequisite && workloadMsOf(task) - stateOf(task.id).pinnedMs <= 0) continue;
         const blockStart = Math.max(start, nowMs);
         if (end <= blockStart) continue;
         const taken = mergeSpans(runningSpan ? [...pinTaken, runningSpan] : pinTaken);
         const available = subtractSpans(blockStart, end, taken);
         if (available.length === 0) continue;
 
-        let remainingMs = left * settings.workMinutes * MINUTE_MS;
-        const capped: Span[] = [];
-        for (const piece of available) {
-            if (remainingMs <= EPSILON) break;
-            const length = Math.min(piece.end - piece.start, remainingMs);
-            if (length <= 0) continue;
-            capped.push({ start: piece.start, end: piece.start + length });
-            remainingMs -= length;
+        if (waitsOnPrerequisite) {
+            reserve(available);
+            pinTaken.push(...available);
+            continue;
         }
-        if (capped.length === 0) continue;
-
-        const workPeriodIndex = Math.floor(state.coveredByPins + EPSILON);
-        const placed = capped.flatMap((piece) =>
-            placeFixedWork(days, task.id, piece.start, piece.end, workPeriodIndex, true));
-        const placedMs = placed.reduce((total, piece) => total + (piece.end - piece.start), 0);
-        if (placedMs <= 0) continue;
-
-        state.coveredByPins += placedMs / MINUTE_MS / settings.workMinutes;
-        for (const piece of placed) pinTaken.push({ start: piece.start, end: piece.end });
-        const lastEnd = Math.max(...placed.map((piece) => piece.end));
-        state.lastWorkEnd = state.lastWorkEnd === null ? lastEnd : Math.max(state.lastWorkEnd, lastEnd);
+        if (hasOpenPrerequisites) {
+            const reservation = {};
+            reserve(available, reservation);
+            pinTaken.push(...available);
+            const pending = deferredPins.get(task.id) ?? [];
+            pending.push({ start: blockStart, spans: available, reservation });
+            deferredPins.set(task.id, pending);
+            continue;
+        }
+        pinTaken.push(...creditPin(task, available));
     }
+
+    /**
+     * Decides the held pins of a Task once its Prerequisites are placed. A pin
+     * that starts at or after `finishedAt` is credited as Work; an earlier pin,
+     * or every pin when a Prerequisite is cut off, stays Busy time.
+     */
+    const resolveDeferredPins = (task: PMTask, finishedAt: number | null): void => {
+        const pending = deferredPins.get(task.id);
+        if (!pending) return;
+        deferredPins.delete(task.id);
+        for (const pin of pending) {
+            if (finishedAt === null || pin.start < finishedAt) continue;
+            release(pin.spans, pin.reservation);
+            creditPin(task, pin.spans);
+        }
+    };
 
     const cutOff: WeekPlan["cutOff"] = [];
     const placedTaskIds = new Set<string>();
@@ -759,26 +898,18 @@ export function buildWeekPlan(input: WeekPlanInput): WeekPlan {
         for (const prerequisite of prerequisites) placeInQueue(prerequisite);
         if (placedTaskIds.has(task.id)) return;
         placedTaskIds.add(task.id);
+        resolveDeferredPins(task, prerequisiteGate(prerequisites, Number.NEGATIVE_INFINITY));
 
         const state = stateOf(task.id);
-        const total = remainingWorkPeriods(task);
-        const count = Math.max(0, Math.ceil(total - state.coveredByPins - EPSILON));
+        const remaining = remainingWorkOf(workloadMsOf(task), state.pinnedMs, workMs);
         const ownFloor = state.lastWorkEnd === null ? planStartMs : Math.max(planStartMs, state.lastWorkEnd);
         const from = prerequisiteGate(prerequisites, ownFloor);
         if (from === null) {
-            cutOffAll(task, count);
+            cutOffAll(task, remaining.durations.length);
             return;
         }
 
-        const result = placeTask(
-            days,
-            task,
-            allowedWindowFor(task, projects, settings),
-            from,
-            Math.max(0, Math.ceil(state.coveredByPins - EPSILON)),
-            count,
-            settings,
-        );
+        const result = placeTask(days, task, allowedOf(task), from, remaining, settings);
         recordPlacement(task, result);
     };
 
@@ -803,7 +934,7 @@ export function buildWeekPlan(input: WeekPlanInput): WeekPlan {
             const pieces = placeFixedWork(days, task.id, startMs, endMs, 0, false);
             const last = pieces[pieces.length - 1];
             if (last) {
-                const window = allowedWindowFor(task, projects, settings)(last.day);
+                const window = allowedOf(task)(last.day);
                 if (window) placeBreak({ day: last.day, window, start: last.start, end: last.end }, task.id, 0, settings);
             }
             const state = stateOf(task.id);
@@ -811,34 +942,32 @@ export function buildWeekPlan(input: WeekPlanInput): WeekPlan {
 
             const prerequisites = sortedPrerequisitesOf(task);
             for (const prerequisite of prerequisites) placeInQueue(prerequisite);
+            resolveDeferredPins(task, prerequisiteGate(prerequisites, Number.NEGATIVE_INFINITY));
 
-            const total = remainingWorkPeriods(task);
-            const count = Math.max(0, Math.ceil(total - 1 - state.coveredByPins - EPSILON));
+            // The running Work period counts as one whole Work period.
+            const remaining = remainingWorkOf(workloadMsOf(task), workMs + state.pinnedMs, workMs);
             const from = prerequisiteGate(prerequisites, Math.max(endMs, state.lastWorkEnd));
             if (from === null) {
-                cutOffAll(task, count);
+                cutOffAll(task, remaining.durations.length);
             } else {
-                const result = placeTask(
-                    days,
-                    task,
-                    allowedWindowFor(task, projects, settings),
-                    from,
-                    1,
-                    count,
-                    settings,
-                );
-                recordPlacement(task, result);
+                recordPlacement(task, placeTask(days, task, allowedOf(task), from, remaining, settings));
             }
         }
     }
 
     for (const task of sortedOpen) placeInQueue(task);
 
+    const windowOf = (taskId: string, day: PlanDay): Span | null => {
+        const task = taskById.get(taskId);
+        return task ? allowedOf(task)(day) : null;
+    };
+
     const blocksByDay: WeekPlan["blocksByDay"] = {};
     const lateTaskIds: string[] = [];
     const lateSeen = new Set<string>();
     let horizonWeekStartKey = getLocalWeekWindow(now).startKey;
     for (const day of days) {
+        reconcileBreaks(day, windowOf, settings);
         const blocks = dayBlocks(day, settings.longBreakMinutes * MINUTE_MS, dueEndByTask);
         if (blocks.length === 0) continue;
         blocksByDay[toLocalDateKey(day.date)] = blocks;
