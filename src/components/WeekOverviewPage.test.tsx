@@ -1,10 +1,48 @@
-import { render, screen, within } from "@testing-library/react";
-import { describe, expect, it, vi } from "vitest";
+import React, { useState } from "react";
+import { fireEvent, render, screen, within } from "@testing-library/react";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { PlannedBlock, WeekPlan } from "../lib/engine/weekPlan";
-import { WeekOverviewContent } from "./WeekOverviewPage";
+import { dateKey, nextWeekStart, weekStartDate, weekStartKey } from "../lib/calendar/calendarWeek";
+import type { PMTask, Project } from "../state/types";
+import { WeekOverviewContent, WeekOverviewPage } from "./WeekOverviewPage";
 import type { WeekPlanView } from "./weekOverview/useWeekPlan";
 
 vi.mock("../lib/supabase", () => ({ supabase: {} }));
+
+const pmHarness = vi.hoisted(() => ({
+    tasks: {} as Record<string, unknown>,
+    projects: {} as Record<string, unknown>,
+}));
+
+vi.mock("../state/ProjectManagerContext", () => ({
+    usePM: () => ({ state: pmHarness }),
+}));
+
+const pageHarness = vi.hoisted(() => ({
+    views: {} as Record<string, WeekPlanView>,
+    calls: [] as string[],
+    openTaskCalls: [] as string[],
+    app: { state: { settings: { work_minutes: 25 } } },
+}));
+
+vi.mock("../auth/AuthContext", () => ({
+    useAuth: () => ({ session: null }),
+}));
+vi.mock("../state/AppStateContext", () => ({
+    useAppState: () => pageHarness.app,
+}));
+vi.mock("./weekOverview/useWeekPlan", () => ({
+    useWeekPlan: (key: string) => {
+        pageHarness.calls.push(key);
+        return pageHarness.views[key] ?? view();
+    },
+}));
+vi.mock("./weekOverview/useOpenTaskInProjects", () => ({
+    useOpenTaskInProjects: () => (taskId: string) => {
+        pageHarness.openTaskCalls.push(taskId);
+    },
+}));
+
 
 const MON = "2026-12-07";
 
@@ -54,6 +92,104 @@ function card(label: string): HTMLElement {
     if (!article) throw new Error(`No card for ${label}`);
     return article;
 }
+
+function planFor(
+    blocksByDay: Record<string, PlannedBlock[]>,
+    options: {
+        unplaced?: WeekPlan["unplaced"];
+        cutOff?: WeekPlan["cutOff"];
+        horizonWeekStartKey?: string;
+    } = {},
+): WeekPlan {
+    return {
+        blocksByDay,
+        horizonWeekStartKey: options.horizonWeekStartKey ?? MON,
+        cutOff: options.cutOff ?? [],
+        unplaced: options.unplaced ?? [],
+        lateTaskIds: [],
+    };
+}
+
+function pmTask(id: string, title: string, overrides: Partial<PMTask> = {}): PMTask {
+    return {
+        id,
+        title,
+        projectId: null,
+        status: "Backlog",
+        priority: "Medium",
+        timeSpentMinutes: 0,
+        tags: [],
+        links: [],
+        checklist: [],
+        sortOrder: 0,
+        isArchived: false,
+        createdAt: "2026-12-01T00:00:00.000Z",
+        updatedAt: "2026-12-01T00:00:00.000Z",
+        relatedTo: [],
+        ...overrides,
+    };
+}
+
+function project(id: string, color: string): Project {
+    return {
+        id,
+        name: id,
+        color,
+        workableStart: "09:00",
+        workableEnd: "17:00",
+        workableDays: [1, 2, 3, 4, 5],
+        isArchived: false,
+        sortOrder: 0,
+        createdAt: "2026-12-01T00:00:00.000Z",
+        updatedAt: "2026-12-01T00:00:00.000Z",
+    };
+}
+
+function weekdayLabel(key: string): string {
+    return weekStartDate(key).toLocaleDateString(undefined, {
+        weekday: "short",
+        month: "short",
+        day: "numeric",
+    });
+}
+
+function cutOffLabel(key: string): string {
+    const date = weekStartDate(key);
+    date.setDate(date.getDate() + 6);
+    return date.toLocaleDateString(undefined, {
+        weekday: "short",
+        month: "short",
+        day: "numeric",
+    });
+}
+
+function refreshedLabel(refreshedAt: string): string {
+    const date = new Date(refreshedAt);
+    const weekday = date.toLocaleDateString(undefined, { weekday: "short" });
+    const time = date.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit", hour12: false });
+    return `${weekday} ${time}`;
+}
+
+const WeekNavHarness: React.FC<{ initialKey: string; views: Record<string, WeekPlanView> }> = ({ initialKey, views }) => {
+    const [key, setKey] = useState(initialKey);
+    return (
+        <WeekOverviewContent
+            view={views[key] ?? views[initialKey]}
+            viewedWeekStartKey={key}
+            now={at(9, 10)}
+            workMinutes={25}
+            onViewWeek={setKey}
+        />
+    );
+};
+
+beforeEach(() => {
+    pmHarness.tasks = {};
+    pmHarness.projects = {};
+    pageHarness.views = {};
+    pageHarness.calls = [];
+    pageHarness.openTaskCalls = [];
+});
 
 describe("WeekOverviewContent", () => {
     it("shows Planned, Late and Unplaced from the week plan", () => {
@@ -117,5 +253,239 @@ describe("WeekOverviewContent", () => {
 
         expect(screen.queryByRole("progressbar")).not.toBeInTheDocument();
         expect(screen.queryByText("Week progress")).not.toBeInTheDocument();
+    });
+});
+
+describe("Week overview week navigation", () => {
+    it("disables ‹ on the current week and keeps › enabled before the horizon", () => {
+        render(
+            <WeekOverviewContent
+                view={view({ plan: planFor({}, { horizonWeekStartKey: "2026-12-21" }) })}
+                viewedWeekStartKey={MON}
+                now={at(9, 10)}
+                workMinutes={25}
+            />,
+        );
+
+        expect(screen.getByRole("button", { name: "Previous week" })).toBeDisabled();
+        expect(screen.getByRole("button", { name: "Next week" })).toBeEnabled();
+        expect(screen.queryByRole("button", { name: "This week" })).not.toBeInTheDocument();
+    });
+
+    it("disables › on the horizon week", () => {
+        const horizon = "2026-12-14";
+        render(
+            <WeekOverviewContent
+                view={view({ plan: planFor({}, { horizonWeekStartKey: horizon }) })}
+                viewedWeekStartKey={horizon}
+                now={at(9, 10)}
+                workMinutes={25}
+            />,
+        );
+
+        expect(screen.getByRole("button", { name: "Next week" })).toBeDisabled();
+        expect(screen.getByRole("button", { name: "Previous week" })).toBeEnabled();
+        expect(screen.getByRole("button", { name: "This week" })).toBeInTheDocument();
+    });
+
+    it("moves forward a week and updates the cards", () => {
+        const nextKey = "2026-12-14";
+        const views: Record<string, WeekPlanView> = {
+            [MON]: view({
+                plan: planFor(
+                    { [MON]: [block("a", at(7, 9), at(7, 9, 25))] },
+                    { horizonWeekStartKey: "2026-12-21" },
+                ),
+            }),
+            [nextKey]: view({
+                plan: planFor(
+                    { [nextKey]: [block("a", at(14, 9), at(14, 9, 50))] },
+                    { horizonWeekStartKey: "2026-12-21" },
+                ),
+            }),
+        };
+        render(<WeekNavHarness initialKey={MON} views={views} />);
+
+        expect(screen.getByText(`Week of ${weekdayLabel(MON)}`)).toBeInTheDocument();
+        expect(within(card("Planned")).getByText("1")).toBeInTheDocument();
+
+        fireEvent.click(screen.getByRole("button", { name: "Next week" }));
+
+        expect(screen.getByText(`Week of ${weekdayLabel(nextKey)}`)).toBeInTheDocument();
+        expect(within(card("Planned")).getByText("2")).toBeInTheDocument();
+        expect(screen.queryByRole("progressbar")).not.toBeInTheDocument();
+    });
+
+    it("shows This week off the current week and returns to it", () => {
+        const nextKey = "2026-12-14";
+        const views: Record<string, WeekPlanView> = {
+            [MON]: view({ plan: planFor({}, { horizonWeekStartKey: "2026-12-21" }) }),
+            [nextKey]: view({ plan: planFor({}, { horizonWeekStartKey: "2026-12-21" }) }),
+        };
+        render(<WeekNavHarness initialKey={nextKey} views={views} />);
+
+        expect(screen.getByRole("button", { name: "This week" })).toBeInTheDocument();
+        fireEvent.click(screen.getByRole("button", { name: "This week" }));
+
+        expect(screen.getByText(`Week of ${weekdayLabel(MON)}`)).toBeInTheDocument();
+        expect(screen.getByRole("button", { name: "Previous week" })).toBeDisabled();
+        expect(screen.queryByRole("button", { name: "This week" })).not.toBeInTheDocument();
+    });
+});
+
+describe("Unplaced tray", () => {
+    it("lists Blocked, Waiting and Waiting on prerequisite Tasks and opens one in Projects", () => {
+        pmHarness.projects = { p1: project("p1", "#6366f1") };
+        pmHarness.tasks = {
+            t1: pmTask("t1", "Blocked task", { projectId: "p1", status: "Blocked" }),
+            t2: pmTask("t2", "Waiting task", { projectId: "p1" }),
+            t3: pmTask("t3", "Prerequisite task", { projectId: "p1" }),
+        };
+        const onOpenTask = vi.fn();
+        render(
+            <WeekOverviewContent
+                view={view({
+                    plan: planFor({}, {
+                        unplaced: [
+                            { taskId: "t1", reason: "blocked" },
+                            { taskId: "t2", reason: "waiting" },
+                            { taskId: "t3", reason: "prerequisite" },
+                            { taskId: "unknown-task", reason: "blocked" },
+                        ],
+                    }),
+                })}
+                viewedWeekStartKey={MON}
+                now={at(9, 10)}
+                workMinutes={25}
+                onOpenTask={onOpenTask}
+            />,
+        );
+
+        expect(screen.getByText("Unplaced (4)")).toBeInTheDocument();
+        expect(screen.getByText("Blocked task")).toBeInTheDocument();
+        expect(screen.getByText("Waiting task")).toBeInTheDocument();
+        expect(screen.getByText("Prerequisite task")).toBeInTheDocument();
+        expect(screen.getAllByText("Blocked").length).toBeGreaterThan(0);
+        expect(screen.getByText("Waiting")).toBeInTheDocument();
+        expect(screen.getByText("Waiting on prerequisite")).toBeInTheDocument();
+        expect(screen.getByText("unknown-task")).toHaveClass("text-neutral-500");
+
+        fireEvent.click(screen.getByText("Blocked task"));
+        expect(onOpenTask).toHaveBeenCalledWith("t1");
+    });
+
+    it("is hidden when there is nothing to show", () => {
+        render(
+            <WeekOverviewContent
+                view={view({ plan: planFor({}) })}
+                viewedWeekStartKey={MON}
+                now={at(9, 10)}
+                workMinutes={25}
+            />,
+        );
+
+        expect(screen.queryByText(/^Unplaced \(/)).not.toBeInTheDocument();
+        expect(screen.queryByText(/Plan continues beyond/)).not.toBeInTheDocument();
+    });
+
+    it("shows only the cut-off note when the horizon cuts the plan short", () => {
+        const horizon = "2026-12-14";
+        render(
+            <WeekOverviewContent
+                view={view({
+                    plan: planFor({}, {
+                        horizonWeekStartKey: horizon,
+                        cutOff: [{ taskId: "t1", remainingWorkPeriods: 3 }],
+                    }),
+                })}
+                viewedWeekStartKey={MON}
+                now={at(9, 10)}
+                workMinutes={25}
+            />,
+        );
+
+        expect(screen.getByText("Unplaced (0)")).toBeInTheDocument();
+        expect(screen.getByText(`Plan continues beyond ${cutOffLabel(horizon)}`)).toBeInTheDocument();
+    });
+});
+
+describe("Calendar status notices", () => {
+    it("shows nothing when the calendar is fresh", () => {
+        render(
+            <WeekOverviewContent
+                view={view({ calendarStatus: "fresh" })}
+                viewedWeekStartKey={MON}
+                now={at(9, 10)}
+                workMinutes={25}
+            />,
+        );
+
+        expect(screen.queryByText(/Calendar as of/)).not.toBeInTheDocument();
+        expect(screen.queryByText(/Calendar events unavailable/)).not.toBeInTheDocument();
+        expect(screen.queryByText(/Connect Google Calendar/)).not.toBeInTheDocument();
+    });
+
+    it("shows the stale refresh time under the week navigation", () => {
+        const refreshedAt = at(8, 10, 32).toISOString();
+        render(
+            <WeekOverviewContent
+                view={view({ calendarStatus: "stale", refreshedAt })}
+                viewedWeekStartKey={MON}
+                now={at(9, 10)}
+                workMinutes={25}
+            />,
+        );
+
+        expect(screen.getByText(`Calendar as of ${refreshedLabel(refreshedAt)}`)).toBeInTheDocument();
+    });
+
+    it("shows the missing events banner", () => {
+        render(
+            <WeekOverviewContent
+                view={view({ calendarStatus: "missing" })}
+                viewedWeekStartKey={MON}
+                now={at(9, 10)}
+                workMinutes={25}
+            />,
+        );
+
+        expect(screen.getByText("Calendar events unavailable — plan may overlap meetings")).toBeInTheDocument();
+    });
+
+    it("shows the not-connected hint", () => {
+        render(
+            <WeekOverviewContent
+                view={view({ calendarStatus: "not-connected" })}
+                viewedWeekStartKey={MON}
+                now={at(9, 10)}
+                workMinutes={25}
+            />,
+        );
+
+        expect(
+            screen.getByText("Connect Google Calendar in Integrations to plan around meetings"),
+        ).toBeInTheDocument();
+    });
+});
+
+describe("WeekOverviewPage", () => {
+    it("starts on the current week", () => {
+        const current = weekStartKey(new Date());
+        pageHarness.views[current] = view();
+        render(<WeekOverviewPage />);
+
+        expect(screen.getByText(`Week of ${weekdayLabel(current)}`)).toBeInTheDocument();
+        expect(pageHarness.calls[pageHarness.calls.length - 1]).toBe(current);
+    });
+
+    it("uses the viewedWeekStartKey prop only as the initial week", () => {
+        const initial = dateKey(nextWeekStart(weekStartKey(new Date())));
+        pageHarness.views[initial] = view({
+            plan: planFor({}, { horizonWeekStartKey: initial }),
+        });
+        render(<WeekOverviewPage viewedWeekStartKey={initial} />);
+
+        expect(screen.getByText(`Week of ${weekdayLabel(initial)}`)).toBeInTheDocument();
+        expect(pageHarness.calls[pageHarness.calls.length - 1]).toBe(initial);
     });
 });
