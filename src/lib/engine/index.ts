@@ -32,6 +32,8 @@ export {
 
 export { buildWeekOverview } from "./weekOverview";
 export type { BuildWeekOverviewInput, WeekOverview, WeekOverviewDay } from "./weekOverview";
+export { buildWeekPlan } from "./weekPlan";
+export type { PlannedBlock, WeekPlan, WeekPlanInput, WeekPlanSettings } from "./weekPlan";
 export {
     buildShortcutTaskProposal,
     classifyShortcutStories,
