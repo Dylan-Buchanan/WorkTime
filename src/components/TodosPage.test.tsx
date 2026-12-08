@@ -8,7 +8,7 @@ import type { Todo } from "../lib/todos";
 import { DataProvider } from "../state/DataContext";
 import { SyncProvider } from "../state/SyncContext";
 import { TauriCloseProvider } from "../state/TauriCloseContext";
-import { TodoProvider } from "../state/TodoContext";
+import { TodoProvider, useTodos } from "../state/TodoContext";
 import { makeAppState } from "../test/mockTauri";
 import { seedCollections } from "../test/seedCollections";
 
@@ -38,9 +38,25 @@ function todo(id: string, dueDate: Todo["dueDate"], overrides: Partial<Todo> = {
     };
 }
 
-function wrap(data: InMemoryDataAccess) {
-    return <TauriCloseProvider><DataProvider dataAccess={data}><SyncProvider ownerId={OWNER}><TodoProvider><TodosPage /></TodoProvider></SyncProvider></DataProvider></TauriCloseProvider>;
+function wrap(data: InMemoryDataAccess, extra?: React.ReactNode) {
+    return (
+        <TauriCloseProvider>
+            <DataProvider dataAccess={data}>
+                <SyncProvider ownerId={OWNER}>
+                    <TodoProvider>
+                        <TodosPage />
+                        {extra}
+                    </TodoProvider>
+                </SyncProvider>
+            </DataProvider>
+        </TauriCloseProvider>
+    );
 }
+
+const SelectTodoProbe: React.FC<{ todoId: string }> = ({ todoId }) => {
+    const { setSelectedTodo } = useTodos();
+    return <button type="button" onClick={() => setSelectedTodo(todoId)}>Select archived to-do</button>;
+};
 
 beforeEach(() => localStorage.clear());
 
@@ -225,5 +241,37 @@ describe("TodosPage", () => {
 
         expect(await screen.findByRole("alert")).toHaveTextContent("The first due date must match the recurrence schedule.");
         expect((await data.loadTodos()).todos).toHaveLength(0);
+    });
+
+    it("expands Archived when navigation selects an archived To-do before mount", async () => {
+        const data = new InMemoryDataAccess(makeAppState());
+        await seedCollections(data, { todos: [
+            todo("Active item", dateOffset(0)),
+            todo("Done one-off", dateOffset(-1), { id: "done-one-off", isArchived: true }),
+        ] });
+        localStorage.setItem("todo_state_v1", JSON.stringify({ selected: "done-one-off" }));
+
+        render(wrap(data));
+        await screen.findByText("Active item");
+
+        expect(await screen.findByText("Done one-off")).toBeInTheDocument();
+        expect(screen.getByRole("heading", { name: /^Archived \(/ })).toBeInTheDocument();
+    });
+
+    it("expands Archived when an archived To-do becomes selected", async () => {
+        const data = new InMemoryDataAccess(makeAppState());
+        await seedCollections(data, { todos: [
+            todo("Active item", dateOffset(0)),
+            todo("Done one-off", dateOffset(-1), { id: "done-one-off", isArchived: true }),
+        ] });
+        const user = userEvent.setup();
+
+        render(wrap(data, <SelectTodoProbe todoId="done-one-off" />));
+        await screen.findByText("Active item");
+        expect(screen.queryByText("Done one-off")).not.toBeInTheDocument();
+
+        await user.click(screen.getByRole("button", { name: "Select archived to-do" }));
+
+        expect(await screen.findByText("Done one-off")).toBeInTheDocument();
     });
 });

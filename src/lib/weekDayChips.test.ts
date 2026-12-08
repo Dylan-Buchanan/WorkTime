@@ -340,6 +340,17 @@ describe("buildWeekDayChips", () => {
         expect(result["2026-12-09"].map((chip) => chip.id)).toEqual(["task:a1", "task:a2", "task:b"]);
     });
 
+    it("skips a to-do with a valid due date but an unparseable creation timestamp", () => {
+        const result = build({
+            todos: [
+                todo({ id: "bad-created-due", title: "Bad created due", dueDate: "2026-12-11", createdAt: "not-a-date" }),
+                todo({ id: "bad-created-overdue", title: "Bad created overdue", dueDate: "2026-12-07", createdAt: "not-a-date" }),
+            ],
+        });
+
+        expect(chipsOf(result)).toEqual([]);
+    });
+
     it("skips unparseable to-do, task and completion timestamps", () => {
         const result = build({
             todos: [
