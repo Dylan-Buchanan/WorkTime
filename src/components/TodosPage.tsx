@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import {
     DndContext,
     KeyboardSensor,
@@ -182,6 +182,13 @@ export const TodosPage: React.FC = () => {
         return result;
     }, [activeTodos, today]);
     const orderedActiveTodos = useMemo(() => BUCKETS.flatMap(({ key }) => grouped[key]), [grouped]);
+
+    // A Week-calendar chip can select an archived To-do (for example a Done
+    // one-off), so reveal the Archived section whenever it is selected.
+    useEffect(() => {
+        const selectedId = state.ui.selected;
+        if (selectedId && state.todos[selectedId]?.isArchived) setShowArchived(true);
+    }, [state.todos, state.ui.selected]);
 
     const openCreate = () => { setEditingId(null); setDraft(blankDraft()); setFormError(null); setShowForm(true); };
     const openEdit = (todo: Todo) => { setEditingId(todo.id); setDraft(draftFromTodo(todo)); setFormError(null); setShowForm(true); };

@@ -22,6 +22,9 @@ const Probe: React.FC = () => {
     return (
         <div>
             <span data-testid="path">{location.pathname}</span>
+            <span data-testid="open-intent">
+                {(location.state as { openTaskDetailsId?: string } | null)?.openTaskDetailsId ?? ""}
+            </span>
             <button type="button" onClick={() => openTaskInProjects("task-1")}>
                 Open task
             </button>
@@ -34,7 +37,7 @@ describe("useOpenTaskInProjects", () => {
         pmHarness.selectedTaskIds = [];
     });
 
-    it("selects the Task in Project Manager and navigates to /projects", () => {
+    it("selects the Task in Project Manager and navigates to /projects with an open-details intent", () => {
         render(
             <MemoryRouter initialEntries={["/week"]}>
                 <Probe />
@@ -46,5 +49,6 @@ describe("useOpenTaskInProjects", () => {
 
         expect(pmHarness.selectedTaskIds).toEqual(["task-1"]);
         expect(screen.getByTestId("path")).toHaveTextContent("/projects");
+        expect(screen.getByTestId("open-intent")).toHaveTextContent("task-1");
     });
 });

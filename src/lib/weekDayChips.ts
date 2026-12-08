@@ -92,6 +92,8 @@ export function buildWeekDayChips(input: BuildWeekDayChipsInput): Record<string,
 
     for (const todo of input.todos) {
         if (todo.isArchived) continue;
+        const ageDays = todoAgeDays(todo.createdAt, input.now);
+        if (ageDays === null) continue;
         const title = todo.title || "Untitled to-do";
 
         if (todo.dueDate) {
@@ -116,8 +118,7 @@ export function buildWeekDayChips(input: BuildWeekDayChipsInput): Record<string,
         }
 
         if (!includesToday) continue;
-        const ageDays = todoAgeDays(todo.createdAt, input.now);
-        if (ageDays === null || ageDays < AGING_TODO_FIRST_DAY) continue;
+        if (ageDays < AGING_TODO_FIRST_DAY) continue;
         push(todayKey, {
             kind: "aging", id: `todo:${todo.id}`, todoId: todo.id, title,
             rule: null, estimate: todo.estimate, days: ageDays,
