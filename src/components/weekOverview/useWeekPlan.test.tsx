@@ -1,6 +1,6 @@
 import { act, renderHook, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { ActiveTimer, PMTask } from "../../state/types";
+import type { ActiveTimer, PMTask, PetScheduleItem } from "../../state/types";
 import type { CalendarRead } from "../../state/CalendarRangesContext";
 import type { GoogleCalendarEvent, GoogleCalendarTaskLink } from "../../lib/data/GoogleCalendarDataAccess";
 import { GoogleCalendarIntegrationError } from "../../lib/data/GoogleCalendarDataAccess";
@@ -19,6 +19,7 @@ const harness = vi.hoisted(() => {
         ranges,
         autoRefresh: vi.fn(),
         pets: null as unknown,
+        petActivity: null as unknown,
         projection: vi.fn(),
         petSchedule: vi.fn(),
         planInputs: [] as unknown[],
@@ -51,7 +52,7 @@ vi.mock("../../state/PetContext", () => ({
     useOptionalPets: () => harness.pets,
 }));
 vi.mock("../../state/PetActivityContext", () => ({
-    useOptionalPetActivity: () => null,
+    useOptionalPetActivity: () => harness.petActivity,
 }));
 vi.mock("../../state/TodoContext", () => ({
     useOptionalTodos: () => undefined,
@@ -147,6 +148,7 @@ beforeEach(() => {
     harness.petSchedule.mockReset();
     harness.petSchedule.mockReturnValue({ entries: [] });
     harness.pets = null;
+    harness.petActivity = null;
     harness.planInputs.length = 0;
     harness.planOverride = null;
     harness.busy.mockImplementation(() => busyRead());
@@ -216,7 +218,7 @@ describe("useWeekPlan", () => {
         );
     });
 
-    it("removes taskId-marked events from the viewed week", () => {
+    it("keeps taskId-marked events in the viewed week for the agenda to match against pins", () => {
         const pushed: GoogleCalendarEvent = {
             id: "pushed", title: "Focus", start: at(7, 13).toISOString(), end: at(7, 13, 25).toISOString(), allDay: false, taskId: "pm-a",
         };
@@ -226,7 +228,16 @@ describe("useWeekPlan", () => {
         harness.events.mockImplementation(() => eventsRead([pushed, plain]));
         const { result } = renderHook(() => useWeekPlan(MON, { now: at(7, 9) }));
 
-        expect(result.current.eventsForWeek.map((event) => event.id)).toEqual(["plain"]);
+        expect(result.current.eventsForWeek.map((event) => event.id)).toEqual(["pushed", "plain"]);
+    });
+
+    it("exposes the Busy time the plan was built from", () => {
+        const meeting = { start: at(8, 10).toISOString(), end: at(8, 11).toISOString() };
+        harness.busy.mockImplementation(() => busyRead([meeting]));
+        const { result } = renderHook(() => useWeekPlan(MON, { now: at(7, 9) }));
+
+        expect(result.current.busyIntervals).toEqual([meeting]);
+        expect(harness.planInputs.at(-1)).toMatchObject({ busyIntervals: [meeting] });
     });
 
     it("reports not-connected and still places work when no calendar is connected", () => {
@@ -334,6 +345,8 @@ describe("useWeekPlan", () => {
         };
         harness.projection.mockReturnValue([fullBlock]);
         harness.petSchedule.mockReturnValue({
+            dayStart: at(7, 9),
+            dayEnd: at(7, 17),
             entries: [
                 { itemId: "marker", paused: false, label: "Potty", activityType: "potty", start: at(7, 10) },
                 { itemId: "timed", paused: false, label: "Feed", activityType: "feeding", start: at(7, 11) },
@@ -387,5 +400,122 @@ describe("useWeekPlan", () => {
             if (originalVisibility) Object.defineProperty(documentWithVisibility, "visibilityState", originalVisibility);
             else delete documentWithVisibility.visibilityState;
         }
+    });
+
+    it("gives duration-less Schedule items a marker on every later day of the viewed week", async () => {
+        const actual = await vi.importActual<typeof import("../../lib/pets")>("../../lib/pets");
+        harness.projection.mockImplementation(actual.projectScheduleItemBlocks);
+        harness.petSchedule.mockImplementation(actual.buildPetSchedule);
+        const item = (id: string, overrides: Partial<PetScheduleItem>): PetScheduleItem => ({
+            id,
+            activityType: "potty",
+            label: id,
+            flexibility: "fixed",
+            priority: 0,
+            recurrence: { mode: "fixed-time", time: "12:00", startMinutes: 720, endMinutes: 750 },
+            isActive: true,
+            createdAt: "2026-12-01T00:00:00.000Z",
+            updatedAt: "2026-12-01T00:00:00.000Z",
+            ...overrides,
+        });
+        harness.pets = {
+            state: {
+                scheduleItems: {
+                    lunch: item("lunch", { label: "Lunch potty" }),
+                    paused: item("paused", { isActive: false }),
+                    walk: item("walk", { activityType: "playtime", durationMinutes: 20 }),
+                },
+                naps: {},
+            },
+        };
+
+        const { result } = renderHook(() => useWeekPlan(MON, { now: at(8, 9) }));
+
+        const markers = result.current.scheduleItemMarkers;
+        expect(markers.map((marker) => [marker.itemId, dateKey(marker.start), marker.start.getHours()])).toEqual(
+            ["2026-12-08", "2026-12-09", "2026-12-10", "2026-12-11", "2026-12-12", "2026-12-13"]
+                .map((key) => ["lunch", key, 12]),
+        );
+        expect(markers[1]).toEqual({ itemId: "lunch", label: "Lunch potty", activityType: "potty", start: at(9, 12) });
+        // Duration items stay blocks, not markers.
+        expect(result.current.scheduleItemBlocks.every((block) => block.itemId === "walk")).toBe(true);
+    });
+
+    it("gives a future viewed week its duration-less Schedule item markers", async () => {
+        const actual = await vi.importActual<typeof import("../../lib/pets")>("../../lib/pets");
+        harness.projection.mockImplementation(actual.projectScheduleItemBlocks);
+        harness.petSchedule.mockImplementation(actual.buildPetSchedule);
+        harness.pets = {
+            state: {
+                scheduleItems: {
+                    lunch: {
+                        id: "lunch",
+                        activityType: "potty",
+                        label: "Lunch potty",
+                        flexibility: "fixed",
+                        priority: 0,
+                        recurrence: { mode: "fixed-time", time: "12:00", startMinutes: 720, endMinutes: 750 },
+                        isActive: true,
+                        createdAt: "2026-12-01T00:00:00.000Z",
+                        updatedAt: "2026-12-01T00:00:00.000Z",
+                    } satisfies PetScheduleItem,
+                },
+                naps: {},
+            },
+        };
+
+        const { result } = renderHook(() => useWeekPlan("2026-12-14", { now: at(8, 9) }));
+
+        expect(result.current.scheduleItemMarkers.map((marker) => dateKey(marker.start))).toEqual(
+            ["2026-12-14", "2026-12-15", "2026-12-16", "2026-12-17", "2026-12-18", "2026-12-19", "2026-12-20"],
+        );
+    });
+
+    it("reads a fresh now when Pet activity records change between minute ticks", () => {
+        vi.useFakeTimers();
+        vi.setSystemTime(at(7, 9));
+        harness.pets = {
+            state: {
+                scheduleItems: { walk: { id: "walk", activityType: "playtime", label: "Walk", durationMinutes: 20 } },
+                naps: {},
+            },
+        };
+        harness.petActivity = { state: { records: {} } };
+        const { result, rerender } = renderHook(() => useWeekPlan(MON));
+        expect(harness.projection.mock.lastCall?.[0].now).toEqual(at(7, 9));
+
+        // The record lands 40 s after the last minute tick, with no tick between.
+        vi.setSystemTime(new Date(at(7, 9).getTime() + 40_000));
+        harness.petActivity = { state: { records: { r1: { id: "r1", activityType: "playtime", occurredAt: new Date().toISOString() } } } };
+        rerender();
+
+        const fresh = new Date(at(7, 9).getTime() + 40_000);
+        expect(harness.projection.mock.lastCall?.[0].now).toEqual(fresh);
+        expect(harness.planInputs.at(-1)).toMatchObject({ now: fresh });
+        expect(result.current.now).toEqual(fresh);
+    });
+
+    it("reads a fresh now when the timer changes between minute ticks", () => {
+        vi.useFakeTimers();
+        vi.setSystemTime(at(7, 9));
+        const { result, rerender } = renderHook(() => useWeekPlan(MON));
+
+        vi.setSystemTime(new Date(at(7, 9).getTime() + 30_000));
+        harness.app.state = {
+            ...(harness.app.state as object),
+            timer: { task_id: "app-x", started_at: new Date().toISOString(), ends_at: at(7, 9, 25).toISOString(), kind: "Work" },
+        };
+        rerender();
+
+        expect(result.current.now).toEqual(new Date(at(7, 9).getTime() + 30_000));
+    });
+
+    it("keeps the injected test clock when data changes", () => {
+        harness.petActivity = { state: { records: {} } };
+        const { result, rerender } = renderHook(() => useWeekPlan(MON, { now: at(7, 9) }));
+        harness.petActivity = { state: { records: { r1: { id: "r1" } } } };
+        rerender();
+
+        expect(result.current.now).toEqual(at(7, 9));
     });
 });

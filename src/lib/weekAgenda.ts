@@ -3,12 +3,12 @@ import type { PlannedBlock, WeekPlan } from "./engine/weekPlan";
 import type { ScheduleItemBlock } from "./pets";
 import type { PetActivityType } from "../state/types";
 import { dateKey, weekStartDate } from "./calendar/calendarWeek";
+import { resolveWorkingWindow } from "./workingHours";
 
 const MINUTE_MS = 60_000;
 const DAYS_PER_WEEK = 7;
 const MIN_FREE_MINUTES = 30;
-const DEFAULT_START_OF_DAY = "09:00";
-const DEFAULT_END_OF_DAY = "17:00";
+const DEFAULT_WORKING_HOURS = { startOfDay: "09:00", endOfDay: "17:00" } as const;
 
 export type AgendaEntry =
     | { kind: "work"; id: string; taskId: string; start: Date; end: Date; workPeriods: number; late: boolean; pinned: boolean; running: boolean; past: boolean }
@@ -26,7 +26,10 @@ export interface BuildWeekAgendaInput {
     weekStartKey: string;
     now: Date;
     plan: WeekPlan;
+    /** Events of the viewed week, including events pushed for a Task. */
     events: readonly GoogleCalendarEvent[];
+    /** The Busy time the plan was built from; Free rows are what it, the plan and Schedule items leave open. */
+    busyIntervals: readonly { start: string | Date; end: string | Date }[];
     scheduleItemBlocks: readonly ScheduleItemBlock[];
     scheduleItemMarkers: readonly { itemId: string; label: string; activityType: PetActivityType; start: Date }[];
     activeWork?: { taskId: string; start: Date; end: Date };
@@ -60,12 +63,18 @@ function addLocalDays(day: Date, count: number): Date {
     return next;
 }
 
-function wallClockMs(day: Date, time: string, fallback: string): number {
-    const value = /^\d{1,2}:\d{2}$/.test(time) ? time : fallback;
-    const [hours, minutes] = value.split(":").map(Number);
-    const moment = new Date(day);
-    moment.setHours(hours, minutes, 0, 0);
-    return moment.getTime();
+function toSpan(value: { start: string | Date; end: string | Date }): Span | null {
+    const start = new Date(value.start).getTime();
+    const end = new Date(value.end).getTime();
+    if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start) return null;
+    return { start, end };
+}
+
+/** The part of `span` inside one local day, or null when it misses the day. */
+function clipToDay(span: Span, dayStartMs: number, dayEndMs: number): Span | null {
+    const start = Math.max(span.start, dayStartMs);
+    const end = Math.min(span.end, dayEndMs);
+    return end > start ? { start, end } : null;
 }
 
 function entryEndMs(entry: AgendaEntry): number {
@@ -84,11 +93,24 @@ function compareEntries(left: AgendaEntry, right: AgendaEntry): number {
     return left.id < right.id ? -1 : left.id > right.id ? 1 : 0;
 }
 
-function allDayKey(event: GoogleCalendarEvent): string | null {
-    const datePrefix = /^\d{4}-\d{2}-\d{2}/.exec(event.start);
+function dateKeyOf(value: string): string | null {
+    const datePrefix = /^\d{4}-\d{2}-\d{2}/.exec(value);
     if (datePrefix) return datePrefix[0];
-    const start = new Date(event.start);
-    return Number.isNaN(start.getTime()) ? null : dateKey(start);
+    const date = new Date(value);
+    return Number.isNaN(date.getTime()) ? null : dateKey(date);
+}
+
+/**
+ * Whether an all-day event covers a local date: its dates run from the start
+ * date up to, but not including, the end date. A missing or non-advancing end
+ * keeps the event on its start date.
+ */
+function allDayCovers(event: GoogleCalendarEvent, dayKey: string): boolean {
+    const startKey = dateKeyOf(event.start);
+    if (startKey === null) return false;
+    const endKey = dateKeyOf(event.end);
+    if (endKey === null || endKey <= startKey) return dayKey === startKey;
+    return dayKey >= startKey && dayKey < endKey;
 }
 
 function breakEntry(block: PlannedBlock): AgendaEntry {
@@ -273,52 +295,62 @@ export function buildWeekAgenda(input: BuildWeekAgendaInput): AgendaDay[] {
     const days: AgendaDay[] = [];
 
     const allDayEvents = input.events.filter((event) => event.allDay);
-    const allDayByKey = new Map<string, GoogleCalendarEvent[]>();
-    for (const event of allDayEvents) {
-        const key = allDayKey(event);
-        if (key === null) continue;
-        const list = allDayByKey.get(key);
-        if (list) list.push(event);
-        else allDayByKey.set(key, [event]);
-    }
+    const timedEvents = input.events.flatMap((event) => {
+        if (event.allDay) return [];
+        const span = toSpan(event);
+        return span ? [{ event, span }] : [];
+    });
+    const scheduleBlocks = input.scheduleItemBlocks.flatMap((block) => {
+        const span = toSpan(block);
+        return span ? [{ block, span }] : [];
+    });
+    const busySpans = input.busyIntervals.flatMap((interval) => {
+        const span = toSpan(interval);
+        return span ? [span] : [];
+    });
+    const pinnedWork = Object.values(input.plan.blocksByDay)
+        .flat()
+        .filter((block) => block.kind === "work" && block.pinned === true);
+    // A pushed event is shown by its Task's pinned Work block. When a pin is
+    // held back (its Prerequisite isn't finished) there is no such block, so
+    // the event stays visible to show the time it keeps.
+    const shownByPin = (event: GoogleCalendarEvent, span: Span): boolean => pinnedWork.some((block) =>
+        block.taskId === event.taskId
+        && block.start.getTime() < span.end
+        && block.end.getTime() > span.start);
 
     for (let offset = 0; offset < DAYS_PER_WEEK; offset += 1) {
         const dayStart = addLocalDays(weekStart, offset);
+        const dayStartMs = dayStart.getTime();
+        const dayEndMs = addLocalDays(weekStart, offset + 1).getTime();
         const dayKey = dateKey(dayStart);
-        const entries = mergePlanBlocks(
-            input.plan.blocksByDay[dayKey] ?? [],
-            input.workMinutes,
-            input.activeWork,
-        );
+        const dayBlocks = input.plan.blocksByDay[dayKey] ?? [];
+        const entries = mergePlanBlocks(dayBlocks, input.workMinutes, input.activeWork);
 
-        for (const event of input.events) {
-            if (event.allDay || event.taskId) continue;
-            const start = new Date(event.start);
-            const end = new Date(event.end);
-            if (Number.isNaN(start.getTime()) || Number.isNaN(end.getTime()) || end.getTime() <= start.getTime()) continue;
-            if (dateKey(start) !== dayKey) continue;
+        for (const { event, span } of timedEvents) {
+            if (event.taskId && shownByPin(event, span)) continue;
+            const piece = clipToDay(span, dayStartMs, dayEndMs);
+            if (!piece) continue;
             entries.push({
                 kind: "event",
-                id: `event:${event.id}`,
+                id: `event:${event.id}:${dayKey}`,
                 title: event.title,
-                start,
-                end,
+                start: new Date(piece.start),
+                end: new Date(piece.end),
                 past: false,
             });
         }
 
-        for (const block of input.scheduleItemBlocks) {
-            const start = new Date(block.start);
-            const end = new Date(block.end);
-            if (Number.isNaN(start.getTime()) || Number.isNaN(end.getTime()) || end.getTime() <= start.getTime()) continue;
-            if (dateKey(start) !== dayKey) continue;
+        for (const { block, span } of scheduleBlocks) {
+            const piece = clipToDay(span, dayStartMs, dayEndMs);
+            if (!piece) continue;
             entries.push({
                 kind: "schedule",
-                id: `schedule:${block.itemId}:${start.getTime()}`,
+                id: `schedule:${block.itemId}:${span.start}:${dayKey}`,
                 label: block.label,
                 activityType: block.activityType,
-                start,
-                end,
+                start: new Date(piece.start),
+                end: new Date(piece.end),
                 past: false,
             });
         }
@@ -337,19 +369,27 @@ export function buildWeekAgenda(input: BuildWeekAgendaInput): AgendaDay[] {
         }
 
         if (dayKey >= todayKey) {
-            const windowStart = wallClockMs(dayStart, input.startOfDay, DEFAULT_START_OF_DAY);
-            const windowEnd = wallClockMs(dayStart, input.endOfDay, DEFAULT_END_OF_DAY);
+            const { start: windowStart, end: windowEnd } = resolveWorkingWindow(
+                dayStart,
+                input.startOfDay,
+                input.endOfDay,
+                DEFAULT_WORKING_HOURS,
+            );
             const from = dayKey === todayKey ? Math.max(windowStart, nowMs) : windowStart;
             if (from < windowEnd) {
-                const occupied: Span[] = [];
-                const tickTimes: number[] = [];
-                for (const entry of entries) {
-                    if (entry.kind === "tick") tickTimes.push(entry.start.getTime());
-                    else occupied.push({ start: entry.start.getTime(), end: entry.end.getTime() });
-                }
+                // The same occupied time as the plan and the day totals: Busy
+                // time, Schedule item blocks, the day's Work blocks and reserved
+                // breaks, and the running Work period.
+                const occupied: Span[] = [
+                    ...busySpans,
+                    ...scheduleBlocks.map(({ span }) => span),
+                    ...dayBlocks.map((block) => ({ start: block.start.getTime(), end: block.end.getTime() })),
+                ];
                 if (input.activeWork) {
-                    occupied.push({ start: input.activeWork.start.getTime(), end: input.activeWork.end.getTime() });
+                    const active = toSpan(input.activeWork);
+                    if (active) occupied.push(active);
                 }
+                const tickTimes = entries.flatMap((entry) => (entry.kind === "tick" ? [entry.start.getTime()] : []));
                 for (const gap of freeSpans(from, windowEnd, occupied, tickTimes)) {
                     if (gap.end - gap.start < MIN_FREE_MINUTES * MINUTE_MS) continue;
                     entries.push({
@@ -373,8 +413,8 @@ export function buildWeekAgenda(input: BuildWeekAgendaInput): AgendaDay[] {
             nowIndex = items.filter((item) => itemStartMs(item) <= nowMs).length;
         }
 
-        const dayAllDayEvents = (allDayByKey.get(dayKey) ?? [])
-            .slice()
+        const dayAllDayEvents = allDayEvents
+            .filter((event) => allDayCovers(event, dayKey))
             .sort((left, right) => left.start.localeCompare(right.start) || left.id.localeCompare(right.id));
 
         days.push({

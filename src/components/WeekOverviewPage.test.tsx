@@ -104,6 +104,7 @@ function view(overrides: Partial<WeekPlanView> = {}): WeekPlanView {
     return {
         plan: fixturePlan,
         eventsForWeek: [],
+        busyIntervals: [],
         calendarStatus: "fresh",
         dayTotals: {},
         refreshedAt: null,
@@ -668,7 +669,10 @@ describe("Calendar status notices", () => {
 describe("WeekOverviewPage", () => {
     it("starts on the current week", () => {
         const current = weekStartKey(new Date());
-        pageHarness.views[current] = view();
+        pageHarness.views[current] = view({
+            now: new Date(),
+            plan: planFor({}, { horizonWeekStartKey: current }),
+        });
         render(<WeekOverviewPage />);
 
         expect(screen.getByText(`Week of ${weekdayLabel(current)}`)).toBeInTheDocument();
@@ -678,11 +682,53 @@ describe("WeekOverviewPage", () => {
     it("uses the viewedWeekStartKey prop only as the initial week", () => {
         const initial = dateKey(nextWeekStart(weekStartKey(new Date())));
         pageHarness.views[initial] = view({
+            now: new Date(),
             plan: planFor({}, { horizonWeekStartKey: initial }),
         });
         render(<WeekOverviewPage viewedWeekStartKey={initial} />);
 
         expect(screen.getByText(`Week of ${weekdayLabel(initial)}`)).toBeInTheDocument();
         expect(pageHarness.calls[pageHarness.calls.length - 1]).toBe(initial);
+    });
+
+    it("pulls the viewed week back to the horizon when replanning shortens it", () => {
+        const horizon = "2026-12-14";
+        const beyond = "2026-12-21";
+        const shortened = view({ now: at(9, 10), plan: planFor({}, { horizonWeekStartKey: horizon }) });
+        pageHarness.views[beyond] = shortened;
+        pageHarness.views[horizon] = shortened;
+        render(<WeekOverviewPage viewedWeekStartKey={beyond} />);
+
+        expect(screen.getByText(`Week of ${weekdayLabel(horizon)}`)).toBeInTheDocument();
+        expect(pageHarness.calls[pageHarness.calls.length - 1]).toBe(horizon);
+        expect(screen.getByRole("button", { name: "Next week" })).toBeDisabled();
+    });
+
+    it("moves the viewed week forward to the current week after the Monday rollover", () => {
+        const nextMonday = "2026-12-14";
+        // The clock has rolled over to next Monday while last week was on screen.
+        const rolledOver = view({ now: at(14, 0, 1), plan: planFor({}, { horizonWeekStartKey: "2026-12-21" }) });
+        pageHarness.views[MON] = rolledOver;
+        pageHarness.views[nextMonday] = rolledOver;
+        render(<WeekOverviewPage viewedWeekStartKey={MON} />);
+
+        expect(screen.getByText(`Week of ${weekdayLabel(nextMonday)}`)).toBeInTheDocument();
+        expect(pageHarness.calls[pageHarness.calls.length - 1]).toBe(nextMonday);
+        expect(screen.getByRole("button", { name: "Previous week" })).toBeDisabled();
+    });
+
+    it("passes the plan's Busy time to the agenda's Free rows", () => {
+        const current = MON;
+        pageHarness.views[current] = view({
+            now: at(7, 8),
+            plan: planFor({}, { horizonWeekStartKey: current }),
+            // Busy time with no matching event in the list.
+            busyIntervals: [{ start: at(8, 9).toISOString(), end: at(8, 17).toISOString() }],
+            dayTotals: {},
+        });
+        render(<WeekOverviewPage viewedWeekStartKey={current} />);
+
+        const tuesday = screen.getAllByRole("region")[1];
+        expect(within(tuesday).queryByText(/^Free/)).not.toBeInTheDocument();
     });
 });

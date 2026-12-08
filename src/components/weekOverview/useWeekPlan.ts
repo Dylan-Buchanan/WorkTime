@@ -1,12 +1,12 @@
 import { useEffect, useMemo, useState } from "react";
 import type { GoogleCalendarDataAccess, GoogleCalendarEvent, GoogleCalendarTaskLink } from "../../lib/data/GoogleCalendarDataAccess";
 import { CALENDAR_STALE_MS, useCalendarAutoRefresh, useCalendarRanges } from "../../state/CalendarBusyContext";
-import { weekStartKey } from "../../lib/calendar/calendarWeek";
+import { nextWeekStart, weekStartDate, weekStartKey } from "../../lib/calendar/calendarWeek";
 import { buildWeekPlan } from "../../lib/engine/weekPlan";
 import type { WeekPlan, WeekPlanActiveWork, WeekPlanSettings } from "../../lib/engine/weekPlan";
 import { buildPetSchedule, projectScheduleItemBlocks } from "../../lib/pets";
 import type { ScheduleItemBlock } from "../../lib/pets";
-import type { PetActivityType } from "../../state/types";
+import type { PetActivityType, PetScheduleItem } from "../../state/types";
 import { usePM } from "../../state/ProjectManagerContext";
 import { useAppState } from "../../state/AppStateContext";
 import { useOptionalPets } from "../../state/PetContext";
@@ -23,17 +23,19 @@ import {
 
 export interface WeekPlanView {
     plan: WeekPlan;
-    /** Events of the viewed week, without events pushed for a Task. */
+    /** Events of the viewed week, including events pushed for a Task. */
     eventsForWeek: GoogleCalendarEvent[];
+    /** The Busy time the plan was built from. */
+    busyIntervals: { start: string | Date; end: string | Date }[];
     calendarStatus: "fresh" | "stale" | "missing" | "not-connected";
     dayTotals: Record<string, { workPeriods: number; freeMinutes: number }>;
     refreshedAt: string | null;
-    /** The minute clock value the plan was built from. */
+    /** The clock value the plan was built from: read each minute and on data changes. */
     now: Date;
     settings: WeekPlanSettings;
     /** Full Schedule item blocks, including the item and label the agenda needs. */
     scheduleItemBlocks: ScheduleItemBlock[];
-    /** Duration-less Schedule items due today, as agenda markers. */
+    /** Duration-less Schedule item occurrences in the viewed week, as agenda markers. */
     scheduleItemMarkers: { itemId: string; label: string; activityType: PetActivityType; start: Date }[];
     activeWork?: WeekPlanActiveWork;
 }
@@ -41,14 +43,14 @@ export interface WeekPlanView {
 export interface UseWeekPlanOptions {
     /** Loads all Google Calendar task links; omit for no pins. */
     taskLinks?: Pick<GoogleCalendarDataAccess, "loadTaskLinks">;
-    /** Test clock; defaults to the real clock, re-read every minute. */
+    /** Test clock; defaults to the real clock, re-read every minute and when plan data changes. */
     now?: Date;
 }
 
 const MINUTE_MS = 60_000;
 
-/** The current moment, refreshed once a minute so a live plan moves with time. */
-function useMinuteClock(fixed?: Date): Date {
+/** A counter that moves once a minute while the page is visible, so a live plan moves with time. */
+function useMinuteTick(): number {
     const [minute, setMinute] = useState(0);
     useEffect(() => {
         const isVisible = () => typeof document === "undefined" || document.visibilityState === "visible";
@@ -64,8 +66,11 @@ function useMinuteClock(fixed?: Date): Date {
             if (typeof document !== "undefined") document.removeEventListener("visibilitychange", tick);
         };
     }, []);
-    return useMemo(() => (fixed ? new Date(fixed) : new Date()), [fixed, minute]);
+    return minute;
 }
+
+/** A duration-less Schedule item stands in as a one-minute item to find its occurrence starts. */
+const MARKER_PROBE_MINUTES = 1;
 
 function useTaskLinks(source: Pick<GoogleCalendarDataAccess, "loadTaskLinks"> | undefined): GoogleCalendarTaskLink[] {
     const [links, setLinks] = useState<GoogleCalendarTaskLink[]>([]);
@@ -100,8 +105,8 @@ function useTaskLinks(source: Pick<GoogleCalendarDataAccess, "loadTaskLinks"> | 
  * plan for the selected week.
  */
 export function useWeekPlan(viewedWeekStartKey: string, options?: UseWeekPlanOptions): WeekPlanView {
-    const now = useMinuteClock(options?.now);
-    const nowMs = now.getTime();
+    const minute = useMinuteTick();
+    const fixedNow = options?.now;
     const { state: pmState } = usePM();
     const app = useAppState();
     const settings = app.state?.settings;
@@ -126,6 +131,19 @@ export function useWeekPlan(viewedWeekStartKey: string, options?: UseWeekPlanOpt
         () => (petActivity ? Object.values(petActivity.state.records) : []),
         [petActivity],
     );
+
+    // The clock is read again whenever data the plan depends on changes, so an
+    // Activity record or timer change is never judged against a stale minute.
+    const now = useMemo(() => {
+        void minute;
+        void pmState.tasks;
+        void timer;
+        void scheduleItems;
+        void naps;
+        void activityRecords;
+        return fixedNow ? new Date(fixedNow) : new Date();
+    }, [fixedNow, minute, pmState.tasks, timer, scheduleItems, naps, activityRecords]);
+    const nowMs = now.getTime();
 
     const planSettings = useMemo(() => ({
         workMinutes: settings?.work_minutes ?? 25,
@@ -195,6 +213,13 @@ export function useWeekPlan(viewedWeekStartKey: string, options?: UseWeekPlanOpt
 
     const scheduleItemMarkers = useMemo(() => {
         if (!pets) return [];
+        const markerIds = new Set(scheduleItems
+            .filter((item) => item.durationMinutes === undefined)
+            .map((item) => item.id));
+        if (markerIds.size === 0) return [];
+        const viewedStartMs = weekStartDate(viewedWeekStartKey).getTime();
+        const viewedEnd = nextWeekStart(viewedWeekStartKey);
+        const inViewedWeek = (start: Date) => start.getTime() >= viewedStartMs && start.getTime() < viewedEnd.getTime();
         const schedule = buildPetSchedule({
             now: new Date(nowMs),
             scheduleItems,
@@ -204,20 +229,45 @@ export function useWeekPlan(viewedWeekStartKey: string, options?: UseWeekPlanOpt
             startOfDay: planSettings.startOfDay,
             endOfDay: planSettings.endOfDay,
         });
-        const itemById = new Map(scheduleItems.map((item) => [item.id, item]));
-        // Only today carries markers: later days have no marker logic, like the block projection.
-        return schedule.entries
-            .filter((entry) => {
-                const item = itemById.get(entry.itemId);
-                return !entry.paused && item !== undefined && item.durationMinutes === undefined;
-            })
+        // Today's markers come from the Pet page schedule, so naps and Activity
+        // records shift them the same way.
+        const today = schedule.entries
+            .filter((entry) => !entry.paused && markerIds.has(entry.itemId))
             .map((entry) => ({
                 itemId: entry.itemId,
                 label: entry.label,
                 activityType: entry.activityType,
                 start: entry.start,
             }));
-    }, [pets, nowMs, scheduleItems, activityRecords, naps, busyIntervals, planSettings.startOfDay, planSettings.endOfDay]);
+
+        // Later days use the block projection's recurrence: each duration-less
+        // item is probed as a one-minute item and only its start is kept.
+        const laterDaysFrom = schedule.dayEnd.getTime();
+        const later = viewedEnd.getTime() <= laterDaysFrom
+            ? []
+            : projectScheduleItemBlocks({
+                now: new Date(nowMs),
+                scheduleItems: scheduleItems.map((item): PetScheduleItem => (
+                    markerIds.has(item.id) ? { ...item, durationMinutes: MARKER_PROBE_MINUTES } : item
+                )),
+                activityRecords,
+                naps,
+                busyIntervals,
+                startOfDay: planSettings.startOfDay,
+                endOfDay: planSettings.endOfDay,
+                rangeStart: new Date(Math.max(nowMs, viewedStartMs)),
+                rangeEnd: viewedEnd,
+            })
+                .filter((block) => markerIds.has(block.itemId) && block.start.getTime() >= laterDaysFrom)
+                .map((block) => ({
+                    itemId: block.itemId,
+                    label: block.label,
+                    activityType: block.activityType,
+                    start: block.start,
+                }));
+
+        return [...today, ...later].filter((marker) => inViewedWeek(marker.start));
+    }, [pets, nowMs, viewedWeekStartKey, scheduleItems, activityRecords, naps, busyIntervals, planSettings.startOfDay, planSettings.endOfDay]);
 
     const pins = useMemo(() => taskLinksToPins(links), [links]);
 
@@ -258,7 +308,8 @@ export function useWeekPlan(viewedWeekStartKey: string, options?: UseWeekPlanOpt
     }, [plan.horizonWeekStartKey, horizonWeekStartKey]);
 
     const eventsForWeek = useMemo(
-        () => (notConnected ? [] : (eventsRead.data?.events ?? []).filter((event) => !event.taskId)),
+        // Events pushed for a Task stay: the agenda hides one only behind its pinned Work block.
+        () => (notConnected ? [] : (eventsRead.data?.events ?? [])),
         [eventsRead, notConnected],
     );
 
@@ -281,6 +332,7 @@ export function useWeekPlan(viewedWeekStartKey: string, options?: UseWeekPlanOpt
     return {
         plan,
         eventsForWeek,
+        busyIntervals,
         calendarStatus: calendar.calendarStatus,
         dayTotals,
         refreshedAt: calendar.refreshedAt,

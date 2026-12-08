@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { GoogleCalendarEvent } from "./data/GoogleCalendarDataAccess";
 import type { PlannedBlock, WeekPlan } from "./engine/weekPlan";
+import { computeDayTotals } from "../components/weekOverview/weekPlanView";
 import { buildWeekAgenda } from "./weekAgenda";
 import type { AgendaDay, AgendaEntry, BuildWeekAgendaInput } from "./weekAgenda";
 
@@ -29,12 +30,18 @@ function event(id: string, title: string, start: Date, end: Date, overrides: Par
     return { id, title, start: start.toISOString(), end: end.toISOString(), allDay: false, ...overrides };
 }
 
+/** Busy time for the timed events, as the calendar would report it. */
+function busyOf(events: readonly GoogleCalendarEvent[]): { start: string; end: string }[] {
+    return events.filter((item) => !item.allDay).map((item) => ({ start: item.start, end: item.end }));
+}
+
 function build(overrides: Partial<BuildWeekAgendaInput> = {}): AgendaDay[] {
     return buildWeekAgenda({
         weekStartKey: MON,
         now: at(7, 8),
         plan: planWith({}),
         events: [],
+        busyIntervals: busyOf(overrides.events ?? []),
         scheduleItemBlocks: [],
         scheduleItemMarkers: [],
         workMinutes: 25,
@@ -269,7 +276,7 @@ describe("buildWeekAgenda", () => {
         expect(entriesOf(day(later, TUE)).every((entry) => entry.past === false)).toBe(true);
     });
 
-    it("keeps all-day events out of items and drops events pushed for a Task", () => {
+    it("keeps all-day events out of items and drops an event pushed for a Task its pinned Work block shows", () => {
         const allDay: GoogleCalendarEvent = {
             id: "holiday",
             title: "Holiday",
@@ -279,11 +286,14 @@ describe("buildWeekAgenda", () => {
         };
         const pushed = event("focus", "Focus", at(8, 9), at(8, 9, 25), { taskId: "a" });
         const plain = event("standup", "Standup", at(8, 10), at(8, 11));
-        const days = build({ events: [allDay, pushed, plain] });
+        const days = build({
+            events: [allDay, pushed, plain],
+            plan: planWith({ [TUE]: [block("a", "work", at(8, 9), at(8, 9, 25), { pinned: true })] }),
+        });
 
         expect(day(days, TUE).allDayEvents).toEqual([allDay]);
         expect(days.flatMap((agendaDay) => agendaDay.allDayEvents)).toEqual([allDay]);
-        expect(entriesOn(days, TUE, "event").map((entry) => entry.id)).toEqual(["event:standup"]);
+        expect(entriesOn(days, TUE, "event").map((entry) => entry.id)).toEqual([`event:standup:${TUE}`]);
     });
 
     it("is stable for the same input", () => {
@@ -301,6 +311,10 @@ describe("buildWeekAgenda", () => {
                 event("meeting", "Meeting", at(7, 10, 30), at(7, 11)),
                 event("meeting-2", "Meeting 2", at(7, 10, 45), at(7, 11, 15)),
             ],
+            busyIntervals: [
+                { start: at(7, 10, 30), end: at(7, 11) },
+                { start: at(7, 10, 45), end: at(7, 11, 15) },
+            ],
             scheduleItemBlocks: [
                 { itemId: "feed", activityType: "feeding", label: "Feed", start: at(7, 12), end: at(7, 12, 10) },
             ],
@@ -314,5 +328,182 @@ describe("buildWeekAgenda", () => {
         };
 
         expect(buildWeekAgenda(input)).toEqual(buildWeekAgenda(input));
+    });
+
+    describe("timed entries across midnight and Busy time", () => {
+        it("shows an overnight meeting on each day it touches, with a per-day id", () => {
+            const overnight = event("late", "Late call", at(7, 22), at(8, 10));
+            const days = build({ events: [overnight] });
+
+            expect(entriesOn(days, MON, "event")).toEqual([
+                expect.objectContaining({ id: `event:late:${MON}`, start: at(7, 22), end: at(8, 0) }),
+            ]);
+            expect(entriesOn(days, TUE, "event")).toEqual([
+                expect.objectContaining({ id: `event:late:${TUE}`, start: at(8, 0), end: at(8, 10) }),
+            ]);
+        });
+
+        it("shows no Free row inside the overnight meeting the next morning", () => {
+            const days = build({ events: [event("late", "Late call", at(7, 22), at(8, 10))] });
+
+            const free = entriesOn(days, TUE, "free");
+            expect(free.some((entry) => entry.start.getTime() < at(8, 10).getTime())).toBe(false);
+            expect(free).toEqual([expect.objectContaining({ start: at(8, 10), end: at(8, 17), minutes: 420 })]);
+        });
+
+        it("takes Free rows from Busy time even when the event list leaves an event out", () => {
+            const days = build({
+                events: [],
+                busyIntervals: [{ start: at(8, 13).toISOString(), end: at(8, 14).toISOString() }],
+            });
+
+            expect(entriesOn(days, TUE, "free")).toEqual([
+                expect.objectContaining({ start: at(8, 9), end: at(8, 13) }),
+                expect.objectContaining({ start: at(8, 14), end: at(8, 17) }),
+            ]);
+        });
+
+        it("splits a Schedule item block at local midnight", () => {
+            const days = build({
+                scheduleItemBlocks: [
+                    { itemId: "night", activityType: "potty", label: "Night out", start: at(7, 23, 50), end: at(8, 0, 20) },
+                ],
+            });
+
+            expect(entriesOn(days, MON, "schedule")).toEqual([
+                expect.objectContaining({ start: at(7, 23, 50), end: at(8, 0) }),
+            ]);
+            expect(entriesOn(days, TUE, "schedule")).toEqual([
+                expect.objectContaining({ start: at(8, 0), end: at(8, 0, 20) }),
+            ]);
+            const ids = [...entriesOn(days, MON, "schedule"), ...entriesOn(days, TUE, "schedule")].map((entry) => entry.id);
+            expect(new Set(ids).size).toBe(2);
+        });
+
+        it("clips an overnight meeting at real midnight on the fall-back day in America/New_York", () => {
+            const previousTZ = process.env.TZ;
+            process.env.TZ = "America/New_York";
+            try {
+                // 2026-11-01 is a Sunday with 25 hours.
+                const sat = new Date(2026, 9, 31, 22);
+                const sunEnd = new Date(2026, 10, 1, 10);
+                const days = buildWeekAgenda({
+                    weekStartKey: "2026-10-26",
+                    now: new Date(2026, 9, 26, 8),
+                    plan: planWith({}),
+                    events: [event("late", "Late call", sat, sunEnd)],
+                    busyIntervals: [{ start: sat, end: sunEnd }],
+                    scheduleItemBlocks: [],
+                    scheduleItemMarkers: [],
+                    workMinutes: 25,
+                    startOfDay: "09:00",
+                    endOfDay: "17:00",
+                });
+
+                expect(entriesOn(days, "2026-10-31", "event")).toEqual([
+                    expect.objectContaining({ start: sat, end: new Date(2026, 10, 1, 0) }),
+                ]);
+                expect(entriesOn(days, "2026-11-01", "event")).toEqual([
+                    expect.objectContaining({ id: "event:late:2026-11-01", start: new Date(2026, 10, 1, 0), end: sunEnd }),
+                ]);
+                expect(entriesOn(days, "2026-11-01", "free")).toEqual([
+                    expect.objectContaining({ start: sunEnd, end: new Date(2026, 10, 1, 17), minutes: 420 }),
+                ]);
+            } finally {
+                if (previousTZ === undefined) delete process.env.TZ;
+                else process.env.TZ = previousTZ;
+            }
+        });
+
+        it("counts Free minutes that equal the day totals for the same inputs", () => {
+            const now = at(7, 8);
+            const plan = planWith({
+                [TUE]: [
+                    block("a", "work", at(8, 11), at(8, 11, 25)),
+                    // A reserved break before a different item still takes time.
+                    block("a", "break", at(8, 11, 25), at(8, 11, 30)),
+                ],
+            });
+            const busyIntervals = [
+                { start: at(7, 22).toISOString(), end: at(8, 10).toISOString() },
+                // Busy time with no matching event in the list.
+                { start: at(8, 13).toISOString(), end: at(8, 14).toISOString() },
+                { start: at(9, 12).toISOString(), end: at(9, 13).toISOString() },
+            ];
+            const scheduleItemBlocks = [
+                { itemId: "walk", activityType: "playtime" as const, label: "Walk", start: at(8, 15), end: at(8, 15, 30) },
+            ];
+            const activeWork = { taskId: "x", start: at(7, 9), end: at(7, 9, 25) };
+            for (const endOfDay of ["17:00", "00:00"]) {
+                const days = buildWeekAgenda({
+                    weekStartKey: MON,
+                    now,
+                    plan,
+                    events: [event("late", "Late call", at(7, 22), at(8, 10))],
+                    busyIntervals,
+                    scheduleItemBlocks,
+                    scheduleItemMarkers: [],
+                    activeWork,
+                    workMinutes: 25,
+                    startOfDay: "09:00",
+                    endOfDay,
+                });
+                const totals = computeDayTotals({
+                    plan,
+                    weekStartKey: MON,
+                    now,
+                    startOfDay: "09:00",
+                    endOfDay,
+                    workMinutes: 25,
+                    anchors: [...busyIntervals, ...scheduleItemBlocks, activeWork],
+                });
+
+                for (const agendaDay of days) {
+                    const freeMinutes = entriesOf(agendaDay)
+                        .reduce((total, entry) => total + (entry.kind === "free" ? entry.minutes : 0), 0);
+                    expect({ day: agendaDay.dateKey, endOfDay, freeMinutes })
+                        .toEqual({ day: agendaDay.dateKey, endOfDay, freeMinutes: totals[agendaDay.dateKey].freeMinutes });
+                }
+            }
+        });
+    });
+
+    describe("multi-day all-day events", () => {
+        it("shows a chip on every viewed date from the start up to the exclusive end", () => {
+            const trip: GoogleCalendarEvent = { id: "trip", title: "Trip", start: "2026-12-08", end: "2026-12-11", allDay: true };
+            const days = build({ events: [trip] });
+
+            expect(days.filter((agendaDay) => agendaDay.allDayEvents.includes(trip)).map((agendaDay) => agendaDay.dateKey))
+                .toEqual(["2026-12-08", "2026-12-09", "2026-12-10"]);
+        });
+
+        it("shows a chip for an all-day event that started before the viewed week", () => {
+            const leave: GoogleCalendarEvent = { id: "leave", title: "Leave", start: "2026-12-03", end: "2026-12-09", allDay: true };
+            const days = build({ events: [leave] });
+
+            expect(days.filter((agendaDay) => agendaDay.allDayEvents.includes(leave)).map((agendaDay) => agendaDay.dateKey))
+                .toEqual([MON, TUE]);
+        });
+    });
+
+    describe("events pushed for a Task", () => {
+        it("shows a pushed event as a neutral event when no pinned Work block of its Task overlaps it", () => {
+            const pushed = event("focus", "Focus", at(8, 9), at(8, 9, 25), { taskId: "a" });
+            const days = build({ events: [pushed] });
+
+            expect(entriesOn(days, TUE, "event")).toEqual([
+                expect.objectContaining({ id: `event:focus:${TUE}`, title: "Focus", start: at(8, 9), end: at(8, 9, 25) }),
+            ]);
+        });
+
+        it("still shows a pushed event when only another Task's pinned Work block overlaps it", () => {
+            const pushed = event("focus", "Focus", at(8, 9), at(8, 9, 25), { taskId: "a" });
+            const days = build({
+                events: [pushed],
+                plan: planWith({ [TUE]: [block("b", "work", at(8, 9), at(8, 9, 25), { pinned: true })] }),
+            });
+
+            expect(entriesOn(days, TUE, "event")).toHaveLength(1);
+        });
     });
 });
