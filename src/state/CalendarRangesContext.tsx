@@ -76,7 +76,12 @@ interface BusyEntry {
     /** Set only on an entry that records a failure; such entries carry no data. */
     error: unknown | null;
     lastAttemptAt: number;
-    /** Fetch sequence that produced this entry; 0 for entries loaded from storage. */
+    /**
+     * Request order of the fetch that produced this entry; higher is newer.
+     * Positive for this session's fetches, numbered as each request starts.
+     * Negative for entries loaded from storage, numbered by storage position
+     * (see `recordBusySuccess`), so every loaded entry ranks below this session.
+     */
     sequence: number;
     dataByRange: Map<string, CalendarBusyData>;
 }
@@ -166,6 +171,17 @@ function subtractRanges(
     return segments;
 }
 
+/** Disjoint ranges in start order, joining ranges that overlap or touch. */
+function mergeRanges(ranges: ReadonlyArray<{ start: number; end: number }>): { start: number; end: number }[] {
+    const merged: { start: number; end: number }[] = [];
+    for (const range of ranges.slice().sort((left, right) => left.start - right.start)) {
+        const last = merged[merged.length - 1];
+        if (last && range.start <= last.end) last.end = Math.max(last.end, range.end);
+        else merged.push({ ...range });
+    }
+    return merged;
+}
+
 function clipBusyRead(read: CalendarRead<CalendarBusyData>, startMs: number, endMs: number): CalendarRead<CalendarBusyData> {
     if (!read.data) return { ...read, status: "fresh" };
     return {
@@ -242,10 +258,10 @@ export function createRangeStore(options: { dataAccess?: CalendarDataAccess; own
 
     if (ownerId) {
         const cached = readCalendarCache(ownerId);
-        for (const range of cached.busy) {
+        cached.busy.forEach((range, index) => {
             const start = Date.parse(range.start);
             const end = Date.parse(range.end);
-            if (!Number.isFinite(start) || !Number.isFinite(end)) continue;
+            if (!Number.isFinite(start) || !Number.isFinite(end)) return;
             const fetchedAt = Date.parse(range.refreshedAt);
             busyEntries.push({
                 start,
@@ -255,10 +271,10 @@ export function createRangeStore(options: { dataAccess?: CalendarDataAccess; own
                 fetchedAt: Number.isFinite(fetchedAt) ? fetchedAt : 0,
                 error: null,
                 lastAttemptAt: 0,
-                sequence: 0,
+                sequence: index - cached.busy.length,
                 dataByRange: new Map(),
             });
-        }
+        });
         for (const week of cached.events) {
             const fetchedAt = Date.parse(week.fetchedAt);
             eventEntries.set(week.weekStartKey, {
@@ -272,16 +288,20 @@ export function createRangeStore(options: { dataAccess?: CalendarDataAccess; own
         }
     }
 
+    /**
+     * Newest request first. Request order, not response arrival, decides which
+     * slice wins where slices overlap: an older request that answers late must
+     * not restore Busy time a newer request already cleared.
+     */
+    function newestFirst(entries: ReadonlyArray<BusyEntry>): BusyEntry[] {
+        return entries.slice().sort((left, right) => right.sequence - left.sequence
+            || (left.end - left.start) - (right.end - right.start));
+    }
+
+    /** The newest cached slice with data that covers the whole request. */
     function findBusyEntry(startMs: number, endMs: number): BusyEntry | undefined {
-        let best: BusyEntry | undefined;
-        for (const entry of busyEntries) {
-            if (entry.refreshedAt === null) continue;
-            if (entry.start > startMs || entry.end < endMs) continue;
-            if (!best || entry.fetchedAt > best.fetchedAt || (entry.fetchedAt === best.fetchedAt && entry.end - entry.start < best.end - best.start)) {
-                best = entry;
-            }
-        }
-        return best;
+        return newestFirst(busyEntries.filter((entry) =>
+            entry.refreshedAt !== null && entry.start <= startMs && entry.end >= endMs))[0];
     }
 
     function busyDataFor(entry: BusyEntry, startMs: number, endMs: number): CalendarBusyData {
@@ -319,11 +339,7 @@ export function createRangeStore(options: { dataAccess?: CalendarDataAccess; own
      * the gaps stay uncovered for the caller to fetch.
      */
     function readBusyFromCache(startMs: number, endMs: number): CalendarRead<CalendarBusyData> {
-        const candidates = dataBusyEntries(startMs, endMs)
-            .slice()
-            .sort((left, right) => right.fetchedAt - left.fetchedAt
-                || right.sequence - left.sequence
-                || (left.end - left.start) - (right.end - right.start));
+        const candidates = newestFirst(dataBusyEntries(startMs, endMs));
         if (candidates.length === 0) {
             return { data: null, refreshedAt: null, status: "missing", error: failureEntryError(startMs, endMs) };
         }
@@ -385,6 +401,19 @@ export function createRangeStore(options: { dataAccess?: CalendarDataAccess; own
         return { data: { intervals, sources }, refreshedAt, status, error };
     }
 
+    /**
+     * Records a successful response only over the parts no newer request's
+     * success already covers, and returns those parts with their Busy time.
+     *
+     * Storage keeps no request sequence, only the order ranges were written
+     * (`writeBusyRange` appends, and a rewrite of the same range moves it to
+     * the end). Cutting a late, older response down to the parts newer
+     * successes leave open means two stored ranges overlap only when the
+     * later-written one came from the newer request. A reload can then rank
+     * stored ranges by storage position and still agree with request order.
+     * This holds within one Surface's store; it does not order writes from
+     * another store sharing the same storage.
+     */
     function recordBusySuccess(
         startMs: number,
         endMs: number,
@@ -393,24 +422,38 @@ export function createRangeStore(options: { dataAccess?: CalendarDataAccess; own
         refreshedAt: string,
         fetchedAt: number,
         sequence: number,
-    ): void {
-        const index = busyEntries.findIndex((entry) =>
-            entry.refreshedAt !== null && entry.start === startMs && entry.end === endMs);
-        const entry: BusyEntry = {
-            start: startMs,
-            end: endMs,
-            data: { intervals, sources },
-            refreshedAt,
-            fetchedAt,
-            error: null,
-            lastAttemptAt: 0,
-            sequence,
-            dataByRange: new Map(),
-        };
-        if (index >= 0) busyEntries[index] = entry;
-        else busyEntries.push(entry);
+    ): { start: number; end: number; intervals: { start: string; end: string }[] }[] {
+        const newerSuccesses = busyEntries
+            .filter((entry) => entry.refreshedAt !== null && entry.sequence > sequence)
+            .map((entry) => ({ start: entry.start, end: entry.end }));
+        const pieces = subtractRanges([{ start: startMs, end: endMs }], newerSuccesses);
+        const whole = pieces.length === 1 && pieces[0].start === startMs && pieces[0].end === endMs;
+        const recorded = pieces.map((piece) => ({
+            ...piece,
+            // A cut piece holds only the Busy time inside it, so it never claims
+            // time a newer slice answers for.
+            intervals: whole ? intervals : clipped(intervals, piece.start, piece.end),
+        }));
+        for (const piece of recorded) {
+            const index = busyEntries.findIndex((entry) =>
+                entry.refreshedAt !== null && entry.start === piece.start && entry.end === piece.end);
+            const entry: BusyEntry = {
+                start: piece.start,
+                end: piece.end,
+                data: { intervals: piece.intervals, sources },
+                refreshedAt,
+                fetchedAt,
+                error: null,
+                lastAttemptAt: 0,
+                sequence,
+                dataByRange: new Map(),
+            };
+            if (index >= 0) busyEntries[index] = entry;
+            else busyEntries.push(entry);
+        }
         // This refresh supersedes the failures of requests that started before it.
         trimFailures({ start: startMs, end: endMs }, (failure) => failure.sequence < sequence);
+        return recorded;
     }
 
     /** Cuts `range` out of the failure entries `matches` selects, dropping any left empty. */
@@ -505,19 +548,26 @@ export function createRangeStore(options: { dataAccess?: CalendarDataAccess; own
             const fetchedAt = Date.now();
             const sources = result.sources ?? [];
             if (mayRecord()) {
-                recordBusySuccess(startMs, endMs, result.intervals, sources, result.refreshedAt, fetchedAt, sequence);
+                const recorded = recordBusySuccess(startMs, endMs, result.intervals, sources, result.refreshedAt, fetchedAt, sequence);
                 if (ownerId) {
-                    writeBusyRange(ownerId, {
-                        start: new Date(startMs).toISOString(),
-                        end: new Date(endMs).toISOString(),
-                        intervals: result.intervals.map((interval) => ({ start: interval.start, end: interval.end })),
-                        refreshedAt: result.refreshedAt,
-                    }, new Date(fetchedAt));
+                    for (const piece of recorded) {
+                        writeBusyRange(ownerId, {
+                            start: new Date(piece.start).toISOString(),
+                            end: new Date(piece.end).toISOString(),
+                            intervals: piece.intervals.map((interval) => ({ start: interval.start, end: interval.end })),
+                            refreshedAt: result.refreshedAt,
+                        }, new Date(fetchedAt));
+                    }
                 }
                 emit();
+                // When newer slices answered for part of the range, the caller
+                // gets their Busy time there, as every later read will.
                 const entry = findBusyEntry(startMs, endMs);
+                const data = entry?.sequence === sequence
+                    ? busyDataFor(entry, startMs, endMs)
+                    : readBusyFromCache(startMs, endMs).data;
                 return {
-                    data: entry ? busyDataFor(entry, startMs, endMs) : { intervals: result.intervals, sources },
+                    data: data ?? { intervals: result.intervals, sources },
                     refreshedAt: result.refreshedAt,
                     status: "fresh",
                     error: null,
@@ -559,40 +609,33 @@ export function createRangeStore(options: { dataAccess?: CalendarDataAccess; own
         return promise;
     }
 
+    /**
+     * Refreshes in the background what a read needs: the uncovered parts when
+     * there are any, otherwise the parts a stale slice still answers for. Time
+     * a newer slice shadows never triggers a fetch for the older slice. The
+     * wanted parts are merged into disjoint segments, and each is fetched
+     * around the requests in flight at the moment it starts, so one refresh
+     * never starts overlapping requests.
+     */
     function queueBusyRefresh(startMs: number, endMs: number): void {
         const now = Date.now();
-        const dataEntries = dataBusyEntries(startMs, endMs);
-        const flights = busyFlights.map((flight) => ({ start: flight.start, end: flight.end }));
-        // Fetches the parts of a range no in-flight request covers and no
-        // recent failure throttles.
-        const fetchAround = (range: { start: number; end: number }) => {
-            for (const segment of subtractRanges([range], flights)) {
-                if (recentlyFailed(segment, now)) continue;
-                void beginBusyFlight(segment.start, segment.end).catch(() => undefined);
+        const covered: { start: number; end: number }[] = [];
+        const stale: { start: number; end: number }[] = [];
+        for (const entry of newestFirst(dataBusyEntries(startMs, endMs))) {
+            const contribution = subtractRanges(
+                [{ start: Math.max(entry.start, startMs), end: Math.min(entry.end, endMs) }],
+                covered,
+            );
+            covered.push(...contribution);
+            if (!isFresh(entry.fetchedAt, now)) stale.push(...contribution);
+        }
+        const uncovered = subtractRanges([{ start: startMs, end: endMs }], covered);
+        for (const segment of mergeRanges(uncovered.length > 0 ? uncovered : stale)) {
+            const flights = busyFlights.map((flight) => ({ start: flight.start, end: flight.end }));
+            for (const piece of subtractRanges([segment], flights)) {
+                if (recentlyFailed(piece, now)) continue;
+                void beginBusyFlight(piece.start, piece.end).catch(() => undefined);
             }
-        };
-        // Reuse every covered slice; fetch only what cached entries and
-        // in-flight requests leave uncovered.
-        const uncovered = subtractRanges(
-            [{ start: startMs, end: endMs }],
-            dataEntries.map((entry) => ({ start: entry.start, end: entry.end })),
-        );
-        if (uncovered.length > 0) {
-            for (const segment of uncovered) fetchAround(segment);
-            return;
-        }
-
-        const entry = findBusyEntry(startMs, endMs);
-        if (entry) {
-            if (!isFresh(entry.fetchedAt, now)) fetchAround({ start: startMs, end: endMs });
-            return;
-        }
-
-        // Adjacent cached slices cover the whole request without one entry
-        // covering it: refresh only the stale slices, not the whole request.
-        for (const slice of dataEntries) {
-            if (isFresh(slice.fetchedAt, now)) continue;
-            fetchAround({ start: Math.max(slice.start, startMs), end: Math.min(slice.end, endMs) });
         }
     }
 
