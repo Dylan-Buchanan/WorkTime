@@ -58,7 +58,7 @@ export interface WeekPlan {
 }
 
 const MINUTE_MS = 60_000;
-const PLAN_START_STEP_MINUTES = 5;
+const PLAN_START_STEP_MS = 5 * MINUTE_MS;
 const MIN_PIECE_MS = 10 * MINUTE_MS;
 /** The current week plus the 13 weeks after it. */
 const HORIZON_WEEKS = 14;
@@ -124,6 +124,8 @@ interface TaskState {
     lastWorkEnd: number | null;
     /** Work periods that did not fit before the horizon. */
     cutOff: number;
+    /** True when this Task or any effective Prerequisite has Work periods cut off. */
+    blockedByCutOff: boolean;
 }
 
 interface PrerequisiteLoops {
@@ -131,15 +133,13 @@ interface PrerequisiteLoops {
     componentSize: ReadonlyMap<number, number>;
 }
 
+/**
+ * Rounds the instant up to the next 5-minute boundary. Every real time-zone
+ * offset is a multiple of 5 minutes, so this is the next local 5-minute
+ * boundary, and it is never before now, even in a repeated DST hour.
+ */
 function roundUpToPlanStart(now: Date): number {
-    const rounded = new Date(now);
-    rounded.setSeconds(0, 0);
-    // A boundary crossed by seconds or milliseconds rounds to the next step, not back to it.
-    if (now.getSeconds() !== 0 || now.getMilliseconds() !== 0) {
-        rounded.setMinutes(rounded.getMinutes() + 1);
-    }
-    rounded.setMinutes(Math.ceil(rounded.getMinutes() / PLAN_START_STEP_MINUTES) * PLAN_START_STEP_MINUTES);
-    return rounded.getTime();
+    return Math.ceil(now.getTime() / PLAN_START_STEP_MS) * PLAN_START_STEP_MS;
 }
 
 function startOfLocalDay(reference: Date): Date {
@@ -162,11 +162,15 @@ function horizonEndOf(now: Date): Date {
     return addLocalDays(monday, HORIZON_WEEKS * 7);
 }
 
-/** The days from the plan start to the horizon, each seeded with its anchors. */
-function createPlanDays(planStartMs: number, horizonEnd: Date, anchors: readonly { start: Date; end: Date }[]): PlanDay[] {
+/**
+ * The days from today to the horizon, each seeded with its anchors. Today is
+ * included even when the plan start rounds past midnight, so fixed blocks that
+ * start today keep their today pieces.
+ */
+function createPlanDays(now: Date, horizonEnd: Date, anchors: readonly { start: Date; end: Date }[]): PlanDay[] {
     const days: PlanDay[] = [];
     let firstAnchor = 0;
-    for (let date = startOfLocalDay(new Date(planStartMs)); date < horizonEnd; date = addLocalDays(date, 1)) {
+    for (let date = startOfLocalDay(now); date < horizonEnd; date = addLocalDays(date, 1)) {
         const startMs = date.getTime();
         const endMs = addLocalDays(date, 1).getTime();
         while (firstAnchor < anchors.length && anchors[firstAnchor].end.getTime() <= startMs) firstAnchor += 1;
@@ -586,7 +590,7 @@ export function buildWeekPlan(input: WeekPlanInput): WeekPlan {
         new Date(planStartMs),
         horizonEnd,
     );
-    const days = createPlanDays(planStartMs, horizonEnd, anchors);
+    const days = createPlanDays(now, horizonEnd, anchors);
 
     const taskById = new Map(input.tasks.map((task) => [task.id, task]));
     const open = input.tasks.filter((task) => !task.isArchived && task.status !== "Done");
@@ -639,7 +643,7 @@ export function buildWeekPlan(input: WeekPlanInput): WeekPlan {
     const stateOf = (taskId: string): TaskState => {
         let state = placementStates.get(taskId);
         if (!state) {
-            state = { coveredByPins: 0, lastWorkEnd: null, cutOff: 0 };
+            state = { coveredByPins: 0, lastWorkEnd: null, cutOff: 0, blockedByCutOff: false };
             placementStates.set(taskId, state);
         }
         return state;
@@ -709,82 +713,63 @@ export function buildWeekPlan(input: WeekPlanInput): WeekPlan {
     const cutOff: WeekPlan["cutOff"] = [];
     const placedTaskIds = new Set<string>();
 
-    // (b) The running Work period, then (c) its Task's continuation.
-    if (activeWork && runningSpan) {
-        const task = taskById.get(activeWork.taskId);
-        const startMs = runningSpan.start;
-        const endMs = runningSpan.end;
-        const pieces = placeFixedWork(days, activeWork.taskId, startMs, endMs, 0, false);
-        const last = pieces[pieces.length - 1];
-        if (last && task) {
-            const window = allowedWindowFor(task, projects, settings)(last.day);
-            if (window) placeBreak({ day: last.day, window, start: last.start, end: last.end }, activeWork.taskId, 0, settings);
+    const recordPlacement = (task: PMTask, result: PlacementResult): void => {
+        const state = stateOf(task.id);
+        if (result.lastWorkEnd !== null) {
+            state.lastWorkEnd = state.lastWorkEnd === null
+                ? result.lastWorkEnd
+                : Math.max(state.lastWorkEnd, result.lastWorkEnd);
         }
-        const state = stateOf(activeWork.taskId);
-        state.lastWorkEnd = state.lastWorkEnd === null ? endMs : Math.max(state.lastWorkEnd, endMs);
-
-        const placeable = task !== undefined
-            && !task.isArchived
-            && task.status !== "Done"
-            && unplacedReasonOf(task) === null;
-        if (task && placeable) {
-            const total = remainingWorkPeriods(task);
-            const count = Math.max(0, Math.ceil(total - 1 - state.coveredByPins - EPSILON));
-            const continuationFrom = Math.max(endMs, state.lastWorkEnd ?? endMs);
-            const result = placeTask(
-                days,
-                task,
-                allowedWindowFor(task, projects, settings),
-                continuationFrom,
-                1,
-                count,
-                settings,
-            );
-            if (result.lastWorkEnd !== null) {
-                state.lastWorkEnd = state.lastWorkEnd === null
-                    ? result.lastWorkEnd
-                    : Math.max(state.lastWorkEnd, result.lastWorkEnd);
-            }
-            if (result.unplaced > 0) {
-                state.cutOff += result.unplaced;
-                cutOff.push({ taskId: task.id, remainingWorkPeriods: result.unplaced });
-            }
-            placedTaskIds.add(task.id);
+        if (result.unplaced > 0) {
+            state.cutOff += result.unplaced;
+            state.blockedByCutOff = true;
+            cutOff.push({ taskId: task.id, remainingWorkPeriods: result.unplaced });
         }
-    }
+    };
 
-    // (d) The sorted queue, placing each Task's Prerequisites first.
+    const cutOffAll = (task: PMTask, count: number): void => {
+        const state = stateOf(task.id);
+        state.blockedByCutOff = true;
+        state.cutOff += count;
+        if (count > 0) cutOff.push({ taskId: task.id, remainingWorkPeriods: count });
+    };
+
+    const sortedPrerequisitesOf = (task: PMTask): PMTask[] => effectivePrerequisitesOf(task)
+        .slice()
+        .sort((left, right) => (sortedIndex.get(left.id) ?? 0) - (sortedIndex.get(right.id) ?? 0));
+
+    /**
+     * After a Task's Prerequisites are placed: the earliest time its ordinary
+     * Work periods may start, or null when a Prerequisite is blocked by cut-off.
+     */
+    const prerequisiteGate = (prerequisites: readonly PMTask[], floor: number): number | null => {
+        let gate = floor;
+        for (const prerequisite of prerequisites) {
+            const prerequisiteState = stateOf(prerequisite.id);
+            if (prerequisiteState.cutOff > 0 || prerequisiteState.blockedByCutOff) return null;
+            if (prerequisiteState.lastWorkEnd !== null) gate = Math.max(gate, prerequisiteState.lastWorkEnd);
+        }
+        return gate;
+    };
+
+    // The sorted queue places each Task's Prerequisites first.
     const placeInQueue = (task: PMTask): void => {
         if (placedTaskIds.has(task.id) || unplacedReasonOf(task) !== null) return;
-        const prerequisites = effectivePrerequisitesOf(task)
-            .slice()
-            .sort((left, right) => (sortedIndex.get(left.id) ?? 0) - (sortedIndex.get(right.id) ?? 0));
+        const prerequisites = sortedPrerequisitesOf(task);
         for (const prerequisite of prerequisites) placeInQueue(prerequisite);
         if (placedTaskIds.has(task.id)) return;
         placedTaskIds.add(task.id);
 
         const state = stateOf(task.id);
-        let gate = planStartMs;
-        let prerequisiteCutOff = false;
-        for (const prerequisite of prerequisites) {
-            const prerequisiteState = stateOf(prerequisite.id);
-            if (prerequisiteState.cutOff > 0) prerequisiteCutOff = true;
-            if (prerequisiteState.lastWorkEnd !== null) {
-                gate = Math.max(gate, prerequisiteState.lastWorkEnd);
-            }
-        }
-
         const total = remainingWorkPeriods(task);
-        if (prerequisiteCutOff) {
-            const remaining = Math.max(0, Math.ceil(total - state.coveredByPins - EPSILON));
-            state.cutOff += remaining;
-            if (remaining > 0) cutOff.push({ taskId: task.id, remainingWorkPeriods: remaining });
+        const count = Math.max(0, Math.ceil(total - state.coveredByPins - EPSILON));
+        const ownFloor = state.lastWorkEnd === null ? planStartMs : Math.max(planStartMs, state.lastWorkEnd);
+        const from = prerequisiteGate(prerequisites, ownFloor);
+        if (from === null) {
+            cutOffAll(task, count);
             return;
         }
 
-        const ownFloor = state.lastWorkEnd === null ? planStartMs : Math.max(planStartMs, state.lastWorkEnd);
-        const from = Math.max(ownFloor, gate);
-        const count = Math.max(0, Math.ceil(total - state.coveredByPins - EPSILON));
         const result = placeTask(
             days,
             task,
@@ -794,16 +779,58 @@ export function buildWeekPlan(input: WeekPlanInput): WeekPlan {
             count,
             settings,
         );
-        if (result.lastWorkEnd !== null) {
-            state.lastWorkEnd = state.lastWorkEnd === null
-                ? result.lastWorkEnd
-                : Math.max(state.lastWorkEnd, result.lastWorkEnd);
-        }
-        if (result.unplaced > 0) {
-            state.cutOff += result.unplaced;
-            cutOff.push({ taskId: task.id, remainingWorkPeriods: result.unplaced });
-        }
+        recordPlacement(task, result);
     };
+
+    // (b) The running Work period, then (c) its Task's continuation.
+    if (activeWork && runningSpan) {
+        const task = taskById.get(activeWork.taskId);
+        const startMs = runningSpan.start;
+        const endMs = runningSpan.end;
+        const placeable = task !== undefined
+            && !task.isArchived
+            && task.status !== "Done"
+            && unplacedReasonOf(task) === null;
+
+        if (!task || !placeable) {
+            // Time that cannot be credited stays occupied but is not output.
+            for (const piece of splitByLocalDay(startMs, endMs)) {
+                const day = dayContaining(days, piece.start);
+                if (day) occupyFixed(day, { kind: "anchor", start: piece.start, end: piece.end });
+            }
+        } else {
+            placedTaskIds.add(task.id);
+            const pieces = placeFixedWork(days, task.id, startMs, endMs, 0, false);
+            const last = pieces[pieces.length - 1];
+            if (last) {
+                const window = allowedWindowFor(task, projects, settings)(last.day);
+                if (window) placeBreak({ day: last.day, window, start: last.start, end: last.end }, task.id, 0, settings);
+            }
+            const state = stateOf(task.id);
+            state.lastWorkEnd = state.lastWorkEnd === null ? endMs : Math.max(state.lastWorkEnd, endMs);
+
+            const prerequisites = sortedPrerequisitesOf(task);
+            for (const prerequisite of prerequisites) placeInQueue(prerequisite);
+
+            const total = remainingWorkPeriods(task);
+            const count = Math.max(0, Math.ceil(total - 1 - state.coveredByPins - EPSILON));
+            const from = prerequisiteGate(prerequisites, Math.max(endMs, state.lastWorkEnd));
+            if (from === null) {
+                cutOffAll(task, count);
+            } else {
+                const result = placeTask(
+                    days,
+                    task,
+                    allowedWindowFor(task, projects, settings),
+                    from,
+                    1,
+                    count,
+                    settings,
+                );
+                recordPlacement(task, result);
+            }
+        }
+    }
 
     for (const task of sortedOpen) placeInQueue(task);
 
