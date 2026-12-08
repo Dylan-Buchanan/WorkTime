@@ -249,6 +249,35 @@ function occupyFixed(day: PlanDay, entry: Occupancy): void {
     occupy(day, entry);
 }
 
+/** Merges spans into a sorted, non-overlapping run. */
+function mergeSpans(spans: readonly Span[]): Span[] {
+    const sorted = spans
+        .slice()
+        .sort((left, right) => left.start - right.start || left.end - right.end);
+    const merged: Span[] = [];
+    for (const span of sorted) {
+        const last = merged[merged.length - 1];
+        if (last && span.start <= last.end) last.end = Math.max(last.end, span.end);
+        else merged.push({ start: span.start, end: span.end });
+    }
+    return merged;
+}
+
+/** The parts of [startMs, endMs) that `taken` leaves free, in time order. */
+function subtractSpans(startMs: number, endMs: number, taken: readonly Span[]): Span[] {
+    const pieces: Span[] = [];
+    let cursor = startMs;
+    for (const span of taken) {
+        if (span.end <= cursor) continue;
+        if (span.start >= endMs) break;
+        if (span.start > cursor) pieces.push({ start: cursor, end: span.start });
+        cursor = Math.max(cursor, span.end);
+        if (cursor >= endMs) break;
+    }
+    if (cursor < endMs) pieces.push({ start: cursor, end: endMs });
+    return pieces;
+}
+
 /** The free gaps of a day inside [from, to), in time order. */
 function freeGaps(day: PlanDay, from: number, to: number): Span[] {
     const gaps: Span[] = [];
@@ -616,7 +645,18 @@ export function buildWeekPlan(input: WeekPlanInput): WeekPlan {
         return state;
     };
 
+    // The running Work period's span is known first: pins must not overlap it.
+    const activeWork = input.activeWork;
+    let runningSpan: Span | null = null;
+    if (activeWork && activeWork.end.getTime() > nowMs) {
+        const runningStart = Math.max(activeWork.start.getTime(), nowMs);
+        const runningEnd = activeWork.end.getTime();
+        if (runningEnd > runningStart) runningSpan = { start: runningStart, end: runningEnd };
+    }
+
     // (a) Pins. They are fixed, so they may overlap anchors and Working hours.
+    // Each pin gives up the running Work period and the time taken by earlier
+    // pins, so every pin's output and the occupancy list stay non-overlapping.
     const pinEntries = (input.pins ?? [])
         .map((pin, order) => ({ pin, start: pin.start.getTime(), end: pin.end.getTime(), order }))
         .filter(({ pin, end }) => {
@@ -631,68 +671,85 @@ export function buildWeekPlan(input: WeekPlanInput): WeekPlan {
             || (left.pin.taskId === right.pin.taskId ? 0 : left.pin.taskId < right.pin.taskId ? -1 : 1)
             || left.order - right.order);
 
+    const pinTaken: Span[] = [];
     for (const { pin, start, end } of pinEntries) {
         const task = taskById.get(pin.taskId)!;
         const state = stateOf(task.id);
         const left = remainingWorkPeriods(task) - state.coveredByPins;
         if (left <= EPSILON) continue;
         const blockStart = Math.max(start, nowMs);
-        const rawCoverage = (end - blockStart) / MINUTE_MS / settings.workMinutes;
-        if (rawCoverage <= 0) continue;
-        const coverage = Math.min(rawCoverage, left);
-        const blockEnd = blockStart + coverage * settings.workMinutes * MINUTE_MS;
-        if (blockEnd <= blockStart) continue;
-        placeFixedWork(days, task.id, blockStart, blockEnd, Math.floor(state.coveredByPins + EPSILON), true);
-        state.coveredByPins += coverage;
-        state.lastWorkEnd = state.lastWorkEnd === null ? blockEnd : Math.max(state.lastWorkEnd, blockEnd);
+        if (end <= blockStart) continue;
+        const taken = mergeSpans(runningSpan ? [...pinTaken, runningSpan] : pinTaken);
+        const available = subtractSpans(blockStart, end, taken);
+        if (available.length === 0) continue;
+
+        let remainingMs = left * settings.workMinutes * MINUTE_MS;
+        const capped: Span[] = [];
+        for (const piece of available) {
+            if (remainingMs <= EPSILON) break;
+            const length = Math.min(piece.end - piece.start, remainingMs);
+            if (length <= 0) continue;
+            capped.push({ start: piece.start, end: piece.start + length });
+            remainingMs -= length;
+        }
+        if (capped.length === 0) continue;
+
+        const workPeriodIndex = Math.floor(state.coveredByPins + EPSILON);
+        const placed = capped.flatMap((piece) =>
+            placeFixedWork(days, task.id, piece.start, piece.end, workPeriodIndex, true));
+        const placedMs = placed.reduce((total, piece) => total + (piece.end - piece.start), 0);
+        if (placedMs <= 0) continue;
+
+        state.coveredByPins += placedMs / MINUTE_MS / settings.workMinutes;
+        for (const piece of placed) pinTaken.push({ start: piece.start, end: piece.end });
+        const lastEnd = Math.max(...placed.map((piece) => piece.end));
+        state.lastWorkEnd = state.lastWorkEnd === null ? lastEnd : Math.max(state.lastWorkEnd, lastEnd);
     }
 
     const cutOff: WeekPlan["cutOff"] = [];
     const placedTaskIds = new Set<string>();
 
     // (b) The running Work period, then (c) its Task's continuation.
-    const activeWork = input.activeWork;
-    if (activeWork && activeWork.end.getTime() > nowMs) {
+    if (activeWork && runningSpan) {
         const task = taskById.get(activeWork.taskId);
-        const startMs = Math.max(activeWork.start.getTime(), nowMs);
-        const endMs = activeWork.end.getTime();
-        if (endMs > startMs) {
-            const pieces = placeFixedWork(days, activeWork.taskId, startMs, endMs, 0, false);
-            const last = pieces[pieces.length - 1];
-            if (last && task) {
-                const window = allowedWindowFor(task, projects, settings)(last.day);
-                if (window) placeBreak({ day: last.day, window, start: last.start, end: last.end }, activeWork.taskId, 0, settings);
-            }
-            const state = stateOf(activeWork.taskId);
-            state.lastWorkEnd = state.lastWorkEnd === null ? endMs : Math.max(state.lastWorkEnd, endMs);
+        const startMs = runningSpan.start;
+        const endMs = runningSpan.end;
+        const pieces = placeFixedWork(days, activeWork.taskId, startMs, endMs, 0, false);
+        const last = pieces[pieces.length - 1];
+        if (last && task) {
+            const window = allowedWindowFor(task, projects, settings)(last.day);
+            if (window) placeBreak({ day: last.day, window, start: last.start, end: last.end }, activeWork.taskId, 0, settings);
+        }
+        const state = stateOf(activeWork.taskId);
+        state.lastWorkEnd = state.lastWorkEnd === null ? endMs : Math.max(state.lastWorkEnd, endMs);
 
-            const placeable = task !== undefined
-                && !task.isArchived
-                && task.status !== "Done"
-                && unplacedReasonOf(task) === null;
-            if (task && placeable) {
-                const total = remainingWorkPeriods(task);
-                const count = Math.max(0, Math.ceil(total - 1 - state.coveredByPins - EPSILON));
-                const result = placeTask(
-                    days,
-                    task,
-                    allowedWindowFor(task, projects, settings),
-                    endMs,
-                    1,
-                    count,
-                    settings,
-                );
-                if (result.lastWorkEnd !== null) {
-                    state.lastWorkEnd = state.lastWorkEnd === null
-                        ? result.lastWorkEnd
-                        : Math.max(state.lastWorkEnd, result.lastWorkEnd);
-                }
-                if (result.unplaced > 0) {
-                    state.cutOff += result.unplaced;
-                    cutOff.push({ taskId: task.id, remainingWorkPeriods: result.unplaced });
-                }
-                placedTaskIds.add(task.id);
+        const placeable = task !== undefined
+            && !task.isArchived
+            && task.status !== "Done"
+            && unplacedReasonOf(task) === null;
+        if (task && placeable) {
+            const total = remainingWorkPeriods(task);
+            const count = Math.max(0, Math.ceil(total - 1 - state.coveredByPins - EPSILON));
+            const continuationFrom = Math.max(endMs, state.lastWorkEnd ?? endMs);
+            const result = placeTask(
+                days,
+                task,
+                allowedWindowFor(task, projects, settings),
+                continuationFrom,
+                1,
+                count,
+                settings,
+            );
+            if (result.lastWorkEnd !== null) {
+                state.lastWorkEnd = state.lastWorkEnd === null
+                    ? result.lastWorkEnd
+                    : Math.max(state.lastWorkEnd, result.lastWorkEnd);
             }
+            if (result.unplaced > 0) {
+                state.cutOff += result.unplaced;
+                cutOff.push({ taskId: task.id, remainingWorkPeriods: result.unplaced });
+            }
+            placedTaskIds.add(task.id);
         }
     }
 
