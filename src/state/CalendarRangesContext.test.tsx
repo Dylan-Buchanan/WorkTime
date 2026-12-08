@@ -8,7 +8,12 @@ import type {
     GoogleCalendarEventList,
 } from "../lib/data/GoogleCalendarDataAccess";
 import { GoogleCalendarIntegrationError } from "../lib/data/GoogleCalendarDataAccess";
-import { clearCalendarCache, readCalendarCache, writeEventWeek } from "../lib/calendar/calendarCache";
+import {
+    clearCalendarCache,
+    readCalendarCache,
+    writeBusyRange,
+    writeEventWeek,
+} from "../lib/calendar/calendarCache";
 import {
     CALENDAR_STALE_MS,
     CalendarRangesContext,
@@ -139,6 +144,76 @@ describe("calendar range store", () => {
         expect(after.status).toBe("fresh");
         expect(after.data?.intervals).toEqual([interval]);
         expect(access.fetchBusyIntervals).toHaveBeenCalledTimes(1);
+    });
+
+    it("serves still-cached weeks after a Monday rollover and fetches only the uncovered tail", async () => {
+        const rolloverNow = new Date(2026, 11, 7, 12, 0, 0, 0); // Monday 2026-12-07 12:00 local.
+        vi.setSystemTime(rolloverNow);
+        const cachedIntervals = [
+            { start: new Date(2026, 11, 8, 9, 0).toISOString(), end: new Date(2026, 11, 8, 10, 0).toISOString() },
+            { start: new Date(2026, 11, 15, 9, 0).toISOString(), end: new Date(2026, 11, 15, 10, 0).toISOString() },
+            { start: new Date(2026, 11, 22, 9, 0).toISOString(), end: new Date(2026, 11, 22, 10, 0).toISOString() },
+        ];
+        writeBusyRange(OWNER, {
+            start: new Date(2026, 10, 30).toISOString(),
+            end: new Date(2026, 11, 28).toISOString(),
+            intervals: cachedIntervals,
+            refreshedAt: new Date(rolloverNow.getTime() - 20 * 60_000).toISOString(),
+        }, rolloverNow);
+
+        const failure = new GoogleCalendarIntegrationError("NETWORK_ERROR", "offline");
+        const access = busyAccess();
+        access.fetchBusyIntervals.mockRejectedValue(failure);
+        const store = createRangeStore({ dataAccess: access, ownerId: OWNER });
+        const requestStart = new Date(2026, 11, 7);
+        const requestEnd = new Date(2027, 0, 4);
+
+        const first = store.readBusy(requestStart, requestEnd);
+        expect(first.data?.intervals).toEqual(cachedIntervals);
+        expect(first.status).toBe("stale");
+
+        await flush();
+        expect(access.fetchBusyIntervals).toHaveBeenCalledTimes(1);
+        expect(access.fetchBusyIntervals).toHaveBeenCalledWith({
+            timeMin: new Date(2026, 11, 28).toISOString(),
+            timeMax: new Date(2027, 0, 4).toISOString(),
+        });
+
+        const after = store.peekBusy(requestStart, requestEnd);
+        expect(after.data?.intervals).toEqual(cachedIntervals);
+        expect(after.status).toBe("stale");
+        expect(after.error).toBe(failure);
+    });
+
+    it("scrolls a partially overlapping forced read onto only its uncovered tail", async () => {
+        const at = (hours: number, minutes = 0) => new Date(2026, 11, 8, hours, minutes);
+        const firstPending = deferred<GoogleCalendarBusyResult>();
+        const secondPending = deferred<GoogleCalendarBusyResult>();
+        const access = busyAccess();
+        access.fetchBusyIntervals
+            .mockReturnValueOnce(firstPending.promise)
+            .mockReturnValueOnce(secondPending.promise);
+        const store = createRangeStore({ dataAccess: access });
+
+        const first = store.forceBusy(at(8), at(12));
+        const second = store.forceBusy(at(10), at(14));
+        await flush();
+        expect(access.fetchBusyIntervals).toHaveBeenCalledTimes(2);
+        expect(access.fetchBusyIntervals).toHaveBeenNthCalledWith(2, {
+            timeMin: at(12).toISOString(),
+            timeMax: at(14).toISOString(),
+        });
+
+        const overlap = { start: at(9).toISOString(), end: at(11).toISOString() };
+        const tail = { start: at(12, 30).toISOString(), end: at(13).toISOString() };
+        firstPending.resolve(busyResult([overlap]));
+        secondPending.resolve(busyResult([tail]));
+        const [wide, narrow] = await Promise.all([first, second]);
+        expect(wide.data?.intervals).toEqual([overlap]);
+        expect(narrow.data?.intervals).toEqual([
+            { start: at(10).toISOString(), end: at(11).toISOString() },
+            tail,
+        ]);
     });
 
     it("lets a forced read join a covering in-flight request", async () => {

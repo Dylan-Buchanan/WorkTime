@@ -128,6 +128,63 @@ function clipped(intervals: ReadonlyArray<{ start: string; end: string }>, start
     }));
 }
 
+/** The parts of `base` not covered by any of `remove`, in order. */
+function subtractRanges(
+    base: ReadonlyArray<{ start: number; end: number }>,
+    remove: ReadonlyArray<{ start: number; end: number }>,
+): { start: number; end: number }[] {
+    let segments = base.map((segment) => ({ ...segment }));
+    for (const range of remove) {
+        const next: { start: number; end: number }[] = [];
+        for (const segment of segments) {
+            if (range.end <= segment.start || range.start >= segment.end) {
+                next.push(segment);
+                continue;
+            }
+            if (range.start > segment.start) next.push({ start: segment.start, end: range.start });
+            if (range.end < segment.end) next.push({ start: range.end, end: segment.end });
+        }
+        segments = next;
+    }
+    return segments;
+}
+
+function clipBusyRead(read: CalendarRead<CalendarBusyData>, startMs: number, endMs: number): CalendarRead<CalendarBusyData> {
+    if (!read.data) return { ...read, status: "fresh" };
+    return {
+        data: { intervals: clipped(read.data.intervals, startMs, endMs), sources: read.data.sources },
+        refreshedAt: read.refreshedAt,
+        status: "fresh",
+        error: null,
+    };
+}
+
+function combineBusyReads(reads: ReadonlyArray<CalendarRead<CalendarBusyData>>): CalendarRead<CalendarBusyData> {
+    const intervals: { start: string; end: string }[] = [];
+    const seenIntervals = new Set<string>();
+    const sources: GoogleCalendarSource[] = [];
+    const seenSources = new Set<string>();
+    let refreshedAt: string | null = null;
+    for (const read of reads) {
+        if (!read.data) return { data: null, refreshedAt, status: "missing", error: read.error };
+        for (const interval of read.data.intervals) {
+            const key = `${interval.start}|${interval.end}`;
+            if (seenIntervals.has(key)) continue;
+            seenIntervals.add(key);
+            intervals.push(interval);
+        }
+        for (const source of read.data.sources) {
+            if (seenSources.has(source.connectionId)) continue;
+            seenSources.add(source.connectionId);
+            sources.push(source);
+        }
+        if (read.refreshedAt !== null && (refreshedAt === null || Date.parse(read.refreshedAt) < Date.parse(refreshedAt))) {
+            refreshedAt = read.refreshedAt;
+        }
+    }
+    return { data: { intervals, sources }, refreshedAt, status: "fresh", error: null };
+}
+
 function isFresh(fetchedAt: number, now: number): boolean {
     return now - fetchedAt < CALENDAR_STALE_MS;
 }
@@ -218,19 +275,84 @@ export function createRangeStore(options: { dataAccess?: CalendarDataAccess; own
         return data;
     }
 
-    function readBusyEntry(entry: BusyEntry, startMs: number, endMs: number): CalendarRead<CalendarBusyData> {
-        if (entry.refreshedAt === null) {
-            return { data: null, refreshedAt: null, status: "missing", error: entry.error };
+    /** Cached entries with data that overlap the request. */
+    function dataBusyEntries(startMs: number, endMs: number): BusyEntry[] {
+        return busyEntries.filter((entry) =>
+            entry.refreshedAt !== null && entry.start < endMs && entry.end > startMs);
+    }
+
+    /** The most recent error recorded for a failed slice overlapping the request. */
+    function failureEntryError(startMs: number, endMs: number): unknown {
+        let latest: BusyEntry | undefined;
+        for (const entry of busyEntries) {
+            if (entry.refreshedAt !== null || entry.error === null) continue;
+            if (entry.start >= endMs || entry.end <= startMs) continue;
+            if (!latest || entry.lastAttemptAt > latest.lastAttemptAt) latest = entry;
         }
-        if (isNotConfigured(entry.error)) {
-            return { data: busyDataFor(entry, startMs, endMs), refreshedAt: entry.refreshedAt, status: "missing", error: entry.error };
+        return latest?.error ?? null;
+    }
+
+    /**
+     * Reads every cached slice overlapping the request, newest first, and
+     * combines the parts each slice newly covers. A range covered only in
+     * pieces is still usable; the gaps stay uncovered for the caller to fetch.
+     */
+    function readBusyFromCache(startMs: number, endMs: number): CalendarRead<CalendarBusyData> {
+        const candidates = dataBusyEntries(startMs, endMs)
+            .slice()
+            .sort((left, right) => right.fetchedAt - left.fetchedAt
+                || (left.end - left.start) - (right.end - right.start));
+        if (candidates.length === 0) {
+            return { data: null, refreshedAt: null, status: "missing", error: failureEntryError(startMs, endMs) };
         }
-        return {
-            data: busyDataFor(entry, startMs, endMs),
-            refreshedAt: entry.refreshedAt,
-            status: isFresh(entry.fetchedAt, Date.now()) ? "fresh" : "stale",
-            error: entry.error,
-        };
+
+        const now = Date.now();
+        const covered: { start: number; end: number }[] = [];
+        const intervals: { start: string; end: string }[] = [];
+        const seenIntervals = new Set<string>();
+        const sources: GoogleCalendarSource[] = [];
+        const seenSources = new Set<string>();
+        let refreshedAt: string | null = null;
+        let allFresh = true;
+        let error: unknown = null;
+        for (const entry of candidates) {
+            const contribution = subtractRanges(
+                [{ start: Math.max(entry.start, startMs), end: Math.min(entry.end, endMs) }],
+                covered,
+            );
+            if (contribution.length === 0) continue;
+            covered.push(...contribution);
+            for (const segment of contribution) {
+                for (const interval of overlaps(entry.data.intervals, segment.start, segment.end)) {
+                    const key = `${interval.start}|${interval.end}`;
+                    if (seenIntervals.has(key)) continue;
+                    seenIntervals.add(key);
+                    intervals.push(interval);
+                }
+            }
+            for (const source of entry.data.sources) {
+                if (seenSources.has(source.connectionId)) continue;
+                seenSources.add(source.connectionId);
+                sources.push(source);
+            }
+            if (entry.refreshedAt !== null
+                && (refreshedAt === null || Date.parse(entry.refreshedAt) < Date.parse(refreshedAt))) {
+                refreshedAt = entry.refreshedAt;
+            }
+            if (!isFresh(entry.fetchedAt, now)) allFresh = false;
+            if (error === null && entry.error !== null) error = entry.error;
+        }
+
+        const uncovered = subtractRanges([{ start: startMs, end: endMs }], covered);
+        if (error === null) error = failureEntryError(startMs, endMs);
+        // A partly cached range keeps its cached data and reports stale, not
+        // missing: something is cached, but the range is not fully known yet.
+        const status: CalendarReadStatus = isNotConfigured(error)
+            ? "missing"
+            : uncovered.length > 0 || !allFresh
+                ? "stale"
+                : "fresh";
+        return { data: { intervals, sources }, refreshedAt, status, error };
     }
 
     function recordBusySuccess(
@@ -371,54 +493,99 @@ export function createRangeStore(options: { dataAccess?: CalendarDataAccess; own
         return promise;
     }
 
-    function queueBusyRefresh(startMs: number, endMs: number, entry: BusyEntry | undefined): void {
-        // A request inside an in-flight range joins that fetch: the store emits
-        // once it settles, and the cached read then covers this request.
-        if (busyFlights.some((flight) => flight.start <= startMs && flight.end >= endMs)) return;
+    function queueBusyRefresh(startMs: number, endMs: number): void {
         const now = Date.now();
+        const dataEntries = dataBusyEntries(startMs, endMs);
+        // Reuse every covered slice; fetch only what cached entries and
+        // in-flight requests leave uncovered.
+        const uncovered = subtractRanges(
+            [{ start: startMs, end: endMs }],
+            [
+                ...dataEntries.map((entry) => ({ start: entry.start, end: entry.end })),
+                ...busyFlights.map((flight) => ({ start: flight.start, end: flight.end })),
+            ],
+        );
+        if (uncovered.length > 0) {
+            for (const segment of uncovered) {
+                const recentlyFailed = busyEntries.some((entry) =>
+                    entry.refreshedAt === null
+                    && entry.error !== null
+                    && entry.lastAttemptAt > 0
+                    && now - entry.lastAttemptAt < CALENDAR_STALE_MS
+                    && entry.start <= segment.start
+                    && entry.end >= segment.end);
+                if (recentlyFailed) continue;
+                void beginBusyFlight(segment.start, segment.end).catch(() => undefined);
+            }
+            return;
+        }
+
+        const entry = findBusyEntry(startMs, endMs);
         if (entry) {
             if (entry.refreshedAt !== null && isFresh(entry.fetchedAt, now) && entry.error === null) return;
             if (entry.lastAttemptAt > 0 && now - entry.lastAttemptAt < CALENDAR_STALE_MS) return;
+            void beginBusyFlight(startMs, endMs).catch(() => undefined);
+            return;
         }
-        void beginBusyFlight(startMs, endMs).catch(() => undefined);
+
+        // Adjacent cached slices cover the whole request without one entry
+        // covering it: refresh only the stale slices, not the whole request.
+        for (const slice of dataEntries) {
+            if (isFresh(slice.fetchedAt, now) && slice.error === null) continue;
+            const refreshSlices = subtractRanges(
+                [{ start: Math.max(slice.start, startMs), end: Math.min(slice.end, endMs) }],
+                busyFlights.map((flight) => ({ start: flight.start, end: flight.end })),
+            );
+            for (const segment of refreshSlices) {
+                const recentlyTried = busyEntries.some((value) =>
+                    value.lastAttemptAt > 0
+                    && now - value.lastAttemptAt < CALENDAR_STALE_MS
+                    && value.start <= segment.start
+                    && value.end >= segment.end);
+                if (recentlyTried) continue;
+                void beginBusyFlight(segment.start, segment.end).catch(() => undefined);
+            }
+        }
     }
 
     function readBusy(start: Date, end: Date): CalendarRead<CalendarBusyData> {
         if (!validRange(start, end)) return MISSING_BUSY_READ;
         const startMs = start.getTime();
         const endMs = end.getTime();
-        const entry = findBusyEntry(startMs, endMs);
-        const read = entry ? readBusyEntry(entry, startMs, endMs) : MISSING_BUSY_READ;
-        queueBusyRefresh(startMs, endMs, entry);
+        const read = readBusyFromCache(startMs, endMs);
+        queueBusyRefresh(startMs, endMs);
         return read;
     }
 
     function peekBusy(start: Date, end: Date): CalendarRead<CalendarBusyData> {
         if (!validRange(start, end)) return MISSING_BUSY_READ;
-        const startMs = start.getTime();
-        const endMs = end.getTime();
-        const entry = findBusyEntry(startMs, endMs);
-        return entry ? readBusyEntry(entry, startMs, endMs) : MISSING_BUSY_READ;
+        return readBusyFromCache(start.getTime(), end.getTime());
     }
 
     function forceBusy(start: Date, end: Date): Promise<CalendarRead<CalendarBusyData>> {
         if (!validRange(start, end)) return Promise.reject(new Error("Invalid calendar range."));
         const startMs = start.getTime();
         const endMs = end.getTime();
-        // A forced read whose range is contained in an in-flight request joins
-        // it instead of starting another network call.
-        const covering = busyFlights.find((flight) => flight.start <= startMs && flight.end >= endMs);
-        if (covering) {
-            return covering.promise.then((read) => read.data
-                ? {
-                    data: { intervals: clipped(read.data.intervals, startMs, endMs), sources: read.data.sources },
-                    refreshedAt: read.refreshedAt,
-                    status: "fresh",
-                    error: null,
-                }
-                : { ...read, status: "fresh" });
+        // Join every overlapping in-flight read for its part of the request and
+        // fetch only the parts no in-flight request covers, so overlap never
+        // duplicates a network call.
+        const overlapping = busyFlights.filter((flight) => flight.start < endMs && flight.end > startMs);
+        if (overlapping.length === 0) return beginBusyFlight(startMs, endMs);
+
+        const reads: Promise<CalendarRead<CalendarBusyData>>[] = overlapping.map((flight) =>
+            flight.promise.then((read) => clipBusyRead(
+                read,
+                Math.max(startMs, flight.start),
+                Math.min(endMs, flight.end),
+            )));
+        const remaining = subtractRanges(
+            [{ start: startMs, end: endMs }],
+            overlapping.map((flight) => ({ start: flight.start, end: flight.end })),
+        );
+        for (const segment of remaining) {
+            reads.push(beginBusyFlight(segment.start, segment.end));
         }
-        return beginBusyFlight(startMs, endMs);
+        return Promise.all(reads).then(combineBusyReads);
     }
 
     function refreshBusy(start: Date, end: Date): Promise<CalendarRead<CalendarBusyData>> {
