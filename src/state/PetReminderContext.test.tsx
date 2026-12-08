@@ -189,7 +189,7 @@ describe("PetReminderProvider", () => {
         vi.setSystemTime(boundary);
         const data = new InMemoryDataAccess(makeAppState());
         const appState = makeAppState();
-        await data.updateSettings({ ...appState.settings, start_of_day: "22:00", end_of_day: "08:00" });
+        await data.updateSettings({ ...appState.settings, start_of_day: "22:00", end_of_day: "00:00" });
         await seedCollections(data, { petSchedule: [fixedItem("night-care", "Night care", new Date(2026, 8, 17, 22, 0))] });
 
         const view = render(wrap(data));

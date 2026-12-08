@@ -98,7 +98,7 @@ describe("buildPetSchedule interval anchoring", () => {
         expect(withCurrentActivity.entries.find((entry) => entry.itemId === "potty")?.start).toEqual(new Date(2026, 8, 18, 7, 10));
     });
 
-    it("places overnight fixed occurrences on the calendar day inside the configured window", () => {
+    it("uses the default window when stored hours end at or before they start", () => {
         const now = new Date(2026, 8, 18, 6, 30);
         const morning = fixedItem("morning", "feeding", "06:00", "fixed");
         const outside = fixedItem("midday", "feeding", "12:00", "fixed");
@@ -111,10 +111,11 @@ describe("buildPetSchedule interval anchoring", () => {
             naps: [],
         });
 
-        expect(schedule.dayStart).toEqual(new Date(2026, 8, 17, 20, 0));
-        expect(schedule.dayEnd).toEqual(new Date(2026, 8, 18, 8, 0));
-        expect(schedule.entries.map((entry) => entry.itemId)).toEqual(["morning"]);
+        expect(schedule.dayStart).toEqual(new Date(2026, 8, 18, 0, 0));
+        expect(schedule.dayEnd).toEqual(new Date(2026, 8, 18, 22, 0));
+        expect(schedule.entries.map((entry) => entry.itemId)).toEqual(["morning", "midday"]);
         expect(schedule.entries[0].start).toEqual(new Date(2026, 8, 18, 6, 0));
+        expect(schedule.entries[1].start).toEqual(new Date(2026, 8, 18, 12, 0));
     });
 
     it("ends the configured schedule window until the next start boundary", () => {
@@ -173,11 +174,21 @@ describe("buildPetSchedule interval anchoring", () => {
         }
     });
 
-    it("treats equal boundaries as a full 24-hour day", () => {
+    it("treats equal boundaries other than 00:00 as unreadable and uses the default window", () => {
         const schedule = buildPetSchedule({ now: at(23), startOfDay: "22:00", endOfDay: "22:00",
             scheduleItems: [fixedItem("morning", "feeding", "06:00", "fixed")], activityRecords: [], naps: [] });
-        expect(schedule.dayEnd).toEqual(new Date(2026, 8, 18, 22));
-        expect(schedule.entries[0].start).toEqual(new Date(2026, 8, 18, 6));
+        expect(schedule.dayStart).toEqual(at(0));
+        expect(schedule.dayEnd).toEqual(at(22));
+        expect(schedule.entries).toEqual([]);
+    });
+
+    it("keeps an End of day of 00:00 at midnight at the end of the day", () => {
+        const schedule = buildPetSchedule({ now: at(23), startOfDay: "00:00", endOfDay: "00:00",
+            scheduleItems: [fixedItem("late", "feeding", "22:30", "fixed")], activityRecords: [], naps: [] });
+        expect(schedule.dayStart).toEqual(at(0));
+        expect(schedule.dayEnd).toEqual(new Date(2026, 8, 18, 0));
+        expect(schedule.entries.map((entry) => entry.itemId)).toEqual(["late"]);
+        expect(schedule.entries[0].start).toEqual(at(22, 30));
     });
 
     it("starts a new interval at item creation instead of local midnight", () => {
@@ -587,12 +598,13 @@ describe("buildPetSchedule calendar busy placement", () => {
         expect(entries[1].unshiftedWindowEnd).toEqual(at(10, 15));
     });
 
-    it("clips an overnight run spanning midnight to the resolved schedule day", () => {
-        const next = (hour: number, minute = 0) => new Date(2026, 8, 18, hour, minute);
-        const schedule = buildPetSchedule({ ...base, now: at(23), startOfDay: "20:00", endOfDay: "08:00", scheduleItems: [walk("23:50", 20)],
-            busyIntervals: busy(at(23, 45), next(0, 30)) });
-        expect(schedule.entries[0]).toMatchObject({ start: next(0, 30), end: next(0, 50), blockedBy: null,
-            shift: { deltaMinutes: 40, description: "walk +40m — busy 11:45 PM–12:30 AM" } });
+    it("clips a busy run at midnight when End of day is 00:00", () => {
+        const midnight = new Date(2026, 8, 18, 0, 0);
+        const schedule = buildPetSchedule({ ...base, now: at(23), startOfDay: "00:00", endOfDay: "00:00", scheduleItems: [walk("23:50")],
+            busyIntervals: busy(at(23, 45), new Date(2026, 8, 18, 0, 30)) });
+        expect(schedule.dayEnd).toEqual(midnight);
+        expect(schedule.entries[0]).toMatchObject({ start: midnight, end: midnight, blockedBy: null,
+            shift: { deltaMinutes: 10, description: "walk +10m — busy 11:45 PM–12:00 AM" } });
     });
 
     it("clips a run to a non-midnight dayStart", () => {
@@ -602,12 +614,12 @@ describe("buildPetSchedule calendar busy placement", () => {
             shift: { deltaMinutes: 30, description: "walk +30m — busy 7:00 AM–7:30 AM" } });
     });
 
-    it("clips equal-boundary full days at their configured edges", () => {
-        const next = new Date(2026, 8, 18, 22);
-        const entry = buildPetSchedule({ ...base, now: at(23), startOfDay: "22:00", endOfDay: "22:00", scheduleItems: [walk("22:00")],
-            busyIntervals: busy(at(21), new Date(2026, 8, 18, 23)) }).entries[0];
-        expect(entry).toMatchObject({ start: next, end: next, blockedBy: null,
-            shift: { deltaMinutes: 1440, description: "walk +1440m — busy 10:00 PM–10:00 PM" } });
+    it("clips a full-day window's Busy time to the configured day edges", () => {
+        const midnight = new Date(2026, 8, 18, 0);
+        const entry = buildPetSchedule({ ...base, now: at(23), startOfDay: "00:00", endOfDay: "00:00", scheduleItems: [walk("23:30", 30)],
+            busyIntervals: busy(at(22), new Date(2026, 8, 18, 0, 30)) }).entries[0];
+        expect(entry).toMatchObject({ start: at(23, 30), end: midnight,
+            blockedBy: { start: at(22), end: midnight, reason: "day-end" } });
     });
 
     it("blocks non-zero windows and bounded intervals under full-day busy time", () => {
@@ -857,11 +869,11 @@ describe("buildPetSchedule calendar busy placement", () => {
         const previousTZ = process.env.TZ;
         process.env.TZ = "America/New_York";
         try {
-            const schedule = buildPetSchedule({ ...base, now: new Date(2026, 9, 31, 22), startOfDay: "20:00", endOfDay: "08:00",
+            const schedule = buildPetSchedule({ ...base, now: new Date(2026, 10, 1, 0, 30), startOfDay: "00:00", endOfDay: "00:00",
                 scheduleItems: [walk("00:45", 30), fixedItem("training", "training", "01:00", "flexible", 30),
                     fixedItem("feeding", "feeding", "01:15", "flexible", 30)],
                 busyIntervals: busy(new Date("2026-11-01T00:30:00-04:00"), new Date("2026-11-01T01:30:00-05:00")) });
-            expect(schedule.dayEnd.getTime() - schedule.dayStart.getTime()).toBe(13 * 60 * 60_000);
+            expect(schedule.dayEnd.getTime() - schedule.dayStart.getTime()).toBe(25 * 60 * 60_000);
             expect(schedule.entries).toHaveLength(3);
             let previousEnd = Date.parse("2026-11-01T01:30:00-05:00");
             for (const entry of schedule.entries) {

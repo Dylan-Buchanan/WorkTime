@@ -140,7 +140,7 @@ describe("CalendarBusyProvider", () => {
         expect(expected.dayEnd.getHours()).toBe(22);
     });
 
-    it("resolves an overnight day edge pair and fetches once on mount", async () => {
+    it("uses the default day edge pair when stored hours end before they start and fetches once on mount", async () => {
         vi.setSystemTime(new Date(2026, 8, 17, 23, 0, 0, 0));
         const data = await withSettings("20:00", "08:00");
         const access = createAccess();
@@ -154,7 +154,9 @@ describe("CalendarBusyProvider", () => {
             timeMax: expected.dayEnd.toISOString(),
         });
         expect(expected.dayStart.getDate()).toBe(17);
-        expect(expected.dayEnd.getDate()).toBe(18);
+        expect(expected.dayStart.getHours()).toBe(0);
+        expect(expected.dayEnd.getDate()).toBe(17);
+        expect(expected.dayEnd.getHours()).toBe(22);
     });
 
     it("does not fetch from the one-second app tick or re-renders", async () => {
