@@ -676,7 +676,7 @@ describe("buildWeekPlan: pins", () => {
         expect(plan.blocksByDay[TUE].filter((block) => block.pinned)).toHaveLength(2);
     });
 
-    it("gives a Blocked Task no pin or continuation but still shows its running Work block", () => {
+    it("gives a Blocked Task no pin, running Work block, or continuation", () => {
         const plan = buildWeekPlan(input({
             now: at(7, 10, 10),
             tasks: [task("blocked", 3, { status: "Blocked" })],
@@ -684,10 +684,9 @@ describe("buildWeekPlan: pins", () => {
             activeWork: { taskId: "blocked", start: at(7, 10), end: at(7, 10, 25) },
         }));
 
-        expect(rows(plan)).toEqual([
-            "10:10-10:25 blocked W0",
-        ]);
+        expect(rows(plan)).toEqual([]);
         expect(plan.unplaced).toEqual([{ taskId: "blocked", reason: "blocked" }]);
+        expectNoOverlappingWork(plan);
     });
 });
 
@@ -899,6 +898,147 @@ describe("buildWeekPlan: fixed blocks stay non-overlapping", () => {
             .map((block) => `${clock(block.start)}-${clock(block.end)} ${block.taskId} W${block.workPeriodIndex}`);
         expect(pinned).toEqual(["09:00-11:00 b W0"]);
         expect(workBlocks(plan).some((block) => block.taskId === "a" && !block.pinned)).toBe(true);
+        expectNoOverlappingWork(plan);
+    });
+});
+
+describe("buildWeekPlan: final-review fixes", () => {
+    it("places the running Task's Prerequisite before its continuation", () => {
+        const plan = buildWeekPlan(input({
+            now: at(7, 10, 10),
+            tasks: [
+                task("a", 1, { projectId: "late" }),
+                task("b", 3, { relatedTo: ["a"] }),
+            ],
+            projects: { late: project("late", "13:00", "17:00") },
+            activeWork: { taskId: "b", start: at(7, 10), end: at(7, 10, 25) },
+        }));
+
+        expect(rows(plan)).toEqual([
+            "10:10-10:25 b W0",
+            "13:00-13:25 a W0",
+            "13:25-13:30 a B0",
+            "13:30-13:55 b W1",
+            "13:55-14:00 b B1",
+            "14:00-14:25 b W2",
+        ]);
+        const aEnd = workBlocks(plan).find((block) => block.taskId === "a")!.end.getTime();
+        for (const block of workBlocks(plan).filter((block) => block.taskId === "b" && block.workPeriodIndex > 0)) {
+            expect(block.start.getTime()).toBeGreaterThanOrEqual(aEnd);
+        }
+        expect(plan.cutOff).toEqual([]);
+        expectNoOverlappingWork(plan);
+    });
+
+    it("cuts off the running Task's continuation when its Prerequisite is cut off", () => {
+        const plan = buildWeekPlan(input({
+            now: at(7, 10, 10),
+            tasks: [
+                task("a", 1, { projectId: "night" }),
+                task("b", 3, { relatedTo: ["a"] }),
+            ],
+            projects: { night: project("night", "18:00", "20:00") },
+            activeWork: { taskId: "b", start: at(7, 10), end: at(7, 10, 25) },
+        }));
+
+        expect(rows(plan)).toEqual(["10:10-10:25 b W0"]);
+        expect(plan.cutOff).toEqual([
+            { taskId: "a", remainingWorkPeriods: 1 },
+            { taskId: "b", remainingWorkPeriods: 2 },
+        ]);
+        expectNoOverlappingWork(plan);
+    });
+
+    it("propagates cut-off down a chain through a Task covered by a pin", () => {
+        const plan = buildWeekPlan(input({
+            now: at(7, 9),
+            tasks: [
+                task("a", 1, { projectId: "night" }),
+                task("b", 1, { relatedTo: ["a"] }),
+                task("c", 2, { relatedTo: ["b"] }),
+            ],
+            projects: { night: project("night", "18:00", "20:00") },
+            pins: [{ taskId: "b", start: at(7, 11), end: at(7, 11, 25) }],
+        }));
+
+        expect(rows(plan)).toEqual(["11:00-11:25 b W0"]);
+        expect(plan.blocksByDay[MON][0].pinned).toBe(true);
+        expect(workBlocks(plan).some((block) => block.taskId === "c")).toBe(false);
+        expect(plan.cutOff).toEqual([
+            { taskId: "a", remainingWorkPeriods: 1 },
+            { taskId: "c", remainingWorkPeriods: 2 },
+        ]);
+        expectNoOverlappingWork(plan);
+    });
+
+    it("keeps today's piece of a running Work period when 23:58 rounds to midnight", () => {
+        const plan = buildWeekPlan(input({
+            now: at(7, 23, 58),
+            tasks: [task("a", 1)],
+            activeWork: { taskId: "a", start: at(7, 23, 55), end: at(8, 0, 10) },
+        }));
+
+        expect(rows(plan, MON)).toEqual(["23:58-00:00 a W0"]);
+        expect(plan.blocksByDay[MON][0].end).toEqual(at(8, 0));
+        expect(rows(plan, TUE)).toEqual(["00:00-00:10 a W0"]);
+        expectNoOverlappingWork(plan);
+    });
+
+    it.each([
+        "2026-11-01T01:32:30-05:00", // US Eastern, repeated hour (EST)
+        "2026-11-01T01:32:30-06:00", // US Central, repeated hour (CST)
+        "2026-11-01T01:47:10-08:00", // US Pacific, repeated hour (PST)
+        "2026-10-25T02:32:30+01:00", // Central Europe, repeated hour (CET)
+        "2026-10-25T01:58:00+00:00", // UK, repeated hour (GMT)
+    ])("starts the plan within 5 minutes after now during a fall-back hour (%s)", (iso) => {
+        const now = new Date(iso);
+        const plan = buildWeekPlan(input({
+            now,
+            settings: { ...SETTINGS, workMinutes: 1, startOfDay: "00:00", endOfDay: "23:59" },
+            projects: { p: project("p", "00:00", "23:59", [0, 1, 2, 3, 4, 5, 6]) },
+            tasks: [task("a", 1, { projectId: "p" })],
+        }));
+
+        const first = workBlocks(plan)[0].start.getTime();
+        expect(first).toBeGreaterThanOrEqual(now.getTime());
+        expect(first).toBeLessThan(now.getTime() + 5 * 60_000);
+        expect(first % (5 * 60_000)).toBe(0);
+        expectNoOverlappingWork(plan);
+    });
+
+    it.each([
+        ["unknown", [task("a", 2)]],
+        ["done", [task("a", 2), task("done", 2, { status: "Done" })]],
+        ["archived", [task("a", 2), task("archived", 2, { isArchived: true })]],
+        ["waiting", [task("a", 2), task("waiting", 2, { waiting: { type: "person", since: "2026-12-01T00:00:00.000Z" } })]],
+        ["dependent", [task("a", 2), task("blocked", 1, { status: "Blocked" }), task("dependent", 2, { relatedTo: ["blocked"] })]],
+    ])("keeps the running time of an uncredited %s Task occupied without a block", (runningId, tasks) => {
+        const plan = buildWeekPlan(input({
+            now: at(7, 10, 10),
+            tasks,
+            activeWork: { taskId: runningId, start: at(7, 10), end: at(7, 10, 25) },
+        }));
+
+        expect(rows(plan)).toEqual([
+            "10:25-10:50 a W0",
+            "10:50-10:55 a B0",
+            "10:55-11:20 a W1",
+        ]);
+        expect(workBlocks(plan).some((block) => block.taskId === runningId)).toBe(false);
+        expectNoOverlappingWork(plan);
+    });
+
+    it("clips a pin against the running time of an uncredited Task", () => {
+        const plan = buildWeekPlan(input({
+            now: at(7, 10, 10),
+            tasks: [task("a", 4)],
+            pins: [{ taskId: "a", start: at(7, 10), end: at(7, 11) }],
+            activeWork: { taskId: "unknown", start: at(7, 10), end: at(7, 10, 25) },
+        }));
+
+        expect(rows(plan)[0]).toBe("10:25-11:00 a W0");
+        expect(plan.blocksByDay[MON][0].pinned).toBe(true);
+        expect(workBlocks(plan).some((block) => block.taskId === "unknown")).toBe(false);
         expectNoOverlappingWork(plan);
     });
 });
