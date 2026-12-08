@@ -24,7 +24,8 @@ import { usePM } from "../../state/ProjectManagerContext";
 import { useHabits } from "../../state/HabitContext";
 import type { TaskChange } from "../../lib/engine/diffEngine";
 import { AgentApprovalCard } from "./AgentApprovalCard";
-import { GoogleCalendarIntegrationError, type GoogleCalendarBusyResult, type GoogleCalendarConnection, type GoogleCalendarDataAccess, type GoogleCalendarInterval, type GoogleCalendarSource } from "../../lib/data/GoogleCalendarDataAccess";
+import { GoogleCalendarIntegrationError, type GoogleCalendarConnection, type GoogleCalendarDataAccess, type GoogleCalendarInterval, type GoogleCalendarSource } from "../../lib/data/GoogleCalendarDataAccess";
+import { useCalendarRanges, type CalendarBusyData } from "../../state/CalendarRangesContext";
 import { googleAccountLabel } from "../../lib/integrations";
 import { resolvePlannerWorkUntil } from "../../lib/engine/plannerContext";
 
@@ -207,6 +208,7 @@ export const AgentPanel: React.FC<{
     const pm = usePM();
     const app = useAppState();
     const habits = useHabits();
+    const ranges = useCalendarRanges(googleCalendarDataAccess);
     const [open, setOpen] = useState(false);
     const [hasKey, setHasKey] = useState(() => Boolean(getAgentApiKey()));
     const [confirmationToken, setConfirmationToken] = useState<string | null>(null);
@@ -283,12 +285,11 @@ export const AgentPanel: React.FC<{
             if (report) setCalendarFeedback("Select busy-time calendars for at least one account in Integrations.");
             return [];
         }
-        let result: GoogleCalendarBusyResult;
+        let data: CalendarBusyData;
         try {
-            result = await googleCalendarDataAccess.fetchBusyIntervals({
-                timeMin: now.toISOString(),
-                timeMax: absoluteWorkUntil.toISOString(),
-            });
+            const read = await ranges.getBusy(now, absoluteWorkUntil, { force: true });
+            if (!read.data) throw read.error ?? new Error("Google Calendar returned no busy time.");
+            data = read.data;
         } catch (error) {
             // A global busy failure carries no `sources[]`. Ask the calendar
             // list which account actually failed so Reconnect does not target
@@ -301,16 +302,16 @@ export const AgentPanel: React.FC<{
             }
             throw error;
         }
-        setCalendarWarnings(calendarWarningsFrom(result.sources, connections));
+        setCalendarWarnings(calendarWarningsFrom(data.sources, connections));
         if (report) {
-            const minutes = Math.round(result.intervals.reduce((sum, interval) =>
+            const minutes = Math.round(data.intervals.reduce((sum, interval) =>
                 sum + new Date(interval.end).getTime() - new Date(interval.start).getTime(), 0) / 60_000);
-            const accounts = result.sources && result.sources.length > 0
-                ? result.sources.filter((source) => source.calendarCount > 0).length
+            const accounts = data.sources.length > 0
+                ? data.sources.filter((source) => source.calendarCount > 0).length
                 : connections.length;
             setCalendarFeedback(`Calendar refreshed: ${minutes} busy minute${minutes === 1 ? "" : "s"} across ${accounts} account${accounts === 1 ? "" : "s"}.`);
         }
-        return result.intervals;
+        return [...data.intervals];
     };
 
     const handleCalendarRefresh = async () => {

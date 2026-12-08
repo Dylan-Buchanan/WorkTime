@@ -1,10 +1,28 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
-import type { GoogleCalendarBusyResult, GoogleCalendarDataAccess } from "../lib/data/GoogleCalendarDataAccess";
+import type { GoogleCalendarSource } from "../lib/data/GoogleCalendarDataAccess";
 import { GoogleCalendarIntegrationError, SupabaseGoogleCalendarDataAccess } from "../lib/data/GoogleCalendarDataAccess";
 import { resolvePetScheduleDay } from "../lib/pets/schedule";
 import { supabase } from "../lib/supabase";
 import { useAuth } from "../auth/AuthContext";
 import { useAppState } from "./AppStateContext";
+import { CalendarRangesContext, createRangeStore } from "./CalendarRangesContext";
+import type { CalendarDataAccess } from "./CalendarRangesContext";
+
+export {
+    CALENDAR_STALE_MS,
+    CalendarRangesContext,
+    createRangeStore,
+    useCalendarAutoRefresh,
+    useCalendarRanges,
+} from "./CalendarRangesContext";
+export type {
+    CalendarBusyData,
+    CalendarDataAccess,
+    CalendarEventsData,
+    CalendarRangeSource,
+    CalendarRead,
+    CalendarReadStatus,
+} from "./CalendarRangesContext";
 
 export type CalendarBusyStatus = "loading" | "ok" | "empty" | "unavailable";
 
@@ -24,8 +42,6 @@ export interface CalendarBusyContextValue {
     /** Manual refresh; the deck's refresh control calls this. Stable identity. */
     refresh(): void;
 }
-
-type BusyDataAccess = Pick<GoogleCalendarDataAccess, "fetchBusyIntervals">;
 
 const ROLLOVER_CHECK_MS = 30_000;
 
@@ -51,7 +67,7 @@ const DEFAULT_VALUE: CalendarBusyContextValue = { snapshot: DEFAULT_SNAPSHOT, re
 const CalendarBusyContext = createContext<CalendarBusyContextValue | undefined>(undefined);
 
 /** No connection is silent; a connection with no selected calendars is silent too. */
-function classifyResult(result: GoogleCalendarBusyResult): CalendarBusyStatus {
+function classifyResult(result: { sources?: GoogleCalendarSource[] }): CalendarBusyStatus {
     const sources = result.sources;
     if (!sources || sources.length === 0) return "ok";
     if (sources.every((source) => source.errorCode !== null)) return "unavailable";
@@ -61,8 +77,9 @@ function classifyResult(result: GoogleCalendarBusyResult): CalendarBusyStatus {
 
 const CalendarBusySnapshotProvider: React.FC<{
     children: React.ReactNode;
-    dataAccess: BusyDataAccess;
-}> = ({ children, dataAccess }) => {
+    dataAccess: CalendarDataAccess;
+    ownerId?: string;
+}> = ({ children, dataAccess, ownerId }) => {
     const app = useAppState();
     const ready = app.state !== null || app.error !== null;
     const [snapshot, setSnapshot] = useState<CalendarBusySnapshot>(LOADING_SNAPSHOT);
@@ -72,17 +89,20 @@ const CalendarBusySnapshotProvider: React.FC<{
     const mountedRef = useRef(true);
     const readyRef = useRef(ready);
     const settingsRef = useRef(app.state?.settings);
-    const dataAccessRef = useRef(dataAccess);
+    const store = useMemo(() => createRangeStore({ dataAccess, ownerId }), [ownerId]);
+    store.setDataAccess(dataAccess);
     readyRef.current = ready;
     settingsRef.current = app.state?.settings;
-    dataAccessRef.current = dataAccess;
 
     useEffect(() => {
         mountedRef.current = true;
         return () => { mountedRef.current = false; };
     }, []);
 
-    const applyResult = useCallback((result: GoogleCalendarBusyResult, window: { dayStart: Date; dayEnd: Date }) => {
+    const applyResult = useCallback((
+        result: { intervals: ReadonlyArray<{ start: string; end: string }>; refreshedAt: string; sources: GoogleCalendarSource[] },
+        window: { dayStart: Date; dayEnd: Date },
+    ) => {
         const status = classifyResult(result);
         setSnapshot((previous) => {
             if (status === "unavailable") return { ...previous, status };
@@ -96,17 +116,33 @@ const CalendarBusySnapshotProvider: React.FC<{
         });
     }, []);
 
-    const applyFailure = useCallback((error: unknown) => {
+    const applyFailure = useCallback((error: unknown, window: { dayStart: Date; dayEnd: Date }) => {
         if (error instanceof GoogleCalendarIntegrationError && error.code === "GOOGLE_CALENDAR_NOT_CONFIGURED") {
             setSnapshot((previous) => previous.status === "empty" && previous.intervals.length === 0
                 ? previous
                 : { ...previous, intervals: [], status: "empty" });
             return;
         }
-        // Keep the last good intervals, refreshedAt and window: clearing on error
-        // would visibly un-shift the deck.
-        setSnapshot((previous) => previous.status === "unavailable" ? previous : { ...previous, status: "unavailable" });
-    }, []);
+        // A failed read keeps the last good intervals, refreshedAt and window:
+        // clearing on error would visibly un-shift the deck. A Surface with no
+        // intervals for this window yet falls back to the cached range, which
+        // is why a reload without network still shows today's busy time.
+        const cached = store.peekBusy(window.dayStart, window.dayEnd);
+        setSnapshot((previous) => {
+            const sameWindow = previous.dayStart.getTime() === window.dayStart.getTime()
+                && previous.dayEnd.getTime() === window.dayEnd.getTime();
+            if ((previous.intervals.length === 0 || !sameWindow) && cached.data && cached.refreshedAt !== null) {
+                return {
+                    intervals: cached.data.intervals,
+                    refreshedAt: cached.refreshedAt,
+                    status: "unavailable",
+                    dayStart: window.dayStart,
+                    dayEnd: window.dayEnd,
+                };
+            }
+            return previous.status === "unavailable" ? previous : { ...previous, status: "unavailable" };
+        });
+    }, [store]);
 
     const issueFetch = useCallback(() => {
         if (!readyRef.current) return;
@@ -117,20 +153,23 @@ const CalendarBusySnapshotProvider: React.FC<{
         );
         const requestId = ++sequenceRef.current;
         requestedWindowRef.current = window;
-        dataAccessRef.current.fetchBusyIntervals({
-            timeMin: window.dayStart.toISOString(),
-            timeMax: window.dayEnd.toISOString(),
-        }).then(
-            (result) => {
+        // The snapshot keeps its own request sequencing and always starts a
+        // new fetch; range reads may join a covering request instead.
+        store.refreshBusy(window.dayStart, window.dayEnd).then(
+            (read) => {
                 if (!mountedRef.current || requestId !== sequenceRef.current) return;
-                applyResult(result, window);
+                if (!read.data || read.refreshedAt === null) {
+                    applyFailure(read.error ?? new Error("Google Calendar returned no busy time."), window);
+                    return;
+                }
+                applyResult({ intervals: read.data.intervals, refreshedAt: read.refreshedAt, sources: read.data.sources }, window);
             },
             (error: unknown) => {
                 if (!mountedRef.current || requestId !== sequenceRef.current) return;
-                applyFailure(error);
+                applyFailure(error, window);
             },
         );
-    }, [applyFailure, applyResult]);
+    }, [applyFailure, applyResult, store]);
 
     const edgeKey = `${app.state ? "state" : app.error ? "error" : "pending"}:${app.state?.settings.start_of_day ?? ""}:${app.state?.settings.end_of_day ?? ""}`;
 
@@ -173,27 +212,43 @@ const CalendarBusySnapshotProvider: React.FC<{
     const refresh = useCallback(() => issueFetch(), [issueFetch]);
     const value = useMemo(() => ({ snapshot, refresh }), [snapshot, refresh]);
 
-    return <CalendarBusyContext.Provider value={value}>{children}</CalendarBusyContext.Provider>;
+    return (
+        <CalendarRangesContext.Provider value={store}>
+            <CalendarBusyContext.Provider value={value}>{children}</CalendarBusyContext.Provider>
+        </CalendarRangesContext.Provider>
+    );
 };
 
+/**
+ * The production path reads the signed-in session and builds its Supabase data
+ * access exactly like ProjectManagerRoute. The range-read module stays free of
+ * these imports so the integration card and the agent panel never pull in the
+ * Supabase client just to read the cache.
+ */
 const SessionCalendarBusyProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
     const { session } = useAuth();
+    const ownerId = session!.user.id;
     const dataAccess = useMemo(
-        () => new SupabaseGoogleCalendarDataAccess(supabase, session!.user.id),
-        [session?.user.id],
+        () => new SupabaseGoogleCalendarDataAccess(supabase, ownerId),
+        [ownerId],
     );
-    return <CalendarBusySnapshotProvider dataAccess={dataAccess}>{children}</CalendarBusySnapshotProvider>;
+    // Keyed by account so no snapshot or pending request outlives its owner.
+    return <CalendarBusySnapshotProvider key={ownerId} dataAccess={dataAccess} ownerId={ownerId}>{children}</CalendarBusySnapshotProvider>;
 };
 
-// The production path needs the authenticated session; tests can supply their
-// own access without mounting AuthProvider.
+/**
+ * The production path needs the authenticated session; tests can supply their
+ * own access without mounting AuthProvider. Without `ownerId` the cache stays
+ * in memory and never touches localStorage.
+ */
 export const CalendarBusyProvider: React.FC<{
     children: React.ReactNode;
     /** Test seam. When omitted, the provider builds its own SupabaseGoogleCalendarDataAccess(supabase, session.user.id) via useAuth, memoised on the user id, exactly like ProjectManagerRoute. */
-    dataAccess?: BusyDataAccess;
-}> = ({ children, dataAccess }) => {
+    dataAccess?: CalendarDataAccess;
+    ownerId?: string;
+}> = ({ children, dataAccess, ownerId }) => {
     if (dataAccess) {
-        return <CalendarBusySnapshotProvider dataAccess={dataAccess}>{children}</CalendarBusySnapshotProvider>;
+        return <CalendarBusySnapshotProvider key={ownerId ?? ""} dataAccess={dataAccess} ownerId={ownerId}>{children}</CalendarBusySnapshotProvider>;
     }
     return <SessionCalendarBusyProvider>{children}</SessionCalendarBusyProvider>;
 };

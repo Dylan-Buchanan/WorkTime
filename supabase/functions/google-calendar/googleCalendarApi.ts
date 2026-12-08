@@ -115,20 +115,33 @@ export async function listGoogleCalendars(
     throw new GoogleCalendarApiError("GOOGLE_INVALID_RESPONSE", 502, "Google calendar pagination exceeded its safe limit");
 }
 
-function eventInterval(value: unknown): GoogleCalendarInterval | null {
-    if (!value || typeof value !== "object") return null;
-    const event = value as Record<string, unknown>;
-    if (event.status === "cancelled" || event.transparency === "transparent") return null;
-    const start = event.start && typeof event.start === "object" ? event.start as Record<string, unknown> : null;
-    const end = event.end && typeof event.end === "object" ? event.end as Record<string, unknown> : null;
-    if (!start || !end || typeof start.dateTime !== "string" || typeof end.dateTime !== "string") return null;
+// A Google event is declined for this account only when the signed-in
+// attendee (`self`) explicitly answered "declined".
+function selfDeclined(event: Record<string, unknown>): boolean {
+    return Array.isArray(event.attendees) && event.attendees.some((value) => {
+        if (!value || typeof value !== "object") return false;
+        const attendee = value as Record<string, unknown>;
+        return attendee.self === true && attendee.responseStatus === "declined";
+    });
+}
+
+function privateProperties(event: Record<string, unknown>): Record<string, unknown> | null {
     const extended = event.extendedProperties && typeof event.extendedProperties === "object"
         ? event.extendedProperties as Record<string, unknown>
         : null;
-    const privateValues = extended?.private && typeof extended.private === "object"
+    return extended?.private && typeof extended.private === "object"
         ? extended.private as Record<string, unknown>
         : null;
-    if (typeof privateValues?.["worktime:taskId"] === "string") return null;
+}
+
+function eventInterval(value: unknown): GoogleCalendarInterval | null {
+    if (!value || typeof value !== "object") return null;
+    const event = value as Record<string, unknown>;
+    if (event.status === "cancelled" || event.transparency === "transparent" || selfDeclined(event)) return null;
+    const start = event.start && typeof event.start === "object" ? event.start as Record<string, unknown> : null;
+    const end = event.end && typeof event.end === "object" ? event.end as Record<string, unknown> : null;
+    if (!start || !end || typeof start.dateTime !== "string" || typeof end.dateTime !== "string") return null;
+    if (typeof privateProperties(event)?.["worktime:taskId"] === "string") return null;
     const startMs = new Date(start.dateTime).getTime();
     const endMs = new Date(end.dateTime).getTime();
     return Number.isFinite(startMs) && Number.isFinite(endMs) && endMs > startMs
@@ -173,7 +186,7 @@ async function listTimedBusyEvents(
             singleEvents: "true",
             showDeleted: "false",
             maxResults: "2500",
-            fields: "nextPageToken,items(start,end,status,transparency,extendedProperties/private)",
+            fields: "nextPageToken,items(start,end,status,transparency,extendedProperties/private,attendees(self,responseStatus))",
         });
         if (pageToken) query.set("pageToken", pageToken);
         const path = `/calendars/${encodeURIComponent(calendarId)}/events?${query}`;
@@ -207,7 +220,7 @@ async function listCalendarEvents(
             showDeleted: "false",
             orderBy: "startTime",
             maxResults: "2500",
-            fields: "nextPageToken,items(id,summary,start,end,status)",
+            fields: "nextPageToken,items(id,summary,start,end,status,transparency,extendedProperties/private,attendees(self,responseStatus))",
         });
         if (pageToken) query.set("pageToken", pageToken);
         const path = `/calendars/${encodeURIComponent(calendarId)}/events?${query}`;
@@ -217,19 +230,21 @@ async function listCalendarEvents(
         for (const value of items) {
             if (!value || typeof value !== "object") continue;
             const event = value as Record<string, unknown>;
-            if (event.status === "cancelled" || typeof event.id !== "string") continue;
+            if (event.status === "cancelled" || event.transparency === "transparent" || selfDeclined(event) || typeof event.id !== "string") continue;
             const start = event.start && typeof event.start === "object" ? event.start as Record<string, unknown> : null;
             const end = event.end && typeof event.end === "object" ? event.end as Record<string, unknown> : null;
             const allDay = typeof start?.date === "string" && typeof end?.date === "string";
             const startValue = allDay ? start.date : start?.dateTime;
             const endValue = allDay ? end.date : end?.dateTime;
             if (typeof startValue !== "string" || typeof endValue !== "string") continue;
+            const taskId = privateProperties(event)?.["worktime:taskId"];
             events.push({
                 id: `${calendarId}:${event.id}`,
                 title: typeof event.summary === "string" && event.summary.trim() ? event.summary.trim() : "(No title)",
                 start: startValue,
                 end: endValue,
                 allDay,
+                ...(typeof taskId === "string" ? { task_id: taskId } : {}),
             });
         }
         pageToken = typeof data.nextPageToken === "string" && data.nextPageToken ? data.nextPageToken : null;
