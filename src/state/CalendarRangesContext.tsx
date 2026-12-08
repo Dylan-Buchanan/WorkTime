@@ -120,6 +120,14 @@ function overlaps(intervals: ReadonlyArray<{ start: string; end: string }>, star
     });
 }
 
+/** Intervals overlapping [startMs, endMs), cut down to that range. */
+function clipped(intervals: ReadonlyArray<{ start: string; end: string }>, startMs: number, endMs: number): { start: string; end: string }[] {
+    return overlaps(intervals, startMs, endMs).map((interval) => ({
+        start: Date.parse(interval.start) < startMs ? new Date(startMs).toISOString() : interval.start,
+        end: Date.parse(interval.end) > endMs ? new Date(endMs).toISOString() : interval.end,
+    }));
+}
+
 function isFresh(fetchedAt: number, now: number): boolean {
     return now - fetchedAt < CALENDAR_STALE_MS;
 }
@@ -143,6 +151,9 @@ export function createRangeStore(options: { dataAccess?: CalendarDataAccess; own
     const busyEntries: BusyEntry[] = [];
     const eventEntries = new Map<string, EventEntry>();
     const busyFlights: BusyFlight[] = [];
+    let busySequence = 0;
+    /** Settled busy fetches by range, used to drop results that arrive out of order. */
+    let settledBusy: { start: number; end: number; sequence: number }[] = [];
     const eventFlights = new Map<string, Promise<CalendarRead<CalendarEventsData>>>();
 
     const emit = () => {
@@ -265,16 +276,34 @@ export function createRangeStore(options: { dataAccess?: CalendarDataAccess; own
         });
     }
 
+    /**
+     * Records that a busy fetch settled. False when a newer fetch covering the
+     * same range settled first, so this result must not touch the cache.
+     */
+    function claimBusySettle(startMs: number, endMs: number, sequence: number): boolean {
+        const superseded = settledBusy.some((settled) =>
+            settled.sequence > sequence && settled.start <= startMs && settled.end >= endMs);
+        if (superseded) return false;
+        settledBusy = settledBusy.filter((settled) =>
+            settled.sequence > sequence || settled.start < startMs || settled.end > endMs);
+        settledBusy.push({ start: startMs, end: endMs, sequence });
+        return true;
+    }
+
     async function runBusyFetch(
         startMs: number,
         endMs: number,
         flightGeneration: number,
         flightEpoch: number,
+        sequence: number,
     ): Promise<CalendarRead<CalendarBusyData>> {
+        const mayRecord = () => flightGeneration === generation
+            && cacheUnchanged(flightEpoch)
+            && claimBusySettle(startMs, endMs, sequence);
         const currentAccess = access;
         if (!currentAccess) {
             const error = new GoogleCalendarIntegrationError("GOOGLE_CALENDAR_NOT_CONFIGURED", "Google Calendar is not connected.");
-            if (flightGeneration === generation && cacheUnchanged(flightEpoch)) {
+            if (mayRecord()) {
                 recordBusyFailure(startMs, endMs, error);
                 emit();
             }
@@ -287,7 +316,7 @@ export function createRangeStore(options: { dataAccess?: CalendarDataAccess; own
             });
             const fetchedAt = Date.now();
             const sources = result.sources ?? [];
-            if (flightGeneration === generation && cacheUnchanged(flightEpoch)) {
+            if (mayRecord()) {
                 recordBusySuccess(startMs, endMs, result.intervals, sources, result.refreshedAt, fetchedAt);
                 if (ownerId) {
                     writeBusyRange(ownerId, {
@@ -308,7 +337,7 @@ export function createRangeStore(options: { dataAccess?: CalendarDataAccess; own
             }
             return { data: { intervals: result.intervals, sources }, refreshedAt: result.refreshedAt, status: "fresh", error: null };
         } catch (error) {
-            if (flightGeneration === generation && cacheUnchanged(flightEpoch)) {
+            if (mayRecord()) {
                 recordBusyFailure(startMs, endMs, error);
                 emit();
             }
@@ -319,6 +348,7 @@ export function createRangeStore(options: { dataAccess?: CalendarDataAccess; own
     function beginBusyFlight(startMs: number, endMs: number): Promise<CalendarRead<CalendarBusyData>> {
         const flightGeneration = generation;
         const flightEpoch = ownerId ? calendarCacheEpoch(ownerId) : 0;
+        const sequence = ++busySequence;
         let resolve!: (read: CalendarRead<CalendarBusyData>) => void;
         let reject!: (reason: unknown) => void;
         const promise = new Promise<CalendarRead<CalendarBusyData>>((res, rej) => {
@@ -337,7 +367,7 @@ export function createRangeStore(options: { dataAccess?: CalendarDataAccess; own
             if (index >= 0) busyFlights.splice(index, 1);
             reject(error);
         };
-        Promise.resolve().then(() => runBusyFetch(startMs, endMs, flightGeneration, flightEpoch).then(settle, fail));
+        Promise.resolve().then(() => runBusyFetch(startMs, endMs, flightGeneration, flightEpoch, sequence).then(settle, fail));
         return promise;
     }
 
@@ -381,7 +411,7 @@ export function createRangeStore(options: { dataAccess?: CalendarDataAccess; own
         if (covering) {
             return covering.promise.then((read) => read.data
                 ? {
-                    data: { intervals: overlaps(read.data.intervals, startMs, endMs), sources: read.data.sources },
+                    data: { intervals: clipped(read.data.intervals, startMs, endMs), sources: read.data.sources },
                     refreshedAt: read.refreshedAt,
                     status: "fresh",
                     error: null,
@@ -566,9 +596,10 @@ export function useCalendarRanges(fallbackDataAccess?: CalendarDataAccess): Cale
 }
 
 /**
- * Refreshes the given busy ranges and event weeks once on mount (and whenever
- * the request changes) and every `CALENDAR_STALE_MS` while the page is visible.
- * Failures stay on each read's `error`; this hook never throws.
+ * Refreshes the given busy ranges and event weeks on mount and every
+ * `CALENDAR_STALE_MS` while the page is visible. When the request changes, only
+ * the ranges and weeks it adds are refreshed. Failures stay on each read's
+ * `error`; this hook never throws.
  */
 export function useCalendarAutoRefresh(request: {
     busyRanges: ReadonlyArray<{ start: Date; end: Date }>;
@@ -581,23 +612,39 @@ export function useCalendarAutoRefresh(request: {
     busyRangesRef.current = request.busyRanges;
     const weekKeysRef = useRef(request.eventWeekStartKeys);
     weekKeysRef.current = request.eventWeekStartKeys;
-    const requestKey = `${request.busyRanges.map((range) => `${range.start.getTime()}:${range.end.getTime()}`).join("|")}#${request.eventWeekStartKeys.join("|")}`;
+    const previousRef = useRef({ busy: new Set<string>(), weeks: new Set<string>() });
+    const rangeKey = (range: { start: Date; end: Date }) => `${range.start.getTime()}:${range.end.getTime()}`;
+    const requestKey = `${request.busyRanges.map(rangeKey).join("|")}#${request.eventWeekStartKeys.join("|")}`;
 
+    const refresh = (busyRanges: ReadonlyArray<{ start: Date; end: Date }>, weekKeys: ReadonlyArray<string>) => {
+        const source = rangesRef.current;
+        for (const range of busyRanges) {
+            void source.getBusy(range.start, range.end, { force: true }).catch(() => undefined);
+        }
+        for (const key of weekKeys) {
+            void source.getEvents(key, { force: true }).catch(() => undefined);
+        }
+    };
+
+    // On mount nothing was requested before, so this refreshes everything.
     useEffect(() => {
-        const refresh = () => {
-            const source = rangesRef.current;
-            for (const range of busyRangesRef.current) {
-                void source.getBusy(range.start, range.end, { force: true }).catch(() => undefined);
-            }
-            for (const key of weekKeysRef.current) {
-                void source.getEvents(key, { force: true }).catch(() => undefined);
-            }
+        const previous = previousRef.current;
+        previousRef.current = {
+            busy: new Set(busyRangesRef.current.map(rangeKey)),
+            weeks: new Set(weekKeysRef.current),
         };
-        refresh();
+        refresh(
+            busyRangesRef.current.filter((range) => !previous.busy.has(rangeKey(range))),
+            weekKeysRef.current.filter((key) => !previous.weeks.has(key)),
+        );
+    }, [requestKey]);
+
+    // A separate timer, so a changing request never postpones the full refresh.
+    useEffect(() => {
         const id = setInterval(() => {
             if (typeof document !== "undefined" && document.visibilityState !== "visible") return;
-            refresh();
+            refresh(busyRangesRef.current, weekKeysRef.current);
         }, CALENDAR_STALE_MS);
         return () => clearInterval(id);
-    }, [requestKey]);
+    }, []);
 }

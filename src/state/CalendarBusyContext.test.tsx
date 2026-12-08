@@ -358,6 +358,33 @@ describe("CalendarBusyProvider", () => {
         expect(access.fetchBusyIntervals).toHaveBeenCalledTimes(1);
     });
 
+    it("starts over for a new owner and never shows the previous owner's busy time", async () => {
+        const data = await withSettings("07:00", "22:00");
+        const accessA = createAccess();
+        const pendingA = deferred<GoogleCalendarBusyResult>();
+        accessA.fetchBusyIntervals.mockResolvedValueOnce(busyResult()).mockReturnValueOnce(pendingA.promise);
+        const accessB = createAccess();
+        const pendingB = deferred<GoogleCalendarBusyResult>();
+        accessB.fetchBusyIntervals.mockReturnValue(pendingB.promise);
+        const view = render(wrapWithOwner(data, accessA, "owner-a"));
+        await waitFor(() => expect(captured!.snapshot.intervals).toEqual([BUSY]));
+        await act(async () => { captured!.refresh(); });
+        await waitFor(() => expect(accessA.fetchBusyIntervals).toHaveBeenCalledTimes(2));
+
+        view.rerender(wrapWithOwner(data, accessB, "owner-b"));
+        expect(captured!.snapshot.status).toBe("loading");
+        expect(captured!.snapshot.intervals).toEqual([]);
+        await waitFor(() => expect(accessB.fetchBusyIntervals).toHaveBeenCalledTimes(1));
+
+        await act(async () => { pendingA.resolve(busyResult()); await pendingA.promise; });
+        await advance(0);
+        expect(captured!.snapshot.intervals).toEqual([]);
+
+        const busyB = { start: "2026-09-17T14:00:00.000Z", end: "2026-09-17T14:30:00.000Z" };
+        await act(async () => { pendingB.resolve(busyResult({ intervals: [busyB] })); await pendingB.promise; });
+        await waitFor(() => expect(captured!.snapshot.intervals).toEqual([busyB]));
+    });
+
     it("returns the documented default outside any provider without throwing", () => {
         render(<Probe />);
 

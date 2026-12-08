@@ -123,9 +123,11 @@ export function useWeekPlan(viewedWeekStartKey: string, options?: UseWeekPlanOpt
         setHorizonWeekStartKey((current) => current < currentWeekStartKey ? currentWeekStartKey : current);
     }, [currentWeekStartKey]);
 
+    // Busy time covers both the plan's horizon and the week on screen.
+    const coveredWeekStartKey = horizonWeekStartKey > viewedWeekStartKey ? horizonWeekStartKey : viewedWeekStartKey;
     const chunks = useMemo(
-        () => busyChunkRanges(currentWeekStartKey, horizonWeekStartKey),
-        [currentWeekStartKey, horizonWeekStartKey],
+        () => busyChunkRanges(currentWeekStartKey, coveredWeekStartKey),
+        [currentWeekStartKey, coveredWeekStartKey],
     );
     const chunksKey = chunks.map((chunk) => `${chunk.start.getTime()}:${chunk.end.getTime()}`).join("|");
 
@@ -135,9 +137,16 @@ export function useWeekPlan(viewedWeekStartKey: string, options?: UseWeekPlanOpt
     }, [ranges, chunksKey]);
     const eventsRead = useMemo(() => ranges.getEvents(viewedWeekStartKey), [ranges, viewedWeekStartKey]);
 
+    const calendar = useMemo(
+        () => calendarStatusOf([...busyReads, eventsRead]),
+        [busyReads, eventsRead],
+    );
+    // With no calendar connected, whatever the cache still holds is ignored.
+    const notConnected = calendar.calendarStatus === "not-connected";
+
     const busyIntervals = useMemo(
-        () => busyReads.flatMap((read) => read.data?.intervals ?? []),
-        [busyReads],
+        () => (notConnected ? [] : busyReads.flatMap((read) => read.data?.intervals ?? [])),
+        [busyReads, notConnected],
     );
 
     const scheduleItemBlocks = useMemo(() => {
@@ -197,13 +206,8 @@ export function useWeekPlan(viewedWeekStartKey: string, options?: UseWeekPlanOpt
     }, [plan.horizonWeekStartKey, horizonWeekStartKey]);
 
     const eventsForWeek = useMemo(
-        () => (eventsRead.data?.events ?? []).filter((event) => !event.taskId),
-        [eventsRead],
-    );
-
-    const calendar = useMemo(
-        () => calendarStatusOf([...busyReads, eventsRead]),
-        [busyReads, eventsRead],
+        () => (notConnected ? [] : (eventsRead.data?.events ?? []).filter((event) => !event.taskId)),
+        [eventsRead, notConnected],
     );
 
     const dayTotals = useMemo(() => computeDayTotals({
@@ -213,8 +217,9 @@ export function useWeekPlan(viewedWeekStartKey: string, options?: UseWeekPlanOpt
         startOfDay: planSettings.startOfDay,
         endOfDay: planSettings.endOfDay,
         workMinutes: planSettings.workMinutes,
-        anchors: [...busyIntervals, ...scheduleItemBlocks],
-    }), [plan, viewedWeekStartKey, nowMs, planSettings, busyIntervals, scheduleItemBlocks]);
+        // The running Work period takes time even when the plan has no block for it.
+        anchors: [...busyIntervals, ...scheduleItemBlocks, ...(activeWork ? [activeWork] : [])],
+    }), [plan, viewedWeekStartKey, nowMs, planSettings, busyIntervals, scheduleItemBlocks, activeWork]);
 
     useCalendarAutoRefresh({
         busyRanges: chunks,
