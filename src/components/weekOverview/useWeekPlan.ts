@@ -3,8 +3,10 @@ import type { GoogleCalendarDataAccess, GoogleCalendarEvent, GoogleCalendarTaskL
 import { CALENDAR_STALE_MS, useCalendarAutoRefresh, useCalendarRanges } from "../../state/CalendarBusyContext";
 import { weekStartKey } from "../../lib/calendar/calendarWeek";
 import { buildWeekPlan } from "../../lib/engine/weekPlan";
-import type { WeekPlan } from "../../lib/engine/weekPlan";
-import { projectScheduleItemBlocks } from "../../lib/pets";
+import type { WeekPlan, WeekPlanActiveWork, WeekPlanSettings } from "../../lib/engine/weekPlan";
+import { buildPetSchedule, projectScheduleItemBlocks } from "../../lib/pets";
+import type { ScheduleItemBlock } from "../../lib/pets";
+import type { PetActivityType } from "../../state/types";
 import { usePM } from "../../state/ProjectManagerContext";
 import { useAppState } from "../../state/AppStateContext";
 import { useOptionalPets } from "../../state/PetContext";
@@ -26,6 +28,14 @@ export interface WeekPlanView {
     calendarStatus: "fresh" | "stale" | "missing" | "not-connected";
     dayTotals: Record<string, { workPeriods: number; freeMinutes: number }>;
     refreshedAt: string | null;
+    /** The minute clock value the plan was built from. */
+    now: Date;
+    settings: WeekPlanSettings;
+    /** Full Schedule item blocks, including the item and label the agenda needs. */
+    scheduleItemBlocks: ScheduleItemBlock[];
+    /** Duration-less Schedule items due today, as agenda markers. */
+    scheduleItemMarkers: { itemId: string; label: string; activityType: PetActivityType; start: Date }[];
+    activeWork?: WeekPlanActiveWork;
 }
 
 export interface UseWeekPlanOptions {
@@ -164,8 +174,40 @@ export function useWeekPlan(viewedWeekStartKey: string, options?: UseWeekPlanOpt
             endOfDay: planSettings.endOfDay,
             rangeStart,
             rangeEnd,
-        }).map((block) => ({ start: block.start, end: block.end }));
+        });
     }, [pets, scheduleItems, activityRecords, naps, busyIntervals, planSettings.startOfDay, planSettings.endOfDay, nowMs, chunksKey]);
+
+    // Block-only shape for the plan; the full blocks are exposed for the agenda.
+    const planScheduleItemBlocks = useMemo(
+        () => scheduleItemBlocks.map((block) => ({ start: block.start, end: block.end })),
+        [scheduleItemBlocks],
+    );
+
+    const scheduleItemMarkers = useMemo(() => {
+        if (!pets) return [];
+        const schedule = buildPetSchedule({
+            now: new Date(nowMs),
+            scheduleItems,
+            activityRecords,
+            naps,
+            busyIntervals,
+            startOfDay: planSettings.startOfDay,
+            endOfDay: planSettings.endOfDay,
+        });
+        const itemById = new Map(scheduleItems.map((item) => [item.id, item]));
+        // Only today carries markers: later days have no marker logic, like the block projection.
+        return schedule.entries
+            .filter((entry) => {
+                const item = itemById.get(entry.itemId);
+                return !entry.paused && item !== undefined && item.durationMinutes === undefined;
+            })
+            .map((entry) => ({
+                itemId: entry.itemId,
+                label: entry.label,
+                activityType: entry.activityType,
+                start: entry.start,
+            }));
+    }, [pets, nowMs, scheduleItems, activityRecords, naps, busyIntervals, planSettings.startOfDay, planSettings.endOfDay]);
 
     const pins = useMemo(() => taskLinksToPins(links), [links]);
 
@@ -194,10 +236,10 @@ export function useWeekPlan(viewedWeekStartKey: string, options?: UseWeekPlanOpt
         projects,
         settings: planSettings,
         busyIntervals,
-        scheduleItemBlocks,
+        scheduleItemBlocks: planScheduleItemBlocks,
         activeWork,
         pins,
-    }), [nowMs, tasks, projects, planSettings, busyIntervals, scheduleItemBlocks, activeWork, pins]);
+    }), [nowMs, tasks, projects, planSettings, busyIntervals, planScheduleItemBlocks, activeWork, pins]);
 
     useEffect(() => {
         if (plan.horizonWeekStartKey > horizonWeekStartKey) {
@@ -218,8 +260,8 @@ export function useWeekPlan(viewedWeekStartKey: string, options?: UseWeekPlanOpt
         endOfDay: planSettings.endOfDay,
         workMinutes: planSettings.workMinutes,
         // The running Work period takes time even when the plan has no block for it.
-        anchors: [...busyIntervals, ...scheduleItemBlocks, ...(activeWork ? [activeWork] : [])],
-    }), [plan, viewedWeekStartKey, nowMs, planSettings, busyIntervals, scheduleItemBlocks, activeWork]);
+        anchors: [...busyIntervals, ...planScheduleItemBlocks, ...(activeWork ? [activeWork] : [])],
+    }), [plan, viewedWeekStartKey, nowMs, planSettings, busyIntervals, planScheduleItemBlocks, activeWork]);
 
     useCalendarAutoRefresh({
         busyRanges: chunks,
@@ -232,5 +274,10 @@ export function useWeekPlan(viewedWeekStartKey: string, options?: UseWeekPlanOpt
         calendarStatus: calendar.calendarStatus,
         dayTotals,
         refreshedAt: calendar.refreshedAt,
+        now,
+        settings: planSettings,
+        scheduleItemBlocks,
+        scheduleItemMarkers,
+        activeWork,
     };
 }
