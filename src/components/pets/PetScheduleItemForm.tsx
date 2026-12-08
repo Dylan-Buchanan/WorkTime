@@ -13,6 +13,18 @@ const ACTIVITY_OPTIONS = Object.entries(PET_ACTIVITY_META) as Array<[PetActivity
 
 type Mode = "fixed-time" | "interval";
 
+const WINDOW_HINT_ID = "pet-schedule-window-hint";
+
+/** Mirrors the submit-time parse so the hint matches what would be saved. */
+const parseWindowMinutes = (value: string) => Math.max(0, Math.trunc(Number(value) || 0));
+
+const parseDurationMinutes = (value: string): number | undefined => {
+    const text = value.trim();
+    if (text === "") return undefined;
+    const parsed = Number(text);
+    return Number.isInteger(parsed) && parsed >= 1 && parsed <= 240 ? parsed : undefined;
+};
+
 const blankDraft = () => ({
     label: "",
     activityType: "potty" as PetActivityType,
@@ -91,6 +103,13 @@ export const PetScheduleItemForm: React.FC<PetScheduleItemFormProps> = ({ submit
         setOpen(false);
     };
 
+    const durationForHint = parseDurationMinutes(draft.durationMinutes);
+    const showWindowHint =
+        draft.mode === "fixed-time"
+        && draft.flexibility === "flexible"
+        && durationForHint !== undefined
+        && parseWindowMinutes(draft.windowMinutes) <= durationForHint;
+
     return (
         <form
             noValidate
@@ -143,33 +162,41 @@ export const PetScheduleItemForm: React.FC<PetScheduleItemFormProps> = ({ submit
                 </label>
             </div>
             {draft.mode === "fixed-time" ? (
-                <div className="grid gap-2 sm:grid-cols-3">
-                    <PetTimePicker
-                        value={draft.time}
-                        onChange={(time) => setDraft({ ...draft, time })}
-                    />
-                    <label className="flex flex-col gap-1 text-[11px] text-neutral-400">
-                        Window minutes
-                        <input
-                            inputMode="numeric"
-                            value={draft.windowMinutes}
-                            onChange={(event) => setDraft({ ...draft, windowMinutes: event.target.value })}
-                            className="rounded border border-neutral-700 bg-neutral-900 px-2 py-1 text-xs text-neutral-100"
+                <>
+                    <div className="grid gap-2 sm:grid-cols-3">
+                        <PetTimePicker
+                            value={draft.time}
+                            onChange={(time) => setDraft({ ...draft, time })}
                         />
-                    </label>
-                    <label className="flex flex-col gap-1 text-[11px] text-neutral-400">
-                        Duration (min)
-                        <input
-                            type="number"
-                            min={1}
-                            max={240}
-                            step={1}
-                            value={draft.durationMinutes}
-                            onChange={(event) => setDraft({ ...draft, durationMinutes: event.target.value })}
-                            className="rounded border border-neutral-700 bg-neutral-900 px-2 py-1 text-xs text-neutral-100"
-                        />
-                    </label>
-                </div>
+                        <label className="flex flex-col gap-1 text-[11px] text-neutral-400">
+                            Window minutes
+                            <input
+                                inputMode="numeric"
+                                value={draft.windowMinutes}
+                                aria-describedby={showWindowHint ? WINDOW_HINT_ID : undefined}
+                                onChange={(event) => setDraft({ ...draft, windowMinutes: event.target.value })}
+                                className="rounded border border-neutral-700 bg-neutral-900 px-2 py-1 text-xs text-neutral-100"
+                            />
+                        </label>
+                        <label className="flex flex-col gap-1 text-[11px] text-neutral-400">
+                            Duration (min)
+                            <input
+                                type="number"
+                                min={1}
+                                max={240}
+                                step={1}
+                                value={draft.durationMinutes}
+                                onChange={(event) => setDraft({ ...draft, durationMinutes: event.target.value })}
+                                className="rounded border border-neutral-700 bg-neutral-900 px-2 py-1 text-xs text-neutral-100"
+                            />
+                        </label>
+                    </div>
+                    {showWindowHint && (
+                        <p id={WINDOW_HINT_ID} className="text-[11px] text-neutral-400">
+                            To move around Busy time, the window must be longer than the duration.
+                        </p>
+                    )}
+                </>
             ) : (
                 <div className="grid gap-2 sm:grid-cols-3">
                     <label className="flex flex-col gap-1 text-[11px] text-neutral-400">
