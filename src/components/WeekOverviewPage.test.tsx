@@ -5,6 +5,7 @@ import type { PlannedBlock, WeekPlan } from "../lib/engine/weekPlan";
 import { dateKey, nextWeekStart, weekStartDate, weekStartKey } from "../lib/calendar/calendarWeek";
 import type { GoogleCalendarEvent } from "../lib/data/GoogleCalendarDataAccess";
 import type { PMTask, Project } from "../state/types";
+import type { Todo } from "../lib/todos/types";
 import { WeekOverviewContent, WeekOverviewPage } from "./WeekOverviewPage";
 import type { WeekPlanView } from "./weekOverview/useWeekPlan";
 
@@ -19,11 +20,34 @@ vi.mock("../state/ProjectManagerContext", () => ({
     usePM: () => ({ state: pmHarness }),
 }));
 
+const todoHarness = vi.hoisted(() => ({
+    state: {
+        todos: {} as Record<string, unknown>,
+        completions: {} as Record<string, unknown>,
+        ui: { selected: null as string | null },
+        meta: { initializedAt: "2026-12-01T00:00:00.000Z" },
+    },
+    selected: [] as (string | null)[],
+}));
+
+vi.mock("../state/TodoContext", () => ({
+    useTodos: () => ({
+        state: todoHarness.state,
+        setSelectedTodo: (id: string | null) => { todoHarness.selected.push(id); },
+    }),
+}));
+
+const navigateHarness = vi.hoisted(() => ({ paths: [] as string[] }));
+
+vi.mock("react-router-dom", () => ({
+    useNavigate: () => (path: string) => { navigateHarness.paths.push(path); },
+}));
+
 const pageHarness = vi.hoisted(() => ({
     views: {} as Record<string, WeekPlanView>,
     calls: [] as string[],
     openTaskCalls: [] as string[],
-    app: { state: { settings: { work_minutes: 25 } } },
+    app: { state: { settings: { work_minutes: 25 }, tasks: {} as Record<string, unknown> } },
 }));
 
 vi.mock("../auth/AuthContext", () => ({
@@ -142,6 +166,22 @@ function pmTask(id: string, title: string, overrides: Partial<PMTask> = {}): PMT
     };
 }
 
+function todo(overrides: Partial<Todo> = {}): Todo {
+    return {
+        id: "todo",
+        title: "To-do",
+        rule: null,
+        dueDate: null,
+        estimate: 1,
+        currentTaskId: null,
+        position: 0,
+        isArchived: false,
+        createdAt: "2026-12-01T00:00:00.000Z",
+        updatedAt: "2026-12-01T00:00:00.000Z",
+        ...overrides,
+    };
+}
+
 function project(id: string, color: string): Project {
     return {
         id,
@@ -209,9 +249,14 @@ const WeekNavHarness: React.FC<{ initialKey: string; views: Record<string, WeekP
 beforeEach(() => {
     pmHarness.tasks = {};
     pmHarness.projects = {};
+    todoHarness.state.todos = {};
+    todoHarness.state.completions = {};
+    todoHarness.selected = [];
+    navigateHarness.paths = [];
     pageHarness.views = {};
     pageHarness.calls = [];
     pageHarness.openTaskCalls = [];
+    pageHarness.app.state.tasks = {};
 });
 
 describe("WeekOverviewContent", () => {
@@ -519,6 +564,46 @@ describe("Week calendar", () => {
         fireEvent.click(screen.getAllByRole("button", { name: "Task A, 09:00–09:25" })[0]);
 
         expect(pageHarness.openTaskCalls).toEqual(["a"]);
+    });
+
+    it("shows a To-do due on the viewed week's Friday in Friday's chip row", () => {
+        todoHarness.state.todos = {
+            friday: todo({ id: "friday", title: "Pay rent", dueDate: "2026-12-11" }),
+        };
+        render(
+            <WeekOverviewContent
+                view={view({ plan: planFor({}) })}
+                viewedWeekStartKey={MON}
+                now={at(9, 10)}
+                workMinutes={25}
+            />,
+        );
+
+        const calendar = screen.getByRole("group", { name: "Week calendar" });
+        const columns = within(calendar).getAllByRole("region");
+        expect(within(columns[4]).getByText("Pay rent")).toBeInTheDocument();
+        expect(within(columns[0]).queryByText("Pay rent")).not.toBeInTheDocument();
+    });
+
+    it("shows a Done Task in its completion day's chip row", () => {
+        pmHarness.tasks = {
+            shipped: pmTask("shipped", "Ship it", {
+                status: "Done",
+                completedAt: at(7, 14, 5).toISOString(),
+            }),
+        };
+        render(
+            <WeekOverviewContent
+                view={view({ plan: planFor({}) })}
+                viewedWeekStartKey={MON}
+                now={at(9, 10)}
+                workMinutes={25}
+            />,
+        );
+
+        const calendar = screen.getByRole("group", { name: "Week calendar" });
+        const columns = within(calendar).getAllByRole("region");
+        expect(within(columns[0]).getByText("Ship it")).toBeInTheDocument();
     });
 });
 describe("Calendar status notices", () => {

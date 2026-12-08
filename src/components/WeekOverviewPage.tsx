@@ -4,6 +4,8 @@ import { SupabaseGoogleCalendarDataAccess } from "../lib/data/GoogleCalendarData
 import { supabase } from "../lib/supabase";
 import { dateKey, nextWeekStart, weekStartDate, weekStartKey } from "../lib/calendar/calendarWeek";
 import { useAppState } from "../state/AppStateContext";
+import { usePM } from "../state/ProjectManagerContext";
+import { useTodos } from "../state/TodoContext";
 import { useWeekPlan, type WeekPlanView } from "./weekOverview/useWeekPlan";
 import { summarizeWeekPlan } from "./weekOverview/weekPlanView";
 import { WeekNav } from "./weekOverview/WeekNav";
@@ -11,7 +13,9 @@ import { UnplacedTray } from "./weekOverview/UnplacedTray";
 import { CalendarStatusNotice } from "./weekOverview/CalendarStatusNotice";
 import { useOpenTaskInProjects } from "./weekOverview/useOpenTaskInProjects";
 import { WeekCalendar } from "./weekOverview/WeekCalendar";
+import { DayChips } from "./weekOverview/DayChips";
 import { buildWeekAgenda } from "../lib/weekAgenda";
+import { buildWeekDayChips } from "../lib/weekDayChips";
 import type { WeekPlan } from "../lib/engine/weekPlan";
 
 function dateFromKey(key: string): Date {
@@ -69,7 +73,7 @@ export const WeekOverviewPage: React.FC<{ viewedWeekStartKey?: string }> = ({ vi
         <WeekOverviewContent
             view={view}
             viewedWeekStartKey={viewedWeekStartKey}
-            now={new Date()}
+            now={view.now}
             workMinutes={workMinutes}
             onViewWeek={setViewedWeekStartKey}
             onOpenTask={openTaskInProjects}
@@ -89,6 +93,9 @@ export const WeekOverviewContent: React.FC<{
         () => summarizeWeekPlan(view.plan, viewedWeekStartKey, workMinutes),
         [view.plan, viewedWeekStartKey, workMinutes],
     );
+    const { state: todoState } = useTodos();
+    const { state: pmState } = usePM();
+    const backendTasks = useAppState().state?.tasks;
     const currentWeekKey = weekStartKey(now);
     const isCurrentWeek = viewedWeekStartKey === currentWeekKey;
     const endKey = dateKey(addDays(nextWeekStart(viewedWeekStartKey), -1));
@@ -123,6 +130,18 @@ export const WeekOverviewContent: React.FC<{
             view.settings.startOfDay,
             view.settings.endOfDay,
         ],
+    );
+
+    const chipsByDay = useMemo(
+        () => buildWeekDayChips({
+            weekStartKey: viewedWeekStartKey,
+            now,
+            todos: Object.values(todoState.todos),
+            todoCompletions: Object.values(todoState.completions),
+            pmTasks: Object.values(pmState.tasks),
+            backendTasks: backendTasks ?? {},
+        }),
+        [todoState.todos, todoState.completions, pmState.tasks, backendTasks, viewedWeekStartKey, now],
     );
 
     return (
@@ -188,6 +207,13 @@ export const WeekOverviewContent: React.FC<{
                         days={agenda}
                         dayTotals={view.dayTotals}
                         todayKey={dateKey(view.now)}
+                        renderDayChips={(day) => (
+                            <DayChips
+                                key={`${viewedWeekStartKey}:${day.dateKey}`}
+                                chips={chipsByDay[day.dateKey] ?? []}
+                                weekStartKey={viewedWeekStartKey}
+                            />
+                        )}
                     />
 
                     <UnplacedTray
