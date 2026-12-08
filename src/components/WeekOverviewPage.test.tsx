@@ -3,6 +3,7 @@ import { fireEvent, render, screen, within } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { PlannedBlock, WeekPlan } from "../lib/engine/weekPlan";
 import { dateKey, nextWeekStart, weekStartDate, weekStartKey } from "../lib/calendar/calendarWeek";
+import type { GoogleCalendarEvent } from "../lib/data/GoogleCalendarDataAccess";
 import type { PMTask, Project } from "../state/types";
 import { WeekOverviewContent, WeekOverviewPage } from "./WeekOverviewPage";
 import type { WeekPlanView } from "./weekOverview/useWeekPlan";
@@ -99,8 +100,7 @@ function view(overrides: Partial<WeekPlanView> = {}): WeekPlanView {
 }
 
 function card(label: string): HTMLElement {
-    const heading = screen.getByText(label);
-    const article = heading.closest("article");
+    const article = screen.getAllByRole("article").find((candidate) => within(candidate).queryByText(label) !== null);
     if (!article) throw new Error(`No card for ${label}`);
     return article;
 }
@@ -173,6 +173,17 @@ function cutOffLabel(key: string): string {
         month: "short",
         day: "numeric",
     });
+}
+
+/** Sunday of the current week + 13 weeks, the fixed end of the plan. */
+function planningLimitLabel(currentWeekStartKey: string): string {
+    const limitWeek = weekStartDate(currentWeekStartKey);
+    limitWeek.setDate(limitWeek.getDate() + 13 * 7);
+    return cutOffLabel(dateKey(limitWeek));
+}
+
+function allDayEvent(id: string, title: string, start: string): GoogleCalendarEvent {
+    return { id, title, start, end: start, allDay: true };
 }
 
 function refreshedLabel(refreshedAt: string): string {
@@ -380,7 +391,7 @@ describe("Unplaced tray", () => {
         expect(screen.getAllByText("Blocked").length).toBeGreaterThan(0);
         expect(screen.getByText("Waiting")).toBeInTheDocument();
         expect(screen.getByText("Waiting on prerequisite")).toBeInTheDocument();
-        expect(screen.getByText("unknown-task")).toHaveClass("text-neutral-500");
+        expect(screen.getByText("unknown-task")).toHaveClass("text-neutral-600");
 
         fireEvent.click(screen.getByText("Blocked task"));
         expect(onOpenTask).toHaveBeenCalledWith("t1");
@@ -401,12 +412,11 @@ describe("Unplaced tray", () => {
     });
 
     it("shows only the cut-off note when the horizon cuts the plan short", () => {
-        const horizon = "2026-12-14";
         render(
             <WeekOverviewContent
                 view={view({
                     plan: planFor({}, {
-                        horizonWeekStartKey: horizon,
+                        horizonWeekStartKey: "2026-12-14",
                         cutOff: [{ taskId: "t1", remainingWorkPeriods: 3 }],
                     }),
                 })}
@@ -417,10 +427,100 @@ describe("Unplaced tray", () => {
         );
 
         expect(screen.getByText("Unplaced (0)")).toBeInTheDocument();
-        expect(screen.getByText(`Plan continues beyond ${cutOffLabel(horizon)}`)).toBeInTheDocument();
+        expect(screen.getByText(`Plan continues beyond ${planningLimitLabel(MON)}`)).toBeInTheDocument();
+    });
+
+    it("names the fixed limit when nothing could be placed (horizon = current week)", () => {
+        render(
+            <WeekOverviewContent
+                view={view({
+                    plan: planFor({}, {
+                        horizonWeekStartKey: MON,
+                        cutOff: [{ taskId: "t1", remainingWorkPeriods: 3 }],
+                    }),
+                })}
+                viewedWeekStartKey={MON}
+                now={at(9, 10)}
+                workMinutes={25}
+            />,
+        );
+
+        expect(screen.getByText("Unplaced (0)")).toBeInTheDocument();
+        expect(screen.getByText(`Plan continues beyond ${planningLimitLabel(MON)}`)).toBeInTheDocument();
     });
 });
 
+describe("Week calendar", () => {
+    it("renders seven agenda columns with the day's totals", () => {
+        render(
+            <WeekOverviewContent
+                view={view({
+                    plan: planFor({}),
+                    dayTotals: { [MON]: { workPeriods: 1, freeMinutes: 120 } },
+                })}
+                viewedWeekStartKey={MON}
+                now={at(9, 10)}
+                workMinutes={25}
+            />,
+        );
+
+        const calendar = screen.getByRole("group", { name: "Week calendar" });
+        const columns = within(calendar).getAllByRole("region");
+        expect(columns).toHaveLength(7);
+        expect(within(columns[0]).getByText(/1\.0 WP · 2h free/)).toBeInTheDocument();
+    });
+
+    it("renders all-day events in the day's chip row", () => {
+        render(
+            <WeekOverviewContent
+                view={view({
+                    plan: planFor({}),
+                    eventsForWeek: [allDayEvent("e1", "Holiday", MON)],
+                })}
+                viewedWeekStartKey={MON}
+                now={at(9, 10)}
+                workMinutes={25}
+            />,
+        );
+
+        const calendar = screen.getByRole("group", { name: "Week calendar" });
+        const columns = within(calendar).getAllByRole("region");
+        expect(within(columns[0]).getByText("Holiday")).toBeInTheDocument();
+    });
+
+    it("sits directly above the Unplaced tray", () => {
+        render(
+            <WeekOverviewContent
+                view={view({
+                    plan: planFor({}, { unplaced: [{ taskId: "t1", reason: "blocked" }] }),
+                })}
+                viewedWeekStartKey={MON}
+                now={at(9, 10)}
+                workMinutes={25}
+            />,
+        );
+
+        const calendar = screen.getByRole("group", { name: "Week calendar" });
+        const tray = screen.getByText("Unplaced (1)");
+        expect(calendar.compareDocumentPosition(tray) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    });
+
+    it("opens a Work block's Task in Project Manager", () => {
+        pmHarness.tasks = { a: pmTask("a", "Task A") };
+        render(
+            <WeekOverviewContent
+                view={view()}
+                viewedWeekStartKey={MON}
+                now={at(9, 10)}
+                workMinutes={25}
+            />,
+        );
+
+        fireEvent.click(screen.getAllByRole("button", { name: "Task A, 09:00–09:25" })[0]);
+
+        expect(pageHarness.openTaskCalls).toEqual(["a"]);
+    });
+});
 describe("Calendar status notices", () => {
     it("shows nothing when the calendar is fresh", () => {
         render(

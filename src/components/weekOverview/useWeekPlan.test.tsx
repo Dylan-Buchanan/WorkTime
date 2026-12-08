@@ -1,5 +1,5 @@
-import { renderHook, waitFor } from "@testing-library/react";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { act, renderHook, waitFor } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ActiveTimer, PMTask } from "../../state/types";
 import type { CalendarRead } from "../../state/CalendarRangesContext";
 import type { GoogleCalendarEvent, GoogleCalendarTaskLink } from "../../lib/data/GoogleCalendarDataAccess";
@@ -151,6 +151,10 @@ beforeEach(() => {
     harness.planOverride = null;
     harness.busy.mockImplementation(() => busyRead());
     harness.events.mockImplementation(() => eventsRead());
+});
+
+afterEach(() => {
+    vi.useRealTimers();
 });
 
 describe("useWeekPlan", () => {
@@ -348,5 +352,40 @@ describe("useWeekPlan", () => {
         expect(harness.planInputs.at(-1)).toMatchObject({
             scheduleItemBlocks: [{ start: at(7, 9), end: at(7, 9, 15) }],
         });
+    });
+
+    it("advances now every minute while visible and catches up once when visible again", () => {
+        vi.useFakeTimers();
+        vi.setSystemTime(at(7, 9));
+        const documentWithVisibility = document as unknown as { visibilityState?: DocumentVisibilityState };
+        const originalVisibility = Object.getOwnPropertyDescriptor(document, "visibilityState");
+        const setVisibility = (value: DocumentVisibilityState) => {
+            Object.defineProperty(document, "visibilityState", { configurable: true, get: () => value });
+        };
+
+        try {
+            const { result } = renderHook(() => useWeekPlan(MON));
+            expect(result.current.now).toEqual(at(7, 9));
+
+            act(() => {
+                vi.advanceTimersByTime(60_000);
+            });
+            expect(result.current.now).toEqual(at(7, 9, 1));
+
+            setVisibility("hidden");
+            act(() => {
+                vi.advanceTimersByTime(120_000);
+            });
+            expect(result.current.now).toEqual(at(7, 9, 1));
+
+            setVisibility("visible");
+            act(() => {
+                document.dispatchEvent(new Event("visibilitychange"));
+            });
+            expect(result.current.now).toEqual(at(7, 9, 3));
+        } finally {
+            if (originalVisibility) Object.defineProperty(documentWithVisibility, "visibilityState", originalVisibility);
+            else delete documentWithVisibility.visibilityState;
+        }
     });
 });

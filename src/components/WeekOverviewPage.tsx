@@ -10,6 +10,8 @@ import { WeekNav } from "./weekOverview/WeekNav";
 import { UnplacedTray } from "./weekOverview/UnplacedTray";
 import { CalendarStatusNotice } from "./weekOverview/CalendarStatusNotice";
 import { useOpenTaskInProjects } from "./weekOverview/useOpenTaskInProjects";
+import { WeekCalendar } from "./weekOverview/WeekCalendar";
+import { buildWeekAgenda } from "../lib/weekAgenda";
 import type { WeekPlan } from "../lib/engine/weekPlan";
 
 function dateFromKey(key: string): Date {
@@ -96,6 +98,33 @@ export const WeekOverviewContent: React.FC<{
     const viewWeek = onViewWeek ?? (() => undefined);
     const openTask = onOpenTask ?? (() => undefined);
 
+    const agenda = useMemo(
+        () => buildWeekAgenda({
+            weekStartKey: viewedWeekStartKey,
+            now: view.now,
+            plan: view.plan,
+            events: view.eventsForWeek,
+            scheduleItemBlocks: view.scheduleItemBlocks,
+            scheduleItemMarkers: view.scheduleItemMarkers,
+            activeWork: view.activeWork,
+            workMinutes: view.settings.workMinutes,
+            startOfDay: view.settings.startOfDay,
+            endOfDay: view.settings.endOfDay,
+        }),
+        [
+            viewedWeekStartKey,
+            view.now,
+            view.plan,
+            view.eventsForWeek,
+            view.scheduleItemBlocks,
+            view.scheduleItemMarkers,
+            view.activeWork,
+            view.settings.workMinutes,
+            view.settings.startOfDay,
+            view.settings.endOfDay,
+        ],
+    );
+
     return (
         <div className="flex h-full min-h-0 flex-col">
             <header className="flex flex-wrap items-center justify-between gap-3 border-b border-neutral-800 bg-neutral-950/80 px-4 py-3 backdrop-blur">
@@ -155,10 +184,16 @@ export const WeekOverviewContent: React.FC<{
                         </section>
                     )}
 
+                    <WeekCalendar
+                        days={agenda}
+                        dayTotals={view.dayTotals}
+                        todayKey={dateKey(view.now)}
+                    />
+
                     <UnplacedTray
                         unplaced={view.plan.unplaced}
                         cutOff={view.plan.cutOff}
-                        horizonWeekStartKey={view.plan.horizonWeekStartKey}
+                        currentWeekStartKey={currentWeekKey}
                         onOpenTask={openTask}
                     />
                 </div>
