@@ -586,6 +586,34 @@ describe("Week calendar", () => {
         expect(within(columns[0]).queryByText("Pay rent")).not.toBeInTheDocument();
     });
 
+    it("refreshes a mounted day chip when its To-do changes", () => {
+        todoHarness.state.todos = {
+            friday: todo({ id: "friday", title: "Pay rent", dueDate: "2026-12-11" }),
+        };
+        const planView = view({ plan: planFor({}) });
+        const content = () => (
+            <WeekOverviewContent
+                view={planView}
+                viewedWeekStartKey={MON}
+                now={at(9, 10)}
+                workMinutes={25}
+            />
+        );
+        const { rerender } = render(content());
+
+        let columns = within(screen.getByRole("group", { name: "Week calendar" })).getAllByRole("region");
+        expect(within(columns[4]).getByText("Pay rent")).toBeInTheDocument();
+
+        todoHarness.state.todos = {
+            friday: todo({ id: "friday", title: "Pay bill", dueDate: "2026-12-10" }),
+        };
+        rerender(content());
+
+        columns = within(screen.getByRole("group", { name: "Week calendar" })).getAllByRole("region");
+        expect(within(columns[4]).queryByText("Pay rent")).not.toBeInTheDocument();
+        expect(within(columns[3]).getByText("Pay bill")).toBeInTheDocument();
+    });
+
     it("shows a Done Task in its completion day's chip row", () => {
         pmHarness.tasks = {
             shipped: pmTask("shipped", "Ship it", {
