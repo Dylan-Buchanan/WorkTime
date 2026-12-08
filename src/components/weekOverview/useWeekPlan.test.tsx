@@ -20,6 +20,7 @@ const harness = vi.hoisted(() => {
         autoRefresh: vi.fn(),
         pets: null as unknown,
         projection: vi.fn(),
+        petSchedule: vi.fn(),
         planInputs: [] as unknown[],
         planOverride: null as unknown,
     };
@@ -37,6 +38,7 @@ vi.mock("../../lib/engine/weekPlan", async (importOriginal) => {
 });
 vi.mock("../../lib/pets", () => ({
     projectScheduleItemBlocks: harness.projection,
+    buildPetSchedule: harness.petSchedule,
 }));
 
 vi.mock("../../state/ProjectManagerContext", () => ({
@@ -142,6 +144,8 @@ beforeEach(() => {
     harness.autoRefresh.mockReset();
     harness.projection.mockReset();
     harness.projection.mockReturnValue([]);
+    harness.petSchedule.mockReset();
+    harness.petSchedule.mockReturnValue({ entries: [] });
     harness.pets = null;
     harness.planInputs.length = 0;
     harness.planOverride = null;
@@ -305,5 +309,44 @@ describe("useWeekPlan", () => {
             activeWork: { taskId: "app-x", start: at(7, 8, 50), end: at(7, 9, 25) },
         });
         expect(result.current.dayTotals[MON].freeMinutes).toBe(455);
+    });
+
+    it("exposes full Schedule item blocks and duration-less markers for the agenda", () => {
+        harness.pets = {
+            state: {
+                scheduleItems: {
+                    marker: { id: "marker", activityType: "potty", label: "Potty" },
+                    timed: { id: "timed", activityType: "feeding", label: "Feed", durationMinutes: 15 },
+                },
+                naps: {},
+            },
+        };
+        const fullBlock = {
+            itemId: "timed",
+            activityType: "feeding" as const,
+            label: "Feed",
+            start: at(7, 9),
+            end: at(7, 9, 15),
+        };
+        harness.projection.mockReturnValue([fullBlock]);
+        harness.petSchedule.mockReturnValue({
+            entries: [
+                { itemId: "marker", paused: false, label: "Potty", activityType: "potty", start: at(7, 10) },
+                { itemId: "timed", paused: false, label: "Feed", activityType: "feeding", start: at(7, 11) },
+                { itemId: "marker", paused: true, label: "Potty", activityType: "potty", start: at(7, 12) },
+            ],
+        });
+
+        const { result } = renderHook(() => useWeekPlan(MON, { now: at(7, 9) }));
+
+        expect(result.current.now).toEqual(at(7, 9));
+        expect(result.current.settings.startOfDay).toBe("09:00");
+        expect(result.current.scheduleItemBlocks).toEqual([fullBlock]);
+        expect(result.current.scheduleItemMarkers).toEqual([
+            { itemId: "marker", label: "Potty", activityType: "potty", start: at(7, 10) },
+        ]);
+        expect(harness.planInputs.at(-1)).toMatchObject({
+            scheduleItemBlocks: [{ start: at(7, 9), end: at(7, 9, 15) }],
+        });
     });
 });

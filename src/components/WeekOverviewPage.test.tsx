@@ -44,6 +44,18 @@ function view(overrides: Partial<WeekPlanView> = {}): WeekPlanView {
         calendarStatus: "fresh",
         dayTotals: {},
         refreshedAt: null,
+        now: at(7, 8),
+        settings: {
+            workMinutes: 25,
+            shortBreakMinutes: 5,
+            longBreakMinutes: 15,
+            segmentLength: 4,
+            startOfDay: "09:00",
+            endOfDay: "17:00",
+        },
+        scheduleItemBlocks: [],
+        scheduleItemMarkers: [],
+        activeWork: undefined,
         ...overrides,
     };
 }
