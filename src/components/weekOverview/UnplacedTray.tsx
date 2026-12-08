@@ -9,9 +9,17 @@ const REASON_LABELS: Record<WeekPlanUnplacedReason, string> = {
     prerequisite: "Waiting on prerequisite",
 };
 
-function formatCutOffDate(horizonWeekStartKey: string): string {
-    const sunday = weekStartDate(horizonWeekStartKey);
-    sunday.setDate(sunday.getDate() + 6);
+/** The engine plans this many weeks after the current one; the last is exclusive. */
+const CUT_OFF_WEEKS = 13;
+
+/**
+ * Sunday of the last week the engine can plan, relative to the current week.
+ * Built with local-date arithmetic so it stays on the right calendar day
+ * across DST changes.
+ */
+function formatCutOffDate(currentWeekStartKey: string): string {
+    const sunday = weekStartDate(currentWeekStartKey);
+    sunday.setDate(sunday.getDate() + CUT_OFF_WEEKS * 7 + 6);
     return sunday.toLocaleDateString(undefined, {
         weekday: "short",
         month: "short",
@@ -22,18 +30,18 @@ function formatCutOffDate(horizonWeekStartKey: string): string {
 export interface UnplacedTrayProps {
     unplaced: WeekPlan["unplaced"];
     cutOff: WeekPlan["cutOff"];
-    horizonWeekStartKey: string;
+    currentWeekStartKey: string;
     onOpenTask: (taskId: string) => void;
 }
 
 /**
  * Blocked, Waiting and prerequisite-gated Tasks that the plan could not place,
- * plus the note for Tasks left beyond the 13-week horizon.
+ * plus the note for Tasks left beyond the fixed 13-week horizon.
  */
 export const UnplacedTray: React.FC<UnplacedTrayProps> = ({
     unplaced,
     cutOff,
-    horizonWeekStartKey,
+    currentWeekStartKey,
     onOpenTask,
 }) => {
     const { state } = usePM();
@@ -48,7 +56,7 @@ export const UnplacedTray: React.FC<UnplacedTrayProps> = ({
             <div className="space-y-1 border-t border-neutral-800 p-2">
                 {cutOff.length > 0 && (
                     <p className="px-1 py-1 text-[11px] text-neutral-400">
-                        Plan continues beyond {formatCutOffDate(horizonWeekStartKey)}
+                        Plan continues beyond {formatCutOffDate(currentWeekStartKey)}
                     </p>
                 )}
                 {unplaced.length > 0 && (
@@ -66,10 +74,10 @@ export const UnplacedTray: React.FC<UnplacedTrayProps> = ({
                                     >
                                         <span
                                             aria-hidden="true"
-                                            className="h-2.5 w-2.5 shrink-0 rounded-full"
-                                            style={{ backgroundColor: project?.color ?? "#525252" }}
+                                            className={`h-2.5 w-2.5 shrink-0 rounded-full ${project ? "" : "bg-neutral-500"}`}
+                                            style={project ? { backgroundColor: project.color } : undefined}
                                         />
-                                        <span className={`truncate ${task ? "text-neutral-200" : "text-neutral-500"}`}>
+                                        <span className={`truncate ${task ? "text-neutral-400" : "text-neutral-600"}`}>
                                             {title}
                                         </span>
                                         <span className="ml-auto shrink-0 text-[10px] text-neutral-500">

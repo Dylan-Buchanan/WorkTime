@@ -51,8 +51,18 @@ const MINUTE_MS = 60_000;
 function useMinuteClock(fixed?: Date): Date {
     const [minute, setMinute] = useState(0);
     useEffect(() => {
-        const id = setInterval(() => setMinute((value) => value + 1), MINUTE_MS);
-        return () => clearInterval(id);
+        const isVisible = () => typeof document === "undefined" || document.visibilityState === "visible";
+        const tick = () => {
+            if (!isVisible()) return;
+            setMinute((value) => value + 1);
+        };
+        const id = setInterval(tick, MINUTE_MS);
+        // A hidden document does not tick; on return, one bump catches the clock up.
+        if (typeof document !== "undefined") document.addEventListener("visibilitychange", tick);
+        return () => {
+            clearInterval(id);
+            if (typeof document !== "undefined") document.removeEventListener("visibilitychange", tick);
+        };
     }, []);
     return useMemo(() => (fixed ? new Date(fixed) : new Date()), [fixed, minute]);
 }
