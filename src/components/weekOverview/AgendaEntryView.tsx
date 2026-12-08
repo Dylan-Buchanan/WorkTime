@@ -17,7 +17,6 @@ import {
     PAST_ENTRY_CLASS,
     WORK_ENTRY_CLASS,
     workEntryStyle,
-    workTitleStyle,
 } from "./agendaStyles";
 
 export interface AgendaEntryViewProps {
@@ -109,10 +108,7 @@ const LookedUpEntryView: React.FC<
                 onClick={() => onOpenTask(entry.taskId)}
                 {...bindTooltip(tooltip)}
             >
-                <span
-                    className="block truncate pr-8 text-[10px] font-medium leading-tight"
-                    style={workTitleStyle(accent)}
-                >
+                <span className="block truncate pr-8 text-[10px] font-medium leading-tight text-neutral-200">
                     {title}
                 </span>
                 <span className="block truncate text-[9px] leading-tight text-neutral-500">
@@ -126,11 +122,7 @@ const LookedUpEntryView: React.FC<
                             </span>
                         )}
                         {entry.pinned && (
-                            <Pin
-                                size={10}
-                                aria-label="Pinned"
-                                style={workTitleStyle(accent)}
-                            />
+                            <Pin size={10} aria-label="Pinned" className="text-neutral-500" />
                         )}
                     </span>
                 )}

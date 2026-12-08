@@ -20,11 +20,6 @@ export function workEntryStyle(color: string | null | undefined): CSSProperties 
     };
 }
 
-/** The Task title colour of a Work block. */
-export function workTitleStyle(color: string | null | undefined): CSSProperties {
-    return { color: projectAccentColour(color) };
-}
-
 /** Red inset outline for a Late Work block. */
 export const LATE_OUTLINE_STYLE: CSSProperties = {
     boxShadow: "inset 0 0 0 1.5px var(--color-red-500)",

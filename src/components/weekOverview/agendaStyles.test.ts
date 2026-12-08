@@ -10,7 +10,6 @@ import {
     formatWorkPeriods,
     projectAccentColour,
     workEntryStyle,
-    workTitleStyle,
 } from "./agendaStyles";
 
 describe("agendaStyles", () => {
@@ -25,7 +24,6 @@ describe("agendaStyles", () => {
         const style = workEntryStyle("#6366f1");
         expect(style.borderLeft).toBe("3px solid #6366f1");
         expect(style.backgroundColor).toContain("color-mix");
-        expect(workTitleStyle("#6366f1")).toEqual({ color: "#6366f1" });
     });
 
     it("formats times and Work periods for the agenda", () => {
