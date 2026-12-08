@@ -369,7 +369,16 @@ describe("buildWeekPlan: Tasks and limit", () => {
             ],
         }));
 
-        expect(plan).toEqual({ blocksByDay: {}, horizonWeekStartKey: MON, cutOff: [] });
+        expect(plan).toEqual({
+            blocksByDay: {},
+            horizonWeekStartKey: MON,
+            cutOff: [],
+            unplaced: [
+                { taskId: "waiting", reason: "waiting" },
+                { taskId: "blocked", reason: "blocked" },
+            ],
+            lateTaskIds: [],
+        });
     });
 
     it("plans at least one Work period for a Task past its Estimate", () => {
@@ -402,6 +411,8 @@ describe("buildWeekPlan: Tasks and limit", () => {
             blocksByDay: {},
             horizonWeekStartKey: MON,
             cutOff: [{ taskId: "a", remainingWorkPeriods: 2 }],
+            unplaced: [],
+            lateTaskIds: [],
         });
     });
 
@@ -427,5 +438,382 @@ describe("buildWeekPlan: Tasks and limit", () => {
         expect(buildWeekPlan(value)).toEqual(plan);
         expect(buildWeekPlan({ ...value, busyIntervals: [...value.busyIntervals].reverse() })).toEqual(plan);
         expect(value).toEqual(before);
+    });
+
+    it("reports empty Unplaced and Late lists for a simple plan", () => {
+        const plan = buildWeekPlan(input({ tasks: [task("a", 2)] }));
+
+        expect(plan.unplaced).toEqual([]);
+        expect(plan.lateTaskIds).toEqual([]);
+    });
+
+    it("gives the same output with pins and a running Work period", () => {
+        const value = input({
+            now: at(7, 8),
+            tasks: [task("b", 2, { sortOrder: 2 }), task("a", 3, { sortOrder: 1 })],
+            pins: [
+                { taskId: "a", start: at(7, 10), end: at(7, 11) },
+                { taskId: "b", start: at(8, 9), end: at(8, 9, 30) },
+            ],
+            activeWork: { taskId: "b", start: at(7, 8, 30), end: at(7, 8, 55) },
+            busyIntervals: [meeting(7, [12, 0], [12, 30])],
+        });
+        const before = structuredClone(value);
+        const plan = buildWeekPlan(value);
+
+        expect(buildWeekPlan(value)).toEqual(plan);
+        expect(buildWeekPlan({ ...value, pins: [...value.pins!].reverse() })).toEqual(plan);
+        expect(value).toEqual(before);
+    });
+});
+
+describe("buildWeekPlan: Unplaced and Prerequisites", () => {
+    it("sends Blocked and Waiting Tasks to the Unplaced tray with no blocks", () => {
+        const plan = buildWeekPlan(input({
+            tasks: [
+                task("a", 1),
+                task("blocked", 2, { status: "Blocked" }),
+                task("waiting", 2, { waiting: { type: "person", since: "2026-12-01T00:00:00.000Z" } }),
+            ],
+        }));
+
+        expect(rows(plan)).toEqual(["09:00-09:25 a W0"]);
+        expect(workBlocks(plan).map((block) => block.taskId)).toEqual(["a"]);
+        expect(plan.unplaced).toEqual([
+            { taskId: "waiting", reason: "waiting" },
+            { taskId: "blocked", reason: "blocked" },
+        ]);
+        expect(plan.cutOff).toEqual([]);
+    });
+
+    it("places a Prerequisite before a dependent that sorts first", () => {
+        const plan = buildWeekPlan(input({
+            tasks: [
+                task("b", 1, { priority: "High", relatedTo: ["a"] }),
+                task("a", 1, { priority: "Low" }),
+            ],
+        }));
+
+        expect(rows(plan)).toEqual([
+            "09:00-09:25 a W0",
+            "09:25-09:30 a B0",
+            "09:30-09:55 b W0",
+        ]);
+        expect(plan.unplaced).toEqual([]);
+    });
+
+    it("sends dependents of a Blocked Prerequisite to the Unplaced tray down the chain", () => {
+        const plan = buildWeekPlan(input({
+            tasks: [
+                task("a", 1, { status: "Blocked" }),
+                task("b", 1, { relatedTo: ["a"] }),
+                task("c", 1, { relatedTo: ["b"] }),
+            ],
+        }));
+
+        expect(plan.blocksByDay).toEqual({});
+        expect(plan.unplaced).toEqual([
+            { taskId: "b", reason: "prerequisite" },
+            { taskId: "c", reason: "prerequisite" },
+            { taskId: "a", reason: "blocked" },
+        ]);
+    });
+
+    it("places a two-Task Prerequisite loop normally", () => {
+        const plan = buildWeekPlan(input({
+            tasks: [
+                task("a", 1, { relatedTo: ["b"] }),
+                task("b", 1, { relatedTo: ["a"] }),
+            ],
+        }));
+
+        expect(rows(plan)).toEqual([
+            "09:00-09:25 a W0",
+            "09:25-09:30 a B0",
+            "09:30-09:55 b W0",
+        ]);
+        expect(plan.unplaced).toEqual([]);
+    });
+
+    it("ignores missing and Done Prerequisites", () => {
+        const plan = buildWeekPlan(input({
+            tasks: [
+                task("b", 1, { relatedTo: ["missing-id", "d"] }),
+                task("d", 1, { status: "Done" }),
+            ],
+        }));
+
+        expect(rows(plan)).toEqual(["09:00-09:25 b W0"]);
+        expect(plan.unplaced).toEqual([]);
+    });
+
+    it("cuts off a dependent when its Prerequisite was cut off", () => {
+        const plan = buildWeekPlan(input({
+            tasks: [
+                task("a", 2, { projectId: "night" }),
+                task("b", 1, { relatedTo: ["a"] }),
+            ],
+            projects: { night: project("night", "18:00", "20:00") },
+        }));
+
+        expect(plan.blocksByDay).toEqual({});
+        expect(plan.cutOff).toEqual([
+            { taskId: "a", remainingWorkPeriods: 2 },
+            { taskId: "b", remainingWorkPeriods: 1 },
+        ]);
+        expect(plan.unplaced).toEqual([]);
+    });
+});
+
+describe("buildWeekPlan: pins", () => {
+    it("pins a future Task and continues its Work periods after the pin", () => {
+        const plan = buildWeekPlan(input({
+            now: at(7, 8),
+            tasks: [task("a", 3)],
+            pins: [{ taskId: "a", start: at(8, 9), end: at(8, 10) }],
+        }));
+
+        expect(rows(plan, TUE)).toEqual([
+            "09:00-10:00 a W0",
+            "10:00-10:25 a W3",
+        ]);
+        const tuesday = plan.blocksByDay[TUE];
+        expect(tuesday[0].pinned).toBe(true);
+        expect(tuesday[1].pinned).toBeUndefined();
+    });
+
+    it("cuts a pin short when the Task has less work left", () => {
+        const plan = buildWeekPlan(input({
+            now: at(7, 8),
+            tasks: [task("a", 1)],
+            pins: [{ taskId: "a", start: at(8, 9), end: at(8, 10) }],
+        }));
+
+        expect(rows(plan, TUE)).toEqual(["09:00-09:25 a W0"]);
+        expect(plan.blocksByDay[TUE][0].pinned).toBe(true);
+    });
+
+    it("keeps a pin in place when it overlaps a meeting and blocks the union", () => {
+        const plan = buildWeekPlan(input({
+            now: at(7, 9),
+            tasks: [
+                task("a", 3, { sortOrder: 1 }),
+                task("b", 1, { projectId: "late", sortOrder: 2 }),
+            ],
+            projects: { late: { ...project("late", "09:30", "17:00"), priority: 1 } },
+            busyIntervals: [meeting(7, [10, 0], [11, 0])],
+            pins: [{ taskId: "a", start: at(7, 9, 30), end: at(7, 10, 30) }],
+        }));
+
+        expect(rows(plan)).toEqual([
+            "09:30-10:30 a W0",
+            "11:00-11:25 b W0",
+            "11:25-11:30 b B0",
+            "11:30-11:55 a W3",
+        ]);
+        expect(plan.blocksByDay[MON][0].pinned).toBe(true);
+    });
+
+    it("ignores a pin that ended in the past", () => {
+        const plan = buildWeekPlan(input({
+            now: at(7, 8),
+            tasks: [task("a", 1)],
+            pins: [{ taskId: "a", start: at(7, 7), end: at(7, 7, 30) }],
+        }));
+
+        expect(rows(plan)).toEqual(["09:00-09:25 a W0"]);
+        expect(plan.blocksByDay[MON][0].pinned).toBeUndefined();
+    });
+
+    it("starts a pin that began before now at now", () => {
+        const plan = buildWeekPlan(input({
+            now: at(7, 8),
+            tasks: [task("a", 3)],
+            pins: [{ taskId: "a", start: at(7, 7), end: at(7, 9) }],
+        }));
+
+        expect(rows(plan)).toEqual([
+            "08:00-09:00 a W0",
+            "09:00-09:25 a W3",
+        ]);
+    });
+
+    it("pins in full after Working hours", () => {
+        const plan = buildWeekPlan(input({
+            now: at(7, 9),
+            tasks: [task("a", 5)],
+            pins: [{ taskId: "a", start: at(7, 16), end: at(7, 18) }],
+        }));
+
+        expect(rows(plan)).toEqual(["16:00-18:00 a W0"]);
+        expect(rows(plan, TUE)).toEqual(["09:00-09:25 a W5"]);
+        expect(plan.blocksByDay[MON][0].pinned).toBe(true);
+    });
+
+    it("applies pins of the same Task in start order", () => {
+        const pins = [
+            { taskId: "a", start: at(8, 9), end: at(8, 9, 30) },
+            { taskId: "a", start: at(8, 10), end: at(8, 10, 30) },
+        ];
+        const plan = buildWeekPlan(input({ now: at(7, 8), tasks: [task("a", 4)], pins: [...pins].reverse() }));
+
+        expect(rows(plan, TUE)).toEqual([
+            "09:00-09:30 a W0",
+            "10:00-10:30 a W1",
+            "10:30-10:55 a W3",
+            "10:55-11:00 a B3",
+            "11:00-11:25 a W4",
+        ]);
+        expect(plan.blocksByDay[TUE].filter((block) => block.pinned)).toHaveLength(2);
+    });
+
+    it("gives a Blocked Task no pin or continuation but still shows its running Work block", () => {
+        const plan = buildWeekPlan(input({
+            now: at(7, 10, 10),
+            tasks: [task("blocked", 3, { status: "Blocked" })],
+            pins: [{ taskId: "blocked", start: at(7, 11), end: at(7, 12) }],
+            activeWork: { taskId: "blocked", start: at(7, 10), end: at(7, 10, 25) },
+        }));
+
+        expect(rows(plan)).toEqual([
+            "10:10-10:25 blocked W0",
+        ]);
+        expect(plan.unplaced).toEqual([{ taskId: "blocked", reason: "blocked" }]);
+    });
+});
+
+describe("buildWeekPlan: running Work period", () => {
+    it("shows the running Work period, its break, and the Task's continuation", () => {
+        const plan = buildWeekPlan(input({
+            now: at(7, 10, 10),
+            tasks: [task("a", 3)],
+            activeWork: { taskId: "a", start: at(7, 10), end: at(7, 10, 25) },
+        }));
+
+        expect(rows(plan)).toEqual([
+            "10:10-10:25 a W0",
+            "10:25-10:30 a B0",
+            "10:30-10:55 a W1",
+            "10:55-11:00 a B1",
+            "11:00-11:25 a W2",
+        ]);
+    });
+
+    it("shows a paused timer with 12 minutes left from now", () => {
+        const plan = buildWeekPlan(input({
+            now: at(7, 10, 10),
+            tasks: [task("a", 3)],
+            activeWork: { taskId: "a", start: at(7, 10, 10), end: at(7, 10, 22) },
+        }));
+
+        expect(rows(plan)).toEqual([
+            "10:10-10:22 a W0",
+            "10:22-10:27 a B0",
+            "10:27-10:52 a W1",
+            "10:52-10:57 a B1",
+            "10:57-11:22 a W2",
+        ]);
+    });
+
+    it("ignores a running Work period that already ended", () => {
+        const plan = buildWeekPlan(input({
+            now: at(7, 10, 10),
+            tasks: [task("a", 1)],
+            activeWork: { taskId: "a", start: at(7, 9), end: at(7, 10) },
+        }));
+
+        expect(rows(plan)).toEqual(["10:10-10:35 a W0"]);
+    });
+});
+
+describe("buildWeekPlan: late Work blocks", () => {
+    it("marks the blocks that land after a due date of today", () => {
+        const plan = buildWeekPlan(input({
+            tasks: [task("a", 20, { dueDate: MON })],
+        }));
+
+        const mondayWork = (plan.blocksByDay[MON] ?? []).filter((block) => block.kind === "work");
+        const tuesdayWork = (plan.blocksByDay[TUE] ?? []).filter((block) => block.kind === "work");
+        expect(mondayWork.length).toBeGreaterThan(0);
+        expect(tuesdayWork.length).toBeGreaterThan(0);
+        expect(mondayWork.some((block) => block.late)).toBe(false);
+        expect(tuesdayWork.some((block) => block.late)).toBe(true);
+        expect(plan.lateTaskIds).toEqual(["a"]);
+    });
+
+    it("marks every block late when the due date is in the past", () => {
+        const plan = buildWeekPlan(input({
+            tasks: [task("a", 2, { dueDate: "2026-12-06" })],
+        }));
+
+        expect(workBlocks(plan)).not.toHaveLength(0);
+        expect(workBlocks(plan).every((block) => block.late)).toBe(true);
+        expect(plan.lateTaskIds).toEqual(["a"]);
+    });
+});
+
+describe("buildWeekPlan: early-review fixes", () => {
+    it("keeps earlier breaks when a lower-ranked Task backfills (known limitation)", () => {
+        const plan = buildWeekPlan(input({
+            now: at(7, 9),
+            tasks: [
+                task("a", 4, { projectId: "late", sortOrder: 1 }),
+                task("b", 2, { projectId: "day", sortOrder: 2 }),
+            ],
+            projects: {
+                late: { ...project("late", "09:30", "17:00"), priority: 1 },
+                day: { ...project("day", "09:00", "17:00"), priority: 2 },
+            },
+        }));
+
+        expect(rows(plan)).toEqual([
+            "09:00-09:25 b W0",
+            "09:25-09:30 b B0",
+            "09:30-09:55 a W0",
+            "09:55-10:00 a B0",
+            "10:00-10:25 a W1",
+            "10:25-10:30 a B1",
+            "10:30-10:55 a W2",
+            "10:55-11:00 a B2",
+            "11:00-11:25 a W3",
+            "11:25-11:40 a B3",
+            "11:40-12:05 b W1",
+        ]);
+    });
+
+    it("keeps a break when work follows exactly a long break after its end", () => {
+        const plan = buildWeekPlan(input({
+            tasks: [task("a", 2)],
+            busyIntervals: [meeting(7, [9, 30], [9, 45])],
+        }));
+
+        expect(rows(plan)).toEqual([
+            "09:00-09:25 a W0",
+            "09:25-09:30 a B0",
+            "09:45-10:10 a W1",
+        ]);
+    });
+
+    it("lets an anchor across midnight block Tuesday until 10:00", () => {
+        const plan = buildWeekPlan(input({
+            now: at(7, 21, 45),
+            tasks: [task("a", 1)],
+            busyIntervals: [{ start: at(7, 22), end: at(8, 10) }],
+        }));
+
+        expect(rows(plan, TUE)).toEqual(["10:00-10:25 a W0"]);
+    });
+
+    it("leaves no partial pieces of a Work period that cannot finish before the horizon", () => {
+        const plan = buildWeekPlan(input({
+            now: at(9, 9),
+            tasks: [task("a", 1)],
+            busyIntervals: [{ start: at(9, 9), end: new Date(2027, 2, 12, 16, 45) }],
+        }));
+
+        expect(plan.blocksByDay).toEqual({});
+        expect(plan.cutOff).toEqual([{ taskId: "a", remainingWorkPeriods: 1 }]);
+        expect(plan.unplaced).toEqual([]);
+        expect(plan.lateTaskIds).toEqual([]);
     });
 });
