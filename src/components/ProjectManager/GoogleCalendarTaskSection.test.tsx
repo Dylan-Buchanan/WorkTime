@@ -43,7 +43,7 @@ function access(connections: GoogleCalendarConnection[], overrides: Partial<Goog
         beginAuthorization: vi.fn().mockResolvedValue("https://accounts.google.com/o/oauth2/v2/auth?state=safe"),
         listCalendars: vi.fn().mockResolvedValue({ calendars: [], sources: [] }),
         updateSelectedCalendars: vi.fn(), fetchEvents: vi.fn(), fetchBusyIntervals: vi.fn(),
-        loadTaskLink: vi.fn().mockResolvedValue(null), pushTask: vi.fn().mockResolvedValue(linked),
+        loadTaskLink: vi.fn().mockResolvedValue(null), loadTaskLinks: vi.fn().mockResolvedValue([]), pushTask: vi.fn().mockResolvedValue(linked),
         resyncTask: vi.fn().mockResolvedValue(linked), unpushTask: vi.fn().mockResolvedValue(undefined), disconnect: vi.fn(),
         ...overrides,
     };

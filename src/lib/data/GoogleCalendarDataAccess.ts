@@ -146,6 +146,7 @@ export interface GoogleCalendarDataAccess {
     fetchEvents(input: { timeMin: string; timeMax: string }): Promise<GoogleCalendarEventList>;
     fetchBusyIntervals(input: { timeMin: string; timeMax: string }): Promise<GoogleCalendarBusyResult>;
     loadTaskLink(taskId: string, connections?: readonly GoogleCalendarConnection[]): Promise<GoogleCalendarTaskLink | null>;
+    loadTaskLinks(): Promise<GoogleCalendarTaskLink[]>;
     pushTask(input: GoogleCalendarPushInput): Promise<GoogleCalendarTaskLink>;
     resyncTask(input: GoogleCalendarPushInput): Promise<GoogleCalendarTaskLink>;
     unpushTask(taskId: string): Promise<void>;
@@ -399,6 +400,20 @@ export class SupabaseGoogleCalendarDataAccess implements GoogleCalendarDataAcces
         // owning connection. Callers that already hold the list avoid a read.
         const owner = (connections ?? await this.loadConnections()).find((connection) => connection.connectionId === parsed.connectionId);
         return { ...parsed, accountEmail: owner?.accountEmail ?? null };
+    }
+
+    async loadTaskLinks(): Promise<GoogleCalendarTaskLink[]> {
+        let response;
+        try {
+            response = await this.client.from("google_calendar_task_links")
+                .select("connection_id, task_id, calendar_id, event_id, scheduled_start, scheduled_end, estimate_pomos, work_minutes, updated_at")
+                .eq("owner_id", this.ownerId);
+        } catch (error) { throw transportError("Unable to load Google task links.", error); }
+        if (response.error) throw new GoogleCalendarIntegrationError("UNKNOWN_ERROR", "Unable to load Google task links.");
+        if (!Array.isArray(response.data)) throw new GoogleCalendarIntegrationError("GOOGLE_INVALID_RESPONSE", "Google task links returned an invalid response.");
+        return response.data
+            .map(link)
+            .filter((value): value is GoogleCalendarTaskLink => value !== null);
     }
 
     pushTask(input: GoogleCalendarPushInput): Promise<GoogleCalendarTaskLink> { return this.writeTask("push_task", input); }

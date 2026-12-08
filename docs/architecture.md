@@ -27,6 +27,16 @@ Standing rules for how WorkTime is built. Domain terms are defined in `GLOSSARY.
 - A staged Cadence change on a tracker the server already holds is marked in `goalCadenceEdits`. Sync sends it through `apply_goal_cadence_edit` before the pull, as one operation checked against the reviewed Last-synced Check-ins (`src/lib/data/sync/cadenceEdits.ts`). If the server's Check-ins changed, nothing is written: the tracker and its Check-ins return to their Last-synced copies, the proposal is kept in `goalCadenceReviews` for the user to review again, and the rest of the sync continues. Check-in deletes exist only on this path; the per-record push still refuses goal tombstones.
 - A Built period belongs to the Cadence and anchor it was built on. The pull merge and `apply_staged_sync` keep the later Built period only between rows on the same grid, and a Cadence change from another Surface replaces a local row's grid and Built period.
 
+## Week overview
+
+The **Week overview** is a live projection, not stored reservations: every render recomputes the **Work blocks** from current state, following [ADR 0004](adr/0004-week-calendar-is-a-live-projection.md). The engine is `src/lib/engine/weekPlan.ts`, and the page gathers its data in `src/components/weekOverview/useWeekPlan.ts`.
+
+- **Busy time** from timed calendar events and **Schedule item** blocks are anchors placed first, as are pinned Work blocks from pushed Google Calendar events and the running **Work period**.
+- Tasks then take the earliest free time in the overlap of **Working hours** and the Project's workable hours, in the shared Week order from `sortTasksForWeek`.
+- Breaks count as occupied time. A **Work period** may split across gaps, days, or the end of workable hours, and each piece is at least 10 minutes.
+- **Blocked**, **Waiting**, and prerequisite-blocked Tasks go to the Unplaced tray.
+- The plan stops 13 weeks after the current week.
+
 ## Local storage
 
 The frontend-owned, per-owner staging store (`worktime:staging:v1:*`, implemented in `src/lib/data/staging/`) is the only general application-data persistence exception. It holds only the owner's local app and Project Manager state plus sync metadata. Keep the store in frontend localStorage and keep the UI-only `pm_state_v1` state and GoTrue `sb-...-auth-token` key outside it.

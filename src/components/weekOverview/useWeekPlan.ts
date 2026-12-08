@@ -1,0 +1,231 @@
+import { useEffect, useMemo, useState } from "react";
+import type { GoogleCalendarDataAccess, GoogleCalendarEvent, GoogleCalendarTaskLink } from "../../lib/data/GoogleCalendarDataAccess";
+import { CALENDAR_STALE_MS, useCalendarAutoRefresh, useCalendarRanges } from "../../state/CalendarBusyContext";
+import { weekStartKey } from "../../lib/calendar/calendarWeek";
+import { buildWeekPlan } from "../../lib/engine/weekPlan";
+import type { WeekPlan } from "../../lib/engine/weekPlan";
+import { projectScheduleItemBlocks } from "../../lib/pets";
+import { usePM } from "../../state/ProjectManagerContext";
+import { useAppState } from "../../state/AppStateContext";
+import { useOptionalPets } from "../../state/PetContext";
+import { useOptionalPetActivity } from "../../state/PetActivityContext";
+import { useOptionalTodos } from "../../state/TodoContext";
+import { findPMTaskByAppTaskId } from "../../lib/pm/workStart";
+import {
+    activeWorkFromTimer,
+    busyChunkRanges,
+    calendarStatusOf,
+    computeDayTotals,
+    taskLinksToPins,
+} from "./weekPlanView";
+
+export interface WeekPlanView {
+    plan: WeekPlan;
+    /** Events of the viewed week, without events pushed for a Task. */
+    eventsForWeek: GoogleCalendarEvent[];
+    calendarStatus: "fresh" | "stale" | "missing" | "not-connected";
+    dayTotals: Record<string, { workPeriods: number; freeMinutes: number }>;
+    refreshedAt: string | null;
+}
+
+export interface UseWeekPlanOptions {
+    /** Loads all Google Calendar task links; omit for no pins. */
+    taskLinks?: Pick<GoogleCalendarDataAccess, "loadTaskLinks">;
+    /** Test clock; defaults to the real clock, re-read every minute. */
+    now?: Date;
+}
+
+const MINUTE_MS = 60_000;
+
+/** The current moment, refreshed once a minute so a live plan moves with time. */
+function useMinuteClock(fixed?: Date): Date {
+    const [minute, setMinute] = useState(0);
+    useEffect(() => {
+        const id = setInterval(() => setMinute((value) => value + 1), MINUTE_MS);
+        return () => clearInterval(id);
+    }, []);
+    return useMemo(() => (fixed ? new Date(fixed) : new Date()), [fixed, minute]);
+}
+
+function useTaskLinks(source: Pick<GoogleCalendarDataAccess, "loadTaskLinks"> | undefined): GoogleCalendarTaskLink[] {
+    const [links, setLinks] = useState<GoogleCalendarTaskLink[]>([]);
+    useEffect(() => {
+        if (!source) {
+            setLinks([]);
+            return;
+        }
+        let cancelled = false;
+        const load = () => {
+            void source.loadTaskLinks().then(
+                (rows) => { if (!cancelled) setLinks(rows); },
+                () => undefined,
+            );
+        };
+        load();
+        const id = setInterval(() => {
+            if (typeof document !== "undefined" && document.visibilityState !== "visible") return;
+            load();
+        }, CALENDAR_STALE_MS);
+        return () => {
+            cancelled = true;
+            clearInterval(id);
+        };
+    }, [source]);
+    return links;
+}
+
+/**
+ * Gathers Tasks, Projects, settings, cached calendar Busy time and events, pins,
+ * Schedule item blocks and the running Work period, then builds the live Week
+ * plan for the selected week.
+ */
+export function useWeekPlan(viewedWeekStartKey: string, options?: UseWeekPlanOptions): WeekPlanView {
+    const now = useMinuteClock(options?.now);
+    const nowMs = now.getTime();
+    const { state: pmState } = usePM();
+    const app = useAppState();
+    const settings = app.state?.settings;
+    const timer = app.state?.timer ?? null;
+    const ranges = useCalendarRanges();
+    const pets = useOptionalPets();
+    const petActivity = useOptionalPetActivity();
+    const todos = useOptionalTodos();
+    const links = useTaskLinks(options?.taskLinks);
+
+    const tasks = useMemo(() => Object.values(pmState.tasks), [pmState.tasks]);
+    const projects = pmState.projects;
+    const scheduleItems = useMemo(
+        () => (pets ? Object.values(pets.state.scheduleItems) : []),
+        [pets],
+    );
+    const naps = useMemo(
+        () => (pets ? Object.values(pets.state.naps) : []),
+        [pets],
+    );
+    const activityRecords = useMemo(
+        () => (petActivity ? Object.values(petActivity.state.records) : []),
+        [petActivity],
+    );
+
+    const planSettings = useMemo(() => ({
+        workMinutes: settings?.work_minutes ?? 25,
+        shortBreakMinutes: settings?.short_break_minutes ?? 5,
+        longBreakMinutes: settings?.long_break_minutes ?? 15,
+        segmentLength: settings?.segment_length ?? 4,
+        startOfDay: settings?.start_of_day ?? "09:00",
+        endOfDay: settings?.end_of_day ?? "17:00",
+    }), [settings]);
+
+    const currentWeekStartKey = weekStartKey(now);
+    const [horizonWeekStartKey, setHorizonWeekStartKey] = useState(currentWeekStartKey);
+
+    useEffect(() => {
+        setHorizonWeekStartKey((current) => current < currentWeekStartKey ? currentWeekStartKey : current);
+    }, [currentWeekStartKey]);
+
+    const chunks = useMemo(
+        () => busyChunkRanges(currentWeekStartKey, horizonWeekStartKey),
+        [currentWeekStartKey, horizonWeekStartKey],
+    );
+    const chunksKey = chunks.map((chunk) => `${chunk.start.getTime()}:${chunk.end.getTime()}`).join("|");
+
+    const busyReads = useMemo(() => {
+        void chunksKey;
+        return chunks.map((chunk) => ranges.getBusy(chunk.start, chunk.end));
+    }, [ranges, chunksKey]);
+    const eventsRead = useMemo(() => ranges.getEvents(viewedWeekStartKey), [ranges, viewedWeekStartKey]);
+
+    const busyIntervals = useMemo(
+        () => busyReads.flatMap((read) => read.data?.intervals ?? []),
+        [busyReads],
+    );
+
+    const scheduleItemBlocks = useMemo(() => {
+        if (!pets) return [];
+        const lastChunk = chunks[chunks.length - 1];
+        const rangeStart = new Date(nowMs);
+        const rangeEnd = lastChunk ? new Date(lastChunk.end) : new Date(nowMs);
+        return projectScheduleItemBlocks({
+            now: rangeStart,
+            scheduleItems,
+            activityRecords,
+            naps,
+            busyIntervals,
+            startOfDay: planSettings.startOfDay,
+            endOfDay: planSettings.endOfDay,
+            rangeStart,
+            rangeEnd,
+        }).map((block) => ({ start: block.start, end: block.end }));
+    }, [pets, scheduleItems, activityRecords, naps, busyIntervals, planSettings.startOfDay, planSettings.endOfDay, nowMs, chunksKey]);
+
+    const pins = useMemo(() => taskLinksToPins(links), [links]);
+
+    const pmTaskId = useMemo(() => {
+        if (!timer || timer.kind !== "Work") return null;
+        const appTaskId = timer.task_id;
+        const linked = findPMTaskByAppTaskId(pmState.tasks, appTaskId);
+        if (linked) return linked.id;
+        const appTask = app.state?.tasks[appTaskId];
+        if (!appTask?.name || appTask.archived) return null;
+        const isTodoTask = Object.values(todos?.state.todos ?? {})
+            .some((todo) => todo.currentTaskId === appTaskId);
+        if (isTodoTask) return null;
+        const normalized = appTask.name.trim().toLowerCase();
+        return tasks.find((task) => task.title.trim().toLowerCase() === normalized)?.id ?? null;
+    }, [timer, pmState.tasks, app.state?.tasks, todos?.state.todos, tasks]);
+
+    const activeWork = useMemo(
+        () => activeWorkFromTimer(timer, pmTaskId, new Date(nowMs)),
+        [timer, pmTaskId, nowMs],
+    );
+
+    const plan = useMemo(() => buildWeekPlan({
+        now: new Date(nowMs),
+        tasks,
+        projects,
+        settings: planSettings,
+        busyIntervals,
+        scheduleItemBlocks,
+        activeWork,
+        pins,
+    }), [nowMs, tasks, projects, planSettings, busyIntervals, scheduleItemBlocks, activeWork, pins]);
+
+    useEffect(() => {
+        if (plan.horizonWeekStartKey > horizonWeekStartKey) {
+            setHorizonWeekStartKey(plan.horizonWeekStartKey);
+        }
+    }, [plan.horizonWeekStartKey, horizonWeekStartKey]);
+
+    const eventsForWeek = useMemo(
+        () => (eventsRead.data?.events ?? []).filter((event) => !event.taskId),
+        [eventsRead],
+    );
+
+    const calendar = useMemo(
+        () => calendarStatusOf([...busyReads, eventsRead]),
+        [busyReads, eventsRead],
+    );
+
+    const dayTotals = useMemo(() => computeDayTotals({
+        plan,
+        weekStartKey: viewedWeekStartKey,
+        now: new Date(nowMs),
+        startOfDay: planSettings.startOfDay,
+        endOfDay: planSettings.endOfDay,
+        workMinutes: planSettings.workMinutes,
+        anchors: [...busyIntervals, ...scheduleItemBlocks],
+    }), [plan, viewedWeekStartKey, nowMs, planSettings, busyIntervals, scheduleItemBlocks]);
+
+    useCalendarAutoRefresh({
+        busyRanges: chunks,
+        eventWeekStartKeys: [viewedWeekStartKey],
+    });
+
+    return {
+        plan,
+        eventsForWeek,
+        calendarStatus: calendar.calendarStatus,
+        dayTotals,
+        refreshedAt: calendar.refreshedAt,
+    };
+}
