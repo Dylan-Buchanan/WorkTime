@@ -232,7 +232,8 @@ const SessionCalendarBusyProvider: React.FC<{ children: React.ReactNode }> = ({ 
         () => new SupabaseGoogleCalendarDataAccess(supabase, ownerId),
         [ownerId],
     );
-    return <CalendarBusySnapshotProvider dataAccess={dataAccess} ownerId={ownerId}>{children}</CalendarBusySnapshotProvider>;
+    // Keyed by account so no snapshot or pending request outlives its owner.
+    return <CalendarBusySnapshotProvider key={ownerId} dataAccess={dataAccess} ownerId={ownerId}>{children}</CalendarBusySnapshotProvider>;
 };
 
 /**
@@ -247,7 +248,7 @@ export const CalendarBusyProvider: React.FC<{
     ownerId?: string;
 }> = ({ children, dataAccess, ownerId }) => {
     if (dataAccess) {
-        return <CalendarBusySnapshotProvider dataAccess={dataAccess} ownerId={ownerId}>{children}</CalendarBusySnapshotProvider>;
+        return <CalendarBusySnapshotProvider key={ownerId ?? ""} dataAccess={dataAccess} ownerId={ownerId}>{children}</CalendarBusySnapshotProvider>;
     }
     return <SessionCalendarBusyProvider>{children}</SessionCalendarBusyProvider>;
 };

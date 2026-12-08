@@ -173,9 +173,15 @@ describe("activeWorkFromTimer", () => {
             .toBeUndefined();
     });
 
-    it("ignores a break timer and a timer with no PM Task", () => {
+    it("ignores a break timer and keeps the span of a timer with no PM Task", () => {
         expect(activeWorkFromTimer(timer({ kind: "ShortBreak" }), "pm-task", at(7, 9))).toBeUndefined();
-        expect(activeWorkFromTimer(timer(), null, at(7, 9))).toBeUndefined();
+        expect(activeWorkFromTimer(timer(), null, at(7, 9)))
+            .toEqual({ taskId: "app-task", start: at(7, 9), end: at(7, 9, 25) });
+    });
+
+    it("keeps the remaining time of a paused timer with no PM Task", () => {
+        expect(activeWorkFromTimer(timer({ paused: true, paused_remaining_secs: 720 }), null, at(7, 10)))
+            .toEqual({ taskId: "app-task", start: at(7, 10), end: at(7, 10, 12) });
     });
 });
 

@@ -166,6 +166,77 @@ describe("calendar range store", () => {
         expect(access.fetchBusyIntervals).toHaveBeenCalledTimes(1);
     });
 
+    it("clips a forced read that joins a wider in-flight request", async () => {
+        const at = (hours: number, minutes = 0) => new Date(2026, 11, 8, hours, minutes);
+        const interval = { start: at(9).toISOString(), end: at(11).toISOString() };
+        const pending = deferred<GoogleCalendarBusyResult>();
+        const access = busyAccess();
+        access.fetchBusyIntervals.mockReturnValue(pending.promise);
+        const store = createRangeStore({ dataAccess: access });
+
+        const wide = store.forceBusy(at(8), at(18));
+        const narrow = store.forceBusy(at(10), at(10, 30));
+        await flush();
+        pending.resolve(busyResult([interval]));
+        await wide;
+
+        expect((await narrow).data?.intervals).toEqual([{ start: at(10).toISOString(), end: at(10, 30).toISOString() }]);
+        expect(store.readBusy(at(10), at(10, 30)).data?.intervals).toEqual([interval]);
+        expect(access.fetchBusyIntervals).toHaveBeenCalledTimes(1);
+    });
+
+    describe("busy fetches that settle out of order", () => {
+        const start = new Date(2026, 11, 10, 9, 0);
+        const end = new Date(2026, 11, 10, 17, 0);
+        const older = { start: new Date(2026, 11, 10, 10, 0).toISOString(), end: new Date(2026, 11, 10, 11, 0).toISOString() };
+        const newer = { start: new Date(2026, 11, 10, 14, 0).toISOString(), end: new Date(2026, 11, 10, 15, 0).toISOString() };
+
+        function slowThenFast() {
+            const slow = deferred<GoogleCalendarBusyResult>();
+            const access = busyAccess();
+            access.fetchBusyIntervals
+                .mockReturnValueOnce(slow.promise)
+                .mockResolvedValue(busyResult([newer]));
+            return { slow, store: createRangeStore({ dataAccess: access, ownerId: OWNER }) };
+        }
+
+        it("keeps the newer result when an older success arrives later", async () => {
+            const { slow, store } = slowThenFast();
+            const first = store.refreshBusy(start, end);
+            await store.refreshBusy(start, end);
+            slow.resolve(busyResult([older]));
+            await first;
+
+            expect(store.peekBusy(start, end).data?.intervals).toEqual([newer]);
+            expect(readCalendarCache(OWNER).busy.map((range) => range.intervals)).toEqual([[newer]]);
+        });
+
+        it("does not attach an older failure to the newer result", async () => {
+            const { slow, store } = slowThenFast();
+            const first = store.refreshBusy(start, end);
+            await store.refreshBusy(start, end);
+            const failure = new GoogleCalendarIntegrationError("NETWORK_ERROR", "offline");
+            slow.reject(failure);
+            await expect(first).rejects.toBe(failure);
+
+            expect(store.peekBusy(start, end).error).toBeNull();
+            expect(store.peekBusy(start, end).data?.intervals).toEqual([newer]);
+        });
+
+        it("drops an older narrow result once a newer covering range has settled", async () => {
+            const { slow, store } = slowThenFast();
+            const narrowEnd = new Date(2026, 11, 10, 12, 0);
+            const first = store.refreshBusy(start, narrowEnd);
+            await flush();
+            await store.refreshBusy(start, end);
+            slow.resolve(busyResult([older]));
+            await first;
+
+            expect(store.peekBusy(start, narrowEnd).data?.intervals).toEqual([]);
+            expect(readCalendarCache(OWNER).busy).toHaveLength(1);
+        });
+    });
+
     it("starts one fetch for two concurrent forced identical reads", async () => {
         const start = new Date(2026, 11, 10, 9, 0);
         const end = new Date(2026, 11, 10, 11, 0);
@@ -280,5 +351,37 @@ describe("useCalendarAutoRefresh", () => {
         await act(async () => { await vi.advanceTimersByTimeAsync(CALENDAR_STALE_MS); });
         expect(access.fetchBusyIntervals).toHaveBeenCalledTimes(1);
         expect(access.fetchEvents).toHaveBeenCalledTimes(1);
+    });
+
+    it("refreshes only the added ranges and weeks when the request grows", async () => {
+        const access = eventsAccess();
+        access.fetchBusyIntervals.mockResolvedValue(busyResult());
+        access.fetchEvents.mockResolvedValue({ events: [], sources: [] });
+        const store = createRangeStore({ dataAccess: access });
+        const first = { start: new Date(2026, 11, 7), end: new Date(2027, 0, 4) };
+        const second = { start: new Date(2027, 0, 4), end: new Date(2027, 1, 1) };
+        function Harness({ busyRanges }: { busyRanges: { start: Date; end: Date }[] }) {
+            useCalendarAutoRefresh({ busyRanges, eventWeekStartKeys: [WEEK_KEY] });
+            return null;
+        }
+
+        const view = renderWithStore(store, <Harness busyRanges={[first]} />);
+        await act(async () => { await flush(); });
+        expect(access.fetchBusyIntervals).toHaveBeenCalledTimes(1);
+
+        view.rerender(
+            <CalendarRangesContext.Provider value={store}><Harness busyRanges={[first, second]} /></CalendarRangesContext.Provider>,
+        );
+        await act(async () => { await flush(); });
+        expect(access.fetchBusyIntervals).toHaveBeenCalledTimes(2);
+        expect(access.fetchBusyIntervals).toHaveBeenLastCalledWith({
+            timeMin: second.start.toISOString(),
+            timeMax: second.end.toISOString(),
+        });
+        expect(access.fetchEvents).toHaveBeenCalledTimes(1);
+
+        await act(async () => { await vi.advanceTimersByTimeAsync(CALENDAR_STALE_MS); });
+        expect(access.fetchBusyIntervals).toHaveBeenCalledTimes(4);
+        expect(access.fetchEvents).toHaveBeenCalledTimes(2);
     });
 });

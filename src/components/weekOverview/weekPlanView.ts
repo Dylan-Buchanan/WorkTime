@@ -83,19 +83,23 @@ export function taskLinksToPins(links: readonly GoogleCalendarTaskLink[]): WeekP
     return pins;
 }
 
-/** The running Work period as fixed plan work, or undefined for a break or no Task. */
+/**
+ * The running Work period as fixed plan work, or undefined for a break. Without
+ * a PM Task it carries the app Task id, so its time still counts as occupied.
+ */
 export function activeWorkFromTimer(
     timer: ActiveTimer | null | undefined,
     pmTaskId: string | null,
     now: Date,
 ): WeekPlanActiveWork | undefined {
-    if (!timer || timer.kind !== "Work" || !pmTaskId) return undefined;
+    if (!timer || timer.kind !== "Work") return undefined;
+    const taskId = pmTaskId ?? timer.task_id;
     if (timer.paused) {
         const remainingMs = (timer.paused_remaining_secs ?? 0) * 1000;
         if (remainingMs <= 0) return undefined;
-        return { taskId: pmTaskId, start: new Date(now), end: new Date(now.getTime() + remainingMs) };
+        return { taskId, start: new Date(now), end: new Date(now.getTime() + remainingMs) };
     }
-    return { taskId: pmTaskId, start: new Date(timer.started_at), end: new Date(timer.ends_at) };
+    return { taskId, start: new Date(timer.started_at), end: new Date(timer.ends_at) };
 }
 
 function isNotConfigured(error: unknown): boolean {

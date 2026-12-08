@@ -18,8 +18,26 @@ const harness = vi.hoisted(() => {
         events,
         ranges,
         autoRefresh: vi.fn(),
+        pets: null as unknown,
+        projection: vi.fn(),
+        planInputs: [] as unknown[],
+        planOverride: null as unknown,
     };
 });
+
+vi.mock("../../lib/engine/weekPlan", async (importOriginal) => {
+    const actual = await importOriginal<typeof import("../../lib/engine/weekPlan")>();
+    return {
+        ...actual,
+        buildWeekPlan: (input: Parameters<typeof actual.buildWeekPlan>[0]) => {
+            harness.planInputs.push(input);
+            return harness.planOverride ?? actual.buildWeekPlan(input);
+        },
+    };
+});
+vi.mock("../../lib/pets", () => ({
+    projectScheduleItemBlocks: harness.projection,
+}));
 
 vi.mock("../../state/ProjectManagerContext", () => ({
     usePM: () => ({ state: harness.pm }),
@@ -28,7 +46,7 @@ vi.mock("../../state/AppStateContext", () => ({
     useAppState: () => ({ state: harness.app.state }),
 }));
 vi.mock("../../state/PetContext", () => ({
-    useOptionalPets: () => null,
+    useOptionalPets: () => harness.pets,
 }));
 vi.mock("../../state/PetActivityContext", () => ({
     useOptionalPetActivity: () => null,
@@ -122,6 +140,11 @@ beforeEach(() => {
     harness.busy.mockReset();
     harness.events.mockReset();
     harness.autoRefresh.mockReset();
+    harness.projection.mockReset();
+    harness.projection.mockReturnValue([]);
+    harness.pets = null;
+    harness.planInputs.length = 0;
+    harness.planOverride = null;
     harness.busy.mockImplementation(() => busyRead());
     harness.events.mockImplementation(() => eventsRead());
 });
@@ -208,5 +231,79 @@ describe("useWeekPlan", () => {
         expect(result.current.plan.blocksByDay[MON] ?? []).toContainEqual(
             expect.objectContaining({ taskId: "pm-a", kind: "work" }),
         );
+    });
+
+    it("drops cached calendar data once the calendar is not connected", () => {
+        harness.pm.tasks = tasksRecord(task("pm-a"));
+        harness.pets = { state: { scheduleItems: {}, naps: {} } };
+        const error = notConnectedRead().error;
+        const meeting = { start: at(7, 9).toISOString(), end: at(7, 17).toISOString() };
+        harness.busy.mockImplementation(() => ({ ...busyRead([meeting]), status: "missing", error }));
+        harness.events.mockImplementation(() => ({
+            ...eventsRead([{ id: "cached", title: "Cached", ...meeting, allDay: false }]),
+            status: "missing",
+            error,
+        }));
+        const { result } = renderHook(() => useWeekPlan(MON, { now: at(7, 9) }));
+
+        expect(result.current.calendarStatus).toBe("not-connected");
+        expect(result.current.eventsForWeek).toEqual([]);
+        expect(harness.planInputs.at(-1)).toMatchObject({ busyIntervals: [] });
+        expect(harness.projection.mock.lastCall?.[0]).toMatchObject({ busyIntervals: [] });
+        expect(result.current.plan.blocksByDay[MON] ?? []).toContainEqual(
+            expect.objectContaining({ taskId: "pm-a", start: at(7, 9) }),
+        );
+        expect(result.current.dayTotals["2026-12-08"].freeMinutes).toBe(480);
+    });
+
+    it("keeps cached calendar data after an ordinary refresh failure", () => {
+        const meeting = { start: at(8, 10).toISOString(), end: at(8, 11).toISOString() };
+        const error = new GoogleCalendarIntegrationError("NETWORK_ERROR", "offline");
+        harness.busy.mockImplementation(() => ({ ...busyRead([meeting]), error }));
+        harness.events.mockImplementation(() => ({
+            ...eventsRead([{ id: "cached", title: "Cached", ...meeting, allDay: false }]),
+            error,
+        }));
+        const { result } = renderHook(() => useWeekPlan(MON, { now: at(7, 9) }));
+
+        expect(result.current.calendarStatus).toBe("stale");
+        expect(result.current.eventsForWeek.map((event) => event.id)).toEqual(["cached"]);
+        expect(result.current.dayTotals["2026-12-08"].freeMinutes).toBe(420);
+    });
+
+    it("requests busy time up to a viewed week beyond the plan's horizon", () => {
+        const meeting = {
+            start: new Date(2027, 0, 18, 10).toISOString(),
+            end: new Date(2027, 0, 18, 11).toISOString(),
+        };
+        harness.pets = { state: { scheduleItems: {}, naps: {} } };
+        harness.busy.mockImplementation((start: Date) => busyRead(dateKey(start) === "2027-01-04" ? [meeting] : []));
+        const { result } = renderHook(() => useWeekPlan("2027-01-18", { now: at(7, 9) }));
+
+        expect(new Set(busyChunkCalls().map(([start]) => start))).toEqual(new Set([MON, "2027-01-04"]));
+        expect(harness.autoRefresh.mock.lastCall?.[0].busyRanges).toHaveLength(2);
+        expect(dateKey(harness.projection.mock.lastCall?.[0].rangeEnd)).toBe("2027-02-01");
+        expect(result.current.dayTotals["2027-01-18"].freeMinutes).toBe(420);
+    });
+
+    it("reserves the time of a running Work timer that has no PM Task", () => {
+        harness.app.state = {
+            tasks: { "app-x": { id: "app-x", name: "Inbox chore", archived: false } },
+            timer: {
+                task_id: "app-x",
+                started_at: at(7, 8, 50).toISOString(),
+                ends_at: at(7, 9, 25).toISOString(),
+                kind: "Work",
+            } satisfies ActiveTimer,
+            settings: (harness.app.state as { settings: unknown }).settings,
+        };
+        // No block for the running span: free time must exclude it anyway.
+        harness.planOverride = { blocksByDay: {}, horizonWeekStartKey: MON, cutOff: [], unplaced: [], lateTaskIds: [] };
+        const { result } = renderHook(() => useWeekPlan(MON, { now: at(7, 9) }));
+
+        expect(harness.planInputs.at(-1)).toMatchObject({
+            activeWork: { taskId: "app-x", start: at(7, 8, 50), end: at(7, 9, 25) },
+        });
+        expect(result.current.dayTotals[MON].freeMinutes).toBe(455);
     });
 });
