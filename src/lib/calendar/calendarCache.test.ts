@@ -68,6 +68,34 @@ describe("calendarCache", () => {
         expect(readCalendarCache("owner").events).toHaveLength(1);
     });
 
+    it("keeps a busy range's request time and still loads ranges stored without one", () => {
+        const start = new Date(2026, 11, 7, 7, 0);
+        const end = new Date(2026, 11, 7, 22, 0);
+        const old = busyRange(start, end);
+        const ordered = { ...busyRange(new Date(2026, 11, 8, 7, 0), new Date(2026, 11, 8, 22, 0)), requestedAt: NOW_ISO };
+        const invalid = { ...busyRange(new Date(2026, 11, 9, 7, 0), new Date(2026, 11, 9, 22, 0)), requestedAt: "not a time" };
+        localStorage.setItem(CALENDAR_CACHE_KEY, JSON.stringify({ owner: { busy: [old, ordered, invalid], events: [] } }));
+
+        const loaded = readCalendarCache("owner").busy;
+        expect(loaded).toEqual([old, ordered, busyRange(new Date(2026, 11, 9, 7, 0), new Date(2026, 11, 9, 22, 0))]);
+        expect(loaded[0]).not.toHaveProperty("requestedAt");
+        expect(loaded[2]).not.toHaveProperty("requestedAt");
+    });
+
+    it("does not let an older request's write replace a newer request's range", () => {
+        const start = new Date(2026, 11, 7, 7, 0);
+        const end = new Date(2026, 11, 7, 22, 0);
+        const newer = { ...busyRange(start, end), intervals: [], requestedAt: "2026-12-09T11:00:00.000Z" };
+        writeBusyRange("owner", newer, NOW);
+        writeBusyRange("owner", { ...busyRange(start, end), requestedAt: "2026-12-09T10:00:00.000Z" }, NOW);
+        writeBusyRange("owner", busyRange(start, end), NOW);
+        expect(readCalendarCache("owner").busy).toEqual([newer]);
+
+        const newest = { ...busyRange(start, end), requestedAt: "2026-12-09T11:30:00.000Z" };
+        writeBusyRange("owner", newest, NOW);
+        expect(readCalendarCache("owner").busy).toEqual([newest]);
+    });
+
     it("prunes busy ranges ending before the current week's Monday", () => {
         writeBusyRange("owner", busyRange(new Date(2026, 11, 5, 8, 0), new Date(2026, 11, 6, 23, 0)), NOW);
         writeBusyRange("owner", busyRange(new Date(2026, 11, 6, 23, 30), new Date(2026, 11, 7, 0, 30)), NOW);

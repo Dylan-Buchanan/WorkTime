@@ -7,8 +7,9 @@ import { startOfWeek, weekStartKey } from "./calendarWeek";
  * so a reload can show the last good data before (or without) a network read.
  *
  * It never enters sync, `Settings`, or the staging store. A write replaces the
- * entry with the same range (busy) or week (events) and prunes anything that
- * ended before the current week's Monday. Corrupt or unexpected stored data is
+ * entry with the same range (busy) or week (events), except that an older
+ * request's busy range never replaces a newer one (see `requestedAt`), and
+ * prunes anything that ended before the current week's Monday. Corrupt or unexpected stored data is
  * treated as empty, and storage failures are swallowed.
  */
 export const CALENDAR_CACHE_KEY = "worktime:calendar-cache:v1";
@@ -18,6 +19,19 @@ export interface CachedBusyRange {
     end: string;
     intervals: { start: string; end: string }[];
     refreshedAt: string;
+    /**
+     * When the request that produced this range started (ISO time); where
+     * stored ranges overlap, the later request wins. Entries written before
+     * this field existed have none and rank below every entry that has it.
+     *
+     * A wall-clock start time rather than a counter: each store numbers its
+     * own requests, so a counter means nothing to another store sharing this
+     * account's cache or to the store after a reload, while every store on the
+     * Surface reads the same clock. Request start, not `refreshedAt`, because
+     * the newer request must win even when an older one answers later with a
+     * later server time.
+     */
+    requestedAt?: string;
 }
 
 export interface CachedEventWeek {
@@ -91,7 +105,23 @@ function parseBusyRange(value: unknown): CachedBusyRange | null {
         end: value.end,
         intervals: value.intervals.map(parseInterval).filter((interval): interval is { start: string; end: string } => interval !== null),
         refreshedAt: value.refreshedAt,
+        ...(isDateString(value.requestedAt) ? { requestedAt: value.requestedAt } : {}),
     };
+}
+
+/**
+ * Orders two busy ranges by the request that produced them: negative when
+ * `left` came from the older request, 0 when neither or both carry the same
+ * request time (storage position then decides). A range without a request
+ * time ranks below any range that has one.
+ */
+export function compareBusyRequestOrder(left: CachedBusyRange, right: CachedBusyRange): number {
+    const leftAt = left.requestedAt === undefined ? Number.NaN : Date.parse(left.requestedAt);
+    const rightAt = right.requestedAt === undefined ? Number.NaN : Date.parse(right.requestedAt);
+    const leftKnown = Number.isFinite(leftAt);
+    const rightKnown = Number.isFinite(rightAt);
+    if (leftKnown !== rightKnown) return leftKnown ? 1 : -1;
+    return leftKnown ? leftAt - rightAt : 0;
 }
 
 function parseEvent(value: unknown): GoogleCalendarEvent | null {
@@ -189,10 +219,15 @@ function writeOwner(ownerId: string, update: (entry: OwnerCache, now: Date) => v
     writeAll(storage, all);
 }
 
-/** Stores one busy range for an account, replacing a range with the same start and end. */
+/**
+ * Stores one busy range for an account, replacing a range with the same start
+ * and end unless that range came from a newer request (by `requestedAt`).
+ */
 export function writeBusyRange(ownerId: string, range: CachedBusyRange, now: Date): void {
     writeOwner(ownerId, (entry) => {
-        entry.busy = entry.busy.filter((value) => value.start !== range.start || value.end !== range.end);
+        const sameRange = (value: CachedBusyRange) => value.start === range.start && value.end === range.end;
+        if (entry.busy.some((value) => sameRange(value) && compareBusyRequestOrder(value, range) > 0)) return;
+        entry.busy = entry.busy.filter((value) => !sameRange(value));
         entry.busy.push(range);
     }, now);
 }
