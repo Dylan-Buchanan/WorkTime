@@ -133,8 +133,25 @@ export function useWeekPlan(viewedWeekStartKey: string, options?: UseWeekPlanOpt
         [petActivity],
     );
 
+    // The PM Task the running or paused Work period belongs to. It is resolved
+    // before the clock, because a backend Task or To-do change can reassign it.
+    const pmTaskId = useMemo(() => {
+        if (!timer || timer.kind !== "Work") return null;
+        const appTaskId = timer.task_id;
+        const linked = findPMTaskByAppTaskId(pmState.tasks, appTaskId);
+        if (linked) return linked.id;
+        const appTask = app.state?.tasks[appTaskId];
+        if (!appTask?.name || appTask.archived) return null;
+        const isTodoTask = Object.values(todos?.state.todos ?? {})
+            .some((todo) => todo.currentTaskId === appTaskId);
+        if (isTodoTask) return null;
+        const normalized = appTask.name.trim().toLowerCase();
+        return tasks.find((task) => task.title.trim().toLowerCase() === normalized)?.id ?? null;
+    }, [timer, pmState.tasks, app.state?.tasks, todos?.state.todos, tasks]);
+
     // The clock is read again whenever data the plan depends on changes, so an
-    // Activity record or timer change is never judged against a stale minute.
+    // Activity record, timer, or Task association change is never judged
+    // against a stale minute.
     // Calendar reads arrive through the range source's identity: it moves with
     // the cache version, covering Busy time and event reads without depending on
     // the week chunks this clock itself resolves.
@@ -149,8 +166,9 @@ export function useWeekPlan(viewedWeekStartKey: string, options?: UseWeekPlanOpt
         void naps;
         void activityRecords;
         void links;
+        void pmTaskId;
         return fixedNow ? new Date(fixedNow) : new Date();
-    }, [fixedNow, minute, pmState.tasks, projects, settings, timer, ranges, scheduleItems, naps, activityRecords, links]);
+    }, [fixedNow, minute, pmState.tasks, projects, settings, timer, ranges, scheduleItems, naps, activityRecords, links, pmTaskId]);
     const nowMs = now.getTime();
 
     const planSettings = useMemo(() => ({
@@ -278,20 +296,6 @@ export function useWeekPlan(viewedWeekStartKey: string, options?: UseWeekPlanOpt
     }, [pets, nowMs, viewedWeekStartKey, scheduleItems, activityRecords, naps, busyIntervals, planSettings.startOfDay, planSettings.endOfDay]);
 
     const pins = useMemo(() => taskLinksToPins(links), [links]);
-
-    const pmTaskId = useMemo(() => {
-        if (!timer || timer.kind !== "Work") return null;
-        const appTaskId = timer.task_id;
-        const linked = findPMTaskByAppTaskId(pmState.tasks, appTaskId);
-        if (linked) return linked.id;
-        const appTask = app.state?.tasks[appTaskId];
-        if (!appTask?.name || appTask.archived) return null;
-        const isTodoTask = Object.values(todos?.state.todos ?? {})
-            .some((todo) => todo.currentTaskId === appTaskId);
-        if (isTodoTask) return null;
-        const normalized = appTask.name.trim().toLowerCase();
-        return tasks.find((task) => task.title.trim().toLowerCase() === normalized)?.id ?? null;
-    }, [timer, pmState.tasks, app.state?.tasks, todos?.state.todos, tasks]);
 
     const activeWork = useMemo(
         () => activeWorkFromTimer(timer, pmTaskId, new Date(nowMs)),
