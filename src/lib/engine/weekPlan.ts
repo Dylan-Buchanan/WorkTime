@@ -810,20 +810,17 @@ export function buildWeekPlan(input: WeekPlanInput): WeekPlan {
             || (left.pin.taskId === right.pin.taskId ? 0 : left.pin.taskId < right.pin.taskId ? -1 : 1)
             || left.inputOrder - right.inputOrder);
 
+    /** Whether two pins overlap from now, so one can change the other's outcome. */
+    const pinsOverlap = (left: { start: number; end: number }, right: { start: number; end: number }): boolean =>
+        Math.max(right.start, nowMs) < left.end && right.end > Math.max(left.start, nowMs);
+
     /**
      * Whether another pin overlaps the pin at `order`, so its outcome can change
      * that pin: a later pin gives up its claim, and an earlier held-back pin
      * credits or holds only what its claim leaves.
      */
-    const overlapsOtherPin = (order: number): boolean => {
-        const entry = pinEntries[order];
-        const startMs = Math.max(entry.start, nowMs);
-        return pinEntries.some((other, otherOrder) => {
-            if (otherOrder === order) return false;
-            const otherStart = Math.max(other.start, nowMs);
-            return otherStart < entry.end && other.end > startMs;
-        });
-    };
+    const overlapsOtherPin = (order: number): boolean =>
+        pinEntries.some((other, otherOrder) => otherOrder !== order && pinsOverlap(pinEntries[order], other));
 
     /**
      * One planning pass. A held-back pin's credit is only known once its
@@ -1165,14 +1162,48 @@ export function buildWeekPlan(input: WeekPlanInput): WeekPlan {
         };
     };
 
+    /** Whether a pin's outcome matches the prediction made for it. */
+    const outcomeMatchesPrediction = (
+        order: number,
+        outcome: DeferredOutcome | undefined,
+        predicted: DeferredPrediction,
+    ): boolean => {
+        const prediction = predicted.get(order);
+        if (outcome === null || outcome === undefined) return prediction === undefined;
+        return prediction !== undefined && sameSpans(prediction, outcome);
+    };
+
     /** Whether every held-back pin that overlaps another pin ended as predicted. */
     const settled = (predicted: DeferredPrediction, outcomes: ReadonlyMap<number, DeferredOutcome>): boolean => {
         for (const [order, outcome] of outcomes) {
-            const prediction = predicted.get(order);
-            const matches = outcome === null ? prediction === undefined : prediction !== undefined && sameSpans(prediction, outcome);
-            if (!matches && overlapsOtherPin(order)) return false;
+            if (!outcomeMatchesPrediction(order, outcome, predicted) && overlapsOtherPin(order)) return false;
         }
         return true;
+    };
+
+    /** Splits pin orders into overlap groups: connected components of the overlap graph. */
+    const overlapGroups = (): number[][] => {
+        const groups: number[][] = [];
+        const grouped = new Set<number>();
+        for (let order = 0; order < pinEntries.length; order += 1) {
+            if (grouped.has(order)) continue;
+            const group: number[] = [];
+            const pending = [order];
+            grouped.add(order);
+            while (pending.length > 0) {
+                const member = pending.pop()!;
+                group.push(member);
+                pinEntries.forEach((other, otherOrder) => {
+                    if (otherOrder === member || grouped.has(otherOrder)) return;
+                    if (pinsOverlap(pinEntries[member], other)) {
+                        grouped.add(otherOrder);
+                        pending.push(otherOrder);
+                    }
+                });
+            }
+            groups.push(group);
+        }
+        return groups;
     };
 
     // Held-back pin conflicts. The first pass predicts that every held-back
@@ -1182,10 +1213,13 @@ export function buildWeekPlan(input: WeekPlanInput): WeekPlan {
     // other pins are kept out only by credited spans and time that stays Busy
     // (D2). Rebuilding stops once every held-back pin that overlaps another
     // pin ends as predicted. Placement can move a Prerequisite and flip an
-    // outcome back, so after a few passes without agreement the first pass is
-    // used: it never lets a pin take time that a held-back pin keeps. Every
-    // pass keeps all D2 holds whatever its prediction, because a held-back pin
-    // hands the time it does not credit to the pins that may hold it.
+    // outcome back, so after a few passes without agreement the fallback
+    // applies per overlap group: a group whose outcomes match the prediction
+    // keeps its predicted credit, and an unsettled group adds no prediction,
+    // so its held-back pins stay Busy as in the first pass. If no group
+    // settled, the whole first pass is used. Every pass keeps all D2 holds
+    // whatever its prediction, because a held-back pin hands the time it does
+    // not credit to the pins that may hold it.
     const first = planPass(new Map());
     let current = first;
     let predicted: DeferredPrediction = new Map();
@@ -1198,5 +1232,18 @@ export function buildWeekPlan(input: WeekPlanInput): WeekPlan {
         predicted = next;
         current = planPass(predicted);
     }
-    return settled(predicted, current.outcomes) ? current.plan : first.plan;
+    if (settled(predicted, current.outcomes)) return current.plan;
+    const mixed = new Map<number, Span[]>();
+    let matchedGroups = 0;
+    for (const group of overlapGroups()) {
+        const matches = group.every((order) =>
+            outcomeMatchesPrediction(order, current.outcomes.get(order), predicted));
+        if (!matches) continue;
+        matchedGroups += 1;
+        for (const order of group) {
+            const prediction = predicted.get(order);
+            if (prediction) mixed.set(order, [...prediction]);
+        }
+    }
+    return matchedGroups === 0 ? first.plan : planPass(mixed).plan;
 }

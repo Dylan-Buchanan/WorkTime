@@ -1465,6 +1465,57 @@ describe("buildWeekPlan: S-002 re-review 3 fixes", () => {
         expectNoOverlappingWork(plan);
     });
 
+    it("keeps a settled afternoon pin's credit when the morning pin passes never agree", () => {
+        // The afternoon group settles on its own: ac's Prerequisite is placed
+        // early, but ac's provisional first-pass claim covers ad's 14:40 pin.
+        // Once ac is predicted to credit only 14:00-14:25, ad's pin is credited
+        // at 14:40. The morning group still never settles, so the fallback must
+        // not discard the afternoon credit.
+        const afternoonTasks = [
+            task("ac", 1, { relatedTo: ["acp"] }),
+            task("acp", 1),
+            task("ad", 1),
+        ];
+        const afternoonPins = [
+            { taskId: "ac", start: at(7, 14), end: at(7, 15, 30) },
+            { taskId: "ad", start: at(7, 14, 40), end: at(7, 15, 5) },
+        ];
+        const morningTasks = [
+            task("n", 1, { priority: "High" }),
+            task("q", 1, { priority: "High", relatedTo: ["n"] }),
+            task("p", 1, { relatedTo: ["q"] }),
+            task("r", 1, { relatedTo: ["q"] }),
+            task("x", 1, { relatedTo: ["z"] }),
+            task("y", 1, { relatedTo: ["z"] }),
+            task("z", 1, { status: "Blocked" }),
+            task("w", 20, { priority: "Low" }),
+        ];
+        const morningPins = [
+            { taskId: "p", start: at(7, 10), end: at(7, 11, 30) },
+            { taskId: "n", start: at(7, 10, 30), end: at(7, 10, 55) },
+            { taskId: "x", start: at(7, 10, 30), end: at(7, 11, 30) },
+            { taskId: "r", start: at(7, 11), end: at(7, 12) },
+            { taskId: "y", start: at(7, 11, 15), end: at(7, 12, 15) },
+        ];
+
+        const afternoonOnly = buildWeekPlan(input({ tasks: afternoonTasks, pins: afternoonPins }));
+        const combined = buildWeekPlan(input({
+            tasks: [...morningTasks, ...afternoonTasks],
+            pins: [...morningPins, ...afternoonPins],
+        }));
+
+        const adWork = (plan: WeekPlan) => workBlocks(plan)
+            .filter((block) => block.taskId === "ad")
+            .map((block) => [block.start.getTime(), block.end.getTime()]);
+        expect(adWork(afternoonOnly)).toEqual([[at(7, 14, 40).getTime(), at(7, 15, 5).getTime()]]);
+        expect(adWork(combined)).toEqual(adWork(afternoonOnly));
+        expect(pinnedRows(combined)).toEqual(expect.arrayContaining(["14:40-15:05 ad W0"]));
+        // The morning group still reaches the pass limit, so its D2 holds stay.
+        expect(heldRows(combined)).toEqual(expect.arrayContaining(["10:30-11:30", "11:55-12:15"]));
+        expectNoWorkInHolds(combined);
+        expectNoOverlappingWork(combined);
+    });
+
     it("keeps a Blocked Prerequisite's pin hold inside a chain of five held-back pins", () => {
         const plan = buildWeekPlan(input({
             now: at(7, 9),
