@@ -5,15 +5,15 @@ Format: `ID | title | parent | state`. State is open, closed, dropped, or rescal
 Recover a closed or dropped file: `git show <sha>:<path>` (the part after @).
 
 S-001 | Sync reliability | none | closed 2026-12-02 @c79fe8c:docs/work/segments/S-001-sync-reliability.md
-S-002 | Merged Week calendar | none | open
+S-002 | Merged Week calendar | none | closed 2026-12-08 @d870b84:docs/work/segments/S-002-merged-week-calendar.md
 F-001 | Uploads that never stall or quietly lose edits | S-001 | closed 2026-12-02 @c79fe8c:docs/work/features/F-001-uploads-never-stall.md
 F-002 | A Pending item count you can trust | S-001 | closed 2026-12-02 @c79fe8c:docs/work/features/F-002-pending-count-you-can-trust.md
 F-003 | Lists save only what changed | S-001 | closed 2026-12-02 @c79fe8c:docs/work/features/F-003-lists-save-only-what-changed.md
 F-004 | Auto-sync that actually runs | S-001 | closed 2026-12-02 @c79fe8c:docs/work/features/F-004-auto-sync-that-runs.md
 F-005 | Readable Review deck slides | none | closed 2026-12-02 @b1d54c4:docs/work/features/F-005-readable-review-deck-slides.md
 F-006 | Change a Goal tracker’s Cadence from This period | none | closed 2026-12-02 @8395ea0:docs/work/features/F-006-change-goal-tracker-cadence.md
-F-007 | Project priority | S-002 | open
-F-008 | Schedule item durations | S-002 | open
-F-009 | Week placement engine | S-002 | open
-F-010 | Week calendar grid | S-002 | open
-F-011 | Day chips | S-002 | open
+F-007 | Project priority | S-002 | closed 2026-12-08 @d870b84:docs/work/features/F-007-project-priority.md
+F-008 | Schedule item durations | S-002 | closed 2026-12-08 @d870b84:docs/work/features/F-008-schedule-item-durations.md
+F-009 | Week placement engine | S-002 | closed 2026-12-08 @d870b84:docs/work/features/F-009-week-placement-engine.md
+F-010 | Week calendar agenda | S-002 | closed 2026-12-08 @d870b84:docs/work/features/F-010-week-calendar-agenda.md
+F-011 | Day chips | S-002 | closed 2026-12-08 @d870b84:docs/work/features/F-011-day-chips.md

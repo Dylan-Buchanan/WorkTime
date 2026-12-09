@@ -73,7 +73,7 @@ A named, coloured group of **Tasks**.
 _Avoid_: Workspace, list
 
 **Project priority**:
-A number from 0 to 99 ranking a **Project** against others when planning the week; lower goes first. A **Project** without one comes after every **Project** that has one.
+A number from 0 to 99 ranking a **Project** against others when planning the week; lower goes first. A **Project** without one comes after every **Project** that has one. Duplicate priorities are allowed, and 0 is a real priority, not blank.
 _Avoid_: Project rank, project order, sort order
 
 **Task**:
@@ -267,7 +267,7 @@ One logged **Care activity** at a moment in time.
 _Avoid_: Log, entry
 
 **Schedule item**:
-A repeating **Care activity**, due either at a fixed time of day or a set interval after its last **Activity record**.
+A repeating **Care activity**, due either at a fixed time of day or a set interval after its last **Activity record**. It may carry an optional duration of 1–240 minutes, the time it takes and blocks in planning.
 _Avoid_: Routine, reminder
 
 **Fixed**:
