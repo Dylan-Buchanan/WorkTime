@@ -19,6 +19,7 @@ import {
     buildTodayTasks,
     buildTodayTodos,
     getTodayDueScope,
+    taskCompletedAt,
 } from "./today";
 
 const REFERENCE = new Date(2026, 7, 12, 9, 30);
@@ -527,6 +528,29 @@ describe("buildTodayDone", () => {
             backendTasks: {}, projects: {}, habits: [], completions: [], logs: [] };
         expect(buildTodayOverview(input).done).toEqual(buildTodayDone(input));
         expect(buildTodayOverview(input).tasks).toEqual([]);
+    });
+});
+
+describe("taskCompletedAt", () => {
+    it("prefers the backend stamp and falls back to the PM completedAt", () => {
+        const pmStamp = new Date(2026, 7, 12, 9).toISOString();
+        const backendStamp = new Date(2026, 7, 11, 9).toISOString();
+        const backend = backendTask({ completed_at: backendStamp });
+
+        expect(taskCompletedAt(pmTask({ appTaskId: "app-task", completedAt: pmStamp }), { "app-task": backend }))
+            .toBe(backendStamp);
+        expect(taskCompletedAt(pmTask({ appTaskId: "missing", completedAt: pmStamp }), {}))
+            .toBe(pmStamp);
+        expect(taskCompletedAt(pmTask({ completedAt: pmStamp }), {})).toBe(pmStamp);
+        expect(taskCompletedAt(pmTask(), {})).toBeNull();
+        expect(taskCompletedAt(
+            pmTask({ appTaskId: "app-task", completedAt: pmStamp }),
+            { "app-task": backendTask({ completed_at: "" }) },
+        )).toBe(pmStamp);
+        expect(taskCompletedAt(
+            pmTask({ appTaskId: "", completedAt: pmStamp }),
+            { "": backend },
+        )).toBe(pmStamp);
     });
 });
 

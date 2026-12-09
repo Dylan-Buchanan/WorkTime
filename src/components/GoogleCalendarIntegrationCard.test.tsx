@@ -28,7 +28,7 @@ function access(overrides: Partial<GoogleCalendarDataAccess> = {}): GoogleCalend
         listCalendars: vi.fn().mockResolvedValue({ calendars: [], sources: [] }),
         updateSelectedCalendars: vi.fn().mockResolvedValue(undefined),
         fetchEvents: vi.fn().mockResolvedValue({ events: [], sources: [] }),
-        fetchBusyIntervals: vi.fn(), loadTaskLink: vi.fn(), pushTask: vi.fn(), resyncTask: vi.fn(), unpushTask: vi.fn(),
+        fetchBusyIntervals: vi.fn(), loadTaskLink: vi.fn(), loadTaskLinks: vi.fn().mockResolvedValue([]), pushTask: vi.fn(), resyncTask: vi.fn(), unpushTask: vi.fn(),
         disconnect: vi.fn().mockResolvedValue(undefined),
         ...overrides,
     };
@@ -435,6 +435,52 @@ describe("GoogleCalendarIntegrationCard", () => {
         expect(await screen.findByText("a@example.com")).toBeInTheDocument();
         expect(loadConnections).toHaveBeenCalledTimes(2);
         expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    });
+
+    it("shows cached events together with a failed refresh error", async () => {
+        const a = connection("a", { isSchedulingTarget: true });
+        const start = new Date();
+        start.setHours(9, 0, 0, 0);
+        const event = {
+            id: "primary:event-1", connectionId: "a", accountEmail: "a@example.com", title: "Cached planning",
+            start: start.toISOString(), end: new Date(start.getTime() + 3_600_000).toISOString(), allDay: false,
+        };
+        const fetchEvents = vi.fn()
+            .mockResolvedValueOnce({ events: [event], sources: [] })
+            .mockRejectedValue(new GoogleCalendarIntegrationError("GOOGLE_TOKEN_INVALID", "Google Calendar must be reconnected"));
+        const dataAccess = access({ loadConnections: vi.fn().mockResolvedValue([a]), fetchEvents });
+
+        render(<GoogleCalendarIntegrationCard dataAccess={dataAccess} />);
+
+        expect(await screen.findByText("Cached planning")).toBeInTheDocument();
+        fireEvent.click(screen.getByRole("button", { name: "Refresh this week's calendar" }));
+
+        expect(await screen.findByRole("alert")).toHaveTextContent("Google Calendar must be reconnected");
+        expect(screen.getByText("Cached planning")).toBeInTheDocument();
+    });
+
+    it("drops cached events after an account disconnects", async () => {
+        const a = connection("a", { isSchedulingTarget: true });
+        const b = connection("b");
+        const start = new Date();
+        start.setHours(10, 0, 0, 0);
+        const event = {
+            id: "primary:event-1", connectionId: "a", accountEmail: "a@example.com", title: "Disconnectable meeting",
+            start: start.toISOString(), end: new Date(start.getTime() + 3_600_000).toISOString(), allDay: false,
+        };
+        const fetchEvents = vi.fn()
+            .mockResolvedValueOnce({ events: [event], sources: [] })
+            .mockRejectedValue(new GoogleCalendarIntegrationError("NETWORK_ERROR", "offline"));
+        const dataAccess = access({ loadConnections: vi.fn().mockResolvedValue([a, b]), fetchEvents });
+        vi.spyOn(window, "confirm").mockReturnValue(true);
+
+        render(<GoogleCalendarIntegrationCard dataAccess={dataAccess} />);
+        expect(await screen.findByText("Disconnectable meeting")).toBeInTheDocument();
+
+        fireEvent.click(screen.getByRole("button", { name: "Disconnect b@example.com" }));
+
+        await waitFor(() => expect(dataAccess.disconnect).toHaveBeenCalledWith("b"));
+        await waitFor(() => expect(screen.queryByText("Disconnectable meeting")).not.toBeInTheDocument());
     });
 
     it("keeps a global invalid-token reconnect on the scheduling account", async () => {

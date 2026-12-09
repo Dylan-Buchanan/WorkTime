@@ -1,7 +1,6 @@
 import type { PetScheduleItem } from "../../state/types";
 import { formatMinuteOfDay } from "./format";
-import { buildPetSchedule, formatShiftIndicator, parsePetScheduleTime, resolveFixedTimeInScheduleDay, resolveIntervalWindow, resolvePetScheduleDay } from "./schedule";
-import { DEFAULT_END_OF_DAY, DEFAULT_START_OF_DAY } from "../settings";
+import { buildPetSchedule, formatShiftIndicator, resolveFixedTimeInScheduleDay, resolveIntervalWindow, resolvePetScheduleDay, resolvePetWorkingTimes } from "./schedule";
 import type {
     PetNapReflowProposal,
     PetReflowChange,
@@ -28,15 +27,14 @@ export function proposeNapReflow(input: ProposeNapReflowInput): PetNapReflowProp
     if (Number.isNaN(napStartMs) || Number.isNaN(napEndMs)) throw new RangeError("Invalid pet reflow nap");
     const napMinutes = Math.max(0, (napEndMs - napStartMs) / MS_PER_MINUTE);
     const { dayStart, dayEnd } = resolvePetScheduleDay(new Date(napEndMs), input.startOfDay, input.endOfDay);
-    const configuredStartMinute = parsePetScheduleTime(input.startOfDay, DEFAULT_START_OF_DAY);
-    const configuredEndMinute = parsePetScheduleTime(input.endOfDay, DEFAULT_END_OF_DAY);
+    const { startMinute: configuredStartMinute } = resolvePetWorkingTimes(input.startOfDay, input.endOfDay);
 
     const changes: PetReflowChange[] = [];
     for (const item of input.scheduleItems) {
         if (!item.isActive) continue;
         if (item.recurrence.mode === "fixed-time") {
             if (item.flexibility === "fixed") continue;
-            const start = resolveFixedTimeInScheduleDay(dayStart, item.recurrence.startMinutes, dayEnd, configuredStartMinute, configuredEndMinute);
+            const start = resolveFixedTimeInScheduleDay(dayStart, item.recurrence.startMinutes, dayEnd, configuredStartMinute);
             if (!start) continue;
             if (start.getTime() < napStartMs) continue;
             const shifted = new Date(start.getTime() + napMinutes * MS_PER_MINUTE);

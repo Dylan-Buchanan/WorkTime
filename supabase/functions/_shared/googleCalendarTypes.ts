@@ -11,6 +11,7 @@ export interface GoogleCalendarEvent {
     start: string;
     end: string;
     allDay: boolean;
+    task_id?: string;
 }
 
 export interface GoogleCalendarProvenance {

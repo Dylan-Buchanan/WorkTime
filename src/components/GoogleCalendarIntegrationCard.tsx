@@ -7,6 +7,8 @@ import type {
     GoogleCalendarEvent,
 } from "../lib/data/GoogleCalendarDataAccess";
 import { GoogleCalendarIntegrationError } from "../lib/data/GoogleCalendarDataAccess";
+import { useCalendarRanges, type CalendarEventsData, type CalendarRead } from "../state/CalendarRangesContext";
+import { weekStartKey } from "../lib/calendar/calendarWeek";
 import { consumeGoogleCalendarOAuthReturn, googleAccountInitial, googleAccountLabel } from "../lib/integrations";
 
 export interface GoogleCalendarIntegrationCardProps {
@@ -74,6 +76,8 @@ const CHIP_CLASSES = [
     "border-rose-700 bg-rose-950/70 text-rose-200",
 ];
 
+const EMPTY_EVENTS_READ: CalendarRead<CalendarEventsData> = { data: null, refreshedAt: null, status: "missing", error: null };
+
 function chipClass(connectionId: string | undefined, label: string): string {
     if (!connectionId || label === "Unidentified") return "border-neutral-700 bg-neutral-900 text-neutral-300";
     let hash = 0;
@@ -90,9 +94,8 @@ export const GoogleCalendarIntegrationCard = ({
     const [connections, setConnections] = useState<GoogleCalendarConnection[]>([]);
     const [editingConnectionId, setEditingConnectionId] = useState<string | null>(null);
     const [calendars, setCalendars] = useState<GoogleCalendarChoice[]>([]);
-    const [events, setEvents] = useState<GoogleCalendarEvent[]>([]);
     const [sourceErrors, setSourceErrors] = useState<Record<string, string | null>>({});
-    const [eventsLoading, setEventsLoading] = useState(false);
+    const [eventsRefreshing, setEventsRefreshing] = useState(false);
     const [selected, setSelected] = useState<string[]>([]);
     const [loading, setLoading] = useState(true);
     const [loadFailed, setLoadFailed] = useState(false);
@@ -103,6 +106,7 @@ export const GoogleCalendarIntegrationCard = ({
     const [errorCode, setErrorCode] = useState<string | null>(null);
     const [notice, setNotice] = useState<string | null>(null);
     const rootRef = useRef<HTMLDivElement>(null);
+    const ranges = useCalendarRanges(dataAccess);
     const schedulingConnection = connections.find((connection) => connection.isSchedulingTarget) ?? null;
     const editingConnection = connections.find((connection) => connection.connectionId === editingConnectionId) ?? null;
     const visibleCalendars = editingConnection
@@ -110,36 +114,42 @@ export const GoogleCalendarIntegrationCard = ({
             || (!calendar.connectionId && connections.length === 1))
         : [];
     const reconnectFallback = schedulingConnection ?? connections[0] ?? null;
+    const now = new Date();
+    const week = currentWeek(now);
+    // Cached events show at once; a stale or missing week starts one
+    // background fetch and the card re-renders when it lands.
+    const weekRead = connections.length > 0 ? ranges.getEvents(weekStartKey(now)) : EMPTY_EVENTS_READ;
+    const events = weekRead.data?.events ?? [];
+    const weekSources = weekRead.data?.sources;
+    const eventsLoading = eventsRefreshing || (weekRead.data === null && weekRead.error === null);
+    const readError = weekRead.error;
+    const displayError = error ?? (readError !== null ? message(readError) : null);
+    const displayErrorCode = error !== null ? errorCode : (readError instanceof GoogleCalendarIntegrationError ? readError.code : null);
     // A global token failure means the server could not prepare any credential,
     // so it returns no per-source attribution. Keep an account-specific
     // reconnect action available rather than forcing the fallback account.
-    const tokenFailureWithoutAttribution = errorCode === "GOOGLE_TOKEN_INVALID"
+    const tokenFailureWithoutAttribution = displayErrorCode === "GOOGLE_TOKEN_INVALID"
         && !Object.values(sourceErrors).includes("GOOGLE_TOKEN_INVALID");
-    const now = new Date();
-    const week = currentWeek(now);
 
-    const loadEvents = useCallback(async () => {
-        const days = currentWeek();
-        const timeMax = new Date(days[6]);
-        timeMax.setDate(timeMax.getDate() + 1);
-        setEventsLoading(true);
+    useEffect(() => {
+        if (!weekSources || weekSources.length === 0) return;
+        // `list_events` reports per-account failures too; without this a
+        // silently skipped account keeps a stale "no error" row.
+        setSourceErrors(Object.fromEntries(weekSources.map((source) => [source.connectionId, source.errorCode])));
+    }, [weekSources]);
+
+    const refreshEvents = useCallback(async () => {
+        setEventsRefreshing(true);
         setError(null);
         setErrorCode(null);
         try {
-            const result = await dataAccess.fetchEvents({ timeMin: days[0].toISOString(), timeMax: timeMax.toISOString() });
-            setEvents(result.events);
-            // `list_events` reports per-account failures too; without this a
-            // silently skipped account keeps a stale "no error" row.
-            if (result.sources.length > 0) {
-                setSourceErrors(Object.fromEntries(result.sources.map((source) => [source.connectionId, source.errorCode])));
-            }
-        }
-        catch (reason) {
-            setError(message(reason));
-            setErrorCode(reason instanceof GoogleCalendarIntegrationError ? reason.code : null);
-        }
-        finally { setEventsLoading(false); }
-    }, [dataAccess]);
+            // The forced read keeps the cached events on screen; its failure is
+            // reported through the read's `error` so both stay visible.
+            await ranges.getEvents(weekStartKey(new Date()), { force: true });
+        } catch {
+            // The read's error drives the error UI.
+        } finally { setEventsRefreshing(false); }
+    }, [ranges]);
 
     const loadCalendars = useCallback(async () => {
         setBusy(true);
@@ -174,7 +184,7 @@ export const GoogleCalendarIntegrationCard = ({
                 const account = accounts.find((value) => value.connectionId === returned.connectionId);
                 if (account) setNotice(`Google Calendar connected: ${googleAccountLabel(account)}.`);
             }
-            if (accounts.length > 0) await Promise.all([loadCalendars(), loadEvents()]);
+            if (accounts.length > 0) await loadCalendars();
         }).catch((reason) => {
             if (!active) return;
             setError(message(reason));
@@ -183,7 +193,7 @@ export const GoogleCalendarIntegrationCard = ({
             setLoading(false);
         });
         return () => { active = false; };
-    }, [dataAccess, loadCalendars, loadEvents, loadAttempt]);
+    }, [dataAccess, loadCalendars, loadAttempt]);
 
     useEffect(() => {
         if (!open) return;
@@ -236,7 +246,7 @@ export const GoogleCalendarIntegrationCard = ({
             setSelected(updated?.selectedCalendarIds ?? []);
             setNotice("Calendar selection saved.");
             setOpen(false);
-            await loadEvents();
+            await refreshEvents();
         } catch (reason) {
             setError(message(reason));
             setErrorCode(reason instanceof GoogleCalendarIntegrationError ? reason.code : null);
@@ -252,10 +262,9 @@ export const GoogleCalendarIntegrationCard = ({
         setOpen(false);
         if (accounts.length > 0) {
             await loadCalendars();
-            await loadEvents();
+            await refreshEvents();
         } else {
             setCalendars([]);
-            setEvents([]);
             setSourceErrors({});
         }
     }
@@ -269,6 +278,7 @@ export const GoogleCalendarIntegrationCard = ({
         setErrorCode(null);
         try {
             await dataAccess.disconnect(connectionId);
+            ranges.clear();
             await refreshAccounts();
             setNotice(connectionId
                 ? "Google account disconnected. Existing Google events were left in place."
@@ -411,7 +421,7 @@ export const GoogleCalendarIntegrationCard = ({
                             <p className="text-[10px] font-medium text-neutral-200">This week</p>
                             <p className="text-[9px] text-neutral-500">{week[0].toLocaleDateString(undefined, { month: "short", day: "numeric" })}–{week[6].toLocaleDateString(undefined, { month: "short", day: "numeric" })}</p>
                         </div>
-                        <button type="button" onClick={() => void loadEvents()} disabled={eventsLoading || busy} aria-label="Refresh this week's calendar" className="rounded p-1.5 text-neutral-500 hover:bg-neutral-800 hover:text-neutral-100 disabled:opacity-50">
+                        <button type="button" onClick={() => void refreshEvents()} disabled={eventsLoading || busy} aria-label="Refresh this week's calendar" className="rounded p-1.5 text-neutral-500 hover:bg-neutral-800 hover:text-neutral-100 disabled:opacity-50">
                             <RefreshCw aria-hidden="true" size={12} className={eventsLoading ? "animate-spin" : ""} />
                         </button>
                     </div>
@@ -450,9 +460,9 @@ export const GoogleCalendarIntegrationCard = ({
                 </div>
             )}
             {notice && <p role="status" className="mt-3 text-[10px] text-emerald-300">{notice}</p>}
-            {error && <div className="mt-3 text-[10px] text-red-300">
-                <p role="alert">{error}</p>
-                {errorCode === "GOOGLE_TOKEN_INVALID" && <button type="button" onClick={() => void connect(reconnectFallback ?? undefined)} disabled={busy} className="mt-1 underline underline-offset-2 disabled:opacity-50">{busy ? "Opening Google…" : "Reconnect"}</button>}
+            {displayError && <div className="mt-3 text-[10px] text-red-300">
+                <p role="alert">{displayError}</p>
+                {displayErrorCode === "GOOGLE_TOKEN_INVALID" && <button type="button" onClick={() => void connect(reconnectFallback ?? undefined)} disabled={busy} className="mt-1 underline underline-offset-2 disabled:opacity-50">{busy ? "Opening Google…" : "Reconnect"}</button>}
             </div>}
         </article>
     );

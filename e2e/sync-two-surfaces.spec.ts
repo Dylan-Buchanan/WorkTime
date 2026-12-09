@@ -141,7 +141,12 @@ test.describe("two Surfaces editing one Task", () => {
             // Task's target and auto-syncs once.
             await pageB.goto("/projects");
             await pageB.getByText("Shared task", { exact: true }).first().click();
-            const estimateInput = pageB.getByRole("spinbutton");
+            // The Project Manager page has more than one number input: the
+            // inspector's Estimate ("Est" + "p" around the field) and the
+            // Projects sidebar's "Project priority". Target the Estimate by
+            // its accessible name so the Project priority input is excluded
+            // without depending on its position.
+            const estimateInput = pageB.getByRole("spinbutton", { name: /^Est\b/ });
             await estimateInput.fill("7");
             await estimateInput.press("Enter");
             await expect.poll(async () => {

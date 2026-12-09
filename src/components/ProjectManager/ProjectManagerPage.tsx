@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from "react";
+import { useLocation, useNavigate } from "react-router-dom";
 import { ProjectsSidebar } from "./ProjectsSidebar";
 import { TasksListView } from "./TasksListView";
 import { TasksBoardView } from "./TasksBoardView";
@@ -8,6 +9,7 @@ import { AgentPanel } from "./AgentPanel";
 import { useMediaQuery } from "../../hooks/useMediaQuery";
 import type { GoogleCalendarDataAccess } from "../../lib/data/GoogleCalendarDataAccess";
 import { consumeGoogleCalendarOAuthReturn, type GoogleCalendarOAuthReturn } from "../../lib/integrations";
+import type { OpenTaskInProjectsLocationState } from "../weekOverview/useOpenTaskInProjects";
 
 export interface ProjectManagerPageProps {
     googleCalendarDataAccess?: GoogleCalendarDataAccess;
@@ -15,6 +17,8 @@ export interface ProjectManagerPageProps {
 
 export const ProjectManagerPage: React.FC<ProjectManagerPageProps> = ({ googleCalendarDataAccess }) => {
     const { state, createTask, quickAddParse, setFilters, setView } = usePM();
+    const location = useLocation();
+    const navigate = useNavigate();
     const [quick, setQuick] = useState("");
     const [quickError, setQuickError] = useState<string | null>(null);
     const [sidebarOpen, setSidebarOpen] = useState(false);
@@ -24,9 +28,27 @@ export const ProjectManagerPage: React.FC<ProjectManagerPageProps> = ({ googleCa
     const activeProjectId = state.ui.selectedProjectIds[0] || null;
     const selectedTaskId = state.ui.selectedTaskId;
     const lastSelectedTaskRef = useRef<string | null>(selectedTaskId);
+    const openTaskDetailsId = (location.state as OpenTaskInProjectsLocationState | null)?.openTaskDetailsId ?? null;
+    const handledOpenIntentRef = useRef<string | null>(null);
     const [googleCalendarResume, setGoogleCalendarResume] = useState<GoogleCalendarOAuthReturn | null>(() =>
         googleCalendarDataAccess ? consumeGoogleCalendarOAuthReturn() : null,
     );
+
+    // Week-calendar links select the Task and carry an explicit open-details
+    // intent, so the panel opens even when Project Manager mounts afterwards.
+    // The guard keeps the selection write from re-triggering this effect before
+    // the intent is cleared from the location.
+    useEffect(() => {
+        if (!openTaskDetailsId) {
+            handledOpenIntentRef.current = null;
+            return;
+        }
+        if (handledOpenIntentRef.current === openTaskDetailsId) return;
+        handledOpenIntentRef.current = openTaskDetailsId;
+        setFilters({ selectedTaskId: openTaskDetailsId });
+        if (!isXl) setInspectorOpen(true);
+        navigate(location.pathname, { replace: true, state: null });
+    }, [isXl, location.pathname, navigate, openTaskDetailsId, setFilters]);
 
     useEffect(() => {
         if (googleCalendarResume?.pendingTaskId && state.tasks[googleCalendarResume.pendingTaskId] && selectedTaskId !== googleCalendarResume.pendingTaskId) {

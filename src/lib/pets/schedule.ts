@@ -15,9 +15,11 @@ import type {
     PetShiftReason,
 } from "./types";
 import { DEFAULT_END_OF_DAY, DEFAULT_START_OF_DAY, isTimeOfDay } from "../settings";
+import { isValidWorkingHours, DEFAULT_WORKING_HOURS } from "../workingHours";
 import { mergeBusyIntervals } from "../engine/busyIntervals";
 
 const MS_PER_MINUTE = 60_000;
+const MINUTES_PER_DAY = 24 * 60;
 
 function assertValidDate(date: Date, label: string): Date {
     if (!(date instanceof Date) || Number.isNaN(date.getTime())) throw new RangeError(`Invalid ${label}`);
@@ -30,28 +32,41 @@ export function parsePetScheduleTime(value: string | undefined, fallback: string
     return hours * 60 + minutes;
 }
 
+/**
+ * The Working hours a Schedule day runs on. A missing hour keeps the stored
+ * default (00:00/22:00). Invalid stored hours, those that do not satisfy D1
+ * (the End of day comes after the Start of day) or are not HH:MM, fall back to
+ * the shared default window (D3), matching Week placement. A valid End of day
+ * of "00:00" resolves to 24:00, midnight at the end of the day.
+ */
+export function resolvePetWorkingTimes(startOfDay?: string, endOfDay?: string): { startMinute: number; endMinute: number } {
+    const storedStart = startOfDay ?? DEFAULT_START_OF_DAY;
+    const storedEnd = endOfDay ?? DEFAULT_END_OF_DAY;
+    const valid = isValidWorkingHours(storedStart, storedEnd);
+    const start = valid ? storedStart : DEFAULT_WORKING_HOURS.startOfDay;
+    const end = valid ? storedEnd : DEFAULT_WORKING_HOURS.endOfDay;
+    return {
+        startMinute: parsePetScheduleTime(start, DEFAULT_WORKING_HOURS.startOfDay),
+        endMinute: end === "00:00" ? MINUTES_PER_DAY : parsePetScheduleTime(end, DEFAULT_WORKING_HOURS.endOfDay),
+    };
+}
+
 /** Resolve the latest configured start boundary at or before `now`. */
 export function resolvePetScheduleDay(now: Date, startOfDay = DEFAULT_START_OF_DAY, endOfDay = DEFAULT_END_OF_DAY): { dayStart: Date; dayEnd: Date } {
-    const startMinute = parsePetScheduleTime(startOfDay, DEFAULT_START_OF_DAY);
-    const endMinute = parsePetScheduleTime(endOfDay, DEFAULT_END_OF_DAY);
+    const { startMinute, endMinute } = resolvePetWorkingTimes(startOfDay, endOfDay);
     const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate(), Math.floor(startMinute / 60), startMinute % 60);
     const dayStart = now.getTime() >= todayStart.getTime()
         ? todayStart
         : new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1, Math.floor(startMinute / 60), startMinute % 60);
-    // Equal boundaries intentionally represent a full 24-hour schedule day.
-    const overnight = endMinute <= startMinute;
-    const endDate = new Date(dayStart.getFullYear(), dayStart.getMonth(), dayStart.getDate() + (overnight ? 1 : 0), Math.floor(endMinute / 60), endMinute % 60);
+    // D1 keeps the window inside one local day; "00:00" is already 24:00 here.
+    const endDate = new Date(dayStart.getFullYear(), dayStart.getMonth(), dayStart.getDate(), 0, endMinute);
     return { dayStart, dayEnd: endDate };
 }
 
-export function resolveFixedTimeInScheduleDay(dayStart: Date, startMinute: number, dayEnd: Date, configuredStartMinute: number, configuredEndMinute: number): Date | null {
-    const overnight = configuredEndMinute <= configuredStartMinute;
-    let dateOffset = 0;
-    if (startMinute < configuredStartMinute) {
-        if (!overnight || (configuredEndMinute !== configuredStartMinute && startMinute >= configuredEndMinute)) return null;
-        dateOffset = 1;
-    }
-    const date = new Date(dayStart.getFullYear(), dayStart.getMonth(), dayStart.getDate() + dateOffset,
+/** A fixed occurrence exists only inside its Working hours; D1 rules out overnight windows. */
+export function resolveFixedTimeInScheduleDay(dayStart: Date, startMinute: number, dayEnd: Date, configuredStartMinute: number): Date | null {
+    if (startMinute < configuredStartMinute) return null;
+    const date = new Date(dayStart.getFullYear(), dayStart.getMonth(), dayStart.getDate(),
         Math.floor(startMinute / 60), startMinute % 60);
     return date >= dayStart && date < dayEnd ? date : null;
 }
@@ -333,9 +348,8 @@ function buildEntry(
     now: Date,
 ): PetScheduleEntry | null {
     if (item.recurrence.mode === "fixed-time") {
-        const configuredStartMinute = parsePetScheduleTime(input.startOfDay, DEFAULT_START_OF_DAY);
-        const configuredEndMinute = parsePetScheduleTime(input.endOfDay, DEFAULT_END_OF_DAY);
-        const start = resolveFixedTimeInScheduleDay(dayStart, item.recurrence.startMinutes, dayEnd, configuredStartMinute, configuredEndMinute);
+        const { startMinute: configuredStartMinute } = resolvePetWorkingTimes(input.startOfDay, input.endOfDay);
+        const start = resolveFixedTimeInScheduleDay(dayStart, item.recurrence.startMinutes, dayEnd, configuredStartMinute);
         if (!start) return null;
         const rawEnd = new Date(dayStart.getFullYear(), dayStart.getMonth(), dayStart.getDate(),
             Math.floor(item.recurrence.endMinutes / 60), item.recurrence.endMinutes % 60);
@@ -419,12 +433,33 @@ function placeAroundBusyTime(entries: PetScheduleEntry[], input: BuildPetSchedul
     const runs = mergeBusyIntervals(input.busyIntervals ?? [], dayStart, dayEnd)
         .map((run) => ({ start: run.start.getTime(), end: run.end.getTime() }));
     if (runs.length === 0) return;
+    const durations = new Map<string, number>();
+    for (const item of input.scheduleItems) {
+        const duration = item.durationMinutes;
+        if (typeof duration === "number" && Number.isFinite(duration) && duration > 0) durations.set(item.id, duration);
+    }
+    const dayEndMs = dayEnd.getTime();
     const occupied = runs.slice();
     for (const entry of entries) {
         if (entry.flexibility === "fixed" || entry.paused) continue;
+        const durationMinutes = durations.get(entry.itemId);
+        const durationAware = durationMinutes !== undefined;
+        const durationMs = durationAware ? durationMinutes * MS_PER_MINUTE : 0;
         const start = entry.start.getTime();
-        const length = entry.mode === "fixed-time" ? entry.end.getTime() - start : 0;
-        const limit = entry.mode === "fixed-time" ? dayEnd.getTime() - length : entry.end.getTime();
+        // The resolved close drives overdue and attribution; capture it before any move.
+        const close = entry.end.getTime();
+        const length = durationAware
+            ? durationMs
+            : entry.mode === "fixed-time"
+                ? close - start
+                : 0;
+        const limit = durationAware
+            ? entry.mode === "fixed-time"
+                ? Math.min(close, dayEndMs) - durationMs
+                : Math.min(close, dayEndMs - durationMs)
+            : entry.mode === "fixed-time"
+                ? dayEndMs - length
+                : close;
         const hits = (range: { start: number; end: number }, candidate: number): boolean => length > 0
             ? range.start < candidate + length && candidate < range.end
             : range.start <= candidate && candidate < range.end;
@@ -437,16 +472,24 @@ function placeAroundBusyTime(entries: PetScheduleEntry[], input: BuildPetSchedul
             .sort((left, right) => left - right);
         const slot = candidates.find((candidate) => candidate <= limit && !occupied.some((range) => hits(range, candidate)));
         if (slot === undefined) {
+            // A retained occurrence keeps its original timing, so its activity
+            // time stays reserved for the occurrences placed after it.
+            if (length > 0) occupied.push({ start, end: start + length });
+            const reason = durationAware
+                ? entry.mode === "fixed-time"
+                    ? close < dayEndMs ? "fixed-time-window" : "day-end"
+                    : close <= dayEndMs - durationMs ? "interval-limit" : "day-end"
+                : entry.mode === "interval" && close < dayEndMs ? "interval-limit" : "day-end";
             entry.blockedBy = {
                 start: new Date(displacing.start),
                 end: new Date(displacing.end),
-                reason: entry.mode === "interval" && entry.end < dayEnd ? "interval-limit" : "day-end",
+                reason,
             };
             continue;
         }
         entry.start = new Date(slot);
         entry.startMinutes = minutesOfDay(entry.start);
-        if (entry.mode === "fixed-time") {
+        if (!durationAware && entry.mode === "fixed-time") {
             entry.end = new Date(slot + length);
             entry.endMinutes = minutesOfDay(entry.end);
         }

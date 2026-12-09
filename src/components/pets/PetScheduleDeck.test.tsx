@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import { fireEvent, render, screen, within } from "@testing-library/react";
 import type { CalendarBusyContextValue, CalendarBusyStatus } from "../../state/CalendarBusyContext";
 import type { PetActivityCounts, PetBlockedBy, PetDaySchedule, PetScheduleEntry } from "../../lib/pets";
+import type { PetScheduleItem } from "../../state/types";
 import { PetScheduleDeck } from "./PetScheduleDeck";
 
 /** Pinned reference time: 2026-09-17 15:00 local. */
@@ -70,6 +71,21 @@ function makeSchedule(entries: PetScheduleEntry[], overrides: Partial<PetDaySche
     };
 }
 
+function scheduleItem(id: string, overrides: Partial<PetScheduleItem> = {}): PetScheduleItem {
+    return {
+        id,
+        activityType: "playtime",
+        label: `Item ${id}`,
+        flexibility: "flexible",
+        priority: 0,
+        recurrence: { mode: "interval", minMinutes: 60, maxMinutes: 90 },
+        isActive: true,
+        createdAt: "2026-01-01T10:00:00.000Z",
+        updatedAt: "2026-01-01T10:00:00.000Z",
+        ...overrides,
+    };
+}
+
 function calendarProp(
     status: CalendarBusyStatus,
     refreshedAt: Date | null = null,
@@ -89,6 +105,7 @@ function calendarProp(
 
 interface DeckOptions {
     entries: PetScheduleEntry[];
+    items?: PetScheduleItem[];
     now?: Date;
     expanded?: boolean;
     calendar?: CalendarBusyContextValue;
@@ -101,7 +118,7 @@ function deck(options: DeckOptions) {
     return (
         <PetScheduleDeck
             schedule={makeSchedule(options.entries, { now })}
-            scheduleItems={[]}
+            scheduleItems={options.items ?? []}
             excludedFixedCount={0}
             doneCounts={EMPTY_COUNTS}
             todayNaps={[]}
@@ -157,6 +174,21 @@ describe("PetScheduleDeck markers", () => {
 
         const card = screen.getByText("Potty").closest("article")!;
         expect(card).toHaveTextContent("Blocked: ⛔ Can't push past its 3:40 PM limit — busy 2:00 PM–2:30 PM");
+    });
+
+    it("renders the fixed-time window blocked copy with the window close", () => {
+        const entry = makeEntry({
+            itemId: "feed",
+            label: "Feed",
+            activityType: "feeding",
+            start: at(12),
+            end: at(13),
+            blockedBy: run(at(12), at(12, 55), "fixed-time-window"),
+        });
+        render(deck({ entries: [entry] }));
+
+        const card = screen.getByText("Feed").closest("article")!;
+        expect(card).toHaveTextContent("Blocked: ⛔ Can't push past its 1:00 PM window close — busy 12:00 PM–12:55 PM");
     });
 
     it("renders both lines on one card with the moved line first", () => {
@@ -320,5 +352,25 @@ describe("PetScheduleDeck markers", () => {
                 view.unmount();
             }
         });
+    });
+});
+
+describe("PetScheduleDeck durations", () => {
+    it("appends · N min after the clock when the matching schedule item has a duration", () => {
+        const entry = makeEntry({ itemId: "walk", label: "Walk", start: at(10) });
+        render(deck({ entries: [entry], items: [scheduleItem("walk", { durationMinutes: 10 })] }));
+
+        const card = screen.getByText("Walk").closest("article")!;
+        expect(within(card).getByText("10:00 AM")).toBeInTheDocument();
+        expect(within(card).getByText("· 10 min")).toBeInTheDocument();
+    });
+
+    it("shows no duration text when the matching schedule item has none", () => {
+        const entry = makeEntry({ itemId: "walk", label: "Walk", start: at(10) });
+        render(deck({ entries: [entry], items: [scheduleItem("walk")] }));
+
+        const card = screen.getByText("Walk").closest("article")!;
+        expect(card).toHaveTextContent("10:00 AM");
+        expect(card).not.toHaveTextContent("min");
     });
 });

@@ -14,6 +14,7 @@ import {
     subscribeToAgentProvider,
 } from "../lib/agent";
 import { DEFAULT_START_OF_DAY, isTimeOfDay } from "../lib/settings";
+import { isValidWorkingHours } from "../lib/workingHours";
 import { THEME_PREFERENCE_OPTIONS } from "../lib/theme";
 import { useThemePreference } from "../hooks/useThemePreference";
 import { SOUND_KEYS, type SoundKey } from "../lib/sound";
@@ -58,6 +59,8 @@ export const SettingsPanel: React.FC = () => {
     React.useEffect(() => subscribeToAgentProvider(setAgentProviderChoice), []);
     const onNumberChange = (k: keyof Pick<Settings, "work_minutes" | "short_break_minutes" | "long_break_minutes" | "segment_length">, v: number) =>
         setLocal((prev) => (prev ? { ...prev, [k]: v } : prev));
+    const timesParse = local !== null && isTimeOfDay(local.start_of_day) && isTimeOfDay(local.end_of_day);
+    const workingHoursInvalid = timesParse && !isValidWorkingHours(local.start_of_day, local.end_of_day);
     const fields: (keyof Pick<Settings, "work_minutes" | "short_break_minutes" | "long_break_minutes" | "segment_length">)[] = [
         "work_minutes",
         "short_break_minutes",
@@ -182,7 +185,7 @@ export const SettingsPanel: React.FC = () => {
                         onChange={(endOfDay) => setLocal((previous) => previous ? { ...previous, end_of_day: endOfDay } : previous)}
                     />
                     <p className="col-span-2 text-[10px] text-neutral-500">
-                        Pet schedule occurrences reset at Start of day and stop at End of day (10:00 PM by default). Items outside that window are hidden. Equal times make a 24-hour schedule.
+                        Pet schedule occurrences reset at Start of day and stop at End of day (10:00 PM by default). Items outside that window are hidden. End of day must be after Start of day; 12:00 AM means midnight at the end of the day.
                     </p>
                     </> : <div className="col-span-2 text-[11px] text-neutral-500 py-4">Loading…</div>}
                 </div>
@@ -249,9 +252,15 @@ export const SettingsPanel: React.FC = () => {
                 {agentSaveStatus && <p role="status" aria-live="polite" className={agentSaveStatus === "success" ? "text-[10px] text-emerald-400" : "text-[10px] text-red-400"}>{agentSaveMessage}</p>}
                 </div>
             </section>
+            {workingHoursInvalid && (
+                <p id="working-hours-error" role="alert" className="text-[10px] text-red-400">
+                    Working hours must end after they start.
+                </p>
+            )}
             {local && (
                 <button
-                    disabled={!isTimeOfDay(local.start_of_day) || !isTimeOfDay(local.end_of_day)}
+                    disabled={!timesParse || workingHoursInvalid}
+                    aria-describedby={workingHoursInvalid ? "working-hours-error" : undefined}
                     onMouseEnter={() => play("hover")}
                     onClick={() => { updateSettings(local); play("pressSide"); }}
                     className="w-full mt-2 px-3 py-1.5 rounded bg-indigo-600 hover:bg-indigo-500 active:bg-indigo-700 disabled:cursor-not-allowed disabled:opacity-50 text-[11px] font-medium tracking-wide text-white"

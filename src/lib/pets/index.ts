@@ -44,6 +44,8 @@ export type {
     ProposeNapReflowInput,
 } from "./types";
 
+export type { ProjectScheduleItemBlocksInput, ScheduleItemBlock } from "./projection";
+
 export { derivePetAge, formatPetAge, formatPetAgeAt, petBirthDateKey } from "./age";
 export type { LogActivityResult, PetActivityCounts } from "./activityLog";
 export {
@@ -102,3 +104,4 @@ export {
     resolveIntervalWindow,
 } from "./schedule";
 export { applyNapReflow, proposeNapReflow } from "./reflow";
+export { projectScheduleItemBlocks } from "./projection";

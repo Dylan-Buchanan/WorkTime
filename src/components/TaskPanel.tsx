@@ -2,7 +2,7 @@ import React, { useCallback, useMemo, useState, useSyncExternalStore } from "rea
 import { useAppState } from "../state/AppStateContext";
 import { useSounds } from "../hooks/useSounds";
 import { usePM } from "../state/ProjectManagerContext";
-import { PMTask, TaskPriority } from "../state/types";
+import { PMTask } from "../state/types";
 import { ChevronDown, ChevronRight, ChevronUp } from "lucide-react";
 import { useOptionalTodos } from "../state/TodoContext";
 import { waitingOf } from "../lib/pm/waiting";
@@ -22,6 +22,7 @@ import {
     subscribeToTaskPanelProjectOrder,
 } from "../lib/pm/taskPanelProjectOrder";
 import { WaitingDot } from "./WaitingIndicator";
+import { taskPriorityRank } from "../lib/taskOrder";
 
 export const TASK_SORT_LS_KEY = "task_panel_sort_v1";
 
@@ -105,12 +106,6 @@ export const TaskPanel: React.FC = () => {
         return map;
     }, [pmState.tasks]);
 
-    const PRIORITY_ORDER: Record<TaskPriority, number> = {
-        High: 0,
-        Medium: 1,
-        Low: 2,
-    };
-
     const decoratedTasks = useMemo(() => {
         return tasks.map((task, index) => {
             const pmTask = pmTasksByAppTaskId[task.id] || (!todoTaskIds.has(task.id) ? pmTasksByTitle[task.name?.trim().toLowerCase()] : undefined);
@@ -118,7 +113,7 @@ export const TaskPanel: React.FC = () => {
             const projectName = pmTask ? (pmTask.projectId ? project?.name || "Unknown project" : "No project") : "No project";
             const dueTimestamp = pmTask?.dueDate ? (Number.isNaN(Date.parse(pmTask.dueDate)) ? null : new Date(pmTask.dueDate).getTime()) : null;
             const estimate = pmTask?.estimatePomos ?? task.target_pomodoros;
-            const priorityRank = pmTask?.priority ? PRIORITY_ORDER[pmTask.priority] : 3;
+            const priorityRank = taskPriorityRank(pmTask);
             const projectId = pmTask?.projectId ?? NO_PROJECT_GROUP_KEY;
             const projectColor = project?.color ?? "#52525b";
             const groupLabel = projectId === NO_PROJECT_GROUP_KEY ? "No project" : projectName;

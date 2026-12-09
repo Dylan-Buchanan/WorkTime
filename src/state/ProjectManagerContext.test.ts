@@ -127,6 +127,30 @@ describe("normalizeState", () => {
         expect(valid.projects.p1).toMatchObject({ workableStart: "07:30", workableEnd: "15:00", workableDays: [2, 6] });
     });
 
+    it("normalizes Project priority on load", () => {
+        const base = { id: "p1", name: "P", color: "#fff", isArchived: false, sortOrder: 0, createdAt: "2026-01-01T00:00:00Z", updatedAt: "2026-01-01T00:00:00Z" };
+
+        for (const priority of [0, 42, 99]) {
+            const s = normalizeState({ projects: { p1: { ...base, priority } } } as any);
+            expect(s.projects.p1.priority).toBe(priority);
+        }
+
+        for (const priority of [-1, 100, 1.5, "3", null, Number.NaN]) {
+            const s = normalizeState({ projects: { p1: { ...base, priority } } } as any);
+            expect(s.projects.p1.priority).toBeUndefined();
+            expect("priority" in s.projects.p1).toBe(false);
+        }
+    });
+
+    it("leaves a Project without a priority untouched", () => {
+        const s = normalizeState({
+            projects: {
+                p1: { id: "p1", name: "P", color: "#fff", isArchived: false, sortOrder: 0, createdAt: "2026-01-01T00:00:00Z", updatedAt: "2026-01-01T00:00:00Z" },
+            },
+        } as any);
+        expect(s.projects.p1).not.toHaveProperty("priority");
+    });
+
     it("filters selectedProjectIds to existing projects and defaults when empty", () => {
         const s = normalizeState({
             projects: {

@@ -185,6 +185,16 @@ export interface BuildTodayDoneInput {
     todoCompletions?: readonly TodoCompletion[];
 }
 
+/**
+ * The completion stamp a Task was finished at: its backend `completed_at`
+ * when linked and present, otherwise its Project Manager stamp, otherwise null.
+ */
+export function taskCompletedAt(task: PMTask, backendTasks: Readonly<Record<string, Task>>): string | null {
+    const backendCompletedAt = task.appTaskId ? backendTasks[task.appTaskId]?.completed_at : null;
+    if (backendCompletedAt) return backendCompletedAt;
+    return task.completedAt || null;
+}
+
 /** Completed tasks and to-do occurrences on the reference local date, including archived work. */
 export function buildTodayDone(input: BuildTodayDoneInput): TodayDoneEntry[] {
     const todayKey = toLocalDateKey(input.reference);
@@ -192,7 +202,7 @@ export function buildTodayDone(input: BuildTodayDoneInput): TodayDoneEntry[] {
     const done: TodayDoneEntry[] = [];
     for (const task of input.pmTasks) {
         if (task.status !== "Done" || seen.has(task.id)) continue;
-        const completedAt = (task.appTaskId && input.backendTasks[task.appTaskId]?.completed_at) || task.completedAt;
+        const completedAt = taskCompletedAt(task, input.backendTasks);
         if (!completedAt) continue;
         const completed = new Date(completedAt);
         if (Number.isNaN(completed.getTime()) || toLocalDateKey(completed) !== todayKey) continue;

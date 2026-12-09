@@ -17,7 +17,7 @@ A **Schedule item** can have an optional duration: how long the **Care activity*
 
 ## User Flows
 
-1. On the Pet page, the user edits the "Potty" Schedule item and enters 10 in Duration (min). The schedule card now reads "· 10 min".
+1. On the Pet page, the user adds a "Potty" Schedule item with 10 in Duration (min). The schedule card now reads "· 10 min".
 2. On the Timer page, the Daily projected finish moves later by the potty breaks that fall between now and the finish.
 3. The user logs a potty **Activity record**. That occurrence stops counting, and the finish moves earlier again.
 
@@ -53,6 +53,7 @@ A **Schedule item** can have an optional duration: how long the **Care activity*
 ## UI and Behavior Details
 
 - The duration field sits with the other timing fields on the Schedule item form, as a narrow number input.
+- When a Flexible fixed-time Schedule item's window is not longer than its Duration (min), the form shows the muted hint "To move around Busy time, the window must be longer than the duration." It is advice only, not an error, and it does not block submit.
 - The projected finish info text is not changed.
 
 ## Out of Scope
@@ -60,12 +61,16 @@ A **Schedule item** can have an optional duration: how long the **Care activity*
 - Counting calendar Busy time in the projected finish (follow-up idea).
 - Shifting future-day occurrences around meetings. On the Week calendar they may overlap.
 - Per-Care-activity default durations.
+- Editing an existing Schedule item.
 
 ## Decisions
 
 - Duration is optional, from 1 to 240 minutes, with no defaults.
 - Both the Daily and Weekly finish count it. Only occurrences before the finish count, rather than a flat sum.
 - Today's next occurrence comes from the Pet page schedule, so the Pet page, the finish estimates and the Week calendar agree.
+- Schedule items stay add-only. An existing item gets a duration by removing it and adding it again, and editing is out of scope.
+- Schedule item time is added straight onto the projected finish. It does not roll over to the next Working hours period or skip non-workable days, so a small overrun can show past the end of the working day.
+- The fixed-time window keeps its 0-minute default. When a Flexible fixed-time item's window is not longer than its duration, the form shows a hint, because such an item cannot move around Busy time.
 
 ## Issues
 

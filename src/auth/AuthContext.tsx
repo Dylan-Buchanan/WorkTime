@@ -1,6 +1,7 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import type { Session, SupabaseClient, User } from "@supabase/supabase-js";
 import { supabase } from "../lib/supabase";
+import { clearCalendarCache } from "../lib/calendar/calendarCache";
 import { readPublicAppEnv } from "../lib/supabaseEnv";
 import { AuthActionError, invalidFields, mapAuthError } from "./authErrors";
 
@@ -82,11 +83,15 @@ export function AuthProvider({ children, client = supabase }: { children: React.
         if (error) throw mapAuthError(error, "signIn");
     }, [client]);
 
+    const ownerId = session?.user.id;
     const signOut = useCallback(async () => {
         const { error } = await client.auth.signOut();
         if (error) throw mapAuthError(error);
+        // The cached Google Calendar busy time and events belong to this
+        // account on this Surface; drop them once the sign-out succeeds.
+        if (ownerId) clearCalendarCache(ownerId);
         if (mounted.current) setRecoveringPassword(false);
-    }, [client]);
+    }, [client, ownerId]);
 
     const resetPassword = useCallback(async (email: string) => {
         const normalizedEmail = email.trim();
