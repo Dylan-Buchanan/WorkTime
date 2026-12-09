@@ -20,6 +20,7 @@ const harness = vi.hoisted(() => {
         autoRefresh: vi.fn(),
         pets: null as unknown,
         petActivity: null as unknown,
+        todos: undefined as unknown,
         projection: vi.fn(),
         petSchedule: vi.fn(),
         planInputs: [] as unknown[],
@@ -55,7 +56,7 @@ vi.mock("../../state/PetActivityContext", () => ({
     useOptionalPetActivity: () => harness.petActivity,
 }));
 vi.mock("../../state/TodoContext", () => ({
-    useOptionalTodos: () => undefined,
+    useOptionalTodos: () => harness.todos,
 }));
 vi.mock("../../state/CalendarBusyContext", () => ({
     CALENDAR_STALE_MS: 600_000,
@@ -150,6 +151,7 @@ beforeEach(() => {
     harness.petSchedule.mockReturnValue({ entries: [] });
     harness.pets = null;
     harness.petActivity = null;
+    harness.todos = undefined;
     harness.planInputs.length = 0;
     harness.planOverride = null;
     harness.busy.mockImplementation(() => busyRead());
@@ -576,6 +578,70 @@ describe("useWeekPlan", () => {
         const fresh = new Date(at(7, 9).getTime() + 40_000);
         expect(harness.planInputs.at(-1)).toMatchObject({ pins: [expect.objectContaining({ taskId: "pm-a" })] });
         expect(result.current.now).toEqual(fresh);
+    });
+
+    it("reads a fresh now when a backend Task rename reassigns the paused Work period", () => {
+        vi.useFakeTimers();
+        vi.setSystemTime(at(7, 9));
+        harness.pm.tasks = tasksRecord(task("pm-a", { title: "Write report" }));
+        const timer: ActiveTimer = {
+            task_id: "app-x",
+            started_at: at(7, 8, 50).toISOString(),
+            ends_at: at(7, 9, 15).toISOString(),
+            kind: "Work",
+            paused: true,
+            paused_remaining_secs: 600,
+        };
+        harness.app.state = {
+            ...(harness.app.state as object),
+            tasks: { "app-x": { id: "app-x", name: "Draft", archived: false } },
+            timer,
+        };
+        const { result, rerender } = renderHook(() => useWeekPlan(MON));
+        expect(result.current.activeWork?.taskId).toBe("app-x");
+
+        // The rename lands 40 s after the last minute tick; the timer and PM Tasks are unchanged.
+        vi.setSystemTime(new Date(at(7, 9).getTime() + 40_000));
+        harness.app.state = {
+            ...(harness.app.state as object),
+            tasks: { "app-x": { id: "app-x", name: "Write report", archived: false } },
+        };
+        rerender();
+
+        const fresh = new Date(at(7, 9).getTime() + 40_000);
+        expect(result.current.now).toEqual(fresh);
+        // A paused Work period runs from now, so its span moves with the fresh clock.
+        expect(result.current.activeWork).toEqual({ taskId: "pm-a", start: fresh, end: new Date(fresh.getTime() + 600_000) });
+        expect(harness.planInputs.at(-1)).toMatchObject({ now: fresh, activeWork: { taskId: "pm-a", start: fresh } });
+    });
+
+    it("reads a fresh now when a To-do change drops the running Work period's Task association", () => {
+        vi.useFakeTimers();
+        vi.setSystemTime(at(7, 9));
+        harness.pm.tasks = tasksRecord(task("pm-a", { title: "Write report" }));
+        harness.app.state = {
+            ...(harness.app.state as object),
+            tasks: { "app-x": { id: "app-x", name: "Write report", archived: false } },
+            timer: {
+                task_id: "app-x",
+                started_at: at(7, 9).toISOString(),
+                ends_at: at(7, 9, 25).toISOString(),
+                kind: "Work",
+            } satisfies ActiveTimer,
+        };
+        harness.todos = { state: { todos: {} } };
+        const { result, rerender } = renderHook(() => useWeekPlan(MON));
+        expect(result.current.activeWork?.taskId).toBe("pm-a");
+
+        // A To-do now owns the running backend Task, so it no longer matches the PM Task by title.
+        vi.setSystemTime(new Date(at(7, 9).getTime() + 40_000));
+        harness.todos = { state: { todos: { t1: { id: "t1", currentTaskId: "app-x" } } } };
+        rerender();
+
+        const fresh = new Date(at(7, 9).getTime() + 40_000);
+        expect(result.current.activeWork?.taskId).toBe("app-x");
+        expect(result.current.now).toEqual(fresh);
+        expect(harness.planInputs.at(-1)).toMatchObject({ now: fresh });
     });
 
     it("keeps the injected test clock when data changes", () => {

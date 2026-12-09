@@ -335,6 +335,19 @@ function subtractSpans(startMs: number, endMs: number, taken: readonly Span[]): 
     return pieces;
 }
 
+/** The parts of `left` that `right` also covers, in time order. */
+function intersectSpans(left: readonly Span[], right: readonly Span[]): Span[] {
+    const pieces: Span[] = [];
+    for (const span of mergeSpans(left)) {
+        for (const other of mergeSpans(right)) {
+            const start = Math.max(span.start, other.start);
+            const end = Math.min(span.end, other.end);
+            if (end > start) pieces.push({ start, end });
+        }
+    }
+    return mergeSpans(pieces);
+}
+
 /** The free gaps of a day inside [from, to), in time order. */
 function freeGaps(day: PlanDay, from: number, to: number): Span[] {
     const gaps: Span[] = [];
@@ -785,12 +798,19 @@ export function buildWeekPlan(input: WeekPlanInput): WeekPlan {
             || (left.pin.taskId === right.pin.taskId ? 0 : left.pin.taskId < right.pin.taskId ? -1 : 1)
             || left.inputOrder - right.inputOrder);
 
-    /** Whether a pin after `order` overlaps it, so its outcome can change another pin. */
-    const overlapsLaterPin = (order: number): boolean => {
+    /**
+     * Whether another pin overlaps the pin at `order`, so its outcome can change
+     * that pin: a later pin gives up its claim, and an earlier held-back pin
+     * credits or holds only what its claim leaves.
+     */
+    const overlapsOtherPin = (order: number): boolean => {
         const entry = pinEntries[order];
         const startMs = Math.max(entry.start, nowMs);
-        return pinEntries.some((other, otherOrder) =>
-            otherOrder > order && other.start < entry.end && other.end > startMs);
+        return pinEntries.some((other, otherOrder) => {
+            if (otherOrder === order) return false;
+            const otherStart = Math.max(other.start, nowMs);
+            return otherStart < entry.end && other.end > startMs;
+        });
     };
 
     /**
@@ -798,7 +818,9 @@ export function buildWeekPlan(input: WeekPlanInput): WeekPlan {
      * Prerequisites are placed, but later pins are applied before that, so
      * the pass takes a prediction of what each held-back pin will credit:
      * later pins give up only the predicted credited spans of a held-back pin,
-     * or its whole time when the prediction says it stays Busy (no entry).
+     * or its whole time when the prediction says it stays Busy (no entry). The
+     * held-back pin claims the same time, so when it is decided it gives up
+     * what later pins claimed, whether it is credited or stays Busy.
      */
     const planPass = (predicted: DeferredPrediction): PlanPass => {
         const days = createPlanDays(now, horizonEnd, anchors);
@@ -886,13 +908,20 @@ export function buildWeekPlan(input: WeekPlanInput): WeekPlan {
         // pins, so every pin's output and the occupancy list stay non-overlapping.
         const deferredPins = new Map<string, DeferredPin[]>();
         const pinTaken: Span[] = [];
-        /** The time each pin claims, by pin order, so a held-back pin credits none of another's. */
+        /**
+         * The time each pin claims, by pin order, so a held-back pin credits or
+         * holds none of another's. A pin claims its credited spans or the time it
+         * holds as Busy; a held-back pin claims its predicted outcome, so claims
+         * never overlap.
+         */
         const claims: { order: number; span: Span }[] = [];
         pinEntries.forEach(({ pin, start, end }, order) => {
             const task = taskById.get(pin.taskId)!;
             const waitsOnPrerequisite = unplacedReasonOf(task) === "prerequisite";
             const hasOpenPrerequisites = effectivePrerequisitesOf(task).length > 0;
-            if (!waitsOnPrerequisite && pinCreditLeftMs(task) <= 0) return;
+            // A held-back pin is kept even with no Work credit left: it may still
+            // start before its Prerequisites finish and hold its time (D2).
+            if (!waitsOnPrerequisite && !hasOpenPrerequisites && pinCreditLeftMs(task) <= 0) return;
             const blockStart = Math.max(start, nowMs);
             if (end <= blockStart) return;
             const taken = mergeSpans(runningSpan ? [...pinTaken, runningSpan] : pinTaken);
@@ -909,8 +938,10 @@ export function buildWeekPlan(input: WeekPlanInput): WeekPlan {
             if (hasOpenPrerequisites) {
                 const reservation = {};
                 reserve(available, reservation);
-                pinTaken.push(...(predicted.get(order) ?? available));
-                claims.push(...available.map((span) => ({ order, span })));
+                const prediction = predicted.get(order);
+                const claimed = prediction ? intersectSpans(prediction, available) : available;
+                pinTaken.push(...claimed);
+                claims.push(...claimed.map((span) => ({ order, span })));
                 const pending = deferredPins.get(task.id) ?? [];
                 pending.push({ order, start: blockStart, spans: available, reservation });
                 deferredPins.set(task.id, pending);
@@ -923,9 +954,10 @@ export function buildWeekPlan(input: WeekPlanInput): WeekPlan {
 
         /**
          * Decides the held pins of a Task once its Prerequisites are placed. A pin
-         * that starts at or after `finishedAt` is credited as Work, except for
-         * time a later pin claimed; an earlier pin, or every pin when a
-         * Prerequisite is cut off, stays Busy time.
+         * that starts at or after `finishedAt` is credited as Work, up to the
+         * Task's remaining work and except for time another pin claimed; an
+         * earlier pin, or every pin when a Prerequisite is cut off, stays Busy
+         * time, again except for time another pin claimed.
          */
         const resolveDeferredPins = (task: PMTask, finishedAt: number | null): void => {
             const pending = deferredPins.get(task.id);
@@ -1073,22 +1105,23 @@ export function buildWeekPlan(input: WeekPlanInput): WeekPlan {
         };
     };
 
-    /** Whether every held-back pin that could change another pin ended as predicted. */
+    /** Whether every held-back pin that overlaps another pin ended as predicted. */
     const settled = (predicted: DeferredPrediction, outcomes: ReadonlyMap<number, DeferredOutcome>): boolean => {
         for (const [order, outcome] of outcomes) {
             const prediction = predicted.get(order);
             const matches = outcome === null ? prediction === undefined : prediction !== undefined && sameSpans(prediction, outcome);
-            if (!matches && overlapsLaterPin(order)) return false;
+            if (!matches && overlapsOtherPin(order)) return false;
         }
         return true;
     };
 
     // Held-back pin conflicts. The first pass predicts that every held-back
     // pin stays Busy, so later pins avoid all of its time. When a held-back pin
-    // is credited instead and a later pin overlaps it, the plan is rebuilt
+    // is credited instead and another pin overlaps it, the plan is rebuilt
     // with each held-back pin's actual credited spans as the prediction, so
-    // later pins are kept out only by credited spans and time that stays Busy
-    // (D2). Rebuilding stops once the outcomes match the prediction. Placement
+    // other pins are kept out only by credited spans and time that stays Busy
+    // (D2). Rebuilding stops once every held-back pin that overlaps another
+    // pin ends as predicted. Placement
     // can move a Prerequisite and flip an outcome back, so after a few passes
     // without agreement the first pass is used: it never lets a pin take time
     // that a held-back pin keeps.

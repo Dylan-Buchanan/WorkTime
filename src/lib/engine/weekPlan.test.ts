@@ -1319,3 +1319,90 @@ describe("buildWeekPlan: S-002 re-review fixes", () => {
         expectNoOverlappingWork(plan);
     });
 });
+
+describe("buildWeekPlan: S-002 re-review 2 fixes", () => {
+    function pinnedRows(plan: WeekPlan, dayKey = MON): string[] {
+        return (plan.blocksByDay[dayKey] ?? [])
+            .filter((block) => block.pinned)
+            .map((block) => `${clock(block.start)}-${clock(block.end)} ${block.taskId} W${block.workPeriodIndex}`);
+    }
+
+    function heldRows(plan: WeekPlan): string[] {
+        return (plan.heldBusy ?? []).map((span) => `${clock(span.start)}-${clock(span.end)}`);
+    }
+
+    function expectNoWorkIn(plan: WeekPlan, start: Date, end: Date): void {
+        for (const block of workBlocks(plan)) {
+            expect(block.end.getTime() <= start.getTime() || block.start.getTime() >= end.getTime()).toBe(true);
+        }
+    }
+
+    it("keeps the D2 hold of a later pin inside the uncredited part of an earlier held-back pin", () => {
+        // b's pin is credited 10:00-10:25 only; d's pin starts before e finishes.
+        const plan = buildWeekPlan(input({
+            now: at(7, 9),
+            tasks: [
+                task("b", 1, { priority: "High", relatedTo: ["a"] }),
+                task("d", 1, { priority: "High", relatedTo: ["e"] }),
+                task("a", 1, { priority: "Low" }),
+                task("e", 4, { priority: "Low" }),
+            ],
+            pins: [
+                { taskId: "b", start: at(7, 10), end: at(7, 11) },
+                { taskId: "d", start: at(7, 10, 30), end: at(7, 11) },
+            ],
+        }));
+
+        expect(pinnedRows(plan)).toEqual(["10:00-10:25 b W0"]);
+        expect(heldRows(plan)).toEqual(["10:30-11:00"]);
+        expectNoWorkIn(plan, at(7, 10, 30), at(7, 11));
+        expectNoOverlappingWork(plan);
+    });
+
+    it("credits a later pin in the uncredited part of an earlier held-back pin", () => {
+        // b's pin is credited 10:00-10:25 only; d's Prerequisite finishes before 10:30.
+        const plan = buildWeekPlan(input({
+            now: at(7, 9),
+            tasks: [
+                task("b", 1, { priority: "High", relatedTo: ["a"] }),
+                task("d", 1, { priority: "High", relatedTo: ["e"] }),
+                task("a", 1, { priority: "Low" }),
+                task("e", 1, { priority: "Low" }),
+            ],
+            pins: [
+                { taskId: "b", start: at(7, 10), end: at(7, 11) },
+                { taskId: "d", start: at(7, 10, 30), end: at(7, 11) },
+            ],
+        }));
+
+        expect(pinnedRows(plan)).toEqual(["10:00-10:25 b W0", "10:30-10:55 d W0"]);
+        expect(workBlocks(plan).filter((block) => block.taskId === "d" && !block.pinned)).toEqual([]);
+        expect(plan.heldBusy).toEqual([]);
+        expectNoOverlappingWork(plan);
+    });
+
+    it("keeps a pin Busy when it starts before its Prerequisite finishes and the last Work period is running", () => {
+        const plan = buildWeekPlan(input({
+            now: at(7, 9),
+            tasks: [task("a", 1, { relatedTo: ["p"] }), task("p", 12)],
+            activeWork: { taskId: "a", start: at(7, 9), end: at(7, 9, 25) },
+            pins: [{ taskId: "a", start: at(7, 14), end: at(7, 14, 25) }],
+        }));
+
+        expect(pinnedRows(plan)).toEqual([]);
+        expect(heldRows(plan)).toEqual(["14:00-14:25"]);
+        expectNoWorkIn(plan, at(7, 14), at(7, 14, 25));
+    });
+
+    it("drops a pin with no Work credit left once its Prerequisite has finished", () => {
+        const plan = buildWeekPlan(input({
+            now: at(7, 9),
+            tasks: [task("a", 1, { relatedTo: ["p"] }), task("p", 1)],
+            activeWork: { taskId: "a", start: at(7, 9), end: at(7, 9, 25) },
+            pins: [{ taskId: "a", start: at(7, 14), end: at(7, 14, 25) }],
+        }));
+
+        expect(pinnedRows(plan)).toEqual([]);
+        expect(plan.heldBusy).toEqual([]);
+    });
+});
