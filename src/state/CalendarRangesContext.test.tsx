@@ -325,6 +325,32 @@ describe("calendar range store", () => {
 
             expect(store.peekBusy(at(8), at(14)).data?.intervals).toEqual(cleared);
         });
+
+        it("composes a forced read that joins overlapping requests by request order, not response snapshots", async () => {
+            const older = deferred<GoogleCalendarBusyResult>();
+            const newer = deferred<GoogleCalendarBusyResult>();
+            const access = busyAccess();
+            access.fetchBusyIntervals
+                .mockReturnValueOnce(older.promise)
+                .mockReturnValueOnce(newer.promise);
+            const store = createRangeStore({ dataAccess: access });
+
+            const olderRead = store.forceBusy(at(8), at(12));
+            const newerRead = store.refreshBusy(at(10), at(12));
+            const joined = store.forceBusy(at(8), at(12));
+            await flush();
+            expect(access.fetchBusyIntervals).toHaveBeenCalledTimes(2);
+
+            older.resolve(busyResult([{ start: at(9).toISOString(), end: at(11).toISOString() }]));
+            await olderRead;
+            newer.resolve(busyResult([]));
+            await newerRead;
+
+            const read = await joined;
+            expect(read.data?.intervals).toEqual(cleared);
+            expect(read.status).toBe("fresh");
+            expect(store.peekBusy(at(8), at(12)).data?.intervals).toEqual(cleared);
+        });
     });
 
     describe("an automatic busy refresh", () => {
@@ -379,6 +405,26 @@ describe("calendar range store", () => {
             expect(access.fetchBusyIntervals.mock.calls.map(([range]) => range)).toEqual([
                 { timeMin: at(8).toISOString(), timeMax: at(10).toISOString() },
                 { timeMin: at(12).toISOString(), timeMax: at(14).toISOString() },
+            ]);
+        });
+
+        it("does not retry a recently failed stale slice merged with an eligible neighbour", async () => {
+            storeRange(at(8), at(10), staleAt);
+            storeRange(at(10), at(12), staleAt);
+            const failure = new GoogleCalendarIntegrationError("NETWORK_ERROR", "offline");
+            const access = busyAccess();
+            access.fetchBusyIntervals
+                .mockRejectedValueOnce(failure)
+                .mockResolvedValue(busyResult([]));
+            const store = createRangeStore({ dataAccess: access, ownerId: OWNER });
+
+            await expect(store.refreshBusy(at(8), at(10))).rejects.toBe(failure);
+            store.readBusy(at(8), at(12));
+            await flush();
+
+            expect(access.fetchBusyIntervals.mock.calls.map(([range]) => range)).toEqual([
+                { timeMin: at(8).toISOString(), timeMax: at(10).toISOString() },
+                { timeMin: at(10).toISOString(), timeMax: at(12).toISOString() },
             ]);
         });
     });
@@ -487,8 +533,8 @@ describe("calendar range store", () => {
             const first = store.refreshBusy(start, end);
             await store.refreshBusy(start, end);
             slow.resolve(busyResult([older]));
-            await first;
 
+            expect((await first).data?.intervals).toEqual([newer]);
             expect(store.peekBusy(start, end).data?.intervals).toEqual([newer]);
             expect(readCalendarCache(OWNER).busy.map((range) => range.intervals)).toEqual([[newer]]);
         });
@@ -512,8 +558,8 @@ describe("calendar range store", () => {
             await flush();
             await store.refreshBusy(start, end);
             slow.resolve(busyResult([older]));
-            await first;
 
+            expect((await first).data?.intervals).toEqual([]);
             expect(store.peekBusy(start, narrowEnd).data?.intervals).toEqual([]);
             expect(readCalendarCache(OWNER).busy).toHaveLength(1);
         });

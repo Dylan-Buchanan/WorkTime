@@ -497,14 +497,13 @@ export function createRangeStore(options: { dataAccess?: CalendarDataAccess; own
         }
     }
 
-    /** True when failures in the last `CALENDAR_STALE_MS` together cover the whole segment. */
-    function recentlyFailed(segment: { start: number; end: number }, now: number): boolean {
-        const failures = busyEntries
+    /** Ranges whose request failed in the last `CALENDAR_STALE_MS`; a background read waits before retrying them. */
+    function recentFailures(now: number): { start: number; end: number }[] {
+        return busyEntries
             .filter((entry) => entry.refreshedAt === null
                 && entry.lastAttemptAt > 0
                 && now - entry.lastAttemptAt < CALENDAR_STALE_MS)
             .map((entry) => ({ start: entry.start, end: entry.end }));
-        return subtractRanges([segment], failures).length === 0;
     }
 
     /**
@@ -528,9 +527,8 @@ export function createRangeStore(options: { dataAccess?: CalendarDataAccess; own
         flightEpoch: number,
         sequence: number,
     ): Promise<CalendarRead<CalendarBusyData>> {
-        const mayRecord = () => flightGeneration === generation
-            && cacheUnchanged(flightEpoch)
-            && claimBusySettle(startMs, endMs, sequence);
+        const current = () => flightGeneration === generation && cacheUnchanged(flightEpoch);
+        const mayRecord = () => current() && claimBusySettle(startMs, endMs, sequence);
         const currentAccess = access;
         if (!currentAccess) {
             const error = new GoogleCalendarIntegrationError("GOOGLE_CALENDAR_NOT_CONFIGURED", "Google Calendar is not connected.");
@@ -573,7 +571,17 @@ export function createRangeStore(options: { dataAccess?: CalendarDataAccess; own
                     error: null,
                 };
             }
-            return { data: { intervals: result.intervals, sources }, refreshedAt: result.refreshedAt, status: "fresh", error: null };
+            // A newer request covering this range settled first, so its slices
+            // win: the caller gets what every later read will, not this
+            // response's own Busy time. After a clear there is no cache to
+            // answer from, so the response stands on its own.
+            const winning = current() ? readBusyFromCache(startMs, endMs).data : null;
+            return {
+                data: winning ?? { intervals: result.intervals, sources },
+                refreshedAt: result.refreshedAt,
+                status: "fresh",
+                error: null,
+            };
         } catch (error) {
             if (mayRecord()) {
                 recordBusyFailure(startMs, endMs, error, sequence);
@@ -630,10 +638,12 @@ export function createRangeStore(options: { dataAccess?: CalendarDataAccess; own
             if (!isFresh(entry.fetchedAt, now)) stale.push(...contribution);
         }
         const uncovered = subtractRanges([{ start: startMs, end: endMs }], covered);
-        for (const segment of mergeRanges(uncovered.length > 0 ? uncovered : stale)) {
+        // The retry cooldown applies before merging, so a recently failed part
+        // never rides along with an eligible neighbour it touches.
+        const eligible = subtractRanges(uncovered.length > 0 ? uncovered : stale, recentFailures(now));
+        for (const segment of mergeRanges(eligible)) {
             const flights = busyFlights.map((flight) => ({ start: flight.start, end: flight.end }));
             for (const piece of subtractRanges([segment], flights)) {
-                if (recentlyFailed(piece, now)) continue;
                 void beginBusyFlight(piece.start, piece.end).catch(() => undefined);
             }
         }
@@ -676,7 +686,32 @@ export function createRangeStore(options: { dataAccess?: CalendarDataAccess; own
         for (const segment of remaining) {
             reads.push(beginBusyFlight(segment.start, segment.end));
         }
-        return Promise.all(reads).then(combineBusyReads);
+        const joinedGeneration = generation;
+        const joinedEpoch = ownerId ? calendarCacheEpoch(ownerId) : 0;
+        // Each response is a snapshot from when it settled; combining them
+        // could restore Busy time a newer joined request cleared. Once all
+        // settle, the cache holds the slices that won by request order, so
+        // the read comes from there whenever the cache covers the range.
+        return Promise.all(reads).then((settled) => {
+            const snapshot = combineBusyReads(settled);
+            if (joinedGeneration !== generation || !cacheUnchanged(joinedEpoch)) return snapshot;
+            const gaps = subtractRanges(
+                [{ start: startMs, end: endMs }],
+                dataBusyEntries(startMs, endMs).map((entry) => ({ start: entry.start, end: entry.end })),
+            );
+            if (gaps.length > 0) return snapshot;
+            const cached = readBusyFromCache(startMs, endMs);
+            if (!cached.data) return snapshot;
+            // Clipped like the joined snapshots, since the joined requests may be
+            // wider, and in time order like them rather than slice order.
+            const intervals = cached.data.intervals.slice()
+                .sort((left, right) => Date.parse(left.start) - Date.parse(right.start));
+            return clipBusyRead(
+                { ...cached, data: { ...cached.data, intervals }, refreshedAt: cached.refreshedAt ?? snapshot.refreshedAt },
+                startMs,
+                endMs,
+            );
+        });
     }
 
     function refreshBusy(start: Date, end: Date): Promise<CalendarRead<CalendarBusyData>> {
