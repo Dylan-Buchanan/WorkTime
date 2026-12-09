@@ -111,11 +111,9 @@ describe("buildPetSchedule interval anchoring", () => {
             naps: [],
         });
 
-        expect(schedule.dayStart).toEqual(new Date(2026, 8, 18, 0, 0));
-        expect(schedule.dayEnd).toEqual(new Date(2026, 8, 18, 22, 0));
-        expect(schedule.entries.map((entry) => entry.itemId)).toEqual(["morning", "midday"]);
-        expect(schedule.entries[0].start).toEqual(new Date(2026, 8, 18, 6, 0));
-        expect(schedule.entries[1].start).toEqual(new Date(2026, 8, 18, 12, 0));
+        expect(schedule.dayStart).toEqual(new Date(2026, 8, 17, 9, 0));
+        expect(schedule.dayEnd).toEqual(new Date(2026, 8, 17, 17, 0));
+        expect(schedule.entries).toEqual([]);
     });
 
     it("ends the configured schedule window until the next start boundary", () => {
@@ -177,8 +175,8 @@ describe("buildPetSchedule interval anchoring", () => {
     it("treats equal boundaries other than 00:00 as unreadable and uses the default window", () => {
         const schedule = buildPetSchedule({ now: at(23), startOfDay: "22:00", endOfDay: "22:00",
             scheduleItems: [fixedItem("morning", "feeding", "06:00", "fixed")], activityRecords: [], naps: [] });
-        expect(schedule.dayStart).toEqual(at(0));
-        expect(schedule.dayEnd).toEqual(at(22));
+        expect(schedule.dayStart).toEqual(at(9));
+        expect(schedule.dayEnd).toEqual(at(17));
         expect(schedule.entries).toEqual([]);
     });
 

@@ -4,7 +4,7 @@ import { GoogleCalendarIntegrationError } from "../../lib/data/GoogleCalendarDat
 import type { CalendarRead } from "../../state/CalendarRangesContext";
 import type { WeekPlan, WeekPlanActiveWork, WeekPlanPin } from "../../lib/engine/weekPlan";
 import { dateKey, weekStartDate } from "../../lib/calendar/calendarWeek";
-import { resolveWorkingWindow } from "../../lib/workingHours";
+import { DEFAULT_WORKING_HOURS, resolveWorkingWindow } from "../../lib/workingHours";
 
 export interface WeekPlanDayTotals {
     workPeriods: number;
@@ -27,7 +27,6 @@ const DAYS_PER_WEEK = 7;
 const CHUNK_WEEKS = 4;
 const MAX_CHUNKS = 4;
 const HORIZON_WEEKS = 14;
-const DEFAULT_WORKING_HOURS = { startOfDay: "09:00", endOfDay: "17:00" } as const;
 
 interface Span {
     start: number;

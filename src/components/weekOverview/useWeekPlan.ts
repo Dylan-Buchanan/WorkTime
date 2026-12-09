@@ -13,6 +13,7 @@ import { useOptionalPets } from "../../state/PetContext";
 import { useOptionalPetActivity } from "../../state/PetActivityContext";
 import { useOptionalTodos } from "../../state/TodoContext";
 import { findPMTaskByAppTaskId } from "../../lib/pm/workStart";
+import { DEFAULT_WORKING_HOURS } from "../../lib/workingHours";
 import {
     activeWorkFromTimer,
     busyChunkRanges,
@@ -157,8 +158,8 @@ export function useWeekPlan(viewedWeekStartKey: string, options?: UseWeekPlanOpt
         shortBreakMinutes: settings?.short_break_minutes ?? 5,
         longBreakMinutes: settings?.long_break_minutes ?? 15,
         segmentLength: settings?.segment_length ?? 4,
-        startOfDay: settings?.start_of_day ?? "09:00",
-        endOfDay: settings?.end_of_day ?? "17:00",
+        startOfDay: settings?.start_of_day ?? DEFAULT_WORKING_HOURS.startOfDay,
+        endOfDay: settings?.end_of_day ?? DEFAULT_WORKING_HOURS.endOfDay,
     }), [settings]);
 
     const currentWeekStartKey = weekStartKey(now);

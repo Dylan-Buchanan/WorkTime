@@ -3,12 +3,11 @@ import type { PlannedBlock, WeekPlan } from "./engine/weekPlan";
 import type { ScheduleItemBlock } from "./pets";
 import type { PetActivityType } from "../state/types";
 import { dateKey, weekStartDate } from "./calendar/calendarWeek";
-import { resolveWorkingWindow } from "./workingHours";
+import { DEFAULT_WORKING_HOURS, resolveWorkingWindow } from "./workingHours";
 
 const MINUTE_MS = 60_000;
 const DAYS_PER_WEEK = 7;
 const MIN_FREE_MINUTES = 30;
-const DEFAULT_WORKING_HOURS = { startOfDay: "09:00", endOfDay: "17:00" } as const;
 
 export type AgendaEntry =
     | { kind: "work"; id: string; taskId: string; start: Date; end: Date; workPeriods: number; late: boolean; pinned: boolean; running: boolean; past: boolean }

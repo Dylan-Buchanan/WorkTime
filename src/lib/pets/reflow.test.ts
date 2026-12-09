@@ -84,14 +84,17 @@ describe("proposeNapReflow", () => {
     });
 
     it("uses the same fallback window as the schedule for invalid times", () => {
-        const walk = item("walk", "playtime", "flexible", { mode: "fixed-time", time: "05:00", startMinutes: 300, endMinutes: 300 });
-        const earlyNap = nap("early", at(4), at(4, 40));
-        const schedule = buildPetSchedule({ now: at(4, 45), startOfDay: "6:00", endOfDay: "bad",
-            scheduleItems: [walk], activityRecords: [], naps: [] });
-        const proposal = proposeNapReflow({ nap: earlyNap, now: at(4, 45), startOfDay: "6:00", endOfDay: "bad",
-            scheduleItems: [walk], activityRecords: [], naps: [earlyNap] });
-        expect(schedule.entries[0].start).toEqual(at(5));
-        expect(proposal.changes[0].from).toEqual(at(5));
+        const walk = item("walk", "playtime", "flexible", { mode: "fixed-time", time: "10:00", startMinutes: 600, endMinutes: 600 });
+        const early = item("early", "playtime", "flexible", { mode: "fixed-time", time: "08:00", startMinutes: 480, endMinutes: 480 });
+        const earlyNap = nap("early", at(9, 30), at(10, 10));
+        const schedule = buildPetSchedule({ now: at(10, 15), startOfDay: "6:00", endOfDay: "bad",
+            scheduleItems: [walk, early], activityRecords: [], naps: [] });
+        const proposal = proposeNapReflow({ nap: earlyNap, now: at(10, 15), startOfDay: "6:00", endOfDay: "bad",
+            scheduleItems: [walk, early], activityRecords: [], naps: [earlyNap] });
+        expect(schedule.entries.map((entry) => entry.itemId)).toEqual(["walk"]);
+        expect(schedule.entries[0].start).toEqual(at(10));
+        expect(proposal.changes.map((change) => change.itemId)).toEqual(["walk"]);
+        expect(proposal.changes[0].from).toEqual(at(10));
     });
 
     it("returns no changes after the configured day has ended", () => {

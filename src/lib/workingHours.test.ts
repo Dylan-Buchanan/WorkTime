@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { isValidWorkingHours, resolveWorkingWindow } from "./workingHours";
+import { DEFAULT_WORKING_HOURS, isValidWorkingHours, resolveWorkingWindow } from "./workingHours";
+import { resolvePetScheduleDay, resolvePetWorkingTimes } from "./pets/schedule";
 
 const FALLBACK = { startOfDay: "09:00", endOfDay: "17:00" };
 const HOUR_MS = 60 * 60_000;
@@ -82,5 +83,23 @@ describe("resolveWorkingWindow", () => {
             expect(springForward.end).toBe(new Date(2026, 2, 9).getTime());
             expect(springForward.end - springForward.start).toBe(23 * HOUR_MS);
         });
+    });
+});
+
+describe("invalid Working hours fallback (D3)", () => {
+    it("resolves Pet placement and Week placement to the same 09:00-17:00 window", () => {
+        const now = new Date(2026, 11, 7, 12, 0);
+        const startOfDay = "20:00";
+        const endOfDay = "08:00";
+
+        const week = resolveWorkingWindow(now, startOfDay, endOfDay, DEFAULT_WORKING_HOURS);
+        const pet = resolvePetWorkingTimes(startOfDay, endOfDay);
+        const petDay = resolvePetScheduleDay(now, startOfDay, endOfDay);
+
+        expect(DEFAULT_WORKING_HOURS).toEqual({ startOfDay: "09:00", endOfDay: "17:00" });
+        expect(week).toEqual({ start: new Date(2026, 11, 7, 9).getTime(), end: new Date(2026, 11, 7, 17).getTime() });
+        expect(pet).toEqual({ startMinute: 9 * 60, endMinute: 17 * 60 });
+        expect(petDay.dayStart).toEqual(new Date(2026, 11, 7, 9));
+        expect(petDay.dayEnd).toEqual(new Date(2026, 11, 7, 17));
     });
 });
