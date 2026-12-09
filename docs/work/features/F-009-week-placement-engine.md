@@ -94,6 +94,7 @@ The agenda columns themselves are F-010, and the To-do and Done chips are F-011.
 - Pushed Google events pin their Tasks.
 - The engine stops at 13 weeks rather than having no limit.
 - The cache sits behind the shared calendar source, so all readers benefit.
+- D3: Invalid stored Working hours (they do not end after they start, or are not HH:MM) make Pet placement and Week placement both fall back to one shared default window, 09:00–17:00.
 
 ## Issues
 

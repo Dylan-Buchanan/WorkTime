@@ -3,7 +3,7 @@ import { waitingOf } from "../pm/waiting";
 import { normalizeProjectSchedule } from "../projectSchedule";
 import { remainingWorkPeriods, sortTasksForWeek } from "../taskOrder";
 import { getLocalWeekWindow, parseDueDateKey, toLocalDateKey } from "../timer";
-import { resolveWorkingWindow } from "../workingHours";
+import { DEFAULT_WORKING_HOURS, resolveWorkingWindow } from "../workingHours";
 import { mergeBusyIntervals } from "./busyIntervals";
 
 export interface WeekPlanSettings {
@@ -69,7 +69,6 @@ const PLAN_START_STEP_MS = 5 * MINUTE_MS;
 const MIN_PIECE_MS = 10 * MINUTE_MS;
 /** The current week plus the 13 weeks after it. */
 const HORIZON_WEEKS = 14;
-const DEFAULT_WORKING_HOURS = { startOfDay: "09:00", endOfDay: "17:00" } as const;
 const NO_PROJECT_WEEKDAYS: readonly number[] = [1, 2, 3, 4, 5];
 const EPSILON = 1e-9;
 /** Planning passes tried for held-back pin conflicts before falling back to the first. */

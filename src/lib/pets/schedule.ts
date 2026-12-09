@@ -15,7 +15,7 @@ import type {
     PetShiftReason,
 } from "./types";
 import { DEFAULT_END_OF_DAY, DEFAULT_START_OF_DAY, isTimeOfDay } from "../settings";
-import { isValidWorkingHours } from "../workingHours";
+import { isValidWorkingHours, DEFAULT_WORKING_HOURS } from "../workingHours";
 import { mergeBusyIntervals } from "../engine/busyIntervals";
 
 const MS_PER_MINUTE = 60_000;
@@ -33,18 +33,21 @@ export function parsePetScheduleTime(value: string | undefined, fallback: string
 }
 
 /**
- * The Working hours a Schedule day runs on. Stored hours that do not satisfy
- * D1 (the End of day comes after the Start of day) are treated like unreadable
- * times and fall back to the default window, matching Week placement. A valid
- * End of day of "00:00" resolves to 24:00, midnight at the end of the day.
+ * The Working hours a Schedule day runs on. A missing hour keeps the stored
+ * default (00:00/22:00). Invalid stored hours, those that do not satisfy D1
+ * (the End of day comes after the Start of day) or are not HH:MM, fall back to
+ * the shared default window (D3), matching Week placement. A valid End of day
+ * of "00:00" resolves to 24:00, midnight at the end of the day.
  */
 export function resolvePetWorkingTimes(startOfDay?: string, endOfDay?: string): { startMinute: number; endMinute: number } {
-    const valid = isValidWorkingHours(startOfDay ?? "", endOfDay ?? "");
-    const start = valid ? startOfDay as string : DEFAULT_START_OF_DAY;
-    const end = valid ? endOfDay as string : DEFAULT_END_OF_DAY;
+    const storedStart = startOfDay ?? DEFAULT_START_OF_DAY;
+    const storedEnd = endOfDay ?? DEFAULT_END_OF_DAY;
+    const valid = isValidWorkingHours(storedStart, storedEnd);
+    const start = valid ? storedStart : DEFAULT_WORKING_HOURS.startOfDay;
+    const end = valid ? storedEnd : DEFAULT_WORKING_HOURS.endOfDay;
     return {
-        startMinute: parsePetScheduleTime(start, DEFAULT_START_OF_DAY),
-        endMinute: end === "00:00" ? MINUTES_PER_DAY : parsePetScheduleTime(end, DEFAULT_END_OF_DAY),
+        startMinute: parsePetScheduleTime(start, DEFAULT_WORKING_HOURS.startOfDay),
+        endMinute: end === "00:00" ? MINUTES_PER_DAY : parsePetScheduleTime(end, DEFAULT_WORKING_HOURS.endOfDay),
     };
 }
 

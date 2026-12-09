@@ -7,6 +7,13 @@
 const TIME_PATTERN = /^(?:[01]\d|2[0-3]):[0-5]\d$/;
 const MINUTES_PER_DAY = 24 * 60;
 
+/**
+ * The one default Working hours window (D3). Pet and Week placement both fall
+ * back to this window when stored Working hours are invalid: not HH:MM, or an
+ * End of day that does not come after the Start of day.
+ */
+export const DEFAULT_WORKING_HOURS = { startOfDay: "09:00", endOfDay: "17:00" } as const;
+
 function minutesOf(time: string): number {
     const [hours, minutes] = time.split(":").map(Number);
     return hours * 60 + minutes;

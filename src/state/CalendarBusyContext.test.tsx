@@ -154,9 +154,9 @@ describe("CalendarBusyProvider", () => {
             timeMax: expected.dayEnd.toISOString(),
         });
         expect(expected.dayStart.getDate()).toBe(17);
-        expect(expected.dayStart.getHours()).toBe(0);
+        expect(expected.dayStart.getHours()).toBe(9);
         expect(expected.dayEnd.getDate()).toBe(17);
-        expect(expected.dayEnd.getHours()).toBe(22);
+        expect(expected.dayEnd.getHours()).toBe(17);
     });
 
     it("does not fetch from the one-second app tick or re-renders", async () => {
