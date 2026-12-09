@@ -326,6 +326,53 @@ describe("calendar range store", () => {
             expect(store.peekBusy(at(8), at(14)).data?.intervals).toEqual(cleared);
         });
 
+        it("keeps a newer request's cleared time after a reload when another store's older request writes later", async () => {
+            const wide = deferred<GoogleCalendarBusyResult>();
+            const olderAccess = busyAccess();
+            olderAccess.fetchBusyIntervals.mockReturnValueOnce(wide.promise);
+            const newerAccess = busyAccess();
+            newerAccess.fetchBusyIntervals.mockResolvedValueOnce({
+                intervals: [],
+                refreshedAt: new Date(NOW.getTime() + 30_000).toISOString(),
+            });
+            const olderStore = createRangeStore({ dataAccess: olderAccess, ownerId: OWNER });
+            const newerStore = createRangeStore({ dataAccess: newerAccess, ownerId: OWNER });
+
+            const wideRead = olderStore.refreshBusy(at(8), at(14));
+            await flush();
+            vi.setSystemTime(NOW.getTime() + 30_000);
+            await newerStore.refreshBusy(at(10), at(12));
+            vi.setSystemTime(NOW.getTime() + 60_000);
+            wide.resolve(busyResult([{ start: at(9).toISOString(), end: at(12).toISOString() }]));
+            await wideRead;
+
+            const reloaded = createRangeStore({ dataAccess: busyAccess(), ownerId: OWNER });
+            const read = reloaded.peekBusy(at(8), at(14));
+            expect(read.data?.intervals).toEqual(cleared);
+            expect(read.status).toBe("fresh");
+        });
+
+        it("ranks a reloaded slice stored without a request time below one that has it", () => {
+            writeBusyRange(OWNER, {
+                start: at(10).toISOString(),
+                end: at(12).toISOString(),
+                intervals: [],
+                refreshedAt: NOW_ISO,
+                requestedAt: NOW_ISO,
+            }, NOW);
+            writeBusyRange(OWNER, {
+                start: at(8).toISOString(),
+                end: at(14).toISOString(),
+                intervals: [{ start: at(9).toISOString(), end: at(12).toISOString() }],
+                refreshedAt: NOW_ISO,
+            }, NOW);
+            const store = createRangeStore({ dataAccess: busyAccess(), ownerId: OWNER });
+
+            const read = store.peekBusy(at(8), at(14));
+            expect(read.data?.intervals).toEqual(cleared);
+            expect(read.status).toBe("fresh");
+        });
+
         it("composes a forced read that joins overlapping requests by request order, not response snapshots", async () => {
             const older = deferred<GoogleCalendarBusyResult>();
             const newer = deferred<GoogleCalendarBusyResult>();
@@ -537,6 +584,49 @@ describe("calendar range store", () => {
             expect((await first).data?.intervals).toEqual([newer]);
             expect(store.peekBusy(start, end).data?.intervals).toEqual([newer]);
             expect(readCalendarCache(OWNER).busy.map((range) => range.intervals)).toEqual([[newer]]);
+        });
+
+        it("returns the winning slices' refresh time for a fully superseded read", async () => {
+            const slow = deferred<GoogleCalendarBusyResult>();
+            const newerRefreshedAt = new Date(NOW.getTime() + 30_000).toISOString();
+            const access = busyAccess();
+            access.fetchBusyIntervals
+                .mockReturnValueOnce(slow.promise)
+                .mockResolvedValueOnce({ intervals: [newer], refreshedAt: newerRefreshedAt });
+            const store = createRangeStore({ dataAccess: access, ownerId: OWNER });
+
+            const first = store.refreshBusy(start, end);
+            await store.refreshBusy(start, end);
+            slow.resolve({ intervals: [older], refreshedAt: new Date(NOW.getTime() + 60_000).toISOString() });
+
+            const read = await first;
+            expect(read.data?.intervals).toEqual([newer]);
+            expect(read.refreshedAt).toBe(newerRefreshedAt);
+        });
+
+        it("keeps an older success that a newer covering request's failure does not supersede", async () => {
+            const at = (hours: number) => new Date(2026, 11, 10, hours, 0);
+            const meeting = { start: at(11).toISOString(), end: at(12).toISOString() };
+            writeBusyRange(OWNER, { start: at(8).toISOString(), end: at(10).toISOString(), intervals: [], refreshedAt: NOW_ISO }, NOW);
+            const slow = deferred<GoogleCalendarBusyResult>();
+            const failure = new GoogleCalendarIntegrationError("NETWORK_ERROR", "offline");
+            const access = busyAccess();
+            access.fetchBusyIntervals
+                .mockReturnValueOnce(slow.promise)
+                .mockRejectedValueOnce(failure);
+            const store = createRangeStore({ dataAccess: access, ownerId: OWNER });
+
+            const forced = store.forceBusy(at(8), at(12));
+            await flush();
+            await expect(store.refreshBusy(at(8), at(12))).rejects.toBe(failure);
+            slow.resolve(busyResult([meeting]));
+
+            const read = await forced;
+            expect(read.data?.intervals).toEqual([meeting]);
+            expect(read.status).toBe("fresh");
+            expect(store.peekBusy(at(8), at(12)).data?.intervals).toEqual([meeting]);
+            const reloaded = createRangeStore({ dataAccess: busyAccess(), ownerId: OWNER });
+            expect(reloaded.peekBusy(at(8), at(12)).data?.intervals).toEqual([meeting]);
         });
 
         it("does not attach an older failure to the newer result", async () => {

@@ -8,6 +8,7 @@ import { GoogleCalendarIntegrationError } from "../lib/data/GoogleCalendarDataAc
 import {
     calendarCacheEpoch,
     clearCalendarCache,
+    compareBusyRequestOrder,
     readCalendarCache,
     writeBusyRange,
     writeEventWeek,
@@ -79,8 +80,9 @@ interface BusyEntry {
     /**
      * Request order of the fetch that produced this entry; higher is newer.
      * Positive for this session's fetches, numbered as each request starts.
-     * Negative for entries loaded from storage, numbered by storage position
-     * (see `recordBusySuccess`), so every loaded entry ranks below this session.
+     * Negative for entries loaded from storage, numbered by their stored
+     * request time and then storage position (see `recordBusySuccess`), so
+     * every loaded entry ranks below this session.
      */
     sequence: number;
     dataByRange: Map<string, CalendarBusyData>;
@@ -242,8 +244,10 @@ export function createRangeStore(options: { dataAccess?: CalendarDataAccess; own
     const eventEntries = new Map<string, EventEntry>();
     const busyFlights: BusyFlight[] = [];
     let busySequence = 0;
+    /** Start time of this store's latest busy request; kept rising so stored request times follow `sequence`. */
+    let lastRequestedAt = 0;
     /** Settled busy fetches by range, used to drop results that arrive out of order. */
-    let settledBusy: { start: number; end: number; sequence: number }[] = [];
+    let settledBusy: { start: number; end: number; sequence: number; succeeded: boolean }[] = [];
     const eventFlights = new Map<string, Promise<CalendarRead<CalendarEventsData>>>();
 
     const emit = () => {
@@ -258,7 +262,12 @@ export function createRangeStore(options: { dataAccess?: CalendarDataAccess; own
 
     if (ownerId) {
         const cached = readCalendarCache(ownerId);
-        cached.busy.forEach((range, index) => {
+        // Another store sharing this account's cache may have written an older
+        // request's range after a newer one, so stored request time ranks
+        // first; ranges without one keep storage order below the rest. The
+        // sort is stable, so equal request times keep storage order too.
+        const ranked = cached.busy.slice().sort(compareBusyRequestOrder);
+        ranked.forEach((range, index) => {
             const start = Date.parse(range.start);
             const end = Date.parse(range.end);
             if (!Number.isFinite(start) || !Number.isFinite(end)) return;
@@ -271,7 +280,7 @@ export function createRangeStore(options: { dataAccess?: CalendarDataAccess; own
                 fetchedAt: Number.isFinite(fetchedAt) ? fetchedAt : 0,
                 error: null,
                 lastAttemptAt: 0,
-                sequence: index - cached.busy.length,
+                sequence: index - ranked.length,
                 dataByRange: new Map(),
             });
         });
@@ -405,14 +414,13 @@ export function createRangeStore(options: { dataAccess?: CalendarDataAccess; own
      * Records a successful response only over the parts no newer request's
      * success already covers, and returns those parts with their Busy time.
      *
-     * Storage keeps no request sequence, only the order ranges were written
-     * (`writeBusyRange` appends, and a rewrite of the same range moves it to
-     * the end). Cutting a late, older response down to the parts newer
-     * successes leave open means two stored ranges overlap only when the
-     * later-written one came from the newer request. A reload can then rank
-     * stored ranges by storage position and still agree with request order.
-     * This holds within one Surface's store; it does not order writes from
-     * another store sharing the same storage.
+     * Each stored range carries its request's start time (`requestedAt`),
+     * which a reload ranks first, so a late write from another store's older
+     * request cannot outrank this store's newer one. Within this store,
+     * cutting a late, older response down to the parts newer successes leave
+     * open also means two stored ranges overlap only when the later-written
+     * one came from the newer request, so storage position (the fallback for
+     * equal or missing request times) agrees with request order too.
      */
     function recordBusySuccess(
         startMs: number,
@@ -508,15 +516,21 @@ export function createRangeStore(options: { dataAccess?: CalendarDataAccess; own
 
     /**
      * Records that a busy fetch settled. False when a newer fetch covering the
-     * same range settled first, so this result must not touch the cache.
+     * same range settled first and outranks this result, so it must not touch
+     * the cache: a newer success outranks anything older, a newer failure only
+     * an older failure. An older success still answers for the time a newer
+     * request failed to read.
      */
-    function claimBusySettle(startMs: number, endMs: number, sequence: number): boolean {
+    function claimBusySettle(startMs: number, endMs: number, sequence: number, succeeded: boolean): boolean {
+        const outranks = (newer: { succeeded: boolean }, older: { succeeded: boolean }) => newer.succeeded || !older.succeeded;
         const superseded = settledBusy.some((settled) =>
-            settled.sequence > sequence && settled.start <= startMs && settled.end >= endMs);
+            settled.sequence > sequence && settled.start <= startMs && settled.end >= endMs
+            && outranks(settled, { succeeded }));
         if (superseded) return false;
         settledBusy = settledBusy.filter((settled) =>
-            settled.sequence > sequence || settled.start < startMs || settled.end > endMs);
-        settledBusy.push({ start: startMs, end: endMs, sequence });
+            settled.sequence > sequence || settled.start < startMs || settled.end > endMs
+            || !outranks({ succeeded }, settled));
+        settledBusy.push({ start: startMs, end: endMs, sequence, succeeded });
         return true;
     }
 
@@ -526,13 +540,14 @@ export function createRangeStore(options: { dataAccess?: CalendarDataAccess; own
         flightGeneration: number,
         flightEpoch: number,
         sequence: number,
+        requestedAt: string,
     ): Promise<CalendarRead<CalendarBusyData>> {
         const current = () => flightGeneration === generation && cacheUnchanged(flightEpoch);
-        const mayRecord = () => current() && claimBusySettle(startMs, endMs, sequence);
+        const mayRecord = (succeeded: boolean) => current() && claimBusySettle(startMs, endMs, sequence, succeeded);
         const currentAccess = access;
         if (!currentAccess) {
             const error = new GoogleCalendarIntegrationError("GOOGLE_CALENDAR_NOT_CONFIGURED", "Google Calendar is not connected.");
-            if (mayRecord()) {
+            if (mayRecord(false)) {
                 recordBusyFailure(startMs, endMs, error, sequence);
                 emit();
             }
@@ -545,7 +560,20 @@ export function createRangeStore(options: { dataAccess?: CalendarDataAccess; own
             });
             const fetchedAt = Date.now();
             const sources = result.sources ?? [];
-            if (mayRecord()) {
+            const fallback: CalendarRead<CalendarBusyData> = {
+                data: { intervals: result.intervals, sources },
+                refreshedAt: result.refreshedAt,
+                status: "fresh",
+                error: null,
+            };
+            /** What every later read gets for this range, with the refresh time of the slices it comes from. */
+            const winning = (): CalendarRead<CalendarBusyData> => {
+                const cached = readBusyFromCache(startMs, endMs);
+                return cached.data
+                    ? { data: cached.data, refreshedAt: cached.refreshedAt ?? result.refreshedAt, status: "fresh", error: null }
+                    : fallback;
+            };
+            if (mayRecord(true)) {
                 const recorded = recordBusySuccess(startMs, endMs, result.intervals, sources, result.refreshedAt, fetchedAt, sequence);
                 if (ownerId) {
                     for (const piece of recorded) {
@@ -554,6 +582,7 @@ export function createRangeStore(options: { dataAccess?: CalendarDataAccess; own
                             end: new Date(piece.end).toISOString(),
                             intervals: piece.intervals.map((interval) => ({ start: interval.start, end: interval.end })),
                             refreshedAt: result.refreshedAt,
+                            requestedAt,
                         }, new Date(fetchedAt));
                     }
                 }
@@ -561,29 +590,17 @@ export function createRangeStore(options: { dataAccess?: CalendarDataAccess; own
                 // When newer slices answered for part of the range, the caller
                 // gets their Busy time there, as every later read will.
                 const entry = findBusyEntry(startMs, endMs);
-                const data = entry?.sequence === sequence
-                    ? busyDataFor(entry, startMs, endMs)
-                    : readBusyFromCache(startMs, endMs).data;
-                return {
-                    data: data ?? { intervals: result.intervals, sources },
-                    refreshedAt: result.refreshedAt,
-                    status: "fresh",
-                    error: null,
-                };
+                if (entry?.sequence === sequence) return { ...fallback, data: busyDataFor(entry, startMs, endMs) };
+                return winning();
             }
-            // A newer request covering this range settled first, so its slices
-            // win: the caller gets what every later read will, not this
-            // response's own Busy time. After a clear there is no cache to
-            // answer from, so the response stands on its own.
-            const winning = current() ? readBusyFromCache(startMs, endMs).data : null;
-            return {
-                data: winning ?? { intervals: result.intervals, sources },
-                refreshedAt: result.refreshedAt,
-                status: "fresh",
-                error: null,
-            };
+            // A newer successful request covering this range settled first, so
+            // its slices win: the caller gets what every later read will, with
+            // their refresh time, not this response's own Busy time. After a
+            // clear there is no cache to answer from, so the response stands
+            // on its own.
+            return current() ? winning() : fallback;
         } catch (error) {
-            if (mayRecord()) {
+            if (mayRecord(false)) {
                 recordBusyFailure(startMs, endMs, error, sequence);
                 emit();
             }
@@ -595,6 +612,8 @@ export function createRangeStore(options: { dataAccess?: CalendarDataAccess; own
         const flightGeneration = generation;
         const flightEpoch = ownerId ? calendarCacheEpoch(ownerId) : 0;
         const sequence = ++busySequence;
+        lastRequestedAt = Math.max(Date.now(), lastRequestedAt);
+        const requestedAt = new Date(lastRequestedAt).toISOString();
         let resolve!: (read: CalendarRead<CalendarBusyData>) => void;
         let reject!: (reason: unknown) => void;
         const promise = new Promise<CalendarRead<CalendarBusyData>>((res, rej) => {
@@ -613,7 +632,7 @@ export function createRangeStore(options: { dataAccess?: CalendarDataAccess; own
             if (index >= 0) busyFlights.splice(index, 1);
             reject(error);
         };
-        Promise.resolve().then(() => runBusyFetch(startMs, endMs, flightGeneration, flightEpoch, sequence).then(settle, fail));
+        Promise.resolve().then(() => runBusyFetch(startMs, endMs, flightGeneration, flightEpoch, sequence, requestedAt).then(settle, fail));
         return promise;
     }
 
