@@ -1406,3 +1406,95 @@ describe("buildWeekPlan: S-002 re-review 2 fixes", () => {
         expect(plan.heldBusy).toEqual([]);
     });
 });
+
+describe("buildWeekPlan: S-002 re-review 3 fixes", () => {
+    function heldRows(plan: WeekPlan): string[] {
+        return (plan.heldBusy ?? []).map((span) => `${clock(span.start)}-${clock(span.end)}`);
+    }
+
+    function pinnedRows(plan: WeekPlan, dayKey = MON): string[] {
+        return (plan.blocksByDay[dayKey] ?? [])
+            .filter((block) => block.pinned)
+            .map((block) => `${clock(block.start)}-${clock(block.end)} ${block.taskId} W${block.workPeriodIndex}`);
+    }
+
+    /** Asserts that no Work block, pinned or not, overlaps time held as Busy. */
+    function expectNoWorkInHolds(plan: WeekPlan): void {
+        for (const span of plan.heldBusy ?? []) {
+            for (const block of workBlocks(plan)) {
+                expect(block.end.getTime() <= span.start.getTime() || block.start.getTime() >= span.end.getTime()).toBe(true);
+            }
+        }
+    }
+
+    it("keeps every D2 hold when the pin passes never agree", () => {
+        // p's outcome flips every pass: when p is predicted Busy, n's pin gets no
+        // credit, n is planned at 09:00, q finishes at 09:55 and p is credited;
+        // when p is predicted credited, n's pin is credited, q finishes after
+        // 10:00 and p stays Busy. The pass limit is reached and the first pass is
+        // used, in which p provisionally claims 10:00-11:30 and r 11:30-12:00.
+        const plan = buildWeekPlan(input({
+            now: at(7, 9),
+            tasks: [
+                task("n", 1, { priority: "High" }),
+                task("q", 1, { priority: "High", relatedTo: ["n"] }),
+                task("p", 1, { relatedTo: ["q"] }),
+                task("r", 1, { relatedTo: ["q"] }),
+                task("x", 1, { relatedTo: ["z"] }),
+                task("y", 1, { relatedTo: ["z"] }),
+                task("z", 1, { status: "Blocked" }),
+                task("w", 20, { priority: "Low" }),
+            ],
+            pins: [
+                { taskId: "p", start: at(7, 10), end: at(7, 11, 30) },
+                { taskId: "n", start: at(7, 10, 30), end: at(7, 10, 55) },
+                { taskId: "x", start: at(7, 10, 30), end: at(7, 11, 30) },
+                { taskId: "r", start: at(7, 11), end: at(7, 12) },
+                { taskId: "y", start: at(7, 11, 15), end: at(7, 12, 15) },
+            ],
+        }));
+
+        expect(plan.unplaced).toEqual(expect.arrayContaining([
+            { taskId: "x", reason: "prerequisite" },
+            { taskId: "y", reason: "prerequisite" },
+        ]));
+        expect(pinnedRows(plan)).toEqual(["10:00-10:25 p W0", "11:30-11:55 r W0"]);
+        // x holds what p does not credit; y holds what r does not credit.
+        expect(heldRows(plan)).toEqual(["10:30-11:30", "11:55-12:15"]);
+        expectNoWorkInHolds(plan);
+        expectNoOverlappingWork(plan);
+    });
+
+    it("keeps a Blocked Prerequisite's pin hold inside a chain of five held-back pins", () => {
+        const plan = buildWeekPlan(input({
+            now: at(7, 9),
+            tasks: [
+                task("a", 1, { priority: "High" }),
+                ...["t1", "t2", "t3", "t4", "t5"].map((id) => task(id, 1, { relatedTo: ["a"] })),
+                task("x", 1, { relatedTo: ["z"] }),
+                task("z", 1, { status: "Blocked" }),
+                task("w", 20, { priority: "Low" }),
+            ],
+            pins: [
+                { taskId: "t1", start: at(7, 11), end: at(7, 12, 30) },
+                { taskId: "x", start: at(7, 11, 30), end: at(7, 12, 30) },
+                { taskId: "t2", start: at(7, 12), end: at(7, 13) },
+                { taskId: "t3", start: at(7, 12, 30), end: at(7, 13, 30) },
+                { taskId: "t4", start: at(7, 13), end: at(7, 14) },
+                { taskId: "t5", start: at(7, 13, 30), end: at(7, 14, 30) },
+            ],
+        }));
+
+        expect(plan.unplaced).toEqual(expect.arrayContaining([{ taskId: "x", reason: "prerequisite" }]));
+        expect(heldRows(plan)).toEqual(["11:30-12:30"]);
+        expect(pinnedRows(plan)).toEqual([
+            "11:00-11:25 t1 W0",
+            "12:30-12:55 t2 W0",
+            "12:55-13:20 t3 W0",
+            "13:20-13:45 t4 W0",
+            "13:45-14:10 t5 W0",
+        ]);
+        expectNoWorkInHolds(plan);
+        expectNoOverlappingWork(plan);
+    });
+});

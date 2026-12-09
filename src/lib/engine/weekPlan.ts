@@ -143,6 +143,19 @@ interface DeferredPin {
     reservation: object;
 }
 
+/**
+ * A pin that may hold its time as Busy (D2) in a planning pass: a pin of a
+ * Task waiting on a Blocked or Waiting Prerequisite, or a held-back pin.
+ */
+interface HoldingPin {
+    order: number;
+    /** The pin's time from now, without the running Work period. */
+    time: Span[];
+    /** "held" stays Busy, "deferred" is not decided yet, "credited" counts as Work. */
+    status: "held" | "deferred" | "credited";
+    deferred?: DeferredPin;
+}
+
 /** A held-back pin's outcome: its credited spans, or null when it stays Busy time (D2). */
 type DeferredOutcome = Span[] | null;
 
@@ -906,14 +919,52 @@ export function buildWeekPlan(input: WeekPlanInput): WeekPlan {
         // Each pin gives up the running Work period and the time taken by earlier
         // pins, so every pin's output and the occupancy list stay non-overlapping.
         const deferredPins = new Map<string, DeferredPin[]>();
-        const pinTaken: Span[] = [];
+        /** Pins that may hold their time as Busy (D2), in pin order. */
+        const holdingPins: HoldingPin[] = [];
         /**
          * The time each pin claims, by pin order, so a held-back pin credits or
          * holds none of another's. A pin claims its credited spans or the time it
-         * holds as Busy; a held-back pin claims its predicted outcome, so claims
-         * never overlap.
+         * holds as Busy; an undecided held-back pin claims its predicted outcome,
+         * and a decided one its actual outcome, so claims never overlap.
          */
         const claims: { order: number; span: Span }[] = [];
+        const claim = (order: number, spans: readonly Span[]): void => {
+            claims.push(...spans.map((span) => ({ order, span })));
+        };
+
+        /** Holds the spans for a pin as Busy time (D2). */
+        const hold = (order: number, spans: readonly Span[]): void => {
+            reserve(spans);
+            held.push(...spans);
+            claim(order, spans);
+        };
+
+        /** Adds the spans to an undecided held-back pin, which claims its predicted part. */
+        const defer = (pin: DeferredPin, spans: readonly Span[]): void => {
+            reserve(spans, pin.reservation);
+            pin.spans = mergeSpans([...pin.spans, ...spans]);
+            const prediction = predicted.get(pin.order);
+            claim(pin.order, prediction ? intersectSpans(prediction, spans) : spans);
+        };
+
+        /**
+         * Gives time a decided held-back pin does not credit to the first pins, in
+         * pin order, that may still hold it, so a D2 hold never depends on what
+         * another pin was predicted to claim. Time no such pin covers stays free.
+         */
+        const handOver = (from: number, freed: readonly Span[]): void => {
+            let rest = mergeSpans(freed);
+            for (const pin of holdingPins) {
+                if (rest.length === 0) return;
+                if (pin.order === from || pin.status === "credited") continue;
+                const piece = intersectSpans(rest, pin.time);
+                if (piece.length === 0) continue;
+                if (pin.status === "held") hold(pin.order, piece);
+                else defer(pin.deferred!, piece);
+                rest = rest.flatMap((span) => subtractSpans(span.start, span.end, piece));
+            }
+        };
+
         pinEntries.forEach(({ pin, start, end }, order) => {
             const task = taskById.get(pin.taskId)!;
             const waitsOnPrerequisite = unplacedReasonOf(task) === "prerequisite";
@@ -923,55 +974,65 @@ export function buildWeekPlan(input: WeekPlanInput): WeekPlan {
             if (!waitsOnPrerequisite && !hasOpenPrerequisites && pinCreditLeftMs(task) <= 0) return;
             const blockStart = Math.max(start, nowMs);
             if (end <= blockStart) return;
-            const taken = mergeSpans(runningSpan ? [...pinTaken, runningSpan] : pinTaken);
+            const time = subtractSpans(blockStart, end, runningSpan ? [runningSpan] : []);
+            const taken = mergeSpans([...claims.map((entry) => entry.span), ...(runningSpan ? [runningSpan] : [])]);
             const available = subtractSpans(blockStart, end, taken);
-            if (available.length === 0) return;
 
+            // Pins that may hold time are kept even when earlier pins take all of
+            // it for now: time those pins give up later is handed over to them.
             if (waitsOnPrerequisite) {
-                reserve(available);
-                pinTaken.push(...available);
-                held.push(...available);
-                claims.push(...available.map((span) => ({ order, span })));
+                holdingPins.push({ order, time, status: "held" });
+                hold(order, available);
                 return;
             }
             if (hasOpenPrerequisites) {
-                const reservation = {};
-                reserve(available, reservation);
-                const prediction = predicted.get(order);
-                const claimed = prediction ? intersectSpans(prediction, available) : available;
-                pinTaken.push(...claimed);
-                claims.push(...claimed.map((span) => ({ order, span })));
+                const deferred: DeferredPin = { order, start: blockStart, spans: [], reservation: {} };
+                holdingPins.push({ order, time, status: "deferred", deferred });
+                defer(deferred, available);
                 const pending = deferredPins.get(task.id) ?? [];
-                pending.push({ order, start: blockStart, spans: available, reservation });
+                pending.push(deferred);
                 deferredPins.set(task.id, pending);
                 return;
             }
-            const credited = creditPin(task, available);
-            pinTaken.push(...credited);
-            claims.push(...credited.map((span) => ({ order, span })));
+            if (available.length === 0) return;
+            claim(order, creditPin(task, available));
         });
+        const holdingPinByOrder = new Map(holdingPins.map((pin) => [pin.order, pin]));
 
         /**
          * Decides the held pins of a Task once its Prerequisites are placed. A pin
          * that starts at or after `finishedAt` is credited as Work, up to the
-         * Task's remaining work and except for time another pin claimed; an
-         * earlier pin, or every pin when a Prerequisite is cut off, stays Busy
-         * time, again except for time another pin claimed.
+         * Task's remaining work and except for time another pin claimed, and the
+         * rest of its time is handed over; an earlier pin, or every pin when a
+         * Prerequisite is cut off, stays Busy time, again except for time another
+         * pin claimed.
          */
         const resolveDeferredPins = (task: PMTask, finishedAt: number | null): void => {
             const pending = deferredPins.get(task.id);
             if (!pending) return;
             deferredPins.delete(task.id);
             for (const pin of pending) {
-                const others = mergeSpans(claims.filter((claim) => claim.order !== pin.order).map((claim) => claim.span));
+                const holdingPin = holdingPinByOrder.get(pin.order)!;
+                // A pin that never had time of its own gets no outcome.
+                const hasTime = pin.spans.length > 0;
+                const otherClaims = claims.filter((entry) => entry.order !== pin.order);
+                claims.length = 0;
+                claims.push(...otherClaims);
+                const others = mergeSpans(otherClaims.map((entry) => entry.span));
                 const own = pin.spans.flatMap((span) => subtractSpans(span.start, span.end, others));
                 if (finishedAt === null || pin.start < finishedAt) {
-                    held.push(...own);
-                    outcomes.set(pin.order, null);
+                    holdingPin.status = "held";
+                    hold(pin.order, own);
+                    if (hasTime) outcomes.set(pin.order, null);
                     continue;
                 }
+                holdingPin.status = "credited";
                 release(pin.spans, pin.reservation);
-                outcomes.set(pin.order, creditPin(task, own));
+                const credited = creditPin(task, own);
+                claim(pin.order, credited);
+                if (hasTime) outcomes.set(pin.order, credited);
+                const creditedSpans = mergeSpans(credited);
+                handOver(pin.order, own.flatMap((span) => subtractSpans(span.start, span.end, creditedSpans)));
             }
         };
 
@@ -1120,10 +1181,11 @@ export function buildWeekPlan(input: WeekPlanInput): WeekPlan {
     // with each held-back pin's actual credited spans as the prediction, so
     // other pins are kept out only by credited spans and time that stays Busy
     // (D2). Rebuilding stops once every held-back pin that overlaps another
-    // pin ends as predicted. Placement
-    // can move a Prerequisite and flip an outcome back, so after a few passes
-    // without agreement the first pass is used: it never lets a pin take time
-    // that a held-back pin keeps.
+    // pin ends as predicted. Placement can move a Prerequisite and flip an
+    // outcome back, so after a few passes without agreement the first pass is
+    // used: it never lets a pin take time that a held-back pin keeps. Every
+    // pass keeps all D2 holds whatever its prediction, because a held-back pin
+    // hands the time it does not credit to the pins that may hold it.
     const first = planPass(new Map());
     let current = first;
     let predicted: DeferredPrediction = new Map();
