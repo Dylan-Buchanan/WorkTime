@@ -101,6 +101,30 @@ describe("sortTasksForWeek", () => {
         ]);
     });
 
+    it("lets Project priority beat Status", () => {
+        const projects = {
+            prioritised: project({ id: "prioritised", priority: 0 }),
+        };
+        const tasks = [
+            pmTask({ id: "no-project-in-progress", projectId: null, status: "In Progress" }),
+            pmTask({ id: "prioritised-backlog", projectId: "prioritised", status: "Backlog" }),
+        ];
+
+        expect(ids(sortTasksForWeek(tasks, projects))).toEqual([
+            "prioritised-backlog",
+            "no-project-in-progress",
+        ]);
+    });
+
+    it("lets Status beat Task priority", () => {
+        const tasks = [
+            pmTask({ id: "backlog-high", status: "Backlog", priority: "High" }),
+            pmTask({ id: "next-low", status: "Next", priority: "Low" }),
+        ];
+
+        expect(ids(sortTasksForWeek(tasks, {}))).toEqual(["next-low", "backlog-high"]);
+    });
+
     it("lets Project priority beat Task priority", () => {
         const projects = {
             low: project({ id: "low", priority: 5 }),
@@ -151,12 +175,8 @@ describe("sortTasksForWeek", () => {
         ]);
     });
 
-    it("breaks equal Project priority by fewer remaining Work periods, ignoring Blocked, Waiting, Done, and Archived Tasks", () => {
+    it("sums remaining Work periods per Project, ignoring Blocked, Waiting, Done, and Archived Tasks", () => {
         const waitingSince = "2026-01-02T00:00:00.000Z";
-        const projects = {
-            a: project({ id: "a", priority: 2 }),
-            b: project({ id: "b", priority: 2 }),
-        };
         const tasks = [
             pmTask({ id: "a-main", projectId: "a", status: "Next", estimatePomos: 2, sortOrder: 5 }),
             pmTask({ id: "a-blocked", projectId: "a", status: "Blocked", estimatePomos: 10 }),
@@ -169,14 +189,25 @@ describe("sortTasksForWeek", () => {
             }),
             pmTask({ id: "a-done", projectId: "a", status: "Done", estimatePomos: 7 }),
             pmTask({ id: "a-archived", projectId: "a", status: "Backlog", estimatePomos: 9, isArchived: true }),
-            pmTask({ id: "b-main", projectId: "b", status: "Next", estimatePomos: 2, sortOrder: 0 }),
             pmTask({ id: "b-backlog", projectId: "b", status: "Backlog", estimatePomos: 2 }),
         ];
 
-        // Project A has 2 remaining Work periods; Project B has 4.
+        // Project A has 2 remaining Work periods; Project B has 2.
         expect(projectRemainingWorkPeriods(tasks).get("a")).toBe(2);
-        expect(projectRemainingWorkPeriods(tasks).get("b")).toBe(4);
-        expect(ids(sortTasksForWeek(tasks, projects)).slice(0, 2)).toEqual(["a-main", "b-main"]);
+        expect(projectRemainingWorkPeriods(tasks).get("b")).toBe(2);
+    });
+
+    it("orders fewer remaining Work periods in the Project before Status", () => {
+        const projects = {
+            a: project({ id: "a", priority: 2 }),
+            b: project({ id: "b", priority: 2 }),
+        };
+        const tasks = [
+            pmTask({ id: "a-backlog", projectId: "a", status: "Backlog", estimatePomos: 1 }),
+            pmTask({ id: "b-in-progress", projectId: "b", status: "In Progress", estimatePomos: 3 }),
+        ];
+
+        expect(ids(sortTasksForWeek(tasks, projects))).toEqual(["a-backlog", "b-in-progress"]);
     });
 
     it("falls through to Task priority when Project priority and remaining work are equal", () => {
@@ -203,15 +234,13 @@ describe("sortTasksForWeek", () => {
         expect(ids(sortTasksForWeek(tasks, {}))).toEqual(["early", "late", "no-date", "bad-date"]);
     });
 
-    it("orders fewest remaining Work periods first", () => {
+    it("ignores the Task's remaining Work periods", () => {
         const tasks = [
             pmTask({ id: "four", estimatePomos: 4, sortOrder: 0 }),
-            pmTask({ id: "two", estimatePomos: 2, sortOrder: 1 }),
-            pmTask({ id: "one", estimatePomos: 1, sortOrder: 2 }),
-            pmTask({ id: "missing", sortOrder: 3 }),
+            pmTask({ id: "one", estimatePomos: 1, sortOrder: 1 }),
         ];
 
-        expect(ids(sortTasksForWeek(tasks, {}))).toEqual(["one", "missing", "two", "four"]);
+        expect(ids(sortTasksForWeek(tasks, {}))).toEqual(["four", "one"]);
     });
 
     it("falls back to sortOrder, then case-insensitive title, then id", () => {

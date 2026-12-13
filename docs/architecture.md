@@ -34,7 +34,7 @@ The **Week overview** is a live projection, not stored reservations: every rende
 - **Busy time** from timed calendar events and **Schedule item** blocks are anchors placed first, as are pinned Work blocks from pushed Google Calendar events and the running **Work period**.
 - Every Google Calendar read goes through the shared cached source (`src/lib/calendar/calendarCache.ts`), so the plan, the Pet page, the agent and the integration card see the same events and keep working when a refresh fails. The cache is Surface-local; see Local storage.
 - The Pet page, the Timer page's projected finish, and the Week calendar share one **Schedule item** occurrence projection (`src/lib/pets/projection.ts`), so they agree on when items block time.
-- Tasks then take the earliest free time in the overlap of **Working hours** and the Project's workable hours, in the shared Week order from `sortTasksForWeek`.
+- Tasks then take the earliest free time in the overlap of **Working hours** and the Project's workable hours, in **Week order** from `sortTasksForWeek`.
 - Invalid stored **Working hours** (not `HH:MM`, or not ending after they start) fall back to one shared 09:00–17:00 window for both Pet and Week placement, never an empty day.
 - Breaks count as occupied time. A **Work period** may split across gaps, days, or the end of workable hours, and each piece is at least 10 minutes.
 - **Blocked**, **Waiting**, and prerequisite-blocked Tasks go to the Unplaced tray.

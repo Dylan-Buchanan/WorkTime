@@ -33,7 +33,8 @@ export function remainingWorkPeriods(task: PMTask): number {
 
 /**
  * Sums `remainingWorkPeriods` per Project, ignoring Blocked, Waiting, Done, and
- * Archived Tasks. Returns a map of projectId to remaining Work periods.
+ * Archived Tasks. Returns a map of projectId to remaining Work periods, used as
+ * the Week order tie-break within equal Project priority.
  */
 export function projectRemainingWorkPeriods(tasks: readonly PMTask[]): Map<string, number> {
     const remaining = new Map<string, number>();
@@ -90,6 +91,7 @@ function compareWeekStatus(a: PMTask, b: PMTask): number {
     return delta !== 0 ? delta : 0;
 }
 
+/** Project priority first, then the Project with fewer remaining Work periods. */
 function compareProjectPriority(a: PMTask, b: PMTask, context: WeekTaskSortContext): number {
     const priorityA = projectPriorityOf(a, context.projects);
     const priorityB = projectPriorityOf(b, context.projects);
@@ -123,25 +125,22 @@ function compareStableTiebreak(a: PMTask, b: PMTask): number {
 }
 
 /**
- * Week calendar Task order: Status, Project priority (with the fewer-remaining-
- * Work-periods tie-break), Task priority, due date, remaining Work periods, then
- * manual order, title, and id.
+ * Week calendar Task order, the **Week order** from `GLOSSARY.md`: Project
+ * priority, then the Project with fewer remaining Work periods, then Status,
+ * Task priority, due date, then manual order, title, and id.
  */
 export function compareWeekTasks(a: PMTask, b: PMTask, context: WeekTaskSortContext): number {
-    const statusDelta = compareWeekStatus(a, b);
-    if (statusDelta !== 0) return statusDelta;
-
     const projectDelta = compareProjectPriority(a, b, context);
     if (projectDelta !== 0) return projectDelta;
+
+    const statusDelta = compareWeekStatus(a, b);
+    if (statusDelta !== 0) return statusDelta;
 
     const priorityDelta = taskPriorityRank(a) - taskPriorityRank(b);
     if (priorityDelta !== 0) return priorityDelta;
 
     const dueDelta = compareDueDates(a, b);
     if (dueDelta !== 0) return dueDelta;
-
-    const remainingDelta = remainingWorkPeriods(a) - remainingWorkPeriods(b);
-    if (remainingDelta !== 0) return remainingDelta;
 
     return compareStableTiebreak(a, b);
 }

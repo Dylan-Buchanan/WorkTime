@@ -328,6 +328,10 @@ _Avoid_: Week view, weekly plan
 The day-by-day agenda on the **Week overview** that lists calendar events, **Schedule items**, and **Work blocks** in time order for each day, with **To-dos** as day-level chips. It is recomputed from current state and never edited directly.
 _Avoid_: Weekly plan, schedule, timeline, week grid
 
+**Week order**:
+The order the **Week calendar** places and lists **Tasks**: **Project priority**, then fewest remaining **Work periods** in the **Project**, then **Status**, then the **Task**'s High/Medium/Low priority, due date, manual order, title, and id. **Blocked**, **Waiting**, and prerequisite-blocked **Tasks** keep this order in the Unplaced tray.
+_Avoid_: Week sort, calendar order, priority order
+
 **Work block**:
 A stretch of time on the **Week calendar** planned for one **Task**'s remaining **Work periods** and their breaks, placed in free time inside its **Project**'s workable hours.
 _Avoid_: Slot, reservation, time block
