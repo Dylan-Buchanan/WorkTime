@@ -54,7 +54,7 @@ describe("IntegrationsPage", () => {
     it("renders the bound GitHub workflow in place of the generic card", async () => {
         const dataAccess = {
             beginAuthorization: vi.fn(), completeAuthorization: vi.fn(), loadSettings: vi.fn().mockResolvedValue(null),
-            listRepos: vi.fn(), toggleSelection: vi.fn(), updateRepoOptions: vi.fn(), removeRepo: vi.fn(),
+            listRepos: vi.fn(), toggleSelection: vi.fn(), setHidden: vi.fn(), updateRepoOptions: vi.fn(), removeRepo: vi.fn(),
             sync: vi.fn(), disconnect: vi.fn(),
         };
         const github = { dataAccess, currentTasks: [], projects: [], createTask: vi.fn(), updateTask: vi.fn() };

@@ -47,7 +47,7 @@ interface RepoPreview {
     counts: GithubClassificationCounts;
 }
 
-type RepoBusyKind = "sync" | "save" | "toggle" | "remove";
+type RepoBusyKind = "sync" | "save" | "toggle" | "remove" | "hide";
 
 type BulkBusy = { kind: "toggle" } | { kind: "sync"; completed: number; total: number };
 
@@ -140,28 +140,40 @@ export function GithubIntegrationCard({
     const [summaries, setSummaries] = useState<Record<string, RepoSyncSummary>>({});
     const [filter, setFilter] = useState("");
     const [expandedRepos, setExpandedRepos] = useState<Record<string, boolean>>({});
+    // Page-local view state: never persisted, off on every load.
+    const [showHidden, setShowHidden] = useState(false);
+    const [hideNotice, setHideNotice] = useState<string | null>(null);
 
     const activeProjects = useMemo(
         () => projects.filter((project) => !project.isArchived).sort((a, b) => a.sortOrder - b.sortOrder || a.name.localeCompare(b.name)),
         [projects],
     );
 
+    const shownRepos = useMemo(() => repos.filter((repo) => !repo.isHidden), [repos]);
+    const hiddenRepos = useMemo(() => repos.filter((repo) => repo.isHidden), [repos]);
+
     const visibleRepos = useMemo(() => {
         const query = filter.trim().toLowerCase();
-        if (!query) return repos;
-        return repos.filter((repo) => repo.fullName.toLowerCase().includes(query));
-    }, [repos, filter]);
+        if (!query) return shownRepos;
+        return shownRepos.filter((repo) => repo.fullName.toLowerCase().includes(query));
+    }, [shownRepos, filter]);
+    const visibleHiddenRepos = useMemo(() => {
+        if (!showHidden) return [];
+        const query = filter.trim().toLowerCase();
+        if (!query) return hiddenRepos;
+        return hiddenRepos.filter((repo) => repo.fullName.toLowerCase().includes(query));
+    }, [hiddenRepos, filter, showHidden]);
 
     const syncableSelected = useMemo(
-        () => repos.filter((repo) => repo.selected && !repo.isStale),
+        () => repos.filter((repo) => repo.selected && !repo.isStale && !repo.isHidden),
         [repos],
     );
     const attachRepositories = useMemo(() => new Map(repos.flatMap((repo) => {
         const candidates = attachCandidates.get(repo.fullName);
-        return !repo.isStale && candidates ? [[repo.fullName, candidates] as const] : [];
+        return !repo.isStale && !repo.isHidden && candidates ? [[repo.fullName, candidates] as const] : [];
     })), [attachCandidates, repos]);
 
-    const selectedCount = repos.filter((repo) => repo.selected).length;
+    const selectedCount = shownRepos.filter((repo) => repo.selected).length;
     const allVisibleSelected = visibleRepos.length > 0 && visibleRepos.every((repo) => repo.selected);
     const someVisibleSelected = visibleRepos.some((repo) => repo.selected);
 
@@ -199,6 +211,12 @@ export function GithubIntegrationCard({
     }, [dataAccess]);
 
     const anyBusy = busy !== null || repoBusy !== null || bulkBusy !== null;
+
+    useEffect(() => {
+        if (!hideNotice) return;
+        const timer = window.setTimeout(() => setHideNotice(null), 10_000);
+        return () => window.clearTimeout(timer);
+    }, [hideNotice]);
 
     const recordError = (caught: unknown) => {
         setError(errorMessage(caught));
@@ -268,6 +286,8 @@ export function GithubIntegrationCard({
             setAttachCandidates(new Map());
             setFilter("");
             setExpandedRepos({});
+            setShowHidden(false);
+            setHideNotice(null);
         } catch (caught) {
             recordError(caught);
         } finally {
@@ -316,6 +336,29 @@ export function GithubIntegrationCard({
         }
     }
 
+    async function setRepoHidden(repo: GitHubRepoRow, hidden: boolean) {
+        if (anyBusy) return;
+        clearError();
+        setRepoBusy({ fullName: repo.fullName, kind: "hide" });
+        setRepos((current) => current.map((row) => row.fullName === repo.fullName ? { ...row, isHidden: hidden } : row));
+        setHideNotice(hidden ? repo.fullName : null);
+        try {
+            await dataAccess.setHidden(repo.fullName, hidden);
+        } catch (caught) {
+            setRepos((current) => current.map((row) => row.fullName === repo.fullName ? { ...row, isHidden: repo.isHidden } : row));
+            setHideNotice(null);
+            recordError(caught);
+        } finally {
+            setRepoBusy(null);
+        }
+    }
+
+    function undoHide() {
+        const repo = repos.find((row) => row.fullName === hideNotice);
+        setHideNotice(null);
+        if (repo?.isHidden) void setRepoHidden(repo, false);
+    }
+
     async function saveRepoOptions(
         repo: GitHubRepoRow,
         patch: Partial<Pick<GitHubRepoRow, "projectId" | "labelFilter" | "includeClosed">>,
@@ -346,6 +389,7 @@ export function GithubIntegrationCard({
         setRepoBusy({ fullName: repo.fullName, kind: "remove" });
         try {
             await dataAccess.removeRepo(repo.fullName);
+            setHideNotice((current) => current === repo.fullName ? null : current);
             setRepos((current) => current.filter((row) => row.fullName !== repo.fullName));
             setAttachCandidates((current) => {
                 const next = new Map(current);
@@ -391,7 +435,7 @@ export function GithubIntegrationCard({
     }
 
     async function syncRepo(repo: GitHubRepoRow) {
-        if (anyBusy || repo.isStale) return;
+        if (anyBusy || repo.isStale || repo.isHidden) return;
         clearError();
         setRepoBusy({ fullName: repo.fullName, kind: "sync" });
         try {
@@ -477,6 +521,25 @@ export function GithubIntegrationCard({
             setBusy(null);
         }
     }
+
+    const renderRepoRow = (repo: GitHubRepoRow) => (
+        <RepoRow
+            key={repo.fullName}
+            repo={repo}
+            labels={labels[repo.fullName] ?? []}
+            projects={activeProjects}
+            summary={summaries[repo.fullName]}
+            busyKind={repoBusy?.fullName === repo.fullName ? repoBusy.kind : null}
+            disabled={anyBusy}
+            expanded={Boolean(expandedRepos[repo.fullName])}
+            onToggle={toggleRepo}
+            onOptionsChange={saveRepoOptions}
+            onSync={syncRepo}
+            onRemove={removeRepo}
+            onHiddenChange={setRepoHidden}
+            onToggleExpanded={toggleExpanded}
+        />
+    );
 
     const disconnectButton = (
         <button
@@ -592,7 +655,7 @@ export function GithubIntegrationCard({
                                     aria-label="Search repositories"
                                     className="h-7 min-w-0 flex-1 rounded border border-neutral-700 bg-neutral-950 px-2 text-[10px] text-neutral-200 outline-none placeholder:text-neutral-600 focus:border-neutral-500"
                                 />
-                                <span className="shrink-0 text-[9px] text-neutral-500">{selectedCount} of {repos.length} selected</span>
+                                <span className="shrink-0 text-[9px] text-neutral-500">{selectedCount} of {shownRepos.length} selected</span>
                             </div>
                             <div className="flex flex-wrap items-center justify-between gap-2">
                                 <label className="flex items-center gap-2 text-[10px] text-neutral-300">
@@ -606,6 +669,17 @@ export function GithubIntegrationCard({
                                     />
                                     Select all
                                 </label>
+                                {hiddenRepos.length > 0 && (
+                                    <label className="flex items-center gap-2 text-[10px] text-neutral-400">
+                                        <input
+                                            type="checkbox"
+                                            checked={showHidden}
+                                            onChange={(event) => setShowHidden(event.target.checked)}
+                                            aria-label="Show hidden repositories"
+                                        />
+                                        Hidden repositories ({hiddenRepos.length})
+                                    </label>
+                                )}
                                 <button
                                     type="button"
                                     onClick={() => void syncSelected()}
@@ -627,29 +701,46 @@ export function GithubIntegrationCard({
                                     </div>
                                 </div>
                             )}
-                            <ul aria-label="GitHub repositories" className="app-scrollbar max-h-72 space-y-1.5 overflow-y-auto pr-1">
-                                {visibleRepos.length === 0 ? (
-                                    <li className="rounded border border-neutral-800 p-3 text-center text-[11px] text-neutral-500">
-                                        No repositories match "{filter.trim()}".
-                                    </li>
-                                ) : visibleRepos.map((repo) => (
-                                    <RepoRow
-                                        key={repo.fullName}
-                                        repo={repo}
-                                        labels={labels[repo.fullName] ?? []}
-                                        projects={activeProjects}
-                                        summary={summaries[repo.fullName]}
-                                        busyKind={repoBusy?.fullName === repo.fullName ? repoBusy.kind : null}
+                            {hideNotice && (
+                                <div role="status" className="flex items-center justify-between gap-2 rounded border border-neutral-800 p-2 text-[10px] text-neutral-400">
+                                    <span className="min-w-0 truncate">Hid {hideNotice}.</span>
+                                    <button
+                                        type="button"
+                                        onClick={undoHide}
                                         disabled={anyBusy}
-                                        expanded={Boolean(expandedRepos[repo.fullName])}
-                                        onToggle={toggleRepo}
-                                        onOptionsChange={saveRepoOptions}
-                                        onSync={syncRepo}
-                                        onRemove={removeRepo}
-                                        onToggleExpanded={toggleExpanded}
-                                    />
-                                ))}
-                            </ul>
+                                        className="shrink-0 rounded border border-neutral-700 px-2.5 py-1 text-[10px] text-neutral-200 disabled:opacity-40"
+                                    >
+                                        Undo
+                                    </button>
+                                </div>
+                            )}
+                            {shownRepos.length === 0 ? (
+                                !showHidden ? (
+                                    <p className="rounded border border-neutral-800 p-3 text-center text-[11px] text-neutral-500">
+                                        All repositories are hidden. Turn on Hidden repositories to see them.
+                                    </p>
+                                ) : visibleHiddenRepos.length === 0 && (
+                                    <p className="rounded border border-neutral-800 p-3 text-center text-[11px] text-neutral-500">
+                                        No repositories match "{filter.trim()}".
+                                    </p>
+                                )
+                            ) : visibleRepos.length > 0 || visibleHiddenRepos.length === 0 ? (
+                                <ul aria-label="GitHub repositories" className="app-scrollbar max-h-72 space-y-1.5 overflow-y-auto pr-1">
+                                    {visibleRepos.length === 0 ? (
+                                        <li className="rounded border border-neutral-800 p-3 text-center text-[11px] text-neutral-500">
+                                            No repositories match "{filter.trim()}".
+                                        </li>
+                                    ) : visibleRepos.map(renderRepoRow)}
+                                </ul>
+                            ) : null}
+                            {visibleHiddenRepos.length > 0 && (
+                                <section aria-labelledby="github-hidden-repositories-title" className="space-y-1.5 border-t border-neutral-800/80 pt-2">
+                                    <h3 id="github-hidden-repositories-title" className="text-[9px] font-medium uppercase tracking-wide text-neutral-500">Hidden repositories</h3>
+                                    <ul aria-label="Hidden repositories" className="app-scrollbar max-h-72 space-y-1.5 overflow-y-auto pr-1">
+                                        {visibleHiddenRepos.map(renderRepoRow)}
+                                    </ul>
+                                </section>
+                            )}
                         </div>
                     )}
 
@@ -727,6 +818,7 @@ function RepoRow({
     onOptionsChange,
     onSync,
     onRemove,
+    onHiddenChange,
     onToggleExpanded,
 }: {
     repo: GitHubRepoRow;
@@ -740,6 +832,7 @@ function RepoRow({
     onOptionsChange: (repo: GitHubRepoRow, patch: Partial<Pick<GitHubRepoRow, "projectId" | "labelFilter" | "includeClosed">>) => void;
     onSync: (repo: GitHubRepoRow) => void;
     onRemove: (repo: GitHubRepoRow) => void;
+    onHiddenChange: (repo: GitHubRepoRow, hidden: boolean) => void;
     onToggleExpanded: (repo: GitHubRepoRow) => void;
 }) {
     const labelOptions = repo.labelFilter && !labels.includes(repo.labelFilter)
@@ -765,7 +858,7 @@ function RepoRow({
                     </span>
                 )}
                 <div className="flex shrink-0 items-center gap-1.5">
-                    {!repo.isStale && (
+                    {!repo.isStale && !repo.isHidden && (
                         <button
                             type="button"
                             aria-label={`Sync ${repo.fullName}`}
@@ -787,6 +880,15 @@ function RepoRow({
                             {busyKind === "remove" ? "Removing…" : "Remove"}
                         </button>
                     )}
+                    <button
+                        type="button"
+                        aria-label={`${repo.isHidden ? "Unhide" : "Hide"} ${repo.fullName}`}
+                        onClick={() => onHiddenChange(repo, !repo.isHidden)}
+                        disabled={disabled}
+                        className="rounded border border-neutral-700 px-2.5 py-1 text-[10px] text-neutral-300 disabled:opacity-40"
+                    >
+                        {busyKind === "hide" ? "Saving…" : repo.isHidden ? "Unhide" : "Hide"}
+                    </button>
                     <button
                         type="button"
                         aria-expanded={expanded}

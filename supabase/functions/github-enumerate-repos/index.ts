@@ -20,6 +20,7 @@ interface RepoRow extends StoredGitHubRepo {
     project_id: string | null;
     label_filter: string | null;
     include_closed: boolean;
+    is_hidden: boolean;
     updated_at: string;
 }
 
@@ -106,7 +107,7 @@ Deno.serve(async (request) => {
 
         const { data: rows, error: rowsError } = await supabase
             .from("github_repos")
-            .select("owner_id, full_name, selected, project_id, label_filter, include_closed, is_stale, updated_at")
+            .select("owner_id, full_name, selected, project_id, label_filter, include_closed, is_stale, is_hidden, updated_at")
             .eq("owner_id", ownerId)
             .order("full_name", { ascending: true });
         if (rowsError || !Array.isArray(rows)) {

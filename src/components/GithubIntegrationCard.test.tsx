@@ -34,11 +34,11 @@ const repoList: GitHubRepoListResult = {
     repos: [
         {
             ownerId: "owner-1", fullName: "octocat/hello-world", selected: true, projectId: "project-1",
-            labelFilter: "bug", includeClosed: false, isStale: false, updatedAt: "2026-08-31T10:00:00.000Z",
+            labelFilter: "bug", includeClosed: false, isStale: false, isHidden: false, updatedAt: "2026-08-31T10:00:00.000Z",
         },
         {
             ownerId: "owner-1", fullName: "octocat/gone", selected: true, projectId: null,
-            labelFilter: null, includeClosed: false, isStale: true, updatedAt: "2026-08-31T10:00:00.000Z",
+            labelFilter: null, includeClosed: false, isStale: true, isHidden: false, updatedAt: "2026-08-31T10:00:00.000Z",
         },
     ],
     labels: { "octocat/hello-world": ["bug", "enhancement"], "octocat/gone": [] },
@@ -68,6 +68,7 @@ function fakeAccess(settings: GitHubSettings | null = connected) {
         toggleSelection: vi.fn().mockResolvedValue(undefined),
         updateRepoOptions: vi.fn().mockResolvedValue(undefined),
         removeRepo: vi.fn().mockResolvedValue(undefined),
+        setHidden: vi.fn().mockResolvedValue(undefined),
         sync: vi.fn().mockResolvedValue(syncResult),
         disconnect: vi.fn().mockResolvedValue({ revoked: true }),
     };
@@ -435,7 +436,7 @@ describe("GithubIntegrationCard", () => {
                 ...repoList.repos,
                 {
                     ownerId: "owner-1", fullName: "octocat/second", selected: true, projectId: null,
-                    labelFilter: null, includeClosed: false, isStale: false, updatedAt: "2026-08-31T10:00:00.000Z",
+                    labelFilter: null, includeClosed: false, isStale: false, isHidden: false, updatedAt: "2026-08-31T10:00:00.000Z",
                 },
             ],
             labels: { ...repoList.labels, "octocat/second": [] },
@@ -479,7 +480,7 @@ describe("GithubIntegrationCard", () => {
                 ...repoList.repos,
                 {
                     ownerId: "owner-1", fullName: "octocat/second", selected: true, projectId: null,
-                    labelFilter: null, includeClosed: false, isStale: false, updatedAt: "2026-08-31T10:00:00.000Z",
+                    labelFilter: null, includeClosed: false, isStale: false, isHidden: false, updatedAt: "2026-08-31T10:00:00.000Z",
                 },
             ],
             labels: { ...repoList.labels, "octocat/second": [] },
@@ -511,6 +512,201 @@ describe("GithubIntegrationCard", () => {
         await user.type(screen.getByLabelText("Search repositories"), "nomatch");
         expect(screen.getByText(/No repositories match/)).toBeInTheDocument();
         expect(screen.getByLabelText("Select all repositories")).toBeDisabled();
+    });
+
+    describe("hidden repositories", () => {
+        const second = {
+            ownerId: "owner-1", fullName: "octocat/second", selected: true, projectId: "project-2",
+            labelFilter: null, includeClosed: true, isStale: false, isHidden: false, updatedAt: "2026-08-31T10:00:00.000Z",
+        };
+
+        function withRepos(access: ReturnType<typeof fakeAccess>, repos: GitHubRepoListResult["repos"]) {
+            access.listRepos.mockResolvedValue({
+                repos,
+                labels: Object.fromEntries(repos.map((repo) => [repo.fullName, []])),
+            });
+        }
+
+        it("hides a repository immediately and Undo restores it", async () => {
+            const user = userEvent.setup();
+            const access = fakeAccess();
+            withRepos(access, [repoList.repos[0], second]);
+            renderCard(access);
+
+            await user.click(await screen.findByRole("button", { name: "Hide octocat/hello-world" }));
+            expect(screen.queryByLabelText("Select octocat/hello-world")).not.toBeInTheDocument();
+            expect(access.setHidden).toHaveBeenCalledWith("octocat/hello-world", true);
+            expect(screen.getByText("Hidden repositories (1)")).toBeInTheDocument();
+            expect(screen.getByLabelText("Show hidden repositories")).not.toBeChecked();
+
+            await user.click(screen.getByRole("button", { name: "Undo" }));
+            await waitFor(() => expect(access.setHidden).toHaveBeenLastCalledWith("octocat/hello-world", false));
+            const list = screen.getByRole("list", { name: "GitHub repositories" });
+            expect(within(list).getAllByRole("checkbox").map((box) => box.getAttribute("aria-label")))
+                .toEqual(["Select octocat/hello-world", "Select octocat/second"]);
+            expect(screen.queryByText(/Hidden repositories \(/)).not.toBeInTheDocument();
+        });
+
+        it("reveals hidden repositories without Sync and unhides them with preferences intact", async () => {
+            const user = userEvent.setup();
+            const access = fakeAccess();
+            withRepos(access, [repoList.repos[0], { ...second, isHidden: true }]);
+            renderCard(access);
+
+            expect(await screen.findByText("Hidden repositories (1)")).toBeInTheDocument();
+            expect(screen.queryByLabelText("Select octocat/second")).not.toBeInTheDocument();
+            expect(screen.getByRole("button", { name: "Sync selected (1)" })).toBeEnabled();
+
+            await user.click(screen.getByLabelText("Show hidden repositories"));
+            const hidden = screen.getByRole("list", { name: "Hidden repositories" });
+            expect(within(hidden).getByLabelText("Select octocat/second")).toBeChecked();
+            expect(within(hidden).queryByRole("button", { name: "Sync octocat/second" })).not.toBeInTheDocument();
+            expect(within(hidden).queryByRole("button", { name: "Hide octocat/second" })).not.toBeInTheDocument();
+            await user.click(within(hidden).getByRole("button", { name: "Toggle options for octocat/second" }));
+            expect(within(hidden).getByLabelText("Project for octocat/second")).toHaveValue("project-2");
+
+            await user.click(within(hidden).getByRole("button", { name: "Unhide octocat/second" }));
+            await waitFor(() => expect(access.setHidden).toHaveBeenCalledWith("octocat/second", false));
+            const visible = screen.getByRole("list", { name: "GitHub repositories" });
+            expect(within(visible).getByLabelText("Select octocat/second")).toBeChecked();
+            expect(within(visible).getByLabelText("Project for octocat/second")).toHaveValue("project-2");
+            expect(within(visible).getByLabelText("Include closed issues from octocat/second")).toBeChecked();
+            expect(within(visible).getByRole("button", { name: "Sync octocat/second" })).toBeEnabled();
+            expect(screen.getByRole("button", { name: "Sync selected (2)" })).toBeEnabled();
+            expect(screen.queryByRole("list", { name: "Hidden repositories" })).not.toBeInTheDocument();
+            expect(access.toggleSelection).not.toHaveBeenCalled();
+            expect(access.updateRepoOptions).not.toHaveBeenCalled();
+        });
+
+        it("defaults the show-hidden toggle off on every load", async () => {
+            const user = userEvent.setup();
+            const access = fakeAccess();
+            withRepos(access, [repoList.repos[0], { ...second, isHidden: true }]);
+            const { unmount } = renderCard(access);
+            await user.click(await screen.findByLabelText("Show hidden repositories"));
+            expect(screen.getByRole("list", { name: "Hidden repositories" })).toBeInTheDocument();
+            unmount();
+
+            renderCard(access);
+            expect(await screen.findByLabelText("Show hidden repositories")).not.toBeChecked();
+            expect(screen.queryByRole("list", { name: "Hidden repositories" })).not.toBeInTheDocument();
+        });
+
+        it("excludes selected hidden repositories from bulk sync", async () => {
+            const user = userEvent.setup();
+            const access = fakeAccess();
+            withRepos(access, [repoList.repos[0], { ...second, isHidden: true }]);
+            renderCard(access);
+
+            await user.click(await screen.findByRole("button", { name: "Sync selected (1)" }));
+            await screen.findByRole("dialog", { name: "GitHub sync preview" });
+            expect(access.sync).toHaveBeenCalledTimes(1);
+            expect(access.sync).toHaveBeenCalledWith("octocat/hello-world", { isStale: false });
+        });
+
+        it("searches visible repositories only until hidden ones are shown", async () => {
+            const user = userEvent.setup();
+            const access = fakeAccess();
+            withRepos(access, [repoList.repos[0], { ...second, isHidden: true }]);
+            renderCard(access);
+
+            await user.type(await screen.findByLabelText("Search repositories"), "second");
+            expect(screen.getByText(/No repositories match/)).toBeInTheDocument();
+            expect(screen.queryByLabelText("Select octocat/second")).not.toBeInTheDocument();
+
+            await user.click(screen.getByLabelText("Show hidden repositories"));
+            expect(within(screen.getByRole("list", { name: "Hidden repositories" })).getByLabelText("Select octocat/second")).toBeInTheDocument();
+            expect(screen.queryByLabelText("Select octocat/hello-world")).not.toBeInTheDocument();
+
+            await user.clear(screen.getByLabelText("Search repositories"));
+            await user.type(screen.getByLabelText("Search repositories"), "hello");
+            expect(screen.getByLabelText("Select octocat/hello-world")).toBeInTheDocument();
+            expect(screen.queryByRole("list", { name: "Hidden repositories" })).not.toBeInTheDocument();
+        });
+
+        it("selects all visible repositories without touching hidden ones", async () => {
+            const user = userEvent.setup();
+            const access = fakeAccess();
+            withRepos(access, [{ ...repoList.repos[0], selected: false }, { ...second, selected: false, isHidden: true }]);
+            renderCard(access);
+
+            await user.click(await screen.findByLabelText("Select all repositories"));
+            await waitFor(() => expect(access.toggleSelection).toHaveBeenCalledWith("octocat/hello-world", true));
+            expect(access.toggleSelection).toHaveBeenCalledTimes(1);
+            expect(screen.getByText("1 of 1 selected")).toBeInTheDocument();
+
+            await user.click(screen.getByLabelText("Show hidden repositories"));
+            expect(screen.getByLabelText("Select octocat/second")).not.toBeChecked();
+        });
+
+        it("leaves hidden repositories out of the attach picker", async () => {
+            const user = userEvent.setup();
+            const access = fakeAccess();
+            withRepos(access, [repoList.repos[0], second]);
+            access.sync.mockImplementation(async (fullName: string) => ({
+                ...syncResult,
+                repo: { ...syncResult.repo, fullName },
+                issues: [{ ...syncResult.issues[0], html_url: `https://github.com/${fullName}/issues/7` }],
+            }));
+            renderCard(access);
+
+            await user.click(await screen.findByRole("button", { name: "Sync selected (2)" }));
+            await user.click(within(await screen.findByRole("dialog", { name: "GitHub sync preview" })).getByRole("button", { name: "Cancel" }));
+            await user.click(screen.getByRole("button", { name: "Hide octocat/second" }));
+            await waitFor(() => expect(access.setHidden).toHaveBeenCalledWith("octocat/second", true));
+
+            await user.click(screen.getByRole("button", { name: "Attach existing issue" }));
+            const picker = within(screen.getByRole("dialog", { name: "Attach existing issue" }));
+            expect(picker.getAllByRole("option").map((option) => option.textContent)).toEqual([
+                "Choose a synced repository", "octocat/hello-world",
+            ]);
+        });
+
+        it("shows a distinct state when every repository is hidden", async () => {
+            const user = userEvent.setup();
+            const access = fakeAccess();
+            withRepos(access, repoList.repos.map((repo) => ({ ...repo, isHidden: true })));
+            renderCard(access);
+
+            expect(await screen.findByText(/All repositories are hidden/)).toBeInTheDocument();
+            expect(screen.queryByText(/No repositories are tracked yet/)).not.toBeInTheDocument();
+            expect(screen.queryByText(/No repositories match/)).not.toBeInTheDocument();
+            expect(screen.getByRole("button", { name: "Sync selected (0)" })).toBeDisabled();
+
+            await user.click(screen.getByLabelText("Show hidden repositories"));
+            expect(screen.queryByText(/All repositories are hidden/)).not.toBeInTheDocument();
+            expect(within(screen.getByRole("list", { name: "Hidden repositories" })).getAllByRole("listitem")).toHaveLength(2);
+        });
+
+        it("hides and unhides a stale repository with its stale treatment intact", async () => {
+            const user = userEvent.setup();
+            const access = fakeAccess();
+            renderCard(access);
+
+            await user.click(await screen.findByRole("button", { name: "Hide octocat/gone" }));
+            expect(screen.queryByText("No longer accessible")).not.toBeInTheDocument();
+            await user.click(screen.getByLabelText("Show hidden repositories"));
+            const hidden = within(screen.getByRole("list", { name: "Hidden repositories" }));
+            expect(hidden.getByText("No longer accessible")).toBeInTheDocument();
+            expect(hidden.getByRole("button", { name: "Remove octocat/gone" })).toBeInTheDocument();
+
+            await user.click(hidden.getByRole("button", { name: "Unhide octocat/gone" }));
+            await waitFor(() => expect(access.setHidden).toHaveBeenLastCalledWith("octocat/gone", false));
+            expect(screen.getByText("No longer accessible")).toBeInTheDocument();
+            expect(screen.queryByRole("button", { name: "Sync octocat/gone" })).not.toBeInTheDocument();
+        });
+
+        it("restores the row and reports the error when hiding fails", async () => {
+            const user = userEvent.setup();
+            const access = fakeAccess();
+            access.setHidden.mockRejectedValue(new GitHubIntegrationError("REPOSITORY_WRITE_FAILED", "Unable to save GitHub repository preferences."));
+            renderCard(access);
+
+            await user.click(await screen.findByRole("button", { name: "Hide octocat/hello-world" }));
+            expect(await screen.findByRole("alert")).toHaveTextContent("Unable to save GitHub repository preferences.");
+            expect(screen.getByLabelText("Select octocat/hello-world")).toBeInTheDocument();
+            expect(screen.queryByRole("button", { name: "Undo" })).not.toBeInTheDocument();
+        });
     });
 
     it("asks for confirmation and leaves the connection untouched when cancelled", async () => {

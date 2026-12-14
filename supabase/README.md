@@ -191,6 +191,8 @@ npx supabase functions deploy github-sync
 
 `github-enumerate-repos` uses the stored server-only token to list accessible repositories and labels. It seeds new repositories as selected, preserves existing per-repository preferences, and marks repositories missing from later listings as stale rather than deleting them.
 
+Each `github_repos` row also carries `is_hidden`, a browser-managed preference written directly by the owner like `selected` (authenticated clients hold only the UPDATE column grant; row-level security limits writes to their own rows). Enumeration upserts omit it, so a stored hidden flag survives re-enumeration and new rows start visible. Hidden repositories are not synced: as with `selected`, sync eligibility is enforced by the Integrations card, the only `github-sync` caller, and the function itself does not check either flag. Deleting a row, or disconnecting, removes its hidden flag with it; hiding never changes anything on GitHub.
+
 Manual desktop round-trip verification:
 
 1. Set the hosted Edge Function secret and OAuth App callback to `${VITE_PUBLIC_APP_URL}/auth/github/callback` exactly, with wildcard matching disabled.

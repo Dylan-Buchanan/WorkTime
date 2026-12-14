@@ -45,6 +45,7 @@ const repoWire = {
     label_filter: "bug",
     include_closed: false,
     is_stale: false,
+    is_hidden: false,
     updated_at: "2026-08-31T12:00:00.000Z",
     labels: [{ name: "bug", color: "D73A4A", description: "Something is broken" }],
 };
@@ -149,6 +150,7 @@ describe("SupabaseGitHubDataAccess", () => {
                 labelFilter: "bug",
                 includeClosed: false,
                 isStale: false,
+                isHidden: false,
                 updatedAt: "2026-08-31T12:00:00.000Z",
             }],
             labels: { "octocat/hello-world": ["bug"] },
@@ -169,6 +171,15 @@ describe("SupabaseGitHubDataAccess", () => {
         });
     });
 
+    it("lists hidden rows with their stored preferences", async () => {
+        const mocks = clientMock();
+        mocks.invoke.mockResolvedValue({ data: { repos: [{ ...repoWire, is_hidden: true }] }, error: null });
+
+        await expect(new SupabaseGitHubDataAccess(mocks.client, "owner-1").listRepos()).resolves.toMatchObject({
+            repos: [{ fullName: "octocat/hello-world", isHidden: true, selected: true, projectId: "project-1" }],
+        });
+    });
+
     it("accepts the empty repository enumeration payload", async () => {
         const mocks = clientMock();
         mocks.invoke.mockResolvedValue({ data: { repos: [] }, error: null });
@@ -182,6 +193,8 @@ describe("SupabaseGitHubDataAccess", () => {
         { repos: null },
         { repos: [], token: "must-not-reach-client" },
         { repos: [{ full_name: "octocat/repo" }] },
+        { repos: [{ ...repoWire, is_hidden: "yes" }] },
+        { repos: [{ ...repoWire, is_archived: false }] },
         { repos: [{ ...repoWire, labels: [{ name: "bug", color: "D73A4A", description: null, extra: true }] }] },
     ])("rejects invalid enumeration payload %#", async (data) => {
         const mocks = clientMock();
@@ -216,6 +229,19 @@ describe("SupabaseGitHubDataAccess", () => {
         expect(mocks.updateFullNameEq).toHaveBeenCalledWith("full_name", "octocat/hello-world");
     });
 
+    it("hides and unhides through an owner-scoped table write", async () => {
+        const mocks = clientMock();
+        const access = new SupabaseGitHubDataAccess(mocks.client, "owner-1");
+
+        await access.setHidden(" octocat/hello-world ", true);
+        expect(mocks.update).toHaveBeenLastCalledWith({ is_hidden: true });
+        expect(mocks.updateOwnerEq).toHaveBeenCalledWith("owner_id", "owner-1");
+        expect(mocks.updateFullNameEq).toHaveBeenCalledWith("full_name", "octocat/hello-world");
+
+        await access.setHidden("octocat/hello-world", false);
+        expect(mocks.update).toHaveBeenLastCalledWith({ is_hidden: false });
+    });
+
     it("edits stale rows through the same write paths", async () => {
         const mocks = clientMock();
         const access = new SupabaseGitHubDataAccess(mocks.client, "owner-1");
@@ -223,6 +249,7 @@ describe("SupabaseGitHubDataAccess", () => {
         await expect(access.toggleSelection("octocat/gone", true)).resolves.toBeUndefined();
         await expect(access.updateRepoOptions("octocat/gone", { projectId: null, labelFilter: null, includeClosed: false }))
             .resolves.toBeUndefined();
+        await expect(access.setHidden("octocat/gone", true)).resolves.toBeUndefined();
     });
 
     it("removes a repository row through an owner-scoped delete", async () => {
@@ -255,6 +282,8 @@ describe("SupabaseGitHubDataAccess", () => {
             .rejects.toMatchObject({ code: "GITHUB_REPO_NOT_FOUND" });
         await expect(access.updateRepoOptions("octocat/missing", { projectId: null, labelFilter: null, includeClosed: false }))
             .rejects.toMatchObject({ code: "GITHUB_REPO_NOT_FOUND" });
+        await expect(access.setHidden("octocat/missing", true))
+            .rejects.toMatchObject({ code: "GITHUB_REPO_NOT_FOUND" });
     });
 
     it("maps repository write failures to typed codes", async () => {
@@ -268,6 +297,11 @@ describe("SupabaseGitHubDataAccess", () => {
         await expect(new SupabaseGitHubDataAccess(thrown.client, "owner-1")
             .updateRepoOptions("octocat/hello-world", { projectId: null, labelFilter: null, includeClosed: false }))
             .rejects.toMatchObject({ code: "NETWORK_ERROR" });
+
+        const hideFailed = clientMock({ updateError: { message: "rls" } });
+        await expect(new SupabaseGitHubDataAccess(hideFailed.client, "owner-1")
+            .setHidden("octocat/hello-world", true))
+            .rejects.toMatchObject({ code: "REPOSITORY_WRITE_FAILED" });
     });
 
     it("rejects malformed repository names before any write or sync call", async () => {

@@ -30,6 +30,8 @@ export interface GitHubRepoRow {
     labelFilter: string | null;
     includeClosed: boolean;
     isStale: boolean;
+    /** Hidden repository: left out of repository lists and not synced while true. */
+    isHidden: boolean;
     updatedAt: string;
 }
 
@@ -104,6 +106,8 @@ export interface GitHubDataAccess {
     loadSettings(): Promise<GitHubSettings | null>;
     listRepos(): Promise<GitHubRepoListResult>;
     toggleSelection(repoFullName: string, selected: boolean): Promise<void>;
+    /** Hides or unhides a repository; a Hidden repository is left out of repository lists and sync. */
+    setHidden(repoFullName: string, hidden: boolean): Promise<void>;
     updateRepoOptions(repoFullName: string, options: GitHubRepoOptionsInput): Promise<void>;
     removeRepo(repoFullName: string): Promise<void>;
     sync(repoFullName: string, options?: GitHubSyncOptions): Promise<GitHubSyncResult>;
@@ -227,7 +231,7 @@ function repositoryLabel(value: unknown): GitHubRepositoryLabel {
 function repositoryRow(value: unknown): { row: GitHubRepoRow; labelNames: string[] } {
     const fields = [
         "owner_id", "full_name", "selected", "project_id", "label_filter",
-        "include_closed", "is_stale", "updated_at", "labels",
+        "include_closed", "is_stale", "is_hidden", "updated_at", "labels",
     ];
     if (!isRecord(value) || Object.keys(value).some((key) => !fields.includes(key)) || !Array.isArray(value.labels)) {
         throw invalidResponse("GitHub enumeration returned an invalid response.");
@@ -242,6 +246,7 @@ function repositoryRow(value: unknown): { row: GitHubRepoRow; labelNames: string
         || !nullableString(value.label_filter)
         || typeof value.include_closed !== "boolean"
         || typeof value.is_stale !== "boolean"
+        || typeof value.is_hidden !== "boolean"
         || typeof value.updated_at !== "string"
         || !value.updated_at
     ) {
@@ -257,6 +262,7 @@ function repositoryRow(value: unknown): { row: GitHubRepoRow; labelNames: string
             labelFilter: value.label_filter,
             includeClosed: value.include_closed,
             isStale: value.is_stale,
+            isHidden: value.is_hidden,
             updatedAt: value.updated_at,
         },
         labelNames: labels.map((label) => label.name),
@@ -459,6 +465,14 @@ export class SupabaseGitHubDataAccess implements GitHubDataAccess {
     async toggleSelection(repoFullName: string, selected: boolean): Promise<void> {
         const fullName = normalizeRepoFullName(repoFullName);
         await this.writeRepoPreferences(fullName, { selected });
+    }
+
+    async setHidden(repoFullName: string, hidden: boolean): Promise<void> {
+        const fullName = normalizeRepoFullName(repoFullName);
+        if (typeof hidden !== "boolean") {
+            throw invalidRequest("Hidden must be a boolean.");
+        }
+        await this.writeRepoPreferences(fullName, { is_hidden: hidden });
     }
 
     async updateRepoOptions(repoFullName: string, options: GitHubRepoOptionsInput): Promise<void> {

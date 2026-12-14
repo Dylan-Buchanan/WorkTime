@@ -41,6 +41,7 @@ Summary: This repository implements a cross-platform Pomodoro-style time tracker
 -   **Agent workflow undo snapshot** — `worktime:agent:projectSnapshot:v1` is an intentional surface-local localStorage exception outside the synced staging store. It keeps only the latest selected-project pre-workflow task snapshot for manual revert; deployed PWA and Tauri surfaces retain separate copies by origin.
 -   **Sounds & notifications** — `useSounds.ts`, `@tauri-apps/plugin-notification`
 -   **GitHub integration status & disconnect** — `GithubIntegrationCard.tsx` shows Connected, Needs reconnecting (GitHub rejected the stored token; Reconnect restarts OAuth), or Unverified (GitHub unreachable; Retry), using repository enumeration as the live check. Disconnect confirms, then the `github-oauth-exchange` `disconnect` action revokes the OAuth grant at GitHub and deletes the stored connection; `SupabaseGitHubDataAccess.disconnect()` re-reads settings to verify removal
+-   **Hidden repositories** — each repository row in `GithubIntegrationCard.tsx` can be hidden and unhidden (with Undo after a hide). A Hidden repository is left out of the repository list, select-all, bulk sync, per-row Sync, and the External issue attach picker, while its selection and options are kept. The header shows "Hidden repositories (n)" with a page-local show-hidden toggle (off on every load) that reveals hidden repositories in their own section. The flag is the synced `github_repos.is_hidden` column, so it applies on every Surface
 -   **Dev sample data** — `dev-data/data.json`
 
 ---

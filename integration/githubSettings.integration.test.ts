@@ -1,6 +1,7 @@
 import { createClient } from "@supabase/supabase-js";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createGitHubOAuthExchangeHandler } from "../supabase/functions/github-oauth-exchange/handler";
+import { githubRepoUpserts } from "../supabase/functions/github-enumerate-repos/reconcile";
 import { createLocalUser, localSupabaseConfig, type LocalUser } from "../tests/supabase/localSupabase";
 
 const users: LocalUser[] = [];
@@ -127,6 +128,59 @@ describe("GitHub settings storage", () => {
             .update({ is_stale: false })
             .eq("full_name", "acme/worktime");
         expect(spoofStale.error).not.toBeNull();
+    });
+
+    it("stores an owner-only hidden flag that survives re-enumeration", async () => {
+        const owner = await createLocalUser();
+        const other = await createLocalUser();
+        users.push(owner, other);
+
+        expect((await owner.client.rpc("save_github_settings", {
+            p_token: "github-secret-token",
+            p_github_username: "octocat",
+        })).error).toBeNull();
+        const enumerate = (fullNames: string[]) => owner.admin
+            .from("github_repos")
+            .upsert(githubRepoUpserts(owner.userId, fullNames), { onConflict: "owner_id,full_name" });
+        expect((await enumerate(["acme/worktime"])).error).toBeNull();
+
+        const fresh = await owner.client.from("github_repos").select("is_hidden, selected").single();
+        expect(fresh.error).toBeNull();
+        expect(fresh.data).toEqual({ is_hidden: false, selected: true });
+
+        const hidden = await owner.client
+            .from("github_repos")
+            .update({ is_hidden: true })
+            .eq("owner_id", owner.userId)
+            .eq("full_name", "acme/worktime")
+            .select("is_hidden");
+        expect(hidden.error).toBeNull();
+        expect(hidden.data).toEqual([{ is_hidden: true }]);
+
+        expect((await other.client
+            .from("github_repos")
+            .update({ is_hidden: false })
+            .eq("owner_id", owner.userId)).error).toBeNull();
+
+        expect((await enumerate(["acme/worktime", "acme/new"])).error).toBeNull();
+        const afterEnumeration = await owner.client
+            .from("github_repos")
+            .select("full_name, is_hidden, selected")
+            .order("full_name");
+        expect(afterEnumeration.error).toBeNull();
+        expect(afterEnumeration.data).toEqual([
+            { full_name: "acme/new", is_hidden: false, selected: true },
+            { full_name: "acme/worktime", is_hidden: true, selected: true },
+        ]);
+
+        const cleared = await owner.client
+            .from("github_repos")
+            .update({ is_hidden: false })
+            .eq("owner_id", owner.userId)
+            .eq("full_name", "acme/worktime")
+            .select("is_hidden");
+        expect(cleared.error).toBeNull();
+        expect(cleared.data).toEqual([{ is_hidden: false }]);
     });
 
     it("enforces repository identity constraints", async () => {

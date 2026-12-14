@@ -35,5 +35,7 @@ describe("reconcileGitHubRepos", () => {
         }]);
         expect(Object.keys(githubRepoUpserts("owner-1", ["acme/repo"])[0])).not.toContain("selected");
         expect(Object.keys(githubRepoUpserts("owner-1", ["acme/repo"])[0])).not.toContain("project_id");
+        // A stored hidden flag survives re-enumeration; new rows take the visible default.
+        expect(Object.keys(githubRepoUpserts("owner-1", ["acme/repo"])[0])).not.toContain("is_hidden");
     });
 });
