@@ -1,39 +1,44 @@
-# Title: Merge Project Manager Projects and Tasks per item in staging and on the client
+# Title: Store Project Manager Projects and Tasks as synced records
 
 ## Issue Summary
 
-Issue-291 stores Project Manager Projects and Tasks as their own records and merges them per record in `apply_staged_sync`. This issue moves the client to match: the staging record holds per-item Project and Task maps with their own Edit times and tombstones, the pull merge resolves each item separately, the push sends only the items that changed, and every Project Manager write stamps only the items whose values changed. It also makes reading the Project Manager pure, so loading a board stages nothing.
+The **Project Manager** is the only synced domain stored as a single JSON document (`public.pm_state.data`), merged whole-value last-write-wins on `pmUpdatedAt`. Any local Project Manager write restamps the whole document with `now`, so a Surface that has been away beats newer account data and replaces every Project and Task at once. This issue replaces that storage with per-item records — `pm_projects` and `pm_tasks` — and changes `apply_staged_sync` to merge them per record, with tombstones, like every other list. The client and the `{projects, tasks, meta}` in-memory shape are the next issue (issue-292); this one delivers the storage, the migration, and the server contract.
 
-**Issues Required**: #291
+**Issues Required**: None
 
-**Feature**: F-014 · **Executor**: opus-5.5 · **Covers**: AC-1, AC-2, AC-3, AC-4, AC-5, AC-6, AC-7, AC-8, AC-9, AC-11, AC-13
+**Feature**: F-014 · **Executor**: opus-5.5 · **Covers**: AC-1, AC-2, AC-3, AC-4, AC-5, AC-6, AC-10, AC-12
 
 ## Requirements to Complete the Issue
 
-1. R-1: `StagedOwnerRecord` and `SyncSnapshot` carry `pmProjects`, `pmTasks`, `pmMeta`, per-item `pmProjectUpdatedAt` / `pmTaskUpdatedAt`, and `pmProjectTombstones` / `pmTaskTombstones` instead of `pmState` / `pmUpdatedAt`. The staging schema version moves to 14, and the migration explodes any stored `pmState` into the maps in both the working copy and `lastSynced`, exactly as v10→v11 rewrote goal links on both sides. (AC-1, AC-4)
-2. R-2: `mergePulledSnapshot` merges the two maps item by item, using each item's Edit time with the remote winning an exact tie, and merges `pmMeta` as the only singleton. A local-only item is kept; a remote-only item is adopted; a tombstone beats an older stored row and loses to a newer one; a local winner is re-stamped strictly after the remote so the re-push is accepted. The whole-document `mergeSingletonValue` call for `pmState` is removed. (AC-1, AC-2, AC-3, AC-4, AC-5, AC-6, AC-12)
-3. R-3: `planEntries` emits `pm_project:<id>` and `pm_task:<id>` entries for changed items and tombstones, with the same acknowledged-stamp discipline as tasks; `pendingRecordKeys` and the Pending item count derive from the same entries. A full wipe does not delete Project Manager records (it already preserves PM). (AC-4, AC-7)
-4. R-4: `savePMState(state)` keeps its current public signature. The data layer diffs the incoming `{projects, tasks, meta}` against the stored maps, writes only changed items with the item's own `updatedAt` (falling back to now), records a tombstone with `deletedAt` for each removed item, and leaves unchanged items and their stamps untouched. Removing the last Project does not create a replacement. (AC-7, AC-9, AC-13)
-5. R-5: `loadPMState()` rebuilds `{projects, tasks, meta}` from the maps and never writes. `ProjectManagerContext.applyServerState` and `reloadStagedPM` keep working unchanged, including the existing guard that refuses to apply a reload during an unsaved local edit. (AC-8)
-6. R-6: `normalizeState` stops inventing data on read: no `General` Project when `projects` is empty, no new checklist item IDs, no `now()` Edit times for missing `updatedAt`/`createdAt`, and no `meta.initializedAt` invention. Minting stays where a record is genuinely created (`createProject`, `createTaskLocal`, checklist add). `buildDefaultState` may keep its General Project for a brand-new account. (AC-13)
-7. R-7: `discardPendingChanges` rebuilds the per-item maps from `lastSynced` and clears all pending stamps, tombstones, `fullWipe`, and `pendingCompletions` as it does now, so a discard leaves no PM item pending. (AC-11)
-8. R-8: Settings, timer, habits, to-dos, goals, pets, energy, and GitHub repositories keep their merge and push behavior; the existing singleton tests for those domains stay green. (AC-11)
+1. R-1: `public.pm_projects` and `public.pm_tasks` exist with one row per Project/Task: `owner_id`, `id` (text, because Project and Task IDs are client-generated UUID strings), `data` (jsonb holding the existing `Project`/`PMTask` object), `updated_at` (the item's own Edit time). Both are keyed `(owner_id, id)`, owned by RLS exactly like `pm_state`, and granted to authenticated owners for select/insert/update/delete following the existing per-record tables. (AC-4, AC-10)
+2. R-2: A one-time migration explodes every existing `pm_state.data->'projects'` and `->'tasks'` object into rows, using each item's own `updatedAt` and falling back to the document's `updated_at` when an item has none. It is idempotent (`on conflict (owner_id, id) do nothing`), runs in the same migration as the table creation, and leaves `pm_state.data` readable until the rows are verified. (AC-3)
+3. R-3: `apply_staged_sync` accepts `p_pm_project_upserts`, `p_pm_task_upserts`, `p_pm_project_tombstones`, and `p_pm_task_tombstones`, applies tombstones before upserts, and gates each row on `excluded.updated_at > public.pm_<table>.updated_at` exactly like tasks and habits. A rejected row is reported in `rejected_older` with `entity` `"pm_project"` / `"pm_task"` and its `id`; a failed row goes to `failed` with the same entity names. (AC-1, AC-2, AC-4)
+4. R-4: A tombstone deletes only when the stored row has not changed since the delete (`updated_at <= deleted_at`), and reports `rejected_older` when it does not delete the row; a row that is already gone is accepted. No server-side tombstone table is introduced, matching `tasks` and `habits`. (AC-5, AC-12)
+5. R-5: `pm_state` stops carrying Projects and Tasks. It keeps one row per owner for `meta` only, and the RPC's `p_pm_data`/`p_pm_updated_at` parameters are replaced by `p_pm_meta` so no caller can write a document over the records. The private function and its public wrapper change together. (AC-4, AC-10)
+6. R-6: `SupabaseDataAccess.pull` reads `pm_projects` and `pm_tasks` (paged, like the other lists) alongside `pm_state`, and `SupabaseDataAccess.push` sends the four new arrays; `SyncSnapshot` keeps its shape in this issue but gains the new collections only where the server-facing types require it. No client merge behavior changes here. (AC-4)
+7. R-7: Settings, Timer state, tasks, logs, habits, to-dos, goals, pets, energy, and GitHub repository preferences keep their current RPC behavior and their current tests. (AC-11 is owned by issue-292; this issue must not regress the others.)
+
+## Steps to Reproduce the Problem
+
+1. Sign in on two Surfaces and open **Project Manager** on both so each holds a copy of `pm_state`.
+2. On Surface B (the stale one), change one Task's **Status** and close the tab.
+3. On Surface A, rename several Tasks and move one to another Project; sync.
+4. Open Surface B, which now has a newer local `pmUpdatedAt` because a local write restamped the document; sync.
+5. Surface A's renames and moves are gone: `pm_state.data` was replaced whole by B's snapshot.
 
 ## Testing
 
-- `src/lib/data/sync/merge.test.ts`: replace the PM singleton cases (`:928-1051`, `:2259-2282`) with the per-item matrix: different Projects/Tasks from each side both survive; same item takes the later Edit time; exact tie adopts the account's; local-only item kept; remote-only item adopted; tombstone vs newer edit both directions; a Project tombstone does not remove its Tasks; `pmMeta` stays singleton LWW; a full wipe never deletes PM items.
-- `src/lib/data/staging/LocalStagingStore.test.ts`: v13→v14 migration explodes `pmState` into maps in the working copy and `lastSynced`; a record with no `pmState` migrates to empty maps; discard restores maps from `lastSynced` and clears pending PM entries.
-- `src/lib/data/sync/SyncCoordinator.test.ts`: pull → merge → push order with PM items; a `rejected_older` PM item stays pending and field-merges on the next sync; two PM items changed in one sync push two entries.
-- `src/state/ProjectManagerContext.test.tsx`: mounting with unchanged stored data writes nothing; updating one Task stamps one item and leaves the other items' stamps identical; deleting a Project tombstones it and leaves its Tasks' `projectId` untouched; a pull landing during an unsaved edit does not resurrect deleted items on the next save (`:374-384` behavior preserved).
-- `src/lib/pm/` or a new `normalizeState` test: reading an empty stored state returns empty maps and does not add a Project, ids, or stamps; creating a Task with no Project still creates General once.
-- `e2e/sync-two-surfaces.spec.ts`: extend the PM section (`:162-186`) so two Surfaces editing different Tasks converge with no Pending item left, and a stale Surface cannot drop a Task the other created.
-- Run `pnpm run build`, `pnpm run lint`, `pnpm run test:unit`, and the integration suite.
+- `integration/localFirstSync.integration.test.ts`: extend the stale-singleton suite (`:250-290`) with the per-record outcome matrix: a stale Project Manager Task upsert is `rejected_older`; an equal-stamp upsert is rejected; a later Edit time is accepted; a Project and a Task in the same call are judged independently; a tombstone older than the stored row is `rejected_older` and the row survives; a tombstone later than the row deletes it and a re-sent upsert with an earlier Edit time is rejected.
+- Same file: a migration test that seeds a `pm_state` document with Projects and Tasks (some missing `updatedAt`), runs the migration, and asserts one row per item with the expected `updated_at`; run it twice and assert no duplicates.
+- `integration/SupabaseDataAccess.integration.test.ts`: paged reads of both new tables and singleton `pm_state` still work; push payloads carry the arrays; a `failed` entry for `pm_task` surfaces the entity.
+- `integration/rpcPrivileges.integration.test.ts`: anonymous and cross-owner access to `pm_projects`/`pm_tasks` is denied; the RPC remains owner-scoped.
+- `pnpm run build`, `pnpm run lint`, and the full integration suite against local Supabase (`supabase db reset` first).
 
 ## Context
 
 ### New Files
 
-None expected. If the diff logic in R-4 grows beyond a few helpers, put it in `src/lib/data/sync/pmRecords.ts` next to `cadenceEdits.ts` and unit test it there.
+- `supabase/migrations/20261214000000_pm_records.sql` — tables, RLS/grants, the data move, and the new `apply_staged_sync` signature. Pick the next timestamp after `supabase/migrations/20261213000000_github_repo_hidden.sql`; do not edit the existing per-record migration in place.
 
 ### Remove Files
 
@@ -41,67 +46,71 @@ None.
 
 ### Change Files
 
-#### Staging shape and migration (R-1)
+#### Project Manager storage (R-1, R-2, R-5)
 
-Code Source: `src/lib/data/staging/types.ts:62-90` (`SyncSnapshot`), `:141-236` (`StagedOwnerRecord`), `:238` (`STAGING_SCHEMA_VERSION`), `:963-1218` (`parseStagedOwnerRecord`), `:852-944` (`upgradeTimestamps`)
+Code Source: `supabase/migrations/20260801000000_foundation.sql:39`, `supabase/migrations/20260802000000_sync_metadata.sql:25-42`
 
-Code Description: PM is one `pmState: VersionedValue<SyncedPMState>` plus `pmUpdatedAt` on the record; the v12→v13 step canonicalises stamps on both the working and Last-synced copies.
+Code Description: `pm_state` holds `owner_id`, `data jsonb`, `updated_at`, with `data` being `{ projects, tasks, meta }` and a touch trigger on `updated_at`.
 
-Code Change Description: Add the eight new fields, bump the version to 14, and add a step that reads the old `pmState.value`/`lastSynced.pmState.value` and writes `pmProjects`/`pmTasks`/`pmMeta` plus their stamps on both sides. Canonicalise the new stamps in the same way v13 does so a format-only change is not a change. Keep the old fields out of the new record shape.
+Code Change Description: Add `pm_projects` and `pm_tasks` with `(owner_id, id)` primary keys, `data jsonb not null`, `updated_at timestamptz not null`, a per-owner index, RLS policies matching `pm_state`, and authenticated grants. Move `data->'projects'`/`data->'tasks'` into rows with `jsonb_each`, then leave `pm_state` holding `{ meta }` only. Write the move as a `do $$ ... $$` block so it runs exactly once per database.
 
-```ts
-// shape, not the final type
-pmProjects: Record<string, Project>;
-pmProjectUpdatedAt: Record<string, string>;
-pmProjectTombstones: Record<string, { id: string; deletedAt: string }>;
-pmTasks: Record<string, PMTask>;
-pmTaskUpdatedAt: Record<string, string>;
-pmTaskTombstones: Record<string, { id: string; deletedAt: string }>;
-pmMeta: { initializedAt: string };
+```sql
+-- shape, not the final SQL
+create table public.pm_tasks (
+    owner_id uuid not null references auth.users (id) on delete cascade,
+    id text not null,
+    data jsonb not null,
+    updated_at timestamptz not null,
+    primary key (owner_id, id)
+);
+
+insert into public.pm_tasks (owner_id, id, data, updated_at)
+select s.owner_id, e.key, e.value,
+       coalesce((e.value ->> 'updatedAt')::timestamptz, s.updated_at)
+from public.pm_state s
+cross join lateral jsonb_each(coalesce(s.data -> 'tasks', '{}'::jsonb)) as e
+on conflict (owner_id, id) do nothing;
 ```
 
-#### Pull merge (R-2)
+#### Per-record merge in the RPC (R-3, R-4, R-5)
 
-Code Source: `src/lib/data/sync/merge.ts:1163-1287` (`mergePulledSnapshot`), `:1239` (PM singleton), `:782-829` (`mergeSingletonValue`), `:838-902` (`mergeVersionedCollection`)
+Code Source: `supabase/migrations/20261201010000_per_record_staged_sync.sql:96-106` (signature), `:144-190` (task tombstones), `:212-242` (task upserts), `:441-459` (the whole-document `pm_state` write), `:896` (outcome), `:933-943` (public wrapper)
 
-Code Description: `mergePulledSnapshot` calls `mergeSingletonValue<SyncedPMState>` for PM at `:1239` and in the full-wipe branch at `:1172`.
+Code Description: The RPC takes `p_pm_data`/`p_pm_updated_at`, writes `pm_state` whole when `excluded.updated_at > pm_state.updated_at`, and reports only accepted/rejected/failed entity IDs. Everything else in the RPC already uses the per-record loop shape this issue needs.
 
-Code Change Description: Replace both PM calls with per-item merges over `pmProjects` and `pmTasks`. Match by item id only. Keep a local-only item, adopt a remote-only item, let a tombstone win only when its `deletedAt` is at or after the stored item's Edit time, and re-stamp a winning local item strictly after the remote (the `strictlyAfter` helper already used for tasks at `:262-272`). Merge `pmMeta` as a singleton.
+Code Change Description: Replace the four `p_pm_*` parameters with the two upsert arrays and two tombstone arrays, add the loops in the same shape as the task ones (tombstones first, then LWW upserts, each in its own `begin/exception` so one bad row does not fail the call), and drop the whole-document write. Keep `p_pm_meta` writing `pm_state.data = jsonb_build_object('meta', p_pm_meta)` so `meta.initializedAt` still syncs.
 
-#### Push plan and pending count (R-3)
+```sql
+-- upsert gate, same shape as public.tasks at :216-242
+insert into public.pm_tasks (owner_id, id, data, updated_at)
+values (v_owner, v_row ->> 'id', v_row -> 'data', (v_row ->> 'updated_at')::timestamptz)
+on conflict (owner_id, id) do update
+set data = excluded.data, updated_at = excluded.updated_at
+where excluded.updated_at > public.pm_tasks.updated_at;
+```
 
-Code Source: `src/lib/data/sync/merge.ts:1670-1696` (`pmEntry`), `:1704-1863` (`planEntries`), `:1872-1880` (`pendingRecordKeys`), `:1890-1899` (`buildPushPlan`)
+#### Transport (R-6)
 
-Code Description: One `pmEntry` sends the whole document with a recovered stamp; the plan's PM entry is included when `pmUpdatedAt` differs from the baseline.
+Code Source: `src/lib/data/SupabaseDataAccess.ts:643-669` (pull), `:860-941` (push), `:293-331` (`parsePushOutcome`)
 
-Code Change Description: Emit one upsert or tombstone per changed item and per tombstone, keyed `pm_project:<id>` and `pm_task:<id>`, each carrying its own acknowledged value and stamp. Include `pmMeta` as its own singleton entry. The pending count then follows the existing rule with no special case.
+Code Description: `pull` reads 21 sources and assembles one `SyncSnapshot`; `push` makes one `apply_staged_sync` call; `parsePushOutcome` returns `rejected_older`/`failed` keyed by `entity` and `id`.
 
-#### Writes stamp only what changed (R-4, R-5)
+Code Change Description: Add paged reads for `pm_projects` and `pm_tasks` and carry them on the snapshot; send the four new arrays from the push plan; accept the two new entity names in response parsing. The client merge still uses the document in this issue, so keep the old fields populated from the new rows by rebuilding `{projects, tasks, meta}` in `pull` — issue-292 removes that adapter.
 
-Code Source: `src/lib/data/StagedDataAccess.ts:971-977` (`savePMState`), `src/lib/data/DataAccess.ts` (`loadPMState`, `savePMState`)
+Files Using: `src/lib/data/sync/SyncCoordinator.ts` (pull/merge/push), `src/lib/data/sync/merge.ts`, `src/lib/data/staging/types.ts` (`SyncSnapshot`)
 
-Code Description: `savePMState` replaces `pmState` whole and sets `pmUpdatedAt = nowTimestamp(now)` on every call; the Project Manager context calls it from its save effect and from `StateSyncBridge`'s derived-field writes.
+#### Tests and docs (R-7)
 
-Code Change Description: Keep the signature. Read the stored maps, diff by deep-equal per item, write changed items with their own `updatedAt` (falling back to the write time), tombstone removed ids with `deletedAt`, and write `pmMeta` only when it changed. `loadPMState` rebuilds the document and performs no write.
+Code Source: `integration/localFirstSync.integration.test.ts`, `docs/architecture.md` "Upload and merge"
 
-#### Pure reads (R-6)
-
-Code Source: `src/state/ProjectManagerContext.tsx:897-950` (`normalizeState` project and task normalization), `:1026` (`initializedAt`)
-
-Code Description: `normalizeState` creates a `General` Project with `uuid()` when `projects` is empty, mints ids for checklist items, and stamps `createdAt`/`updatedAt`/`initializedAt` with `now()` when absent.
-
-Code Change Description: Remove the invention from `normalizeState`: preserve ids and stamps as stored, assign checklist ids only when a checklist item is created, and let an empty board stay empty. Keep `buildDefaultState` and `createTaskLocal`'s General-project creation for genuinely new records.
-
-#### Discard (R-7)
-
-Code Source: `src/lib/data/staging/LocalStagingStore.ts:242-327` (`discardPendingChanges`)
-
-Code Description: Rebuilds the record from `lastSynced`, including `pmState`.
-
-Code Change Description: Rebuild `pmProjects`/`pmTasks`/`pmMeta` and their stamps from `lastSynced`, and clear the new tombstones. `petReminderMarks` stays untouched as today.
+Code Change Description: Keep the existing whole-value PM assertions only where they still describe `pm_state` `meta`; replace the rest with the new matrix. Update the architecture rule to point at ADR-0005 once the client half lands (issue-292).
 
 ## Notes
 
-- ADR-0005 records why the document stopped being the unit of conflict, including that a Project or Task now counts as one Pending item.
-- Do not add per-field stamps to a Project Manager Task. It keeps one Edit time and wins or yields whole; the timer Task rows keep their field merge.
-- The existing cross-Surface Pending item quirk in `docs/architecture.md:78` should be re-checked after this issue. If a title re-derivation still stages exactly one item, update the wording rather than the test.
+- Product decisions, acceptance criteria, and the deleted-Project behavior live in `docs/work/features/F-014-project-manager-merges-per-task-and-project.md` and `docs/adr/0005-project-manager-merges-per-task-and-project.md`.
+- Use `data jsonb` per row rather than one column per field. The point of this issue is per-item conflict resolution and per-item deletion, not a relational projection of every PM field; the client still reads the same object shape.
+- A Project is deleted by a tombstone and its Tasks keep their `projectId`, which may then point at nothing. Do not cascade the delete here: F-014 AC-5 requires the Tasks to survive with no Project, and the client resolves a dangling `projectId` to no Project.
+- Project and Task IDs are `crypto.randomUUID()` strings in production but `"p1"`-style in fixtures, so use `text`, not `uuid`.
+- Do not touch `settings` or `timer_state`; they stay whole-value last-write-wins.
+
+- Part of the S-003 fix for #277: a stale Surface must not damage the account.

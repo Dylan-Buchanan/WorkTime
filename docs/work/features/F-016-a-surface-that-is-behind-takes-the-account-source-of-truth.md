@@ -4,7 +4,7 @@ title: A Surface that is behind takes the account source of truth
 scale: feature
 parent: S-003
 depends_on: [F-014]
-status: draft
+status: ready
 executor: opus-5.5
 adrs: []
 ---
@@ -84,8 +84,8 @@ The notice is the entry point, never a prompt: nothing waits on an answer, and n
 
 | Order | Issue     | Depends on | Parallel / Sequential |
 | ----- | --------- | ---------- | --------------------- |
-| 1     | issue-295 | -          | -                     |
-| 2     | issue-296 | issue-295  | Sequential            |
+| 1     | issue-296 | -          | -                     |
+| 2     | issue-297 | issue-296  | Sequential            |
 
 ## Dependency Check
 

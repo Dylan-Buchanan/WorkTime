@@ -1,119 +1,124 @@
-# Title: Review and resolve duplicate Tasks
+# Title: Resolve Task links instead of creating a second Task
 
 ## Issue Summary
 
-Issue-293 stops new duplicates. Existing ones are still two timer Tasks and up to two Project Manager Tasks for one piece of work, and nothing in the app can merge them. This issue adds the review: a "Possible duplicates (N)" indicator in the **Project Manager** header, a dialog that lists each group with its work history, and a resolution that folds what can be folded into the keeper and **Archives** the other side without touching log rows.
+A **Task** exists twice: a timer Task the engine times, and a **Project Manager** Task the board shows, joined by `appTaskId`. When the link is missing or stale, three code paths create a brand-new timer Task, and a fourth creates a Project Manager Task for any unlinked timer Task — so one piece of work becomes two, permanently, and on every Surface that loads. This issue makes the link part of the Task: resolve by matching before creating, repair a stale link instead of creating a twin, and make To-do and Start paths resolve the same way.
 
-**Issues Required**: #291, #292, #293
+**Issues Required**: #292, #293
 
-**Feature**: F-015 · **Executor**: opus-5.5 · **Covers**: AC-6, AC-7, AC-8, AC-9, AC-11
+**Feature**: F-015 · **Executor**: opus-5.5 · **Covers**: AC-1, AC-2, AC-3, AC-4, AC-5, AC-10
 
 ## Requirements to Complete the Issue
 
-1. R-1: A pure detector builds duplicate groups from the current state. A group is two or more Tasks sharing a canonical key: the `appTaskId` they are linked to, or — when unlinked — the same Project, normalised title, and creation day. A group contains the timer Task side and the Project Manager Task side of each member. A Task in no group is never reported. (AC-6)
-2. R-2: Each member reports enough history to choose: title, Project name, **Work periods**, time worked, last worked, creation date, **Estimate**, and whether it has a **Resume note**. A member with no Project or no work shows that plainly rather than being hidden. (AC-6)
-3. R-3: The data layer exposes the groups and a resolution call that takes a group and the keeper's id, and returns the new state. Detection and resolution are pure functions over `{tasks, pmTasks, projects, logs}` with unit tests, called by the data layer so both Surfaces and both tabs see the same input. (AC-6, AC-8)
-4. R-4: Resolving folds into the keeper only what can be folded safely: `workedPomos` and `timeSpentMinutes` are summed; `lastWorkedAt` takes the later value; `completedAt`/`status: Done` is kept if either was Done; the **Estimate** stays the keeper's unless it is empty, in which case the loser's is taken; the **Resume note** stays the keeper's unless it is empty, in which case the loser's is taken. Nothing is summed that would double-count. (AC-7)
-5. R-5: The retired member is **Archived**, not deleted: its Project Manager Task gets `isArchived: true` and its timer Task gets `archived: true`. Its **Pomodoro log** rows are **not** repointed or edited — log rows are immutable — so its Work periods and **Slices** remain intact and visible in Analytics under the archived Task. (AC-7)
-6. R-6: References move to the keeper: a **To-do** whose `currentTaskId` points at the retired timer Task is repointed; the keeper's `appTaskId` is set to the keeper timer Task; any Project Manager Task pointing at the retired timer Task is relinked. No other record is rewritten. (AC-7)
-7. R-7: Nothing resolves automatically. No sync, load, merge, or repair path archives, merges, or deletes a duplicate; the only trigger is the user pressing Keep on a member. Dismissing the dialog changes nothing. (AC-8)
-8. R-8: The header shows "Possible duplicates (N)" only when N > 0 and hides when the last group is resolved. A Surface with no groups shows no indicator, no dot, and no empty dialog. (AC-9)
+1. R-1: One pure resolver owns link matching. Given a timer Task or a Project Manager Task, it returns the counterpart: first by `appTaskId`, then by the same Project, normalised title, and creation day. It returns exactly-one, none, or several; it never creates, stamps, or writes. (AC-2)
+2. R-2: The `StateSyncBridge` legacy linker never creates a timer Task on load. An unlinked Project Manager Task is linked when the resolver finds exactly one timer Task, cleared and re-resolved when its `appTaskId` points at nothing, and left for the duplicate review when the resolver finds several. Only a Task the user creates in this session may create its counterpart. (AC-1, AC-2, AC-4)
+3. R-3: The Start paths (`TaskInspector`, `TodaySurface`) resolve before creating: when the Task has a link, start it; when the resolver finds a match, link and start it; only when nothing matches do they create one timer Task and write the link. Starting the same unlinked Task twice, or on two Surfaces, leaves one Task. (AC-1, AC-3)
+4. R-4: `ensureMetadataForAppTask` never creates a second Project Manager Task for a timer Task. It links to an existing Project Manager Task when the resolver finds one and only creates metadata when none exists, inside the same functional state update that checks again, so two tabs cannot both insert. (AC-1, AC-4)
+5. R-5: A stale `appTaskId` is repaired, not preserved: when it points at a missing timer Task, the link is cleared and the resolver runs; the Project Manager Task is never duplicated and the missing timer Task is not recreated. (AC-4)
+6. R-6: Starting a **To-do** **Occurrence** whose `currentTaskId` is stale links to the resolved Task, and otherwise creates at most one Task and stores its id. A pointer that cannot be resolved is cleared rather than left to create another Task on the next start. (AC-5)
+7. R-7: Removing or archiving one side does not leave the other creating a replacement: a Project Manager Task linked to an Archived timer Task stays linked, and starting it resumes that Task rather than minting a new one. (AC-1)
+8. R-8: No load path creates a Task, Project, or link that did not exist. The bridge's derived-field writes (`workedPomos`, `timeSpentMinutes`, `lastWorkedAt`, `estimatePomos`, `status: Done`) and the title re-link heuristic either write only to items that are genuinely linked or are removed if they cannot be made safe. (AC-10)
 
 ## Steps to Reproduce the Problem
 
-1. On two Surfaces, sync one Task created from the Project Manager while its link is missing (issue-293's reproduction, before the fix), so each Surface creates its own timer Task.
-2. Sync both. Each Surface now holds two timer Tasks and possibly two Project Manager Tasks for one piece of work.
-3. Nothing in the UI groups them, and starting either one times a different Task, so work is split between them permanently.
+1. Sign in on two Surfaces and create one Task from the Project Manager on Surface A, with a timer Task and a link, then sync.
+2. On Surface B, open **Project Manager** so the Task arrives.
+3. Delete `appTaskId` from that Task's stored Project Manager record on B (this is what a stale whole-document merge does to links), reload B.
+4. `StateSyncBridge` creates a new timer Task for it. Sync, open A: A now also creates one for its own copy.
+5. Result: three timer Tasks on the board for one piece of work, and no path ever merges them.
 
 ## Testing
 
-- New `src/lib/pm/duplicates.test.ts`: grouping by `appTaskId`; grouping by Project + normalised title + day when unlinked; a single Task is no group; two Tasks with the same title in different Projects are not a group; three members form one group; history sums and the "estimate/resume note only when the keeper has none" rules; archiving both sides; to-do repointing; the resolution returns new objects and mutates no input.
-- `src/lib/data/StagedDataAccess.test.ts`: `loadDuplicateGroups` reads staged state without writing; `resolveTaskDuplicate` stages only the changed items (one keeper update, two archives, the to-do) and leaves every other item's stamp identical.
-- New `src/components/ProjectManager/DuplicateTasksDialog.test.tsx`: the header indicator appears only with groups; each row shows title, Project, Work periods, time, last worked, Estimate, and resume-note presence; Keep is disabled until a member is chosen; resolving removes the group; dismissing changes nothing.
-- `src/components/ProjectManager/ProjectManagerPage.test.tsx`: the indicator sits beside the existing filters and does not shift the board toolbar.
-- `e2e/sync-two-surfaces.spec.ts` or a new `e2e/duplicate-tasks.spec.ts`: seed two duplicated Tasks, resolve on one Surface, sync, and assert the other Surface shows one active Task, one group gone, and the retired Task in Archived with its Work periods intact.
+- New `src/lib/pm/taskLink.test.ts` for the resolver: match by `appTaskId`; match by Project + normalised title + creation day; case/whitespace differences in the title; same title in different Projects is no match; same title and Project but a different creation day is no match; several candidates return ambiguous; no candidates return none; nothing is mutated.
+- `src/state/ProjectManagerContext.test.tsx`: an unlinked Project Manager Task on load with exactly one timer Task match links and creates nothing (extend the existing bridge tests around `:1159-1190`); with several matches it creates nothing and appears in the review list; a stale `appTaskId` is cleared and re-resolved; `ensureMetadataForAppTask` running twice for the same app task creates one Project Manager Task.
+- `src/components/ProjectManager/TaskInspector.test.tsx` and `src/components/TodaySurface.test.tsx`: Start on an unlinked Task with a match links and starts that Task; with no match creates one and stores the link; pressing Start twice creates one.
+- `src/state/TodoContext.test.tsx`: a stale `currentTaskId` resolves to the existing Task; an unresolvable pointer clears and then creates at most one.
+- `e2e/sync-two-surfaces.spec.ts`: open the same Project Manager Task on both Surfaces and start it on both; assert one timer Task and one Project Manager Task after two syncs.
 - `pnpm run build`, `pnpm run lint`, `pnpm run test:unit`, integration suite.
 
 ## Context
 
 ### New Files
 
-- `src/lib/pm/duplicates.ts` — pure grouping, history, and resolution (R-1…R-6). Export small types so the UI and data layer share them.
-- `src/components/ProjectManager/DuplicateTasksDialog.tsx` — the review surface (R-2, R-8).
+- `src/lib/pm/taskLink.ts` — the pure resolver (R-1). Keep it beside `src/lib/pm/workStart.ts` so the work-start observer can use it too.
 
 ```ts
-export interface DuplicateMember {
-    pmTaskId: string;
-    appTaskId: string | null;
-    title: string;
-    projectName: string | null;
-    workedPomos: number;
-    timeSpentMinutes: number;
-    lastWorkedAt: string | null;
-    createdAt: string;
-    estimatePomos: number | null;
-    hasResumeNote: boolean;
-    isDone: boolean;
-}
+export type TaskLinkMatch =
+    | { kind: "linked"; appTaskId: string }
+    | { kind: "unique"; appTaskId: string }
+    | { kind: "none" }
+    | { kind: "ambiguous"; candidates: string[] };
 
-export interface DuplicateGroup {
-    key: string;
-    members: DuplicateMember[];
-}
-
-export function findDuplicateGroups(input: {
-    tasks: Record<string, Task>;
-    pmTasks: Record<string, PMTask>;
-    projects: Record<string, Project>;
-}): DuplicateGroup[];
-
-export function resolveDuplicateGroup(input: {
-    group: DuplicateGroup;
-    keeperId: string;
-    state: { tasks: Record<string, Task>; pmTasks: Record<string, PMTask>; todos: Record<string, Todo> };
-}): {
-    tasks: Record<string, Task>;
-    pmTasks: Record<string, PMTask>;
-    todos: Record<string, Todo>;
-    changedTaskIds: string[];
-    changedPmTaskIds: string[];
-    changedTodoIds: string[];
-};
+export function resolveTaskLink(input: {
+    pmTask: { id: string; title: string; projectId: string | null; createdAt: string; appTaskId?: string };
+    tasks: Record<string, { id: string; name: string; created_at: string }>;
+}): TaskLinkMatch;
 ```
 
 ### Remove Files
 
-None.
+None. Remove the "create for every unlinked Project Manager Task" branch in `StateSyncBridge` and, if it cannot be made safe, the normalized-title re-link heuristic.
 
 ### Change Files
 
-#### Data access and staging writes (R-2, R-3, R-6)
+#### Legacy linker creates Tasks on load (R-2, R-8)
 
-Code Source: `src/lib/data/DataAccess.ts` (interface), `src/lib/data/StagedDataAccess.ts` (`savePMState`, `saveTasks`-style batch writes), `src/lib/data/sync/merge.ts` (task upsert shape)
+Code Source: `src/state/StateSyncBridge.tsx:232-313`
 
-Code Description: Task and Project Manager changes are staged through the existing batch saves; there is no cross-domain write today.
+Code Description: A `useEffect` selects every non-archived Project Manager Task without `appTaskId`, calls `data.createTask(...)` for each, then writes the link with `data.savePMState(...)`. The guard (`linkingTaskIdsRef`) is per mount and per tab, so a reload or a second Surface runs it again.
 
-Code Change Description: Add `loadDuplicateGroups()` (read-only) and `resolveTaskDuplicate(groupKey, keeperId)`. The resolution reads the latest staged state, runs the pure resolver, then writes every changed item in one staging update so the changes land together and are counted as the records they are.
+Code Change Description: Replace creation with `resolveTaskLink`. Linked or uniquely matched: write the link only. Ambiguous: leave it alone and surface it to the duplicate review (issue-294). Never create from this effect. Remove the per-mount reservation once creation is gone; keep a single in-flight guard if the save is async.
 
-#### Header and dialog (R-8)
+```tsx
+// current shape at :246-293 — selection that feeds creation
+.filter((t) => !t.isArchived && !t.appTaskId && !linkingTaskIdsRef.current.has(t.id) && !linkFailures[t.id])
+```
 
-Code Source: `src/components/ProjectManager/ProjectManagerPage.tsx` (board header), `src/components/ProjectManager/ProjectsSidebar.tsx` (existing header controls)
+#### Derived metadata creates Project Manager rows (R-4)
 
-Code Description: The header holds filters, grouping, and view controls; there is no alert area.
+Code Source: `src/state/StateSyncBridge.tsx:217-230`, `src/state/ProjectManagerContext.tsx:718-739` (`ensureMetadataForAppTask`)
 
-Code Change Description: Add the "Possible duplicates (N)" button beside the filter controls, opening `DuplicateTasksDialog`. Use the existing muted-amber attention styling rather than a new colour. No layout shift on the board.
+Code Description: Every timer Task without Project Manager metadata gets a row created for it, deduped only against the render-time snapshot.
 
-#### Archived visibility (R-5)
+Code Change Description: Resolve first; create only when no Project Manager Task matches, and re-check inside the functional update (the `createTaskLocal` dedupe at `ProjectManagerContext.tsx:563-589` is the pattern). A match writes the link instead.
 
-Code Source: `src/components/ProjectManager/ProjectManagerPage.tsx`, `src/components/ProjectManager/ProjectsSidebar.tsx` (Show archived)
+#### Start paths (R-3)
 
-Code Description: Archived Tasks are hidden from the active board and reachable through the existing Show archived control.
+Code Source: `src/components/ProjectManager/TaskInspector.tsx:264-272`, `src/components/TodaySurface.tsx:194-199`
 
-Code Change Description: Confirm the retired Task appears in the Archived view with its Project and work history. No new control.
+Code Description: Both do `if (!appId) { createTask(); updateTask({ appTaskId }) }`, creating without looking for an existing Task.
+
+Code Change Description: Call the resolver; link and start on `unique`, start directly on `linked`, create only on `none`. Put the resolve-then-create in one async helper so both call sites cannot drift.
+
+#### Stale links (R-5)
+
+Code Source: `src/lib/pm/workStart.ts:10-15` (`findPMTaskByAppTaskId`)
+
+Code Description: Returns `null` when no timer Task matches, and sorts when several Project Manager Tasks share one `appTaskId` — the code already anticipates duplicates.
+
+Code Change Description: Keep the lookup but make its callers treat `null` as "clear and resolve", not "create another". Add the reverse lookup (Project Manager Task whose `appTaskId` is missing from the timer Tasks) for the bridge's repair pass.
+
+#### To-do occurrence (R-6)
+
+Code Source: `src/state/TodoContext.tsx:336-355`, `src/lib/todos/integration.ts:69-87`
+
+Code Description: Starting an Occurrence uses `todo.currentTaskId`; when the Task is absent it calls `createTask`, and the reconciler later nulls the pointer, which causes another create on the next start.
+
+Code Change Description: Use the resolver before creating. When the pointer is cleared for a stale Task, resolve the existing Task rather than leaving a null that creates on the next start.
+
+#### Derived-field writes that touch unrelated Tasks (R-8)
+
+Code Source: `src/state/StateSyncBridge.tsx:316-393`
+
+Code Description: Rewrites `workedPomos`, `timeSpentMinutes`, `lastWorkedAt`, `estimatePomos`, and `status: Done` for every linked Project Manager Task on mount and on each change, with no baseline guard.
+
+Code Change Description: Only write when the value actually differs, and only for the Tasks whose value differs. This is also what F-014 AC-9 requires; issue-292 removed the blanket document stamp, and this removes the needless per-Task writes that remain.
 
 ## Notes
 
-- **Logs are not repointed.** `pomodoro_logs` rows are inserted once and never updated (`supabase/migrations/20261201010000_per_record_staged_sync.sql:252-256`), so moving a Slice would mean deleting log history. Archiving the duplicate keeps every Work period intact and Analytics already reads by Task, including archived ones.
-- Do not touch Google Calendar or integration task links. If a retired timer Task has one, it stays with the archived Task; a follow-up can repoint them, and silently editing integration state here would be worse than leaving it.
-- The detector runs on every render of the header. Keep it cheap (one pass over `tasks` and `pmTasks`) and memoised on the state references.
-- The keeper is preselected as the member with the most work history, but a keeper is never applied without the user pressing the action.
+- AC-2's "creation day" comparison uses the same UTC day to avoid a timezone boundary turning a match into a miss.
+- The normalised title rule is deliberately narrow: same Project, same day, case- and whitespace-insensitive. It is a repair for legacy data, not a general dedupe.
+- Do not archive or delete anything in this issue. Existing duplicate pairs are issue-294's review list.
+- The `workStart.ts` comment at `:12-14` shows duplicates were already expected; after this issue that tolerance should be unreachable, but leave the sort as a defensive measure rather than removing it.
+
+- Part of the S-003 fix for #277: a stale Surface must not damage the account.

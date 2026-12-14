@@ -4,7 +4,7 @@ title: A stale Surface cannot damage the account
 scale: segment
 parent: none
 depends_on: []
-status: draft
+status: ready
 executor: opus-5.5
 adrs: [0005]
 ---

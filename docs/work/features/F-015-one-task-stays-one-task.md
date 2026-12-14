@@ -4,7 +4,7 @@ title: One Task stays one Task
 scale: feature
 parent: S-003
 depends_on: [F-014]
-status: draft
+status: ready
 executor: opus-5.5
 adrs: []
 ---
@@ -74,8 +74,8 @@ Now the link is treated as part of the Task. It is checked on load, kept when ei
 
 | Order | Issue     | Depends on | Parallel / Sequential |
 | ----- | --------- | ---------- | --------------------- |
-| 1     | issue-293 | -          | -                     |
-| 2     | issue-294 | issue-293  | Sequential            |
+| 1     | issue-294 | -          | -                     |
+| 2     | issue-295 | issue-294  | Sequential            |
 
 ## Dependency Check
 

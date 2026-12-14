@@ -4,7 +4,7 @@ title: Project Manager changes merge per Task and Project
 scale: feature
 parent: S-003
 depends_on: []
-status: draft
+status: ready
 executor: opus-5.5
 adrs: [0005]
 ---
@@ -80,8 +80,8 @@ Reading the **Project Manager** is pure. Opening a board does not mint a **Gener
 
 | Order | Issue     | Depends on | Parallel / Sequential |
 | ----- | --------- | ---------- | --------------------- |
-| 1     | issue-291 | -          | -                     |
-| 2     | issue-292 | issue-291  | Sequential            |
+| 1     | issue-292 | -          | -                     |
+| 2     | issue-293 | issue-292  | Sequential            |
 
 ## Dependency Check
 
