@@ -108,6 +108,10 @@ _Avoid_: Deleted, removed
 An item from Linear, GitHub, or Shortcut that a **Task** is linked to.
 _Avoid_: Ticket, story, card
 
+**Hidden repository**:
+A GitHub repository that has been hidden in the GitHub integration card. It does not appear in repository lists and is not synced while hidden, but its sync selection and options are kept, so unhiding restores it as it was.
+_Avoid_: Archived repository, removed repository
+
 ### Planning
 
 **Working hours**:
