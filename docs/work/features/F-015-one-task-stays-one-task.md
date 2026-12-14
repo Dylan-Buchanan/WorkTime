@@ -19,8 +19,6 @@ A **Task** exists twice: as a timer Task the engine times, and as a **Project Ma
 
 Now the link is treated as part of the Task. It is checked on load, kept when either side changes, and repaired by matching rather than by creating. When the app cannot match with certainty, it asks instead of guessing. Tasks that are already duplicated appear in a review list with enough history to choose between them, and resolving a group folds the loser's work into the keeper and **Archives** the duplicate.
 
-The app also stops inventing data while reading. Opening a board does not mint a **General** Project, new checklist item IDs, or "now" **Edit times** for records that have none; those differences are what made two Surfaces disagree about a document neither had touched.
-
 ## User Flows
 
 **Starting a Task on a Surface that has never seen it.** The link exists, so the timer starts the existing Task. No second Task appears.
@@ -29,7 +27,7 @@ The app also stops inventing data while reading. Opening a board does not mint a
 
 **Two Surfaces starting the same unlinked Task.** Both resolve to the same Task. One Task is timed, not two.
 
-**An old duplicate.** The **Project Manager** header shows "Possible duplicates (N)" whenever a group exists, with no group showing nothing. Opening it lists each group and, for each Task, its Project, total **Work periods**, time worked, and last worked. Choosing a keeper folds the other's work history into it, **Archives** the other, and leaves one Task on the board.
+**An old duplicate.** The **Project Manager** header shows "Possible duplicates (N)" whenever a group exists, with no group showing nothing. Opening it lists each group and, for each Task, its Project, total **Work periods**, time worked, and last worked. Choosing a keeper folds the other's Project Manager metadata into it, **Archives** the other, and leaves one Task on the board.
 
 **A To-do whose Task is gone.** Starting the **Occurrence** links to the matching Task instead of creating another, and the To-do keeps pointing at one Task.
 
@@ -43,10 +41,10 @@ The app also stops inventing data while reading. Opening a board does not mint a
 - AC-4: A link pointing at a missing or replaced Task is repaired by matching, never by creating a twin.
 - AC-5: Starting a To-do Occurrence whose Task is missing links to the existing Task; failing that, it creates at most one Task, never a second across Surfaces.
 - AC-6: Existing duplicate groups appear in a review surface reachable from the Project Manager, each Task showing title, Project, Work periods, time worked, and last worked.
-- AC-7: Resolving a group moves the retired Task's slices, worked Work periods, time, **Estimate**, and **Resume note** onto the keeper and Archives the retired Task; no Work period or **Slice** is lost.
+- AC-7: Resolving a group folds the retired Task's worked **Work periods**, time, last worked, completion, **Estimate** (only when the keeper has none), and **Resume note** (only when the keeper has none) onto the keeper, and **Archives** the retired Task; its Work periods and **Slices** stay with it in Analytics, so none is lost.
 - AC-8: No duplicate is merged, archived, or deleted automatically; every resolution is a user action.
 - AC-9: A Surface with no duplicate groups shows no indicator.
-- AC-10: Loading and syncing change no Task, Project, or link that was not actually changed: no invented General Project, no new checklist item IDs, no Edit time invented for a record that has none.
+- AC-10: Loading and syncing never create a Task, Project, or link that did not exist; repairing a link removes nothing and starts nothing.
 
 ## UI and Behavior Details
 
@@ -68,18 +66,20 @@ The app also stops inventing data while reading. Opening a board does not mint a
 
 - **The link is part of the Task, not a heuristic.** A Task without one is incomplete, and the app repairs it by matching before it considers creating anything.
 - **Ask rather than guess.** Zero or several matches never create; they go to the review list. This is the rule that makes "one Task stays one Task" hold across Surfaces.
-- **A duplicate is Archived, not deleted.** Its work moves to the keeper first, and the Archived view is the undo.
+- **A duplicate is Archived, not deleted.** Its Project Manager metadata moves to the keeper, its log rows stay with it because log rows are immutable, and the Archived view is the undo.
 - **The review is a list, not a prompt.** It does not interrupt a sync or block an edit; it waits in the Project Manager.
 - **Recommended keeper is the one with more work history**, because that is the identity other records already point at, but the user's choice always wins.
 
 ## Issues
 
-| Order | Issue | Depends on | Parallel / Sequential |
-| ----- | ----- | ---------- | --------------------- |
+| Order | Issue     | Depends on | Parallel / Sequential |
+| ----- | --------- | ---------- | --------------------- |
+| 1     | issue-293 | -          | -                     |
+| 2     | issue-294 | issue-293  | Sequential            |
 
 ## Dependency Check
 
-Depends on F-014: duplicates are produced when a whole-document overwrite drops links, so repairing them before the merge is honest would recreate them. No cycles. `workfiles.py check` passes.
+Depends on F-014: duplicates are produced when a whole-document overwrite drops links, so repairing them before the merge is honest would recreate them. Its own two issues are sequential: link integrity and pure reads first, then the duplicate review. No cycles. `workfiles.py check` passes.
 
 ## Open Questions
 

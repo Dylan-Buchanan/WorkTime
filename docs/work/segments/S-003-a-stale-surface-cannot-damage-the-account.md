@@ -54,11 +54,10 @@ F-014 is the foundation: no other feature can promise anything while one Surface
 
 ## Sketch
 
-- F-014 **Project Manager changes merge per Task and Project** — per-item merge on the client and in the RPC, no derived writes, no invented reads. Rough issues: the merge core and RPC change.
-- F-015 **One Task stays one Task** — link integrity on every write path, no invented data on read, duplicate review. Rough issues: link integrity plus read normalization; duplicate review and folding.
-- F-016 **A Surface that is behind takes the account source of truth** — behind marker, lock and spinner, notice, take, per-item keep. Rough issues: detection, lock and notice; take and keep review.
+- F-014 **Project Manager changes merge per Task and Project** — per-item records on the server and in staging; no derived writes; no invented reads. Issues: `pm_projects`/`pm_tasks` rows, migration and RPC; client staging and merge.
+- F-015 **One Task stays one Task** — link integrity on every write path, pure reads, duplicate review. Issues: link integrity and pure reads; duplicate review and folding.
+- F-016 **A Surface that is behind takes the account source of truth** — behind marker, lock and spinner, notice, take, per-item keep. Issues: detection, lock and notice; take and the keep review.
 
 ## Open Questions
 
-- The exact scope of F-016's editing lock, and what happens when the pull that would clear it fails. See F-016.
-- The storage shape for F-014's per-item merge. See F-014.
+- None

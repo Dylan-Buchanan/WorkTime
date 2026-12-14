@@ -21,6 +21,8 @@ Opening the app, moving between pages, and finishing a **Work period** no longer
 
 In practice, a phone that has been closed for a week can no longer delete the desktop's Tasks by syncing. It can only change what it touched.
 
+Reading the **Project Manager** is pure. Opening a board does not mint a **General** Project, new checklist item IDs, or `now` **Edit times** for records that have none; those differences are what made two Surfaces disagree about a board neither had touched. A General Project appears only when a Task is created with no Project to hold it.
+
 ## User Flows
 
 **Phone reorders, desktop renames.** The phone reorders Backlog while offline. The desktop renames two Tasks and moves one to **Done**. Both sync. Every one of those changes is present on both Surfaces.
@@ -50,38 +52,41 @@ In practice, a phone that has been closed for a week can no longer delete the de
 - AC-9: Values derived from Work periods — **Work periods** worked, time spent, last worked, and **Done** from a finished Work period — change only the Tasks whose values changed and restamp no other Task or Project.
 - AC-10: The account enforces the same per-item outcome, so two Surfaces syncing at the same moment cannot whole-document overwrite each other.
 - AC-11: Settings, Timer state, habits, to-dos, goals, pets, energy, and GitHub repositories keep their current merge behavior.
+- AC-12: A Task or Project deleted while a Surface was away stays deleted when that Surface syncs, even though its local copy still contains it.
+- AC-13: Reading the Project Manager never mints a Project, a checklist item ID, or an Edit time for a record that has none; the empty state stays empty.
 
 ## UI and Behavior Details
 
 - No new control. The only visible difference is that Tasks and Projects stop moving, disappearing, or reappearing on their own.
 - Board columns, ordering, grouping, and filters are unchanged. A merge changes individual values; it never changes the shape of the board.
-- The **Project Manager** document keeps its current form on the wire and in storage. It stops being the unit that decides a conflict.
+- The `{projects, tasks, meta}` shape stays in memory, so no page or component changes. It stops being the storage unit and the unit of conflict.
 
 ## Out of Scope
 
 - Merging individual fields inside one Project Manager Task. A Project Manager Task carries one Edit time, so it wins or yields as a whole; field-level merging stays with the timer Task rows.
 - Moving Settings and Timer state off whole-value last-write-wins.
 - Any conflict notice, choice, or review surface; that is F-016.
-- Splitting the Project Manager document into per-record tables.
 - Repairing data that is already damaged. That is F-015.
 
 ## Decisions
 
-- **Per-item merge with the document as transport** ([ADR 0005](../../adr/0005-project-manager-merges-per-task-and-project.md)). The document's own stamp decides nothing.
-- **A merge never deletes.** An item missing from one side is added, never removed. Deletion happens only through an explicit delete.
+- **Project Manager state is stored per item** ([ADR 0005](../../adr/0005-project-manager-merges-per-task-and-project.md)): Projects and Tasks become their own synced records with their own Edit times and deletions, like every other list. The `{projects, tasks, meta}` shape survives only in memory, where the UI already reads it.
+- **A merge never deletes.** An item missing from one side is added, never removed. Deletion happens only through an explicit delete, carried per item so a Surface that never saw it cannot restore it.
 - **Deleted Project keeps its current effect.** Its Tasks become unassigned, and the merge preserves that instead of resurrecting the Project.
 - **Derived Work period values touch only what they change**, so a Surface cannot claim authorship of a document it did not edit.
-- **One whole-document stamp is not repaired into per-field stamps.** Each item's existing `updatedAt` is the clock; no new stamp is added to every Project Manager Task.
+- **A Project Manager Task is one Pending item.** Splitting the document into records means moving twenty cards counts as twenty, the same rule timer Tasks already follow.
 
 ## Issues
 
-| Order | Issue | Depends on | Parallel / Sequential |
-| ----- | ----- | ---------- | --------------------- |
+| Order | Issue     | Depends on | Parallel / Sequential |
+| ----- | --------- | ---------- | --------------------- |
+| 1     | issue-291 | -          | -                     |
+| 2     | issue-292 | issue-291  | Sequential            |
 
 ## Dependency Check
 
-Standalone feature in S-003, depending on nothing. Its guarantee is what F-015 and F-016 build on. `workfiles.py check` passes.
+Feature F-014 owns two sequential issues: the records and server merge first, the client and staging second. Standalone feature in S-003, depending on no other feature. Its guarantee is what F-015 and F-016 build on. `workfiles.py check` passes.
 
 ## Open Questions
 
-- **Storage shape for the per-item merge.** Keep `pm_state` as one JSONB document and merge it per Project and Task inside `apply_staged_sync` (no migration, both sides must agree), or split it into `pm_projects` and `pm_tasks` rows so Project Manager uses the same per-record path as every other list (cleaner and permanent, but a data migration and a rewire of every Project Manager write). Recommendation: the JSONB per-item merge, recorded in ADR 0005, with the split kept as the direction if the document keeps causing trouble.
+- None

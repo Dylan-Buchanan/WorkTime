@@ -33,7 +33,7 @@ The notice is the entry point, never a prompt: nothing waits on an answer, and n
 
 **Keeping one change.** The notice opens the review. One item is set to "Keep mine"; the rest stay superseded and are discarded. The kept item syncs with an Edit time later than the account's, so it wins by the ordinary rule.
 
-**The pull fails.** The Surface cannot reach the account. See Open Questions: the recommended behavior is to unlock editing and say the Surface may be behind, rather than leave the app unusable.
+**The pull fails.** The Surface cannot reach the account, so editing unlocks with a warning that it may be behind. It is not locked out of the app for lack of signal.
 
 **Nothing was superseded.** A behind Surface whose staged changes the account never contradicted unlocks after the pull and sees no notice; its changes sync normally.
 
@@ -44,13 +44,15 @@ The notice is the entry point, never a prompt: nothing waits on an answer, and n
 - AC-3: A Surface that was the last writer is never shown as behind.
 - AC-4: While a behind Surface pulls, editing synced data is unavailable and a spinner says what is happening.
 - AC-5: Editing unlocks when the pull succeeds.
-- AC-6: A Surface that takes the account source of truth discards every Staged change on that Surface and pulls fresh, in one action, with no typed confirmation.
-- AC-7: Taking the account source of truth never restores a **Last-synced copy** in place of the account's current data.
-- AC-8: Superseded Staged changes are counted and named in a notice once the pull lands; a Surface with none sees no notice.
-- AC-9: The notice opens a per-item review where each superseded item takes the account's value or keeps the Surface's; kept items sync with an Edit time later than the account's.
-- AC-10: No Staged change is discarded without Take or an explicit per-item choice.
-- AC-11: The Surface-local preferences (appearance, sound, resume note, panel state, calendar cache) are never locked, discarded, or counted.
-- AC-12: The UI uses "behind", "account source of truth", and "staged change"; never "stale", "out of date", "conflict", or "merge conflict".
+- AC-6: A pull that fails unlocks editing and says the Surface may be behind, instead of leaving the app locked.
+- AC-7: A Surface that takes the account source of truth discards every Staged change on that Surface and pulls fresh, in one action, with no typed confirmation.
+- AC-8: Taking the account source of truth never restores a **Last-synced copy** in place of the account's current data.
+- AC-9: Superseded Staged changes are counted and named in a notice once the pull lands; a Surface with none sees no notice.
+- AC-10: The notice opens a per-item review where each superseded item takes the account's value or keeps the Surface's; kept items sync with an Edit time later than the account's.
+- AC-11: No Staged change is discarded without Take or an explicit per-item choice.
+- AC-12: The Surface-local preferences (appearance, sound, resume note, panel state, calendar cache) are never locked, discarded, or counted.
+- AC-13: **Delete Changes** is gone; Take the account source of truth is the only discard action, and no typed confirmation remains.
+- AC-14: The UI uses "behind", "account source of truth", and "staged change"; never "stale", "out of date", "conflict", or "merge conflict".
 
 ## UI and Behavior Details
 
@@ -68,25 +70,27 @@ The notice is the entry point, never a prompt: nothing waits on an answer, and n
 - Choosing per field inside one record; a superseded item is kept or taken whole.
 - Notifications, emails, or tray reminders.
 - Changing what "behind" means for a Surface that has never synced: the first sync initializes, it does not take.
+- Keeping **Delete Changes** as a second discard action.
 
 ## Decisions
 
 - **One account marker, one Surface clock.** "Behind" is the account's last change being later than this Surface's last pull; the Surface's own push advances the pull, so being the last writer is never behind.
-- **The lock is for being behind only**, not for every Auto-sync. (See Open Questions for the exact boundary.)
+- **The lock is only for being behind.** Ordinary Auto-sync on a current Surface never locks, because being offline is not being behind — it cannot be known. A pull that fails unlocks with a "may be behind" warning rather than leaving the app unusable.
 - **The notice is the entry point, not a prompt.** Nothing blocks on the user's answer.
 - **Take from the account is safe, so it needs no typed confirmation.** The account is the copy the user can always return to; the dangerous direction was pushing the Surface's copy.
-- **The take action subsumes the old Delete Changes**, which restored a Last-synced copy that could itself be behind (see Open Questions).
+- **Delete Changes is removed, not hidden.** It restored a **Last-synced copy** that could itself be behind; Take the account source of truth is the only discard, so the two cannot be confused.
 
 ## Issues
 
-| Order | Issue | Depends on | Parallel / Sequential |
-| ----- | ----- | ---------- | --------------------- |
+| Order | Issue     | Depends on | Parallel / Sequential |
+| ----- | --------- | ---------- | --------------------- |
+| 1     | issue-295 | -          | -                     |
+| 2     | issue-296 | issue-295  | Sequential            |
 
 ## Dependency Check
 
-Depends on F-014 so that "superseded" means a per-item outcome rather than a whole document. Sits alongside F-015 with no dependency either way. No cycles. `workfiles.py check` passes.
+Depends on F-014 so that "superseded" means a per-item outcome rather than a whole document. Its own two issues are sequential: the marker, lock and notice first; take and the keep review second. Sits alongside F-015 with no dependency either way. No cycles. `workfiles.py check` passes.
 
 ## Open Questions
 
-- **Scope of the editing lock.** Recommended: lock only while a Surface that is behind is pulling, and never during ordinary Auto-sync on a current Surface. Open: whether a failed pull should unlock with a "may be behind" warning or keep the lock and retry.
-- **Fate of Delete Changes.** Recommended: remove it and fold it into Take the account source of truth, because its Last-synced restore is itself stale. Alternative: keep it behind its existing typed confirmation for the narrow "restore my baseline" case.
+- None
