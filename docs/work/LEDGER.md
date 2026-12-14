@@ -6,6 +6,7 @@ Recover a closed or dropped file: `git show <sha>:<path>` (the part after @).
 
 S-001 | Sync reliability | none | closed 2026-12-02 @c79fe8c:docs/work/segments/S-001-sync-reliability.md
 S-002 | Merged Week calendar | none | closed 2026-12-08 @d870b84:docs/work/segments/S-002-merged-week-calendar.md
+S-003 | A stale Surface cannot damage the account | none | open
 F-001 | Uploads that never stall or quietly lose edits | S-001 | closed 2026-12-02 @c79fe8c:docs/work/features/F-001-uploads-never-stall.md
 F-002 | A Pending item count you can trust | S-001 | closed 2026-12-02 @c79fe8c:docs/work/features/F-002-pending-count-you-can-trust.md
 F-003 | Lists save only what changed | S-001 | closed 2026-12-02 @c79fe8c:docs/work/features/F-003-lists-save-only-what-changed.md
@@ -19,3 +20,6 @@ F-010 | Week calendar agenda | S-002 | closed 2026-12-08 @d870b84:docs/work/feat
 F-011 | Day chips | S-002 | closed 2026-12-08 @d870b84:docs/work/features/F-011-day-chips.md
 F-012 | A calmer Today card that leads with the next task | none | closed 2026-12-13 @e24b9f5:docs/work/features/F-012-a-calmer-today-card.md
 F-013 | Hiding GitHub repositories | none | open
+F-014 | Project Manager changes merge per Task and Project | S-003 | open
+F-015 | One Task stays one Task | S-003 | open
+F-016 | A Surface that is behind takes the account source of truth | S-003 | open

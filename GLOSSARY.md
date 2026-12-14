@@ -364,6 +364,14 @@ _Avoid_: Pending change, unsynced item
 A sync the app starts on its own, as opposed to one started with the Sync data button.
 _Avoid_: Background sync, scheduled sync
 
+**Account source of truth**:
+The newest copy of every synced record across all **Surfaces**, held in the account. A Surface that has taken it holds what every Surface has written.
+_Avoid_: Server, cloud, remote, database
+
+**Behind**:
+Describes a **Surface** whose last pull is older than the **account source of truth**'s last change. A Surface that was the last writer is never behind.
+_Avoid_: Stale, out of date, unsynced
+
 **Last-synced copy**:
 The copy of each record as it stood after the last successful sync on this **Surface**. A record that differs from its last-synced copy holds a **Staged change**.
 _Avoid_: Baseline, snapshot

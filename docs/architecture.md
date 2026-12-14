@@ -73,9 +73,9 @@ Keep these Surface-local keys outside sync, `Settings`, and the staging store.
 
 - The upload function saves each record on its own. It reports two lists: rejected as older (no warning; field-merged on the next sync) and failed (named warning). Only accepted records advance the **Last-synced copy**. Checks that apply to the whole upload still fail the sync.
 - Record rows merge field by field, on top of the latest stored record: different fields both survive, and the same field goes to the later **Edit time**.
-- **Settings**, the **Timer** state and the **Project Manager** document stay whole-value last-write-wins: when another **Surface** saved a newer copy, the newer copy wins. A per-task **Project Manager** merge is a follow-up, not current behavior.
+- **Settings** and the **Timer** state stay whole-value last-write-wins: when another **Surface** saved a newer copy, the newer copy wins. Each **Project** and **Task** in the **Project Manager** document merges on its own **Edit time**, per [ADR 0005](adr/0005-project-manager-merges-per-task-and-project.md); the document is transport, not the unit of conflict.
 - Editing a record another **Surface** just deleted brings it back: the newer action wins.
-- After a cross-**Surface** **Task** edit, each **Surface** may briefly show one **Pending item** until its next sync, because its whole-value **Project Manager** title is re-derived after it adopts the other **Surface**'s newer document. This is accepted behavior and the e2e test asserts it; do not treat it as a defect.
+- After a cross-**Surface** **Task** edit, each **Surface** may briefly show one **Pending item** until its next sync, because its **Project Manager** title is re-derived after it adopts the other **Surface**'s newer value. This is accepted behavior and the e2e test asserts it; do not treat it as a defect.
 - No backward compatibility with older installed desktop apps is needed. Database functions may change signatures freely.
 
 ### List saves
