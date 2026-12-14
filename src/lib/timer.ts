@@ -224,6 +224,21 @@ export function formatPomodoroCount(value: number): string {
     return `${value.toFixed(1)}p`;
 }
 
+/** Whole Work periods as UI copy: 1 → "1 work period", 2.4 → "3 work periods". */
+export function formatWorkPeriodCount(value: number): string {
+    const whole = Number.isFinite(value) && value > EPSILON ? Math.ceil(value) : 0;
+    return `${whole} ${whole === 1 ? "work period" : "work periods"}`;
+}
+
+/** "2 of 5 work periods left", for rows that show remaining work against an estimate. */
+export function formatWorkPeriodProgress(remaining: number, estimate: number): string {
+    const left = Number.isFinite(remaining) && remaining > EPSILON
+        ? (Math.abs(remaining - Math.round(remaining)) < 0.05 ? `${Math.round(remaining)}` : remaining.toFixed(1))
+        : "0";
+    const total = Number.isFinite(estimate) && estimate > EPSILON ? Math.ceil(estimate) : 0;
+    return `${left} of ${total} ${total === 1 ? "work period" : "work periods"} left`;
+}
+
 export function formatDurationMinutes(totalMinutes: number): string {
     if (!Number.isFinite(totalMinutes) || totalMinutes <= 0) return "0m";
     const rounded = Math.max(1, Math.round(totalMinutes));

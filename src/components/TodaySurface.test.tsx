@@ -219,7 +219,7 @@ describe("Today to-do group", () => {
             const data = await renderSurface({ todos: [surfaceTodo({ dueDate: "2020-01-01" })], onSelectTask });
             expandSurface();
             const checkbox = await screen.findByRole("button", { name: "Complete Agenda to-do" });
-            expect(screen.getAllByRole("heading").map((heading) => heading.textContent)).toEqual(["Tasks", "To-dos", "Habits", "Pomodoros"]);
+            expect(screen.getAllByRole("heading").map((heading) => heading.textContent)).toEqual(["Next task", "Tasks", "To-dos", "Work periods"]);
             expect(checkbox).toHaveAttribute("aria-pressed", "false");
             expect(within(checkbox.closest("li")!).getByText("Overdue")).toBeInTheDocument();
             fireEvent.click(checkbox);
@@ -346,12 +346,12 @@ describe("Today to-do group", () => {
         expect(doneGroup.getByText("Agenda to-do")).toBeInTheDocument();
         const content = document.getElementById("today-surface-content")!;
         expect(Array.from(content.children).map((group) => group.querySelector("h3")?.textContent ?? group.querySelector("button")?.textContent))
-            .toEqual(["Tasks", "To-dos", "Done today (2)", "Habits", "Pomodoros"]);
+            .toEqual(["Tasks", "To-dos", "Done today (2)", "Work periods"]);
     });
 
-    it("sums task and to-do work in the header chip", async () => {
+    it("sums task and to-do work in the header", async () => {
         await renderSurface({ tasks: { task: pmTask({ id: "task", estimatePomos: 2, dueDate: todayKey() }) }, todos: [surfaceTodo()] });
-        expect(await screen.findByText("3p this week")).toBeInTheDocument();
+        expect(await screen.findByText("3 work periods left")).toBeInTheDocument();
     });
 
     it.each([new Error("Unable to save occurrence"), null])("surfaces completion failures as a card notice: %s", async error => {
@@ -427,15 +427,15 @@ describe("TodaySurface", () => {
             waiting: pmTask({ id: "waiting", title: "Waiting flexible", estimatePomos: 3, dueDate: todayKey(), waiting: { type: "agent", since: "2026-08-12T09:00:00Z" } }),
             person: pmTask({ id: "person", title: "Waiting due", estimatePomos: 1, dueDate: todayKey(), waiting: { type: "person", since: "2026-08-12T09:00:00Z" } }),
         } });
-        expect(await screen.findByText("6p this week")).toBeInTheDocument();
+        expect(await screen.findByText("6 work periods left")).toBeInTheDocument();
         expandSurface();
         const rows = screen.getAllByRole("listitem");
         expect(rows.map((row) => within(row).getByRole("button", { name: /^Select / }).getAttribute("aria-label")))
             .toEqual(["Select Waiting due", "Select Waiting flexible", "Select Due now"]);
         expect(within(rows[0]).getByRole("img", { name: "Waiting on person" })).toHaveAttribute("title", "Waiting on person");
         expect(within(rows[1]).getByRole("img", { name: "Waiting on agent" })).toBeInTheDocument();
-        expect(screen.getByText("3p left of 3p")).toBeInTheDocument();
-        expect(screen.getAllByRole("heading").map((heading) => heading.textContent)).toEqual(["Tasks", "To-dos", "Habits", "Pomodoros"]);
+        expect(screen.getByText("3 of 3 work periods left")).toBeInTheDocument();
+        expect(screen.getAllByRole("heading").map((heading) => heading.textContent)).toEqual(["Next task", "Tasks", "To-dos", "Work periods"]);
     });
 
     it("summarises the day while collapsed and reveals the groups when expanded", async () => {
@@ -457,28 +457,30 @@ describe("TodaySurface", () => {
 
         const toggle = await screen.findByRole("button", { name: /Today/ });
         expect(toggle).toHaveAttribute("aria-expanded", "false");
-        expect(await screen.findByText("4p this week")).toBeInTheDocument();
-        expect(await screen.findByText("1/1 habits")).toBeInTheDocument();
-        expect(screen.getByText("1p · 25m")).toBeInTheDocument();
-        expect(screen.queryByText("Ship the report")).not.toBeInTheDocument();
+        expect(within(toggle).getByText("4 work periods left")).toBeInTheDocument();
+        expect(screen.getByText("Next task")).toBeInTheDocument();
+        expect(screen.getByRole("button", { name: "Clear inbox" })).toBeInTheDocument();
+        expect(screen.getByText("1 work period left")).toBeInTheDocument();
+        expect(screen.getByText("1 work period · 25m focused")).toBeInTheDocument();
+        expect(screen.getByRole("button", { name: "Morning walk (daily), completed" })).toHaveAttribute("aria-pressed", "true");
+        expect(screen.queryByRole("button", { name: "Select Clear inbox" })).not.toBeInTheDocument();
         expect(document.getElementById("today-surface-content")).toBeNull();
 
         fireEvent.click(toggle);
 
         expect(toggle).toHaveAttribute("aria-expanded", "true");
-        const content = document.getElementById("today-surface-content");
-        expect(content).not.toBeNull();
+        expect(document.getElementById("today-surface-content")).not.toBeNull();
         expect(screen.getByRole("heading", { name: "Tasks" })).toBeInTheDocument();
-        expect(screen.getByRole("heading", { name: "Habits" })).toBeInTheDocument();
-        expect(screen.getByRole("heading", { name: "Pomodoros" })).toBeInTheDocument();
-        expect(screen.getByText("Ship the report")).toBeInTheDocument();
+        expect(screen.getByRole("heading", { name: "Work periods" })).toBeInTheDocument();
+        expect(screen.queryByRole("heading", { name: "Habits" })).not.toBeInTheDocument();
+        expect(screen.getByRole("button", { name: "Select Ship the report" })).toBeInTheDocument();
         expect(screen.getByText("Deep Work")).toBeInTheDocument();
-        expect(screen.getByText("3p left of 3p")).toBeInTheDocument();
-        expect(screen.getByText("Clear inbox")).toBeInTheDocument();
-        expect(screen.getByText("No project")).toBeInTheDocument();
-        expect(screen.getByRole("button", { name: "Morning walk (daily)" })).toHaveAttribute("aria-pressed", "true");
+        expect(screen.getByText("3 of 3 work periods left")).toBeInTheDocument();
+        expect(screen.getAllByText("Clear inbox").length).toBeGreaterThan(0);
+        expect(screen.getAllByText("No project").length).toBeGreaterThan(0);
+        expect(screen.getByRole("button", { name: "Morning walk (daily), completed" })).toHaveAttribute("aria-pressed", "true");
         expect(screen.getByText("Unassigned task")).toBeInTheDocument();
-        expect(screen.getAllByText("1p · 25m")).toHaveLength(2);
+        expect(screen.getAllByText("1 work period · 25m").length).toBeGreaterThan(0);
     });
 
     it("lists Saturday work and excludes weekday-project pomodoros from the summary", async () => {
@@ -496,16 +498,17 @@ describe("TodaySurface", () => {
                 },
             });
 
-            expect(await screen.findByText("2p this week")).toBeInTheDocument();
+            const toggle = await screen.findByRole("button", { name: /Today/ });
+            expect(within(toggle).getByText("2 work periods left")).toBeInTheDocument();
             expandSurface();
-            expect(screen.getByText("Saturday work")).toBeInTheDocument();
+            expect(screen.getAllByText("Saturday work").length).toBeGreaterThan(0);
             expect(screen.queryByText("Weekday work")).not.toBeInTheDocument();
         } finally {
             vi.useRealTimers();
         }
     });
 
-    it("marks the active task and reports remaining pomodoros against its estimate", async () => {
+    it("marks the active task and reports remaining work periods against its estimate", async () => {
         const active = appTask("app-active", "Active app task", { target_pomodoros: 2, completed_pomodoros: 0 });
         const startedAt = new Date(Date.now() - 12.5 * 60_000).toISOString();
         const endsAt = new Date(Date.now() + 12.5 * 60_000).toISOString();
@@ -523,7 +526,7 @@ describe("TodaySurface", () => {
         expandSurface();
         await waitFor(() => expect(screen.getByTestId("timer-task")).toHaveTextContent("app-active"));
         expect(await screen.findByText("Running")).toBeInTheDocument();
-        expect(screen.getByText("1.5p left of 2p")).toBeInTheDocument();
+        expect(screen.getByText("1.5 of 2 work periods left")).toBeInTheDocument();
     });
 
     it("checks and unchecks a habit through the habit context", async () => {
@@ -531,11 +534,13 @@ describe("TodaySurface", () => {
         const data = await renderSurface({ habits: [habit()] });
         expandSurface();
 
-        const habitButton = await screen.findByRole("button", { name: "Morning walk (daily)" });
+        const habitButton = await screen.findByTitle("Morning walk");
         expect(habitButton).toHaveAttribute("aria-pressed", "false");
+        expect(habitButton).toHaveAccessibleName("Morning walk (daily), not completed");
 
         await user.click(habitButton);
         await waitFor(() => expect(habitButton).toHaveAttribute("aria-pressed", "true"));
+        expect(habitButton).toHaveAccessibleName("Morning walk (daily), completed");
         await waitFor(async () => {
             const stored = await data.loadHabits();
             expect(stored.completions.map((completion) => completion.bucket)).toContain(todayKey());
@@ -569,7 +574,7 @@ describe("TodaySurface", () => {
         expect(onSelectTask).not.toHaveBeenCalled();
     });
 
-    it("shows a this-week badge and horizon chip for work due later this week", async () => {
+    it("shows a this-week badge for work due later this week", async () => {
         vi.useFakeTimers({ toFake: ["Date"] });
         vi.setSystemTime(new Date(2026, 7, 12, 10));
         try {
@@ -577,9 +582,11 @@ describe("TodaySurface", () => {
                 tasks: { "task-week": pmTask({ id: "task-week", title: "Friday work", estimatePomos: 2, dueDate: "2026-08-14" }) },
             });
 
-            expect(await screen.findByText("2p this week")).toBeInTheDocument();
+            const toggle = await screen.findByRole("button", { name: /Today/ });
+            expect(within(toggle).getByText("2 work periods left")).toBeInTheDocument();
+            expect(screen.getByText("This week")).toBeInTheDocument();
             expandSurface();
-            expect(await screen.findByText("This week")).toBeInTheDocument();
+            expect(screen.getAllByText("This week").length).toBeGreaterThan(0);
         } finally {
             vi.useRealTimers();
         }
@@ -660,21 +667,101 @@ describe("TodaySurface", () => {
             },
         });
 
-        expect(await screen.findByText("1p · 25m")).toBeInTheDocument();
-        expect(screen.queryByText("2p · 25m")).not.toBeInTheDocument();
+        expect(await screen.findByText("1 work period · 25m focused")).toBeInTheDocument();
+        expect(screen.queryByText("2 work periods · 25m focused")).not.toBeInTheDocument();
     });
 
     it("shows an empty state for each group", async () => {
         await renderSurface();
 
+        expect(await screen.findByText("Nothing left for today")).toBeInTheDocument();
+        expect(screen.queryByRole("button", { name: "Start focus" })).not.toBeInTheDocument();
+        expect(screen.getByText("No work periods yet today")).toBeInTheDocument();
+        expect(screen.queryByText("Habits")).not.toBeInTheDocument();
+
         expandSurface();
 
         expect(await screen.findByText("Nothing left for today!")).toBeInTheDocument();
-        expect(screen.getByText("No habits yet.")).toBeInTheDocument();
-        expect(screen.getByText("No pomodoros completed today.")).toBeInTheDocument();
-        expect(screen.getByText("No tasks")).toBeInTheDocument();
-        expect(screen.getByText("No habits")).toBeInTheDocument();
-        expect(screen.getByText("No pomodoros")).toBeInTheDocument();
+        expect(screen.getByText("No to-dos due.")).toBeInTheDocument();
+        expect(screen.getByText("No work periods completed today.")).toBeInTheDocument();
+    });
+});
+
+
+describe("Today card shell", () => {
+    it("leads with the date, the next task, and a Start focus action while collapsed", async () => {
+        const onSelectTask = vi.fn();
+        await renderSurface({
+            tasks: { "task-a": pmTask({ id: "task-a", title: "Ship the report", projectId: "project-1", estimatePomos: 2, dueDate: todayKey() }) },
+            projects: { "project-1": project({ workableDays: [new Date().getDay() as WorkableWeekday] }) },
+            onSelectTask,
+        });
+
+        const toggle = await screen.findByRole("button", { name: /Today/ });
+        expect(toggle).toHaveAttribute("aria-expanded", "false");
+        expect(within(toggle).getByText(new Date().toLocaleDateString(undefined, { weekday: "short", month: "short", day: "numeric" }))).toBeInTheDocument();
+        expect(within(toggle).getByText("2 work periods left")).toBeInTheDocument();
+
+        const title = screen.getByRole("button", { name: "Ship the report" });
+        expect(within(title.parentElement!).getByText("Deep Work")).toBeInTheDocument();
+        expect(within(title.parentElement!).getByText("2 work periods left")).toBeInTheDocument();
+        expect(screen.getByRole("button", { name: "Start focus" })).toBeInTheDocument();
+        expect(document.getElementById("today-surface-content")).toBeNull();
+
+        fireEvent.click(title);
+        expect(onSelectTask).toHaveBeenCalledWith("task-a");
+    });
+
+    it("drops the count and the action when nothing is due", async () => {
+        await renderSurface();
+
+        expect(await screen.findByText("Nothing left for today")).toBeInTheDocument();
+        expect(screen.queryByRole("button", { name: "Start focus" })).not.toBeInTheDocument();
+        expect(screen.queryByText(/work periods? left/)).not.toBeInTheDocument();
+        expect(screen.queryByText("Next task")).not.toBeInTheDocument();
+    });
+
+    it("offers a due To-do as the next task without a title button", async () => {
+        await renderSurface({ todos: [surfaceTodo({ estimate: 1 })] });
+
+        expect(await screen.findByText("Next task")).toBeInTheDocument();
+        expect(screen.getByText("Agenda to-do")).toBeInTheDocument();
+        expect(screen.getByText("To-do")).toBeInTheDocument();
+        expect(screen.queryByRole("button", { name: "Agenda to-do" })).not.toBeInTheDocument();
+        expect(screen.getAllByText("1 work period left").length).toBeGreaterThan(1);
+    });
+
+    it("starts focus from the card's action", async () => {
+        const linked = appTask("app-linked", "Linked app task");
+        await renderSurface({
+            tasks: { linked: pmTask({ id: "linked", title: "Linked task", appTaskId: linked.id, estimatePomos: 2, dueDate: todayKey() }) },
+            appState: { tasks: { [linked.id]: linked } },
+        });
+
+        fireEvent.click(await screen.findByRole("button", { name: "Start focus" }));
+        await waitFor(() => expect(screen.getByTestId("timer-task")).toHaveTextContent("app-linked"));
+    });
+
+    it("replaces the action while a Work period runs", async () => {
+        const running = appTask("running", "Running");
+        await renderSurface({
+            tasks: { running: pmTask({ id: "running", title: "Running task", appTaskId: running.id, estimatePomos: 2, dueDate: todayKey() }) },
+            appState: { tasks: { [running.id]: running }, active_task: running.id, timer: makeActiveTimer({ task_id: running.id }) },
+        });
+
+        expect(await screen.findByText("Focusing")).toBeInTheDocument();
+        expect(screen.queryByRole("button", { name: "Start focus" })).not.toBeInTheDocument();
+    });
+
+    it("replaces the action while a break runs", async () => {
+        const running = appTask("running", "Running");
+        await renderSurface({
+            tasks: { running: pmTask({ id: "running", title: "Running task", appTaskId: running.id, estimatePomos: 2, dueDate: todayKey() }) },
+            appState: { tasks: { [running.id]: running }, active_task: running.id, timer: makeActiveTimer({ task_id: running.id, kind: "ShortBreak" }) },
+        });
+
+        expect(await screen.findByText("On break")).toBeInTheDocument();
+        expect(screen.queryByRole("button", { name: "Start focus" })).not.toBeInTheDocument();
     });
 });
 
@@ -750,7 +837,7 @@ describe("Today deferred finalize", () => {
             appState: { tasks: { [linked.id]: linked } },
         });
         expandSurface();
-        await screen.findByText("1p left of 2p");
+        await screen.findByText("1 of 2 work periods left");
 
         await user.click(screen.getByRole("button", { name: "Complete Linked task" }));
 
@@ -810,7 +897,7 @@ describe("Today deferred finalize", () => {
         });
         const finalizeSpy = vi.spyOn(data, "finalizeTask").mockRejectedValueOnce(new Error("Task not found"));
         expandSurface();
-        await screen.findByText("1p left of 2p");
+        await screen.findByText("1 of 2 work periods left");
 
         await user.click(screen.getByRole("button", { name: "Complete Linked task" }));
 

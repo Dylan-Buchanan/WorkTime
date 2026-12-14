@@ -759,7 +759,9 @@ describe("TimerPanel projected finish", () => {
 
             fireEvent.click(screen.getByRole("button", { name: /^Today/, pressed: false }));
             expect(screen.getByText(message)).toBeInTheDocument();
-            expect(screen.getByText(futureTask ? "2p this week" : "No tasks")).toBeInTheDocument();
+            const toggle = within(screen.getByRole("region", { name: "Today" })).getByRole("button", { name: /Today/ });
+            if (futureTask) expect(within(toggle).getByText("2 work periods left")).toBeInTheDocument();
+            else expect(screen.getByText("Nothing left for today")).toBeInTheDocument();
             expect(screen.queryByText("Finish by")).not.toBeInTheDocument();
         } finally {
             vi.useRealTimers();
@@ -1065,7 +1067,8 @@ describe("TimerPanel today surface", () => {
         const projectionLabel = screen.getByText("Daily projected finish");
         const todayRegion = screen.getByRole("region", { name: "Today" });
         expect(projectionLabel.compareDocumentPosition(todayRegion) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-        expect(screen.getByText("1p this week")).toBeInTheDocument();
+        const toggle = within(todayRegion).getByRole("button", { name: /Today/ });
+        expect(within(toggle).getByText("1 work period left")).toBeInTheDocument();
     });
 
     it("selects a today task in the project manager and opens its details panel", async () => {
@@ -1073,9 +1076,10 @@ describe("TimerPanel today surface", () => {
             today: makePMTask({ id: "today", title: "Due today task", estimatePomos: 1, dueDate: toLocalDateKey(new Date()) }),
         });
 
-        await waitFor(() => expect(screen.getByText("1p this week")).toBeInTheDocument());
         const todayRegion = screen.getByRole("region", { name: "Today" });
-        fireEvent.click(within(todayRegion).getByRole("button", { name: /Today/ }));
+        const toggle = within(todayRegion).getByRole("button", { name: /Today/ });
+        await waitFor(() => expect(within(toggle).getByText("1 work period left")).toBeInTheDocument());
+        fireEvent.click(toggle);
         fireEvent.click(await screen.findByRole("button", { name: "Select Due today task" }));
 
         await waitFor(() => expect(screen.getByTestId("pm-selected-task")).toHaveTextContent("today"));
@@ -1101,7 +1105,7 @@ describe("TimerPanel today surface", () => {
         });
         render(wrap(data));
 
-        await waitFor(() => expect(screen.getByText("2p this week")).toBeInTheDocument());
+        await waitFor(() => expect(screen.getByText("2 work periods left")).toBeInTheDocument());
         const todayRegion = screen.getByRole("region", { name: "Today" });
         fireEvent.click(within(todayRegion).getByRole("button", { name: /Today/ }));
         fireEvent.click(await screen.findByRole("button", { name: "Select Due today task" }));

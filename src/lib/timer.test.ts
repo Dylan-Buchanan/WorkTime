@@ -9,6 +9,8 @@ import {
     formatDurationMinutes,
     formatMs,
     formatPomodoroCount,
+    formatWorkPeriodCount,
+    formatWorkPeriodProgress,
     parseDueDateKey,
     getLocalWeekWindow,
     toLocalDateKey,
@@ -109,6 +111,37 @@ describe("formatPomodoroCount", () => {
     });
     it("shows one decimal for fractions", () => {
         expect(formatPomodoroCount(2.5)).toBe("2.5p");
+    });
+});
+
+describe("formatWorkPeriodCount", () => {
+    it("handles zero and non-finite", () => {
+        expect(formatWorkPeriodCount(0)).toBe("0 work periods");
+        expect(formatWorkPeriodCount(EPSILON)).toBe("0 work periods");
+        expect(formatWorkPeriodCount(Number.NaN)).toBe("0 work periods");
+    });
+    it("uses the singular for one period", () => {
+        expect(formatWorkPeriodCount(1)).toBe("1 work period");
+    });
+    it("rounds whole numbers and rounds fractions up", () => {
+        expect(formatWorkPeriodCount(3)).toBe("3 work periods");
+        expect(formatWorkPeriodCount(2.4)).toBe("3 work periods");
+        expect(formatWorkPeriodCount(1.5)).toBe("2 work periods");
+    });
+});
+
+describe("formatWorkPeriodProgress", () => {
+    it("formats remaining work against the estimate", () => {
+        expect(formatWorkPeriodProgress(2, 5)).toBe("2 of 5 work periods left");
+        expect(formatWorkPeriodProgress(1, 1)).toBe("1 of 1 work period left");
+    });
+    it("shows a decimal for fractional remaining work", () => {
+        expect(formatWorkPeriodProgress(1.5, 2)).toBe("1.5 of 2 work periods left");
+        expect(formatWorkPeriodProgress(2.4, 5)).toBe("2.4 of 5 work periods left");
+    });
+    it("handles zero and non-finite values", () => {
+        expect(formatWorkPeriodProgress(0, 0)).toBe("0 of 0 work periods left");
+        expect(formatWorkPeriodProgress(Number.NaN, Number.NaN)).toBe("0 of 0 work periods left");
     });
 });
 

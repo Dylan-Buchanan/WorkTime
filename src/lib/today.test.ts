@@ -19,6 +19,7 @@ import {
     buildTodayTasks,
     buildTodayTodos,
     getTodayDueScope,
+    selectNextTask,
     taskCompletedAt,
 } from "./today";
 
@@ -719,6 +720,55 @@ describe("buildTodayOverview", () => {
         expect(overview.remainingPomodoros).toBe(2);
         expect(overview.habitsCompleted).toBe(1);
         expect(overview.pomodoros.count).toBe(1);
+    });
+});
+
+
+describe("selectNextTask", () => {
+    const dueTasks = (pmTasks: PMTask[]) =>
+        buildTodayTasks({ reference: REFERENCE, pmTasks, backendTasks: {}, projects: {} }).tasks;
+    const dueTodos = (todos: Todo[]) =>
+        buildTodayTodos({ todos, backendTasks: {}, reference: REFERENCE }).todos;
+
+    it("picks the first due Task ahead of any To-do", () => {
+        const tasks = dueTasks([
+            pmTask({ id: "alpha", title: "Alpha", dueDate: "2026-08-12", estimatePomos: 2 }),
+            pmTask({ id: "beta", title: "Beta", dueDate: "2026-08-12", estimatePomos: 2 }),
+        ]);
+        const next = selectNextTask({ tasks, todos: dueTodos([agendaTodo()]) });
+        expect(next).toEqual({ kind: "task", task: tasks[0] });
+        expect(next?.kind === "task" && next.task.id).toBe("alpha");
+    });
+
+    it("skips a Waiting Task even though the list pins it first", () => {
+        const tasks = dueTasks([
+            pmTask({ id: "waiting", title: "Alpha", dueDate: "2026-08-12", estimatePomos: 2, waiting: { type: "agent", since: "2026-08-12T09:00:00Z" } }),
+            pmTask({ id: "free", title: "Beta", dueDate: "2026-08-12", estimatePomos: 2 }),
+        ]);
+        expect(tasks[0].id).toBe("waiting");
+        const next = selectNextTask({ tasks, todos: [] });
+        expect(next?.kind === "task" && next.task.id).toBe("free");
+    });
+
+    it("falls back to the first due To-do when no Task is due", () => {
+        const todos = dueTodos([
+            agendaTodo({ id: "first", position: 0 }),
+            agendaTodo({ id: "second", position: 1 }),
+        ]);
+        const next = selectNextTask({ tasks: [], todos });
+        expect(next?.kind === "todo" && next.todo.id).toBe("first");
+    });
+
+    it("returns null when nothing is due and leaves its inputs untouched", () => {
+        expect(selectNextTask({ tasks: [], todos: [] })).toBeNull();
+
+        const tasks = dueTasks([pmTask({ id: "alpha", title: "Alpha", dueDate: "2026-08-12", estimatePomos: 2 })]);
+        const todos = dueTodos([agendaTodo()]);
+        const taskIds = tasks.map((task) => task.id);
+        const todoIds = todos.map((todo) => todo.id);
+        selectNextTask({ tasks, todos });
+        expect(tasks.map((task) => task.id)).toEqual(taskIds);
+        expect(todos.map((todo) => todo.id)).toEqual(todoIds);
     });
 });
 

@@ -345,6 +345,24 @@ export interface BuildTodayOverviewInput extends BuildTodayTasksInput {
     logs: readonly PomodoroLogEntry[];
 }
 
+export type TodayNextEntry =
+    | { kind: "task"; task: TodayTaskEntry }
+    | { kind: "todo"; todo: TodayTodoEntry };
+
+/**
+ * The one item Today offers to start now: the first due Task that is not
+ * Waiting, else the first due To-do Occurrence, else null.
+ */
+export function selectNextTask(input: {
+    tasks: readonly TodayTaskEntry[];
+    todos: readonly TodayTodoEntry[];
+}): TodayNextEntry | null {
+    const task = input.tasks.find((entry) => entry.waiting === null);
+    if (task) return { kind: "task", task };
+    const todo = input.todos[0];
+    return todo ? { kind: "todo", todo } : null;
+}
+
 /** One call that assembles everything the today surface renders. */
 export function buildTodayOverview(input: BuildTodayOverviewInput): TodayOverview {
     const taskList = buildTodayTasks(input);

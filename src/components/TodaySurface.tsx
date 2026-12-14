@@ -1,17 +1,19 @@
 import React, { useState } from "react";
-import { CalendarDays, Check, ChevronDown, ChevronRight, Play } from "lucide-react";
+import { Check, ChevronDown, ChevronRight, Play } from "lucide-react";
 import { useAppState } from "../state/AppStateContext";
 import { usePM } from "../state/ProjectManagerContext";
 import { useHabits } from "../state/HabitContext";
 import { useOptionalTodos } from "../state/TodoContext";
 import {
+    EPSILON,
     formatDurationMinutes,
-    formatPomodoroCount,
+    formatWorkPeriodCount,
+    formatWorkPeriodProgress,
     computeActiveFractionComplete,
 } from "../lib/timer";
 import {
     buildTodayOverview,
-    type TodayHabitEntry,
+    selectNextTask,
     type TodayTaskEntry,
     type TodayTodoEntry,
 } from "../lib/today";
@@ -74,7 +76,7 @@ const TaskRow: React.FC<{
                     <span className={task.projectName ? "truncate" : "text-amber-300/90"}>{task.projectName ?? "No project"}</span>
                 </span>
                 <span aria-hidden>·</span>
-                <span>{formatPomodoroCount(task.remainingPomodoros)} left of {formatPomodoroCount(task.estimatePomos)}</span>
+                <span>{formatWorkPeriodProgress(task.remainingPomodoros, task.estimatePomos)}</span>
             </span>
         </button>
         <button
@@ -114,7 +116,7 @@ const TodoRow: React.FC<{
                 {todo.bucket === "thisWeek" && <span className="rounded-full bg-sky-500/10 px-1.5 py-0.5 text-[9px] text-sky-300">This week</span>}
             </span>
             <span className="mt-1 block text-[10px] text-neutral-500">
-                {formatPomodoroCount(todo.remainingPomodoros)} left of {formatPomodoroCount(todo.estimatePomos)}
+                {formatWorkPeriodProgress(todo.remainingPomodoros, todo.estimatePomos)}
             </span>
         </div>
         <button
@@ -126,32 +128,6 @@ const TodoRow: React.FC<{
         >
             <Play size={10} aria-hidden />
             {starting ? "Starting…" : "Focus"}
-        </button>
-    </li>
-);
-
-const HabitRow: React.FC<{ habit: TodayHabitEntry; onToggle: (habit: TodayHabitEntry) => void }> = ({ habit, onToggle }) => (
-    <li>
-        <button
-            type="button"
-            aria-pressed={habit.completed}
-            aria-label={`${habit.name} (${habit.frequency})`}
-            onClick={() => onToggle(habit)}
-            className={`flex w-full items-center gap-2 rounded-lg border p-2 text-left transition-colors focus:outline-none focus-visible:ring-1 focus-visible:ring-emerald-400/60 ${
-                habit.completed ? "border-neutral-700 bg-neutral-900/80" : "border-neutral-800 bg-neutral-900/40 hover:border-neutral-700"
-            }`}
-        >
-            <span
-                className={`grid h-5 w-5 shrink-0 place-items-center rounded border ${habit.completed ? "border-transparent text-white" : "border-neutral-600 text-transparent"}`}
-                style={habit.completed ? { backgroundColor: habit.color } : undefined}
-                aria-hidden
-            >
-                <Check size={12} />
-            </span>
-            <span className={`min-w-0 flex-1 truncate text-[11px] ${habit.completed ? "text-neutral-300 line-through" : "text-neutral-100"}`} style={habit.completed ? undefined : { color: habit.color }}>
-                {habit.name}
-            </span>
-            <span className="shrink-0 rounded bg-neutral-800 px-1.5 py-0.5 text-[9px] capitalize text-neutral-400">{habit.frequency}</span>
         </button>
     </li>
 );
@@ -191,7 +167,7 @@ export const TodaySurface: React.FC<TodaySurfaceProps> = ({ onSelectTask }) => {
         play("pressSide");
     };
 
-    const handleToggleHabit = (habit: TodayHabitEntry) => {
+    const handleToggleHabit = (habit: (typeof overview.habits)[number]) => {
         play("pressSide");
         if (habit.completed) habitContext.uncheckCompletion(habit.id, habit.bucket);
         else habitContext.checkCompletion(habit.id, habit.bucket);
@@ -254,7 +230,7 @@ export const TodaySurface: React.FC<TodaySurfaceProps> = ({ onSelectTask }) => {
         } finally { setStartingTodoId(null); }
     };
 
-    const { tasks, todos, done, remainingPomodoros, todosRemainingPomodoros, habits, habitsCompleted, pomodoros } = overview;
+    const { tasks, todos, done, remainingPomodoros, todosRemainingPomodoros, habits, pomodoros } = overview;
     // Done is newest first; only that occurrence receives a deferred hint.
     const latestTodoDone = new Map<string, string>();
     for (const entry of done) {
@@ -265,48 +241,121 @@ export const TodaySurface: React.FC<TodaySurfaceProps> = ({ onSelectTask }) => {
         return latestTodoDone.get(id) === key && !!linked && pendingFinalizeTaskIds.includes(linked);
     };
 
+    const nextEntry = selectNextTask({ tasks, todos });
+    const remainingTotal = remainingPomodoros + todosRemainingPomodoros;
+    const todayLabel = new Date().toLocaleDateString(undefined, { weekday: "short", month: "short", day: "numeric" });
+    const occupation = workStartOccupation(timer);
+    const startingNext = nextEntry?.kind === "task"
+        ? startingTaskId === nextEntry.task.id
+        : nextEntry?.kind === "todo"
+            ? startingTodoId === nextEntry.todo.id
+            : false;
+    const handleStartNext = () => {
+        if (!nextEntry) return;
+        if (nextEntry.kind === "task") void handleStartFocus(nextEntry.task);
+        else void handleStartTodoFocus(nextEntry.todo);
+    };
+
     return (
-        <section className="relative w-full overflow-hidden rounded-xl border border-emerald-400/20 bg-neutral-900/75 text-left shadow-lg shadow-black/10" aria-label="Today">
-            <div className="pointer-events-none absolute -right-8 -top-10 h-28 w-28 rounded-full bg-emerald-500/10 blur-3xl" />
+        <section className="relative w-full overflow-hidden rounded-xl border border-neutral-800 bg-neutral-900 text-left shadow-lg shadow-black/10" aria-label="Today">
             <button
                 type="button"
                 onClick={toggleExpanded}
                 aria-expanded={expanded}
                 aria-controls={CONTENT_ID}
-                className="relative flex w-full items-start gap-2.5 p-3 text-left transition-colors hover:bg-neutral-500/[0.05] focus:outline-none focus-visible:ring-1 focus-visible:ring-emerald-400/60"
+                className="flex w-full items-start gap-3 p-4 text-left transition-colors hover:bg-neutral-500/[0.05] focus:outline-none focus-visible:ring-1 focus-visible:ring-emerald-400/60"
             >
+                <span className="min-w-0 flex-1">
+                    <span className="block text-[10px] font-semibold uppercase tracking-[0.16em] text-emerald-300">Today</span>
+                    <span className="mt-1 block text-[11px] text-neutral-400">{todayLabel}</span>
+                </span>
+                {remainingTotal > EPSILON && (
+                    <span className="shrink-0 pt-0.5 text-[10px] text-neutral-400">{formatWorkPeriodCount(remainingTotal)} left</span>
+                )}
                 <span className="mt-0.5 shrink-0 text-neutral-500" aria-hidden>
                     {expanded ? <ChevronDown size={15} /> : <ChevronRight size={15} />}
                 </span>
-                <span className="grid h-8 w-8 shrink-0 place-items-center rounded-lg bg-emerald-400/10 text-emerald-300 ring-1 ring-emerald-400/20">
-                    <CalendarDays size={15} aria-hidden />
-                </span>
-                <span className="min-w-0 flex-1">
-                    <span className="block text-[10px] font-semibold uppercase tracking-[0.16em] text-emerald-300">Today</span>
-                    <span className="mt-1 flex flex-wrap gap-1.5 text-[10px] text-neutral-400">
-                        <span className="rounded-full border border-neutral-500/15 bg-neutral-500/[0.08] px-2 py-0.5">
-                            {tasks.length === 0 && todos.length === 0 ? "No tasks" : `${formatPomodoroCount(remainingPomodoros + todosRemainingPomodoros)} this week`}
-                        </span>
-                        <span className="rounded-full border border-neutral-500/15 bg-neutral-500/[0.08] px-2 py-0.5">
-                            {habits.length === 0 ? "No habits" : `${habitsCompleted}/${habits.length} habits`}
-                        </span>
-                        <span className="rounded-full border border-neutral-500/15 bg-neutral-500/[0.08] px-2 py-0.5">
-                            {pomodoros.count === 0 ? "No pomodoros" : `${formatPomodoroCount(pomodoros.count)} · ${formatDurationMinutes(pomodoros.minutes)}`}
-                        </span>
-                    </span>
-                </span>
             </button>
 
-            {expanded && (
-                <div id={CONTENT_ID} className="app-scrollbar relative max-h-[min(65vh,32rem)] overflow-y-auto border-t border-neutral-500/15 px-3 pb-3">
-                    {notice && (
-                        <p role="status" className="mt-3 rounded-md bg-amber-400/5 px-2.5 py-1.5 text-[10px] text-amber-300/90 ring-1 ring-inset ring-amber-400/10">
-                            {notice}
-                        </p>
-                    )}
+            {notice && (
+                <p role="status" className="mx-4 mb-3 rounded-md bg-amber-400/5 px-2.5 py-1.5 text-[10px] text-amber-300/90 ring-1 ring-inset ring-amber-400/10">
+                    {notice}
+                </p>
+            )}
 
+            <div className="px-4">
+                {nextEntry ? (
+                    <>
+                        <h3 className="text-[10px] font-semibold uppercase tracking-[0.14em] text-neutral-400">Next task</h3>
+                        <div className="mt-2">
+                            {nextEntry.kind === "task" ? (
+                                <button
+                                    type="button"
+                                    onClick={() => onSelectTask(nextEntry.task.id)}
+                                    title="Open task details"
+                                    className="block max-w-full truncate rounded text-left text-lg font-semibold text-neutral-50 transition-colors hover:text-emerald-200 focus:outline-none focus-visible:ring-1 focus-visible:ring-emerald-400/60"
+                                >
+                                    {nextEntry.task.title}
+                                </button>
+                            ) : (
+                                <span className="block max-w-full truncate text-lg font-semibold text-neutral-50">{nextEntry.todo.title}</span>
+                            )}
+                            <div className="mt-1.5 flex flex-wrap items-center gap-x-1.5 gap-y-1 text-[11px] text-neutral-400">
+                                {nextEntry.kind === "task" ? (
+                                    <>
+                                        <span
+                                            className={`h-1.5 w-1.5 shrink-0 rounded-full ${nextEntry.task.projectColor ? "" : "bg-neutral-600"}`}
+                                            style={nextEntry.task.projectColor ? { background: nextEntry.task.projectColor } : undefined}
+                                            aria-hidden
+                                        />
+                                        <span className="min-w-0 truncate">{nextEntry.task.projectName ?? "No project"}</span>
+                                    </>
+                                ) : (
+                                    <>
+                                        <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-neutral-600" aria-hidden />
+                                        <span>To-do</span>
+                                    </>
+                                )}
+                                <span aria-hidden>·</span>
+                                <span>{formatWorkPeriodCount(nextEntry.kind === "task" ? nextEntry.task.remainingPomodoros : nextEntry.todo.remainingPomodoros)} left</span>
+                                {(nextEntry.kind === "task" ? nextEntry.task.bucket : nextEntry.todo.bucket) === "overdue" && (
+                                    <span className="rounded-full bg-amber-500/10 px-1.5 py-0.5 text-[9px] text-amber-300">Overdue</span>
+                                )}
+                                {(nextEntry.kind === "task" ? nextEntry.task.bucket : nextEntry.todo.bucket) === "thisWeek" && (
+                                    <span className="rounded-full bg-sky-500/10 px-1.5 py-0.5 text-[9px] text-sky-300">This week</span>
+                                )}
+                            </div>
+                        </div>
+                    </>
+                ) : (
+                    <p className="pb-4 text-lg font-semibold text-neutral-100">Nothing left for today</p>
+                )}
+            </div>
+
+            {nextEntry && (
+                <div className="px-4 pt-4 pb-4">
+                    {occupation === "join" ? (
+                        <p className="flex w-full items-center justify-center gap-2 rounded-lg bg-neutral-800 px-4 py-3 text-sm font-semibold text-neutral-400">Focusing</p>
+                    ) : occupation === "blocked" ? (
+                        <p className="flex w-full items-center justify-center gap-2 rounded-lg bg-neutral-800 px-4 py-3 text-sm font-semibold text-neutral-400">On break</p>
+                    ) : (
+                        <button
+                            type="button"
+                            onClick={handleStartNext}
+                            disabled={startingNext}
+                            className="inline-flex w-full items-center justify-center gap-2 rounded-lg bg-emerald-600 px-4 py-3 text-sm font-semibold text-white transition-colors hover:bg-emerald-500 focus:outline-none focus-visible:ring-2 focus-visible:ring-emerald-300 disabled:cursor-wait disabled:opacity-60"
+                        >
+                            <Play size={16} aria-hidden />
+                            {startingNext ? "Starting…" : "Start focus"}
+                        </button>
+                    )}
+                </div>
+            )}
+
+            {expanded && (
+                <div id={CONTENT_ID} className="app-scrollbar relative max-h-[min(65vh,32rem)] overflow-y-auto border-t border-neutral-800 px-4 pb-3">
                     <div className="mt-3 space-y-2">
-                        <GroupHeading count={tasks.length > 0 ? `${formatPomodoroCount(remainingPomodoros)} left` : undefined}>Tasks</GroupHeading>
+                        <GroupHeading count={tasks.length > 0 ? `${formatWorkPeriodCount(remainingPomodoros)} left` : undefined}>Tasks</GroupHeading>
                         {tasks.length === 0 ? (
                             <EmptyGroup>Nothing left for today!</EmptyGroup>
                         ) : (
@@ -326,7 +375,7 @@ export const TodaySurface: React.FC<TodaySurfaceProps> = ({ onSelectTask }) => {
                     </div>
 
                     <div className="mt-4 space-y-2">
-                        <GroupHeading count={todos.length > 0 ? `${formatPomodoroCount(todosRemainingPomodoros)} left` : undefined}>To-dos</GroupHeading>
+                        <GroupHeading count={todos.length > 0 ? `${formatWorkPeriodCount(todosRemainingPomodoros)} left` : undefined}>To-dos</GroupHeading>
                         {todos.length === 0 ? (
                             <EmptyGroup>No to-dos due.</EmptyGroup>
                         ) : (
@@ -375,22 +424,9 @@ export const TodaySurface: React.FC<TodaySurfaceProps> = ({ onSelectTask }) => {
                     )}
 
                     <div className="mt-4 space-y-2">
-                        <GroupHeading count={habits.length > 0 ? `${habitsCompleted}/${habits.length} done` : undefined}>Habits</GroupHeading>
-                        {habits.length === 0 ? (
-                            <EmptyGroup>No habits yet.</EmptyGroup>
-                        ) : (
-                            <ul className="space-y-1.5">
-                                {habits.map((habit) => (
-                                    <HabitRow key={habit.id} habit={habit} onToggle={handleToggleHabit} />
-                                ))}
-                            </ul>
-                        )}
-                    </div>
-
-                    <div className="mt-4 space-y-2">
-                        <GroupHeading count={pomodoros.count > 0 ? `${formatPomodoroCount(pomodoros.count)} · ${formatDurationMinutes(pomodoros.minutes)}` : undefined}>Pomodoros</GroupHeading>
+                        <GroupHeading count={pomodoros.count > 0 ? `${formatWorkPeriodCount(pomodoros.count)} · ${formatDurationMinutes(pomodoros.minutes)}` : undefined}>Work periods</GroupHeading>
                         {pomodoros.count === 0 ? (
-                            <EmptyGroup>No pomodoros completed today.</EmptyGroup>
+                            <EmptyGroup>No work periods completed today.</EmptyGroup>
                         ) : (
                             <ul className="space-y-1">
                                 {pomodoros.sessions.map((session) => (
@@ -407,6 +443,33 @@ export const TodaySurface: React.FC<TodaySurfaceProps> = ({ onSelectTask }) => {
                     </div>
                 </div>
             )}
+
+            <div className="flex flex-wrap items-center justify-between gap-3 border-t border-neutral-800 px-4 py-3">
+                <span className="text-[11px] text-neutral-400">
+                    {pomodoros.count === 0
+                        ? "No work periods yet today"
+                        : `${formatWorkPeriodCount(pomodoros.count)} · ${formatDurationMinutes(pomodoros.minutes)} focused`}
+                </span>
+                {habits.length > 0 && (
+                    <span className="flex flex-wrap items-center justify-end gap-2">
+                        <span className="text-[10px] text-neutral-500">Habits</span>
+                        {habits.map((habit) => (
+                            <button
+                                key={habit.id}
+                                type="button"
+                                aria-pressed={habit.completed}
+                                aria-label={`${habit.name} (${habit.frequency})${habit.completed ? ", completed" : ", not completed"}`}
+                                title={habit.name}
+                                onClick={() => handleToggleHabit(habit)}
+                                className={`grid h-6 w-6 place-items-center rounded-full border-2 transition-colors focus:outline-none focus-visible:ring-1 focus-visible:ring-emerald-400/60 ${habit.completed ? "border-transparent text-white" : "bg-transparent text-transparent"}`}
+                                style={habit.completed ? { backgroundColor: habit.color } : { borderColor: habit.color }}
+                            >
+                                <Check size={12} aria-hidden />
+                            </button>
+                        ))}
+                    </span>
+                )}
+            </div>
         </section>
     );
 };
