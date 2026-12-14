@@ -17,4 +17,4 @@ F-008 | Schedule item durations | S-002 | closed 2026-12-08 @d870b84:docs/work/f
 F-009 | Week placement engine | S-002 | closed 2026-12-08 @d870b84:docs/work/features/F-009-week-placement-engine.md
 F-010 | Week calendar agenda | S-002 | closed 2026-12-08 @d870b84:docs/work/features/F-010-week-calendar-agenda.md
 F-011 | Day chips | S-002 | closed 2026-12-08 @d870b84:docs/work/features/F-011-day-chips.md
-F-012 | A calmer Today card that leads with the next task | none | open
+F-012 | A calmer Today card that leads with the next task | none | closed 2026-12-13 @e24b9f5:docs/work/features/F-012-a-calmer-today-card.md

@@ -126,6 +126,10 @@ _Avoid_: EOD, recap, summary
 A change to **Tasks** suggested by the agent that only takes effect once approved.
 _Avoid_: Suggestion, draft
 
+**Next task**:
+The **Task** the Today card offers to start now: the first due **Task** in Today's order that isn't **Waiting**, or failing that the first due **To-do** **Occurrence**. It presents Today's order rather than ranking it; **What's next** and **Top pick** stay separate.
+_Avoid_: Next up, up next
+
 **What's next**:
 The ranked suggestion of which **Task** to work on now.
 _Avoid_: Recommendations, queue
