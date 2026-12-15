@@ -6,7 +6,7 @@ Issue-291 stores Project Manager Projects and Tasks as their own records and mer
 
 **Issues Required**: #292
 
-**Feature**: F-014 · **Executor**: gpt-6.3-astra (medium) · **Covers**: AC-1, AC-2, AC-3, AC-4, AC-5, AC-6, AC-7, AC-8, AC-9, AC-11, AC-13
+**Feature**: F-014 · **Executor**: codex/gpt-6.3-astra · **Covers**: AC-1, AC-2, AC-3, AC-4, AC-5, AC-6, AC-7, AC-8, AC-9, AC-11, AC-13
 
 ## Requirements to Complete the Issue
 

@@ -6,7 +6,7 @@ A **Task** exists twice: a timer Task the engine times, and a **Project Manager*
 
 **Issues Required**: #292, #293
 
-**Feature**: F-015 · **Executor**: deepseek-v4.1 · **Covers**: AC-1, AC-2, AC-3, AC-4, AC-5, AC-10
+**Feature**: F-015 · **Executor**: opencode-go/deepseek-v4.1-flash · **Covers**: AC-1, AC-2, AC-3, AC-4, AC-5, AC-10
 
 ## Requirements to Complete the Issue
 

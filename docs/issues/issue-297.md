@@ -6,7 +6,7 @@ The notice from issue-295 says how many **Staged changes** the account has super
 
 **Issues Required**: #292, #293, #296
 
-**Feature**: F-016 · **Executor**: deepseek-v4.1 · **Covers**: AC-7, AC-8, AC-9, AC-10, AC-11, AC-13, AC-14
+**Feature**: F-016 · **Executor**: opencode-go/deepseek-v4.1-flash · **Covers**: AC-7, AC-8, AC-9, AC-10, AC-11, AC-13, AC-14
 
 ## Requirements to Complete the Issue
 
