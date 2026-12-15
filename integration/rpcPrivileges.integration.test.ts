@@ -81,6 +81,7 @@ describe("security-definer RPC privileges", () => {
             p_pm_project_tombstones: null,
             p_pm_task_tombstones: null,
             p_pm_meta: null,
+            p_pm_meta_updated_at: null,
             p_goal_tracker_upserts: null,
             p_goal_tracker_tombstones: null,
             p_goal_upserts: null,

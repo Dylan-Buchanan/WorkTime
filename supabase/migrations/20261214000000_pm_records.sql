@@ -61,9 +61,13 @@ begin
         raise exception 'Incomplete migration of pm_tasks';
     end if;
 
+    -- Preserve each account's pre-migration Edit time: the touch trigger would
+    -- otherwise stamp now() on an UPDATE that leaves updated_at unchanged.
+    alter table public.pm_state disable trigger pm_state_touch_updated_at;
     update public.pm_state
     set data = jsonb_build_object('meta', coalesce(data -> 'meta', '{}'::jsonb))
     where data is distinct from jsonb_build_object('meta', coalesce(data -> 'meta', '{}'::jsonb));
+    alter table public.pm_state enable trigger pm_state_touch_updated_at;
 end $move$;
 
 drop function public.apply_staged_sync(jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,timestamptz,jsonb,timestamptz,boolean,jsonb,timestamptz,boolean,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb);
@@ -108,6 +112,7 @@ create or replace function private.apply_staged_sync(
     p_pm_project_tombstones jsonb,
     p_pm_task_tombstones jsonb,
     p_pm_meta jsonb,
+    p_pm_meta_updated_at timestamptz,
     p_full_wipe boolean,
     p_goal_tracker_upserts jsonb,
     p_goal_tracker_tombstones jsonb,
@@ -451,14 +456,23 @@ begin
 
     -- Project Manager records survive a full wipe. Apply explicit deletions
     -- first so an edit must beat the deletion even within the same call.
+    -- A deletion identical to, or older than, the stored deletion is accepted
+    -- and leaves the later deletion in place without rewriting the row.
     for v_row in select * from jsonb_array_elements(coalesce(p_pm_project_tombstones, '[]')) loop
         begin
             insert into public.pm_projects as stored (owner_id, id, data, updated_at, deleted_at)
             values (v_owner, v_row ->> 'id', '{}', (v_row ->> 'deleted_at')::timestamptz, (v_row ->> 'deleted_at')::timestamptz)
             on conflict (owner_id, id) do update
-            set deleted_at = greatest(stored.deleted_at, excluded.deleted_at)
-            where stored.deleted_at is not null or stored.updated_at <= excluded.deleted_at;
-            if not found then
+            set deleted_at = excluded.deleted_at
+            where (stored.deleted_at is null and stored.updated_at <= excluded.deleted_at)
+               or (stored.deleted_at is not null and excluded.deleted_at > stored.deleted_at);
+            if not found and not exists (
+                select 1 from public.pm_projects s
+                where s.owner_id = v_owner
+                  and s.id = v_row ->> 'id'
+                  and s.deleted_at is not null
+                  and s.deleted_at >= (v_row ->> 'deleted_at')::timestamptz
+            ) then
                 v_rejected := v_rejected || private.staged_sync_entry('pm_project', v_row ->> 'id');
             end if;
         exception when others then
@@ -473,9 +487,16 @@ begin
             insert into public.pm_tasks as stored (owner_id, id, data, updated_at, deleted_at)
             values (v_owner, v_row ->> 'id', '{}', (v_row ->> 'deleted_at')::timestamptz, (v_row ->> 'deleted_at')::timestamptz)
             on conflict (owner_id, id) do update
-            set deleted_at = greatest(stored.deleted_at, excluded.deleted_at)
-            where stored.deleted_at is not null or stored.updated_at <= excluded.deleted_at;
-            if not found then
+            set deleted_at = excluded.deleted_at
+            where (stored.deleted_at is null and stored.updated_at <= excluded.deleted_at)
+               or (stored.deleted_at is not null and excluded.deleted_at > stored.deleted_at);
+            if not found and not exists (
+                select 1 from public.pm_tasks s
+                where s.owner_id = v_owner
+                  and s.id = v_row ->> 'id'
+                  and s.deleted_at is not null
+                  and s.deleted_at >= (v_row ->> 'deleted_at')::timestamptz
+            ) then
                 v_rejected := v_rejected || private.staged_sync_entry('pm_task', v_row ->> 'id');
             end if;
         exception when others then
@@ -485,6 +506,10 @@ begin
         end;
     end loop;
 
+    -- Upserts win only when strictly later than greatest(updated_at, deleted_at).
+    -- Replaying the identical data at the stored live Edit time is an accepted
+    -- no-op without rewriting the row; equal stamps with different data stay
+    -- rejected_older.
     for v_row in select * from jsonb_array_elements(coalesce(p_pm_project_upserts, '[]')) loop
         begin
             insert into public.pm_projects as stored (owner_id, id, data, updated_at)
@@ -492,7 +517,14 @@ begin
             on conflict (owner_id, id) do update
             set data = excluded.data, updated_at = excluded.updated_at, deleted_at = null
             where excluded.updated_at > greatest(stored.updated_at, coalesce(stored.deleted_at, '-infinity'));
-            if not found then
+            if not found and not exists (
+                select 1 from public.pm_projects s
+                where s.owner_id = v_owner
+                  and s.id = v_row ->> 'id'
+                  and s.deleted_at is null
+                  and s.updated_at = (v_row ->> 'updated_at')::timestamptz
+                  and s.data = v_row -> 'data'
+            ) then
                 v_rejected := v_rejected || private.staged_sync_entry('pm_project', v_row ->> 'id');
             end if;
         exception when others then
@@ -509,7 +541,14 @@ begin
             on conflict (owner_id, id) do update
             set data = excluded.data, updated_at = excluded.updated_at, deleted_at = null
             where excluded.updated_at > greatest(stored.updated_at, coalesce(stored.deleted_at, '-infinity'));
-            if not found then
+            if not found and not exists (
+                select 1 from public.pm_tasks s
+                where s.owner_id = v_owner
+                  and s.id = v_row ->> 'id'
+                  and s.deleted_at is null
+                  and s.updated_at = (v_row ->> 'updated_at')::timestamptz
+                  and s.data = v_row -> 'data'
+            ) then
                 v_rejected := v_rejected || private.staged_sync_entry('pm_task', v_row ->> 'id');
             end if;
         exception when others then
@@ -519,14 +558,24 @@ begin
         end;
     end loop;
 
+    -- pm_state holds only stamped meta. Write only when the sent Edit time is
+    -- strictly later than the stored row; an identical replay at an equal Edit
+    -- time is an accepted no-op without firing the touch trigger.
     if p_pm_meta is not null then
         begin
             insert into public.pm_state as stored (owner_id, data, updated_at)
-            values (v_owner, jsonb_build_object('meta', p_pm_meta), coalesce((p_pm_meta ->> 'initializedAt')::timestamptz, now()))
+            values (v_owner, jsonb_build_object('meta', p_pm_meta), p_pm_meta_updated_at)
             on conflict (owner_id) do update
             set data = excluded.data, updated_at = excluded.updated_at
-            where (p_pm_meta ->> 'initializedAt')::timestamptz >
-                  coalesce((stored.data #>> '{meta,initializedAt}')::timestamptz, '-infinity');
+            where excluded.updated_at > stored.updated_at;
+            if not found and not exists (
+                select 1 from public.pm_state s
+                where s.owner_id = v_owner
+                  and s.updated_at = p_pm_meta_updated_at
+                  and s.data = jsonb_build_object('meta', p_pm_meta)
+            ) then
+                v_rejected := v_rejected || private.staged_sync_entry('pm_state', v_owner::text);
+            end if;
         exception when others then
             if p_full_wipe then raise; end if;
             get stacked diagnostics v_constraint = constraint_name;
@@ -1015,6 +1064,7 @@ create function public.apply_staged_sync(
     p_pm_project_tombstones jsonb,
     p_pm_task_tombstones jsonb,
     p_pm_meta jsonb,
+    p_pm_meta_updated_at timestamptz,
     p_full_wipe boolean,
     p_goal_tracker_upserts jsonb,
     p_goal_tracker_tombstones jsonb,
@@ -1024,10 +1074,44 @@ create function public.apply_staged_sync(
     p_goal_check_in_tombstones jsonb,
     p_energy_upserts jsonb
 ) returns jsonb language sql security invoker set search_path = '' as $$
-    select private.apply_staged_sync(p_task_upserts,p_task_tombstones,p_log_upserts,p_log_tombstones,p_habit_upserts,p_habit_tombstones,p_habit_completion_upserts,p_habit_completion_tombstones,p_todo_upserts,p_todo_tombstones,p_todo_completion_upserts,p_todo_completion_tombstones,p_pet_activity_upserts,p_pet_activity_tombstones,p_pet_profile_upsert,p_pet_profile_tombstone,p_pet_schedule_upserts,p_pet_schedule_tombstones,p_pet_nap_upserts,p_pet_nap_tombstones,p_pet_weight_upserts,p_pet_weight_tombstones,p_pet_training_skill_upserts,p_pet_training_skill_tombstones,p_pet_fixation_upserts,p_pet_fixation_tombstones,p_pet_notable_event_upserts,p_pet_notable_event_tombstones,p_settings_data,p_settings_updated_at,p_timer_data,p_timer_updated_at,p_timer_new_generation,p_pm_project_upserts,p_pm_task_upserts,p_pm_project_tombstones,p_pm_task_tombstones,p_pm_meta,p_full_wipe,p_goal_tracker_upserts,p_goal_tracker_tombstones,p_goal_upserts,p_goal_tombstones,p_goal_check_in_upserts,p_goal_check_in_tombstones,p_energy_upserts)
+    select private.apply_staged_sync(p_task_upserts,p_task_tombstones,p_log_upserts,p_log_tombstones,p_habit_upserts,p_habit_tombstones,p_habit_completion_upserts,p_habit_completion_tombstones,p_todo_upserts,p_todo_tombstones,p_todo_completion_upserts,p_todo_completion_tombstones,p_pet_activity_upserts,p_pet_activity_tombstones,p_pet_profile_upsert,p_pet_profile_tombstone,p_pet_schedule_upserts,p_pet_schedule_tombstones,p_pet_nap_upserts,p_pet_nap_tombstones,p_pet_weight_upserts,p_pet_weight_tombstones,p_pet_training_skill_upserts,p_pet_training_skill_tombstones,p_pet_fixation_upserts,p_pet_fixation_tombstones,p_pet_notable_event_upserts,p_pet_notable_event_tombstones,p_settings_data,p_settings_updated_at,p_timer_data,p_timer_updated_at,p_timer_new_generation,p_pm_project_upserts,p_pm_task_upserts,p_pm_project_tombstones,p_pm_task_tombstones,p_pm_meta,p_pm_meta_updated_at,p_full_wipe,p_goal_tracker_upserts,p_goal_tracker_tombstones,p_goal_upserts,p_goal_tombstones,p_goal_check_in_upserts,p_goal_check_in_tombstones,p_energy_upserts)
 $$;
 
-revoke all on function private.apply_staged_sync(jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,timestamptz,jsonb,timestamptz,boolean,jsonb,jsonb,jsonb,jsonb,jsonb,boolean,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb) from public,anon;
-grant execute on function private.apply_staged_sync(jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,timestamptz,jsonb,timestamptz,boolean,jsonb,jsonb,jsonb,jsonb,jsonb,boolean,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb) to authenticated,service_role;
-revoke all on function public.apply_staged_sync(jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,timestamptz,jsonb,timestamptz,boolean,jsonb,jsonb,jsonb,jsonb,jsonb,boolean,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb) from public,anon;
-grant execute on function public.apply_staged_sync(jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,timestamptz,jsonb,timestamptz,boolean,jsonb,jsonb,jsonb,jsonb,jsonb,boolean,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb) to authenticated,service_role;
+revoke all on function private.apply_staged_sync(jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,timestamptz,jsonb,timestamptz,boolean,jsonb,jsonb,jsonb,jsonb,jsonb,timestamptz,boolean,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb) from public,anon;
+grant execute on function private.apply_staged_sync(jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,timestamptz,jsonb,timestamptz,boolean,jsonb,jsonb,jsonb,jsonb,jsonb,timestamptz,boolean,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb) to authenticated,service_role;
+revoke all on function public.apply_staged_sync(jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,timestamptz,jsonb,timestamptz,boolean,jsonb,jsonb,jsonb,jsonb,jsonb,timestamptz,boolean,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb) from public,anon;
+grant execute on function public.apply_staged_sync(jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,timestamptz,jsonb,timestamptz,boolean,jsonb,jsonb,jsonb,jsonb,jsonb,timestamptz,boolean,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb) to authenticated,service_role;
+
+comment on function public.apply_staged_sync(jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,timestamptz,jsonb,timestamptz,boolean,jsonb,jsonb,jsonb,jsonb,jsonb,timestamptz,boolean,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb) is
+    'Staged-sync push: saves each record in its own sub-transaction and returns {rejected_older:[{entity,id}], failed:[{entity,id,reason}]}. Whole-upload checks and full wipe stay all-or-nothing';
+
+-- Prove no stale apply_staged_sync overload or old private helper remains, and
+-- that both public and private expose exactly the current 47-argument signature.
+do $verify$
+declare
+    v_bad text;
+begin
+    select string_agg(n.nspname || '.' || p.proname || '(' || pg_get_function_identity_arguments(p.oid) || ')', ', ' order by n.nspname, p.proname)
+    into v_bad
+    from pg_proc p
+    join pg_namespace n on n.oid = p.pronamespace
+    where n.nspname in ('public', 'private')
+      and p.proname like 'apply\_staged\_sync%'
+      and (
+          p.proname <> 'apply_staged_sync'
+          or p.prorettype <> 'jsonb'::regtype
+          or p.pronargs <> 47
+      );
+
+    if v_bad is not null then
+        raise exception 'STAGED_SYNC_FUNCTIONS_NOT_CURRENT: %', v_bad;
+    end if;
+
+    if (select count(*) from pg_proc p join pg_namespace n on n.oid = p.pronamespace
+        where n.nspname = 'public' and p.proname = 'apply_staged_sync' and p.pronargs = 47) <> 1
+       or (select count(*) from pg_proc p join pg_namespace n on n.oid = p.pronamespace
+           where n.nspname = 'private' and p.proname = 'apply_staged_sync' and p.pronargs = 47) <> 1 then
+        raise exception 'STAGED_SYNC_FUNCTIONS_MISSING';
+    end if;
+end
+$verify$;

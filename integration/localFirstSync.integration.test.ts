@@ -700,7 +700,7 @@ describe("per-record staged sync outcome", () => {
             "pet_training_skill_upserts", "pet_training_skill_tombstones", "pet_fixation_upserts", "pet_fixation_tombstones",
             "pet_notable_event_upserts", "pet_notable_event_tombstones", "settings_data", "settings_updated_at",
             "timer_data", "timer_updated_at", "pm_project_upserts", "pm_task_upserts", "pm_project_tombstones",
-            "pm_task_tombstones", "pm_meta", "goal_tracker_upserts", "goal_tracker_tombstones",
+            "pm_task_tombstones", "pm_meta", "pm_meta_updated_at", "goal_tracker_upserts", "goal_tracker_tombstones",
             "goal_upserts", "goal_tombstones", "goal_check_in_upserts", "goal_check_in_tombstones", "energy_upserts",
         ];
         return { ...Object.fromEntries(names.map((name) => [`p_${name}`, null])), p_timer_new_generation: false, p_full_wipe: false };
@@ -718,6 +718,7 @@ describe("per-record staged sync outcome", () => {
             insert into public.pm_state (owner_id, data, updated_at)
             values ('${owner.userId}', '${JSON.stringify(document)}', '${LATER}');
             ${move}
+            select updated_at = '${LATER}'::timestamptz from public.pm_state where owner_id = '${owner.userId}';
             update public.pm_state set data = '${JSON.stringify(document)}' where owner_id = '${owner.userId}';
             ${move}
             select data from public.pm_state where owner_id = '${owner.userId}';
@@ -726,17 +727,25 @@ describe("per-record staged sync outcome", () => {
                     updated_at = case id when 'a' then '${T0}'::timestamptz else '${LATER}'::timestamptz end)
                 from public.${table} where owner_id = '${owner.userId}';
             `).join("")}
+            select count(*) from pg_trigger t
+            join pg_class c on c.oid = t.tgrelid
+            join pg_namespace n on n.oid = c.relnamespace
+            where n.nspname = 'public'
+              and c.relname in ('pm_projects', 'pm_tasks')
+              and t.tgname like '%touch_updated_at%';
             rollback;
         `;
         const result = spawnSync("docker", ["exec", "-i", "supabase_db_worktime", "psql", "-U", "postgres", "-d", "postgres", "-v", "ON_ERROR_STOP=1", "-qAt"], { input: sql, encoding: "utf8" });
         expect(result.status, result.stderr).toBe(0);
-        const [state, projects, tasks] = result.stdout.trim().split(/\r?\n/);
+        const [preserved, state, projects, tasks, touchTriggers] = result.stdout.trim().split(/\r?\n/);
+        expect(preserved).toBe("t");
         expect(JSON.parse(state)).toEqual({ meta: document.meta });
         for (const line of [projects, tasks]) {
             const [data, valid] = line.split("|");
             expect(JSON.parse(data)).toEqual(Object.values(items));
             expect(valid).toBe("t");
         }
+        expect(touchTriggers).toBe("0");
     });
 
     it("scopes Project Manager writes to the caller even when a row names another owner", async () => {
@@ -766,7 +775,8 @@ describe("per-record staged sync outcome", () => {
             p_pm_project_upserts: [{ ...project, updated_at: LATER, data: { name: "New" } }],
             p_pm_task_upserts: [{ ...task, updated_at: T0 }],
         })).toEqual(rejected);
-        expect(await push({ p_pm_task_upserts: [task] })).toEqual(rejected);
+        expect(await push({ p_pm_task_upserts: [{ ...task, data: { projectId: "other" } }] })).toEqual(rejected);
+        expect(await push({ p_pm_task_upserts: [task] })).toEqual(accepted);
         expect(await push({ p_pm_task_tombstones: [{ id: "t", deleted_at: T0 }] })).toEqual(rejected);
         expect(await push({ p_pm_project_tombstones: [{ id: "p", deleted_at: LATER }] })).toEqual(accepted);
         const stored = await owner.client.from("pm_projects").select("data,deleted_at").single().throwOnError();
@@ -790,8 +800,10 @@ describe("per-record staged sync outcome", () => {
         expect(await call([edit(T0)])).toEqual(accepted);
         expect(await call([edit(between)], [{ id: "x", deleted_at: LATER }, { id: "missing", deleted_at: LATER }])).toEqual(rejected());
         expect(await call([], [{ id: "x", deleted_at: T0 }])).toEqual(accepted);
+        expect(await call([], [{ id: "x", deleted_at: LATER }])).toEqual(accepted);
         expect(await call([edit(between)])).toEqual(rejected());
         expect(await call([edit(LATER)])).toEqual(rejected());
+        expect(await call([edit(LATER)], [{ id: "x", deleted_at: LATER }])).toEqual(rejected());
         expect(await call([edit(T0, "missing")])).toEqual(rejected("missing"));
         const missing = await row("missing");
         expect(missing.data).toEqual({});
@@ -800,9 +812,153 @@ describe("per-record staged sync outcome", () => {
         const deleted = await row("x");
         expect(deleted.data).toEqual(edit(T0).data);
         expect(compareTimestamps(deleted.deleted_at, LATER)).toBe(0);
+        expect(compareTimestamps(deleted.updated_at, T0)).toBe(0);
         expect(await call([edit(newer)])).toEqual(accepted);
-        expect(await row("x")).toMatchObject({ data: edit(newer).data, deleted_at: null });
+        const revived = await row("x");
+        expect(revived).toMatchObject({ data: edit(newer).data, deleted_at: null });
+        expect(compareTimestamps(revived.updated_at, newer)).toBe(0);
         expect(await call([edit("invalid")])).toEqual({ rejected_older: [], failed: [{ entity, id: "x", reason: "invalid_value" }] });
+    });
+
+    it("gates Project Manager meta by its own Edit time and accepts identical equal replays", async () => {
+        const owner = track(await createLocalUser());
+        const pushMeta = async (meta: Record<string, unknown>, updatedAt: string) =>
+            (await owner.client.rpc("apply_staged_sync", {
+                ...nullArgs(), p_pm_meta: meta, p_pm_meta_updated_at: updatedAt,
+            }).throwOnError()).data;
+        const stored = async () => (await owner.client.from("pm_state").select("data, updated_at").single().throwOnError()).data;
+        const accepted = { rejected_older: [], failed: [] };
+        const rejected = { rejected_older: [{ entity: "pm_state", id: owner.userId }], failed: [] };
+
+        const meta = { initializedAt: T0 };
+        expect(await pushMeta(meta, T0)).toEqual(accepted);
+        let row = await stored();
+        expect(row.data).toEqual({ meta });
+        expect(compareTimestamps(row.updated_at, T0)).toBe(0);
+
+        const newerMeta = { initializedAt: T0, theme: "dark" };
+        expect(await pushMeta(newerMeta, LATER)).toEqual(accepted);
+        row = await stored();
+        expect(row.data).toEqual({ meta: newerMeta });
+        expect(compareTimestamps(row.updated_at, LATER)).toBe(0);
+
+        // Identical meta at an equal stamp is an accepted no-op and must not
+        // let the touch trigger overwrite the stored Edit time.
+        expect(await pushMeta(newerMeta, LATER)).toEqual(accepted);
+        row = await stored();
+        expect(row.data).toEqual({ meta: newerMeta });
+        expect(compareTimestamps(row.updated_at, LATER)).toBe(0);
+
+        const differentMeta = { initializedAt: T0, theme: "light" };
+        expect(await pushMeta(differentMeta, LATER)).toEqual(rejected);
+        row = await stored();
+        expect(row.data).toEqual({ meta: newerMeta });
+        expect(compareTimestamps(row.updated_at, LATER)).toBe(0);
+
+        expect(await pushMeta(newerMeta, T0)).toEqual(rejected);
+        row = await stored();
+        expect(row.data).toEqual({ meta: newerMeta });
+        expect(compareTimestamps(row.updated_at, LATER)).toBe(0);
+    });
+
+    it("accepts Project Manager meta without initializedAt as a valid stamped value", async () => {
+        const owner = track(await createLocalUser());
+        const pushMeta = async (meta: Record<string, unknown>, updatedAt: string) =>
+            (await owner.client.rpc("apply_staged_sync", {
+                ...nullArgs(), p_pm_meta: meta, p_pm_meta_updated_at: updatedAt,
+            }).throwOnError()).data;
+        const stored = async () => (await owner.client.from("pm_state").select("data, updated_at").single().throwOnError()).data;
+        const accepted = { rejected_older: [], failed: [] };
+        const rejected = { rejected_older: [{ entity: "pm_state", id: owner.userId }], failed: [] };
+
+        const meta = { note: "no initializedAt" };
+        expect(await pushMeta(meta, T0)).toEqual(accepted);
+        let row = await stored();
+        expect(row.data).toEqual({ meta });
+        expect(compareTimestamps(row.updated_at, T0)).toBe(0);
+        expect(await pushMeta(meta, T0)).toEqual(accepted);
+        expect(await pushMeta({ note: "different" }, T0)).toEqual(rejected);
+        const newer = { note: "newer" };
+        expect(await pushMeta(newer, LATER)).toEqual(accepted);
+        row = await stored();
+        expect(row.data).toEqual({ meta: newer });
+        expect(compareTimestamps(row.updated_at, LATER)).toBe(0);
+        expect(await pushMeta(newer, T0)).toEqual(rejected);
+    });
+
+    it("accepts idempotent Project Manager replays and drains client pushes with zero Pending items", async () => {
+        const owner = track(await createLocalUser());
+        const data = remote(owner);
+        const project = {
+            id: "p1", name: "Project", color: "#ffffff", workableStart: "09:00", workableEnd: "17:00",
+            workableDays: [1, 2, 3, 4, 5] as Array<0 | 1 | 2 | 3 | 4 | 5 | 6>,
+            isArchived: false, sortOrder: 0, createdAt: T0, updatedAt: T0,
+        };
+        const pmTask = (id: string, title: string, updatedAt: string) => ({
+            id, title, projectId: "p1", status: "Next" as const, priority: "Medium" as const,
+            timeSpentMinutes: 0, tags: [], links: [], checklist: [], relatedTo: [],
+            sortOrder: 0, isArchived: false, createdAt: T0, updatedAt,
+        });
+        const task1 = pmTask("t1", "One", T0);
+        const task2 = pmTask("t2", "Two", T0);
+        const meta = { initializedAt: T0 };
+        const seed = { projects: { [project.id]: project }, tasks: { [task1.id]: task1, [task2.id]: task2 }, meta };
+        expect(await data.push(owner.userId, { ...emptyPlan(), pmState: { value: seed, updatedAt: T0 } }))
+            .toEqual({ rejectedOlder: [], failed: [] });
+
+        const changedTask1 = pmTask("t1", "One changed", LATER);
+        const changed = { ...seed, tasks: { ...seed.tasks, t1: changedTask1 } };
+        expect(await data.push(owner.userId, { ...emptyPlan(), pmState: { value: changed, updatedAt: LATER } }))
+            .toEqual({ rejectedOlder: [], failed: [] });
+        expect(await data.push(owner.userId, { ...emptyPlan(), pmState: { value: changed, updatedAt: LATER } }))
+            .toEqual({ rejectedOlder: [], failed: [] });
+
+        const storedProject = await owner.client.from("pm_projects").select("data, updated_at").single().throwOnError();
+        expect(storedProject.data.data).toEqual(project);
+        expect(compareTimestamps(storedProject.data.updated_at, T0)).toBe(0);
+        for (const [id, value, expectedAt] of [["t1", changedTask1, LATER], ["t2", task2, T0]] as const) {
+            const row = await owner.client.from("pm_tasks").select("data, updated_at").eq("id", id).single().throwOnError();
+            expect(row.data.data).toEqual(value);
+            expect(compareTimestamps(row.data.updated_at, expectedAt)).toBe(0);
+        }
+
+        const values = new Map<string, string>();
+        const store = new LocalStagingStore({
+            getItem: key => values.get(key) ?? null,
+            setItem: (key, value) => { values.set(key, value); },
+            removeItem: key => { values.delete(key); },
+        });
+        let clock = new Date("2026-03-01T00:00:00.000Z");
+        const client = new StagedDataAccess(
+            owner.userId,
+            store,
+            new SyncCoordinator(owner.userId, store, remote(owner), { now: () => clock }),
+            { now: () => clock },
+        );
+        await client.sync({ reason: "manual" });
+        expect(client.pendingCount()).toBe(0);
+
+        const loaded = await client.loadPMState();
+        expect(loaded).not.toBeNull();
+        const editedTask2 = pmTask("t2", "Two changed", "2026-02-15T00:00:00.000Z");
+        await client.savePMState({ ...loaded!, tasks: { ...loaded!.tasks, t2: editedTask2 } });
+        expect(client.pendingCount()).toBe(1);
+        await client.sync({ reason: "manual" });
+        expect(client.pendingCount()).toBe(0);
+
+        clock = new Date("2026-03-02T00:00:00.000Z");
+        const editedTask1 = pmTask("t1", "One edited again", "2026-02-20T00:00:00.000Z");
+        await client.savePMState({ ...loaded!, tasks: { ...loaded!.tasks, t1: editedTask1, t2: editedTask2 } });
+        expect(client.pendingCount()).toBe(1);
+        await client.sync({ reason: "manual" });
+        expect(client.pendingCount()).toBe(0);
+        await client.sync({ reason: "manual" });
+        expect(client.pendingCount()).toBe(0);
+
+        const after = await data.pull(owner.userId);
+        expect(after.pmState.value?.tasks.t1.title).toBe("One edited again");
+        expect(after.pmState.value?.tasks.t2.title).toBe("Two changed");
+        expect(after.pmState.value?.projects[project.id]).toEqual(project);
     });
 
     it("returns empty outcome lists from the raw RPC when every record is accepted", async () => {

@@ -334,6 +334,12 @@ export function parsePushOutcome(data: unknown, plan: PushPlan): PushOutcome {
     return outcome;
 }
 
+/** Last pulled per-item Edit and deletion times of one Project or Task. */
+interface PmBaselineRow {
+    updatedAt: string;
+    deletedAt: string | null;
+}
+
 /**
  * Authenticated, paginated remote transport used only by the sync coordinator.
  * It no longer owns per-interaction application state: `pull` returns a complete
@@ -344,6 +350,11 @@ export function parsePushOutcome(data: unknown, plan: PushPlan): PushOutcome {
  */
 export class SupabaseDataAccess implements SyncRemote {
     private readonly client: SupabaseClient;
+    /** Last pulled Project Manager per-record Edit times, per owner id. */
+    private readonly pmBaselines = new Map<string, {
+        projects: Record<string, PmBaselineRow>;
+        tasks: Record<string, PmBaselineRow>;
+    }>();
 
     constructor(client: SupabaseClient) {
         this.client = client;
@@ -741,6 +752,15 @@ export class SupabaseDataAccess implements SyncRemote {
         };
         const projects = liveItems(pmProjects);
         const liveTasks = liveItems(pmTasks);
+        const baselineRows = (rows: Array<{ id: string; updated_at: string; deleted_at: string | null }>) =>
+            Object.fromEntries(rows.map(row => [row.id, {
+                updatedAt: row.updated_at,
+                deletedAt: row.deleted_at ?? null,
+            }]));
+        this.pmBaselines.set(ownerId, {
+            projects: baselineRows(pmProjects),
+            tasks: baselineRows(pmTasks),
+        });
         const versionedMap = <T>(rows: any[], validate: (row: any) => T): Record<string, { value: T; updatedAt: string }> =>
             Object.fromEntries(rows.map((row) => [row.id, { value: validate(row), updatedAt: row.updated_at }]));
         const energyEntries: SyncSnapshot["energyEntries"] = Object.fromEntries(energyRows.flatMap(row => {
@@ -883,8 +903,29 @@ export class SupabaseDataAccess implements SyncRemote {
         const tombstones = (items: Array<{ id: string; deletedAt: string }> | undefined) =>
             items?.length ? items.map(({ id, deletedAt }) => ({ id, deleted_at: deletedAt })) : null;
         const pm = plan.pmState?.value;
-        const pmUpserts = (items?: Record<string, { updatedAt?: string }>) => {
-            const rows = Object.entries(items ?? {}).map(([id, data]) => ({
+        // Transitional until #293 sends per-item changes: the whole document is
+        // exploded into upserts, so skip items whose Edit time cannot beat the
+        // last pulled stored time. Stored times only grow, so the server would
+        // reject them anyway, and a rejection would hold back the whole document.
+        const baseline = this.pmBaselines.get(ownerId);
+        const pmCannotWin = (kind: "projects" | "tasks", id: string, updatedAt: string | null | undefined): boolean => {
+            const prior = baseline?.[kind][id];
+            if (!prior || !updatedAt) return false;
+            try {
+                const { deletedAt, updatedAt: priorUpdatedAt } = prior;
+                const gate = deletedAt !== null && compareTimestamps(deletedAt, priorUpdatedAt) > 0
+                    ? deletedAt
+                    : priorUpdatedAt;
+                return compareTimestamps(updatedAt, gate) <= 0;
+            } catch {
+                // Let the RPC report malformed per-item timestamps as failed.
+                return false;
+            }
+        };
+        const pmUpserts = (kind: "projects" | "tasks", items?: Record<string, { updatedAt?: string }>) => {
+            const rows = Object.entries(items ?? {}).filter(([id, data]) =>
+                !pmCannotWin(kind, id, data.updatedAt ?? plan.pmState?.updatedAt),
+            ).map(([id, data]) => ({
                 id, data, updated_at: data.updatedAt ?? plan.pmState?.updatedAt,
             }));
             return rows.length ? rows : null;
@@ -949,11 +990,12 @@ export class SupabaseDataAccess implements SyncRemote {
             p_timer_data: plan.timerState?.value ?? null,
             p_timer_updated_at: plan.timerState?.updatedAt ?? null,
             p_timer_new_generation: plan.timerState?.newGeneration ?? false,
-            p_pm_project_upserts: pmUpserts(pm?.projects),
-            p_pm_task_upserts: pmUpserts(pm?.tasks),
+            p_pm_project_upserts: pmUpserts("projects", pm?.projects),
+            p_pm_task_upserts: pmUpserts("tasks", pm?.tasks),
             p_pm_project_tombstones: null,
             p_pm_task_tombstones: null,
             p_pm_meta: pm?.meta ?? null,
+            p_pm_meta_updated_at: plan.pmState?.updatedAt ?? null,
             p_goal_tracker_upserts: plan.goalTrackerUpserts?.length ? plan.goalTrackerUpserts.map(({ value, updatedAt }) => goalTrackerRow(value, updatedAt)) : null,
             p_goal_tracker_tombstones: tombstones(plan.goalTrackerTombstones),
             p_goal_upserts: plan.goalUpserts?.length ? plan.goalUpserts.map(({ value, updatedAt }) => goalRow(value, updatedAt)) : null,
