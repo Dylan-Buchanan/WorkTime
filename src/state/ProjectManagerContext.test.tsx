@@ -17,22 +17,26 @@ import { TaskInspector } from "../components/ProjectManager/TaskInspector";
 
 const OWNER = "owner-1";
 
-function PMProbe() {
+function PMProbe({ onCreated }: { onCreated?: (task: PMTask) => void }) {
     const { state, createProject, createTask, quickAddParse } = usePM();
     return <div>
         <div data-testid="project-count">{Object.keys(state.projects).length}</div>
         <div data-testid="task-count">{Object.keys(state.tasks).length}</div>
         <div data-testid="hydrated">{state.meta.initializedAt.length > 0 ? "yes" : "no"}</div>
         <button onClick={() => { const project = createProject("Alpha"); void createTask("First task", { projectId: project.id }); }}>add</button>
-        <button onClick={() => void createTask("Quick task", { ...quickAddParse("Quick task #dev 2p").task })}>quick</button>
+        <button onClick={async () => {
+            const task = await createTask("Quick task", { ...quickAddParse("Quick task #dev 2p").task });
+            onCreated?.(task);
+        }}>quick</button>
     </div>;
 }
 
 function BridgeProbe() {
-    const { state, updateTask } = usePM();
+    const { state, updateTask, deleteProject } = usePM();
     return <div>
         <div data-testid="pm-task-count">{Object.keys(state.tasks).length}</div>
         <div data-testid="pm-task-estimate">{state.tasks.pt1?.estimatePomos}</div>
+        <button onClick={() => deleteProject("p1")}>delete-project</button>
         <button onClick={() => updateTask("pt1", { estimatePomos: 8 })}>estimate-8</button>
     </div>;
 }
@@ -329,6 +333,33 @@ describe("ProjectManagerContext", () => {
         expect(screen.getByTestId("task-count")).toHaveTextContent("1");
     });
 
+    it("mounts without saving and deletes only the Project", async () => {
+        const data = new InMemoryDataAccess(makeAppState());
+        const task = makePMTask({ id: "pt1", projectId: "p1", estimatePomos: 4 });
+        await data.savePMState({ ...serverState(["p1"]), tasks: { pt1: task } });
+        const save = vi.spyOn(data, "savePMState");
+        render(wrapWithoutBridge(data, <BridgeProbe />));
+        await waitFor(() => expect(screen.getByTestId("pm-task-estimate")).toHaveTextContent("4"));
+        expect(save).not.toHaveBeenCalled();
+        await act(async () => screen.getByText("delete-project").click());
+        expect((await data.loadPMState())?.tasks.pt1).toEqual(JSON.parse(JSON.stringify(task)));
+        expect(Object.keys((await data.loadPMState())!.projects)).toHaveLength(0);
+    });
+
+    it("does not resurrect an unrelated Task deleted during an unsaved edit", async () => {
+        const data = new InMemoryDataAccess(makeAppState());
+        const task = makePMTask({ id: "pt1", projectId: "p1", estimatePomos: 4 });
+        const board = { ...serverState(["p1"]), tasks: { pt1: task } };
+        await data.savePMState({ ...board, tasks: { ...board.tasks, gone: makePMTask({ id: "gone" }) } });
+        render(wrapWithoutBridge(data, <BridgeProbe />));
+        await waitFor(() => expect(screen.getByTestId("pm-task-estimate")).toHaveTextContent("4"));
+        vi.spyOn(data, "savePMState").mockRejectedValueOnce(new Error("quota"));
+        await act(async () => screen.getByText("estimate-8").click());
+        await act(async () => { await data.savePMState(board); });
+        await waitFor(async () => expect((await data.loadPMState())?.tasks.pt1.estimatePomos).toBe(8));
+        expect((await data.loadPMState())?.tasks.gone).toBeUndefined();
+    });
+
     it("keeps a local PM edit when a stale staged reload finishes", async () => {
         const data = new DelayedReloadDataAccess(makeAppState());
         await data.savePMState({
@@ -373,11 +404,17 @@ describe("ProjectManagerContext", () => {
 
     it("creates a task through the General project fallback", async () => {
         const data = new InMemoryDataAccess(makeAppState(), { createTaskId: () => "app-task" });
+        await data.savePMState(serverState([]));
         const loadSpy = vi.spyOn(data, "loadPMState");
-        render(wrap(data, <PMProbe />));
+        const onCreated = vi.fn();
+        render(wrap(data, <PMProbe onCreated={onCreated} />));
         await waitFor(() => expect(screen.getByTestId("hydrated")).toHaveTextContent("yes"));
         await waitForPMSettled(loadSpy);
+        expect(screen.getByTestId("project-count")).toHaveTextContent("0");
         await act(async () => screen.getByText("quick").click());
+        expect(onCreated).toHaveBeenCalledWith(expect.objectContaining({ id: expect.any(String) }));
+        await waitFor(() => expect(screen.getByTestId("project-count")).toHaveTextContent("1"));
+        expect(Object.values((await data.loadPMState())!.projects)[0].name).toBe("General");
         await waitFor(() => expect(Number(screen.getByTestId("task-count").textContent)).toBeGreaterThan(0));
     });
 });

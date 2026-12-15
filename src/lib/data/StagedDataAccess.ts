@@ -1,3 +1,4 @@
+import { pmDocument, stagePM } from "./sync/pmRecords";
 import type { EnergyEntry, EnergyRatingPatch } from "../../state/types";
 import { applyEnergyRating } from "../energy";
 import { isGoalTracker, isGoal, isGoalCheckIn } from "../goals/factories";
@@ -573,7 +574,9 @@ const PENDING_KEY_TYPES: Record<string, { entity: AcknowledgedEntity; type: stri
     completion: { entity: "logUpserts", type: "completion" },
     settings: { entity: "settings", type: "settings" },
     timer: { entity: "timerState", type: "timer" },
-    pm: { entity: "pmState", type: "pm" },
+    pm_project: { entity: "pmProjectUpserts", type: "pm_project" },
+    pm_task: { entity: "pmTaskUpserts", type: "pm_task" },
+    pmMeta: { entity: "pmMeta", type: "pmMeta" },
     habit: { entity: "habitUpserts", type: "habit" },
     habitTombstone: { entity: "habitTombstones", type: "habit" },
     habitCompletion: { entity: "habitCompletionUpserts", type: "habitCompletion" },
@@ -618,7 +621,7 @@ const PENDING_TYPE_ORDER: readonly string[] = [
     "goalTracker", "goal", "goalCheckIn",
     "petActivity", "petProfile", "petSchedule", "petNap", "energy",
     "petWeight", "petTrainingSkill", "petFixation", "petNotableEvent",
-    "settings", "timer", "pm", "fullWipe",
+    "pm_project", "pm_task", "settings", "timer", "pmMeta", "fullWipe",
 ];
 
 /** One record type's place in the Delete Changes list. Unknown types sort last. */
@@ -969,16 +972,11 @@ export class StagedDataAccess implements DataAccess {
     }
 
     async savePMState(state: SyncedPMState): Promise<void> {
-        await this.store.update(this.ownerId, (current) => ({
-            ...current,
-            pmState: clone({ projects: state.projects, tasks: state.tasks, meta: state.meta }),
-            pmUpdatedAt: nowTimestamp(this.now()),
-        }));
+        await this.store.update(this.ownerId, current => stagePM(current, clone(state), this.now()));
     }
 
     async loadPMState(): Promise<SyncedPMState | null> {
-        const record = this.store.read(this.ownerId);
-        return record.pmState ? clone(record.pmState) : null;
+        return clone(pmDocument(this.store.read(this.ownerId)));
     }
 
     async loadHabits(): Promise<{ habits: Habit[]; completions: HabitCompletion[] }> {
@@ -1237,7 +1235,8 @@ export class StagedDataAccess implements DataAccess {
                     // the staged log list has not caught up. Naming it from the
                     // journal entry keeps the task name off the unnamed fallback.
                     withJournalLog(record, completion),
-                    { entity: kind.entity, id: completion?.log.id ?? id, reason: "" },
+                    { entity: prefix === "pm_project" && record.pmProjectTombstones[id] ? "pmProjectTombstones"
+                        : prefix === "pm_task" && record.pmTaskTombstones[id] ? "pmTaskTombstones" : kind.entity, id: completion?.log.id ?? id, reason: "" },
                     { unconfirmedCompletion: completion !== undefined },
                 ).label,
             };

@@ -1,3 +1,4 @@
+import { emptyPMRecords } from "./types";
 import { defaultAppState } from "../../engine";
 import { pendingRecordKeys } from "../sync/merge";
 import {
@@ -39,11 +40,10 @@ function freshRecord(ownerId: string): StagedOwnerRecord {
         revision: 0,
         initialized: false,
         state: defaultAppState(),
-        pmState: null,
+        ...emptyPMRecords(),
         taskUpdatedAt: {},
         settingsUpdatedAt: null,
         timerUpdatedAt: null,
-        pmUpdatedAt: null,
         timerCompleted: false,
         taskTombstones: {},
         logTombstones: {},
@@ -270,7 +270,13 @@ export class LocalStagingStore {
                         current_cycle_pomodoros: timer.current_cycle_pomodoros,
                         timer: timer.timer,
                     },
-                    pmState: baseline.pmState.value,
+                    pmProjects: baseline.pmProjects,
+                    pmTasks: baseline.pmTasks,
+                    pmMeta: baseline.pmMeta,
+                    pmProjectUpdatedAt: baseline.pmProjectUpdatedAt,
+                    pmTaskUpdatedAt: baseline.pmTaskUpdatedAt,
+                    pmProjectTombstones: baseline.pmProjectTombstones,
+                    pmTaskTombstones: baseline.pmTaskTombstones,
                     timerCompleted: baseline.timerState.completed,
                     lastSynced: baseline,
                     habits: Object.fromEntries(

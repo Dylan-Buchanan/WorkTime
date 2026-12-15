@@ -1,3 +1,4 @@
+import { emptyPMRecords } from "../lib/data/staging/types";
 import { act, render, screen, waitFor } from "@testing-library/react";
 import { useState } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -84,7 +85,7 @@ const EMPTY_SYNC_SNAPSHOT: SyncSnapshot = {
     tasks: {}, logs: {}, habits: {}, habitCompletions: {}, todos: {}, todoCompletions: {},
     settings: { value: null, updatedAt: null },
     timerState: { value: null, updatedAt: null, completed: false },
-    pmState: { value: null, updatedAt: null },
+    ...emptyPMRecords(),
     petActivityRecords: {}, petProfile: { value: null, updatedAt: null }, petScheduleItems: {},
     petNapRecords: {}, energyEntries: {}, petWeightEntries: {}, petTrainingSkills: {},
     petFixations: {}, petNotableEvents: {},

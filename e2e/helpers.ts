@@ -102,7 +102,7 @@ export async function backendState(app: TestApp): Promise<AppStateData> {
 }
 
 export async function backendPMState(app: TestApp) {
-    const liveItems = async (table: string) => {
+    const liveItems = async (table: "pm_projects" | "pm_tasks") => {
         const { data } = await app.client.from(table).select("id,data").is("deleted_at", null).throwOnError();
         return Object.fromEntries(data.map(row => [row.id, row.data]));
     };

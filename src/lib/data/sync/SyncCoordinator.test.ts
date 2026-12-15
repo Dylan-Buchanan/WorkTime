@@ -1,3 +1,5 @@
+import { acknowledgedPM } from "./pmRecords";
+import { emptyPMRecords } from "../staging/types";
 import { describe, expect, it, vi, afterEach } from "vitest";
 import { composeEnergyEntry } from "../../energy";
 import { StagedDataAccess } from "../StagedDataAccess";
@@ -106,7 +108,7 @@ function snapshot(overrides: Partial<SyncSnapshot> = {}): SyncSnapshot {
         todoCompletions: {},
         settings: { value: { ...defaultAppState().settings }, updatedAt: T0 },
         timerState: { value: { active_task: null, current_cycle_pomodoros: 0, timer: null }, updatedAt: T0, completed: false },
-        pmState: { value: null, updatedAt: null },
+        ...emptyPMRecords(),
         petActivityRecords: {}, petProfile: { value: null, updatedAt: null }, petScheduleItems: {},
         goalTrackers: {}, goalTrackerUpdatedAt: {}, goalTrackerTombstones: {}, goals: {}, goalUpdatedAt: {}, goalTombstones: {}, goalCheckIns: {}, goalCheckInUpdatedAt: {}, goalCheckInTombstones: {},
         petNapRecords: {}, energyEntries: {}, petWeightEntries: {}, petTrainingSkills: {}, petFixations: {}, petNotableEvents: {},
@@ -196,7 +198,7 @@ function applyPlanToServer(server: SyncSnapshot, plan: PushPlan): void {
             completed: !plan.timerState?.newGeneration,
         };
     }
-    if (ack.pmState) server.pmState = clone(ack.pmState);
+    Object.assign(server, acknowledgedPM(server, ack));
     if (ack.fullWipe) {
         server.tasks = {};
         server.logs = {};
@@ -570,22 +572,22 @@ describe("SyncCoordinator", () => {
         await seedCompletion(store, entry, baseline);
         await store.update(OWNER, (current) => ({
             ...current,
-            pmState: { projects: {}, tasks: {}, meta: { initializedAt: T2 } },
-            pmUpdatedAt: T2,
+            pmMeta: { initializedAt: T2 },
+            pmMetaUpdatedAt: T2,
         }));
 
         const coordinator = new SyncCoordinator(OWNER, store, remote, { now: () => NOW });
         const result = await coordinator.sync({ reason: "manual" });
         expect(result.completionPending).toBe(true);
         expect(remote.push).toHaveBeenCalledTimes(1);
-        expect(remote.push.mock.calls[0][1].pmState).toEqual({
-            value: { projects: {}, tasks: {}, meta: { initializedAt: T2 } },
+        expect(remote.push.mock.calls[0][1].pmMeta).toEqual({
+            value: { initializedAt: T2 },
             updatedAt: C2,
         });
         expect(store.read(OWNER).pendingCompletions).toHaveLength(1);
         // The finished, unconfirmed Work period counts once; its masked task,
         // log and timer rows travel through the timer RPC and are not counted
-        // again. The PM row was pushed and is no longer pending.
+        // again. Project Manager metadata was pushed and is no longer pending.
         expect(store.pendingCount(OWNER)).toBe(1);
         expect(result.pendingCount).toBe(1);
     });
@@ -619,8 +621,8 @@ describe("SyncCoordinator", () => {
         await seedCompletion(store, entry, baseline);
         await store.update(OWNER, (current) => ({
             ...current,
-            pmState: { projects: {}, tasks: {}, meta: { initializedAt: T2 } },
-            pmUpdatedAt: T2,
+            pmMeta: { initializedAt: T2 },
+            pmMetaUpdatedAt: T2,
         }));
 
         const coordinator = new SyncCoordinator(OWNER, store, remote, { now: () => NOW });
@@ -928,6 +930,34 @@ describe("SyncCoordinator", () => {
         expect(record.state.tasks.t1.completed_pomodoros).toBe(0);
     });
 
+    it("pulls before sending two Tasks and retries only the rejected item against the next pull", async () => {
+        const { remote, server } = makeRemote(snapshot());
+        const store = new LocalStagingStore(makeStorage());
+        const coordinator = new SyncCoordinator(OWNER, store, remote, { now: () => NOW });
+        const task = (id: string) => ({
+            id, title: id, projectId: null, priority: "Medium" as const, status: "Next" as const,
+            timeSpentMinutes: 0, tags: [], links: [], checklist: [], relatedTo: [],
+            isArchived: false, sortOrder: 0, createdAt: T0, updatedAt: T1,
+        });
+        await store.update(OWNER, record => ({ ...record, pmTasks: { a: task("a"), b: task("b") },
+            pmTaskUpdatedAt: { a: C1, b: C1 } }));
+        remote.push.mockImplementationOnce(async (_, plan) => {
+            const outcome: PushOutcome = { rejectedOlder: [{ entity: "pmTaskUpserts", id: "a" }], failed: [] };
+            applyPlanToServer(server, withoutRejected(plan, outcome));
+            return outcome;
+        });
+        expect((await coordinator.sync({ reason: "manual" })).pendingCount).toBe(1);
+        expect(remote.pull.mock.invocationCallOrder[0]).toBeLessThan(remote.push.mock.invocationCallOrder[0]);
+        expect(remote.push.mock.calls[0][1].pmTaskUpserts).toHaveLength(2);
+        expect(store.read(OWNER).lastSynced?.pmTasks).toEqual({ b: task("b") });
+        server.pmTasks.a = { ...task("a"), title: "Newer" };
+        server.pmTaskUpdatedAt.a = C2;
+        const result = await coordinator.sync({ reason: "manual" });
+        expect(result.pmState?.tasks.a.title).toBe("Newer");
+        expect(result.pendingCount).toBe(0);
+        expect(remote.push).toHaveBeenCalledTimes(1);
+    });
+
     it("pushes a full wipe in one atomic plan and preserves PM, habits, and completions", async () => {
         const pm = { projects: {}, tasks: {}, meta: { initializedAt: T1 } };
         const { remote, server } = makeRemote(
@@ -942,8 +972,8 @@ describe("SyncCoordinator", () => {
         await store.update(OWNER, (current) => ({
             ...current,
             fullWipe: { createdAt: WIPE },
-            pmState: clone(pm),
-            pmUpdatedAt: T1,
+            pmMeta: clone(pm.meta),
+            pmMetaUpdatedAt: T1,
             state: defaultAppState(),
             taskUpdatedAt: {},
             settingsUpdatedAt: null,
@@ -960,13 +990,13 @@ describe("SyncCoordinator", () => {
 
         const record = store.read(OWNER);
         expect(record.fullWipe).toBeNull();
-        expect(record.pmState).toEqual(pm);
+        expect(record.pmMeta).toEqual(pm.meta);
         expect(record.state).toEqual(defaultAppState());
         expect(result.pmState).toEqual(pm);
         // The fake server dropped the seeded tasks/logs and kept PM.
         expect(server.tasks).toEqual({});
         expect(server.logs).toEqual({});
-        expect(server.pmState.value).toEqual(pm);
+        expect(server.pmMeta).toEqual(pm.meta);
         // Habits and completions survive the wipe and are never cleared.
         expect(server.habits.h1).toEqual({ value: H("h1", { name: "Survivor" }), updatedAt: T1 });
         expect(server.habitCompletions.c1).toEqual(HC("c1", "h1"));

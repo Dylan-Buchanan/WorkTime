@@ -1,3 +1,4 @@
+import { acknowledgedPM, pmDocument } from "./pmRecords";
 import { DataAccessAuthError, DataAccessJwtTimingError, DataAccessNetworkError } from "../DataAccess";
 import type { SyncExecutor, SyncOptions, SyncResult } from "../DataAccess";
 import type { LocalStagingStore } from "../staging/LocalStagingStore";
@@ -67,7 +68,9 @@ export function isPlanNonEmpty(plan: PushPlan): boolean {
         (plan.goalCheckInUpserts?.length ?? 0) > 0 || (plan.goalCheckInTombstones?.length ?? 0) > 0 ||
         plan.settings !== null ||
         plan.timerState !== null ||
-        plan.pmState !== null ||
+        plan.pmProjectUpserts.length > 0 || plan.pmTaskUpserts.length > 0 ||
+        plan.pmProjectTombstones.length > 0 || plan.pmTaskTombstones.length > 0 ||
+        plan.pmMeta !== null ||
         plan.fullWipe === true
     );
 }
@@ -100,7 +103,7 @@ export function pushedSnapshotFromPlan(record: StagedOwnerRecord, plan: PushPlan
         todoCompletions: { ...base.todoCompletions },
         settings: { ...base.settings },
         timerState: { ...base.timerState },
-        pmState: { ...base.pmState },
+        ...acknowledgedPM(base, plan.acknowledged),
         petActivityRecords: { ...base.petActivityRecords },
         petProfile: { ...base.petProfile },
         petScheduleItems: { ...base.petScheduleItems },
@@ -178,7 +181,6 @@ export function pushedSnapshotFromPlan(record: StagedOwnerRecord, plan: PushPlan
             completed: !plan.timerState?.newGeneration,
         };
     }
-    if (ack.pmState) pushed.pmState = clone(ack.pmState);
     if (ack.fullWipe) {
         // A successful wipe leaves only the default settings/timer rows and no
         // tasks or logs; PM, habits, and habit completions survive the wipe and
@@ -406,7 +408,7 @@ export class SyncCoordinator implements SyncExecutor {
         const final = this.store.read(this.ownerId);
         const result = {
             state: clone(final.state),
-            pmState: clone(final.pmState),
+            pmState: clone(pmDocument(final)),
             pendingCount: this.store.pendingCount(this.ownerId),
             initialized: final.initialized,
             unsynced: dedupeUnsynced([...skipped, ...pushFailed]),
@@ -519,7 +521,7 @@ export class SyncCoordinator implements SyncExecutor {
         const record = this.store.read(this.ownerId);
         return {
             state: clone(record.state),
-            pmState: clone(record.pmState),
+            pmState: clone(pmDocument(record)),
             pendingCount: this.store.pendingCount(this.ownerId),
             initialized: record.initialized,
             // A failed attempt reports no per-record outcome.

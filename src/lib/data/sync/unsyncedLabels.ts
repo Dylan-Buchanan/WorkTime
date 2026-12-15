@@ -83,7 +83,9 @@ const TYPE_WORDS: Record<AcknowledgedEntity, string> = {
     petNotableEventTombstones: "Notable event",
     settings: "Settings",
     timerState: "Timer",
-    pmState: "Project Manager",
+    pmProjectUpserts: "Project", pmProjectTombstones: "Project",
+    pmTaskUpserts: "Task", pmTaskTombstones: "Task",
+    pmMeta: "Project Manager",
     fullWipe: "Reset all timer data",
 };
 
@@ -91,7 +93,7 @@ const TYPE_WORDS: Record<AcknowledgedEntity, string> = {
 export function fallbackUnsyncedLabel(entity: AcknowledgedEntity): string {
     if (entity === "settings") return "Settings";
     if (entity === "timerState") return "Timer";
-    if (entity === "pmState") return "Project Manager";
+    if (entity === "pmMeta") return "Project Manager";
     if (entity === "fullWipe") return "Reset all timer data";
     return `${TYPE_WORDS[entity] ?? "Task"} (unnamed)`;
 }
@@ -132,7 +134,13 @@ function resolveLabel(
             return "Settings";
         case "timerState":
             return "Timer";
-        case "pmState":
+        case "pmProjectUpserts":
+        case "pmProjectTombstones":
+            return named("Project", (fromLastSynced ? record.lastSynced : record)?.pmProjects[id]?.name);
+        case "pmTaskUpserts":
+        case "pmTaskTombstones":
+            return named("Task", (fromLastSynced ? record.lastSynced : record)?.pmTasks[id]?.title);
+        case "pmMeta":
             return "Project Manager";
         case "fullWipe":
             return "Reset all timer data";

@@ -1,3 +1,4 @@
+import { pmDocument } from "../src/lib/data/sync/pmRecords";
 import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { StagedDataAccess } from "../src/lib/data/StagedDataAccess";
@@ -49,6 +50,14 @@ function remote(user: LocalUser): SupabaseDataAccess {
     return new SupabaseDataAccess(user.client);
 }
 
+function pmRows(board: { projects: Record<string, { updatedAt: string }>; tasks: Record<string, { updatedAt: string }>; meta: { initializedAt: string } }, updatedAt: string) {
+    return {
+        pmProjectUpserts: Object.values(board.projects).map(value => ({ value, updatedAt: value.updatedAt })) as PushPlan["pmProjectUpserts"],
+        pmTaskUpserts: Object.values(board.tasks).map(value => ({ value, updatedAt: value.updatedAt })) as PushPlan["pmTaskUpserts"],
+        pmMeta: { value: board.meta, updatedAt },
+    };
+}
+
 function emptyPlan(): PushPlan {
     return {
         baseRevision: 1,
@@ -70,7 +79,7 @@ function emptyPlan(): PushPlan {
         petFixationUpserts: [], petFixationTombstones: [], petNotableEventUpserts: [], petNotableEventTombstones: [],
         settings: null,
         timerState: null,
-        pmState: null,
+        pmProjectUpserts: [], pmTaskUpserts: [], pmProjectTombstones: [], pmTaskTombstones: [], pmMeta: null,
         fullWipe: false,
         acknowledged: {
             taskUpserts: {},
@@ -91,7 +100,7 @@ function emptyPlan(): PushPlan {
             petFixationUpserts: {}, petFixationTombstones: {}, petNotableEventUpserts: {}, petNotableEventTombstones: {},
             settings: null,
             timerState: null,
-            pmState: null,
+            pmProjectUpserts: {}, pmTaskUpserts: {}, pmProjectTombstones: {}, pmTaskTombstones: {}, pmMeta: null,
             fullWipe: null,
         },
     };
@@ -202,7 +211,7 @@ describe("local-first staged sync transport", () => {
             logTombstones: [{ id: LOG_ID_OLD, deletedAt: LATER }],
             settings: { value: { ...DEFAULT_SETTINGS }, updatedAt: T0 },
             timerState: { value: { active_task: TASK_C, current_cycle_pomodoros: 0, timer: null }, updatedAt: T0, newGeneration: false },
-            pmState: { value: { projects: {}, tasks: {}, meta: { initializedAt: T0 } }, updatedAt: T0 },
+            pmMeta: { value: { initializedAt: T0 }, updatedAt: T0 },
         };
         await remote(owner).push(owner.userId, plan);
         await remote(owner).push(owner.userId, plan); // replay must produce no duplicate work
@@ -262,7 +271,7 @@ describe("local-first staged sync transport", () => {
             taskUpserts: [{ value: task(TASK_A, "Stale name"), updatedAt: T0 }],
             settings: { value: staleSettings, updatedAt: T0 },
             timerState: { value: staleTimer, updatedAt: T0, newGeneration: false },
-            pmState: { value: stalePm, updatedAt: T0 },
+            ...pmRows(stalePm, T0),
         });
 
         // Advance every row directly; touch_updated_at stamps now() > T0.
@@ -277,7 +286,7 @@ describe("local-first staged sync transport", () => {
             taskUpserts: [{ value: task(TASK_A, "Stale name"), updatedAt: T0 }],
             settings: { value: staleSettings, updatedAt: T0 },
             timerState: { value: staleTimer, updatedAt: T0, newGeneration: false },
-            pmState: { value: stalePm, updatedAt: T0 },
+            ...pmRows(stalePm, T0),
         });
 
         const taskRow = await owner.client.from("tasks").select("name").single();
@@ -366,9 +375,8 @@ describe("local-first staged sync transport", () => {
         const timer = await owner.client.from("timer_state").select("data").single();
         expect(timer.data!.data.current_cycle_pomodoros).toBe(0);
 
-        // A valid full wipe plus an independent PM upsert clears tasks/logs and
-        // resets settings/timer to defaults (completed=false) while the PM row
-        // keeps the upserted value.
+        // A full wipe clears tasks/logs and resets settings/timer to defaults
+        // (completed=false) while saving the Project and its board metadata.
         const defaults = defaultAppState();
         const pmValue = {
             projects: {
@@ -382,7 +390,7 @@ describe("local-first staged sync transport", () => {
             fullWipe: true,
             settings: { value: { ...defaults.settings }, updatedAt: LATER },
             timerState: { value: { active_task: null, current_cycle_pomodoros: 0, timer: null }, updatedAt: LATER, newGeneration: true },
-            pmState: { value: pmValue, updatedAt: LATER },
+            ...pmRows(pmValue, LATER),
         });
 
         const snapshot = await data.pull(owner.userId);
@@ -391,7 +399,7 @@ describe("local-first staged sync transport", () => {
         expect(snapshot.settings.value).toEqual(defaults.settings);
         expect(snapshot.timerState.value).toEqual({ active_task: null, current_cycle_pomodoros: 0, timer: null });
         expect(snapshot.timerState.completed).toBe(false);
-        expect(snapshot.pmState.value).toEqual(pmValue);
+        expect(pmDocument(snapshot)).toEqual(pmValue);
     });
 
     it("pulls more than 1000 logs ordered by (finished_at, id) across pages", async () => {
@@ -782,7 +790,7 @@ describe("per-record staged sync outcome", () => {
         const stored = await owner.client.from("pm_projects").select("data,deleted_at").single().throwOnError();
         expect(stored.data.data).toEqual({ name: "New" });
         expect(compareTimestamps(stored.data.deleted_at, LATER)).toBe(0);
-        expect((await remote(owner).pull(owner.userId)).pmState.value).toMatchObject({ projects: {}, tasks: { t: task.data } });
+        expect(pmDocument(await remote(owner).pull(owner.userId))).toMatchObject({ projects: {}, tasks: { t: task.data } });
     });
 
     it.each(["pm_project", "pm_task"])("remembers %s deletions across calls until a strictly newer edit", async (entity) => {
@@ -903,14 +911,14 @@ describe("per-record staged sync outcome", () => {
         const task2 = pmTask("t2", "Two", T0);
         const meta = { initializedAt: T0 };
         const seed = { projects: { [project.id]: project }, tasks: { [task1.id]: task1, [task2.id]: task2 }, meta };
-        expect(await data.push(owner.userId, { ...emptyPlan(), pmState: { value: seed, updatedAt: T0 } }))
+        expect(await data.push(owner.userId, { ...emptyPlan(), ...pmRows(seed, T0) }))
             .toEqual({ rejectedOlder: [], failed: [] });
 
         const changedTask1 = pmTask("t1", "One changed", LATER);
         const changed = { ...seed, tasks: { ...seed.tasks, t1: changedTask1 } };
-        expect(await data.push(owner.userId, { ...emptyPlan(), pmState: { value: changed, updatedAt: LATER } }))
+        expect(await data.push(owner.userId, { ...emptyPlan(), ...pmRows(changed, LATER) }))
             .toEqual({ rejectedOlder: [], failed: [] });
-        expect(await data.push(owner.userId, { ...emptyPlan(), pmState: { value: changed, updatedAt: LATER } }))
+        expect(await data.push(owner.userId, { ...emptyPlan(), ...pmRows(changed, LATER) }))
             .toEqual({ rejectedOlder: [], failed: [] });
 
         const storedProject = await owner.client.from("pm_projects").select("data, updated_at").single().throwOnError();
@@ -956,9 +964,9 @@ describe("per-record staged sync outcome", () => {
         expect(client.pendingCount()).toBe(0);
 
         const after = await data.pull(owner.userId);
-        expect(after.pmState.value?.tasks.t1.title).toBe("One edited again");
-        expect(after.pmState.value?.tasks.t2.title).toBe("Two changed");
-        expect(after.pmState.value?.projects[project.id]).toEqual(project);
+        expect(after.pmTasks.t1.title).toBe("One edited again");
+        expect(after.pmTasks.t2.title).toBe("Two changed");
+        expect(after.pmProjects[project.id]).toEqual(project);
     });
 
     it("syncs a checklist reorder that keeps the Task Edit time and never reverts it on the next pull", async () => {
@@ -975,7 +983,7 @@ describe("per-record staged sync outcome", () => {
             sortOrder: 0, isArchived: false, createdAt: T0, updatedAt: T0,
         };
         const seed = { projects: {}, tasks: { t1: pmTask }, meta: { initializedAt: T0 } };
-        expect(await data.push(owner.userId, { ...emptyPlan(), pmState: { value: seed, updatedAt: T0 } }))
+        expect(await data.push(owner.userId, { ...emptyPlan(), ...pmRows(seed, T0) }))
             .toEqual({ rejectedOlder: [], failed: [] });
 
         const values = new Map<string, string>();
@@ -1010,7 +1018,7 @@ describe("per-record staged sync outcome", () => {
         expect(row.data.data.checklist).toEqual(reordered);
         expect(compareTimestamps(row.data.updated_at, T0)).toBeGreaterThan(0);
         expect((await client.loadPMState())?.tasks.t1.checklist).toEqual(reordered);
-        expect((await data.pull(owner.userId)).pmState.value?.tasks.t1.checklist).toEqual(reordered);
+        expect((await data.pull(owner.userId)).pmTasks.t1.checklist).toEqual(reordered);
     });
 
     it("reports Project Manager meta without an Edit time as failed invalid_value", async () => {
@@ -1067,7 +1075,7 @@ describe("per-record staged sync outcome", () => {
             goalTrackerUpserts: [{ value: tracker, updatedAt: T0 }],
             goalUpserts: [{ value: blankGoal, updatedAt: T0 }],
             settings: { value: { ...DEFAULT_SETTINGS }, updatedAt: T0 },
-            pmState: { value: pm, updatedAt: T0 },
+            ...pmRows(pm, T0),
         });
 
         expect(outcome).toEqual({
@@ -1082,7 +1090,7 @@ describe("per-record staged sync outcome", () => {
         expect(pulled.goalTrackers[tracker.id]).toBeDefined();
         expect(pulled.goals[blankGoal.id]).toBeUndefined();
         expect(pulled.settings.value).toMatchObject({ work_minutes: 25 });
-        expect(pulled.pmState.value).toEqual(pm);
+        expect(pmDocument(pulled)).toEqual(pm);
     });
 
     it("maps a bad cast to invalid_value and a missing parent to foreign_key_violation", async () => {

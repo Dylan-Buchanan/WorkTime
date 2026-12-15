@@ -41,6 +41,32 @@ function uuid() {
     }
 }
 
+// Apply only edits made in this view. A pull or another tab can change the
+// stored board while a save is pending, including removing unrelated items.
+function editedBoard(previous: SyncedPMState, next: SyncedPMState, latest: SyncedPMState): SyncedPMState {
+    function apply<T>(before: Record<string, T>, after: Record<string, T>, stored: Record<string, T>) {
+        const result = { ...stored };
+        for (const id of Object.keys(before)) if (!after[id]) delete result[id];
+        for (const [id, value] of Object.entries(after)) {
+            if (JSON.stringify(before[id]) !== JSON.stringify(value)) result[id] = value;
+        }
+        return result;
+    }
+    return {
+        projects: apply(previous.projects, next.projects, latest.projects),
+        tasks: apply(previous.tasks, next.tasks, latest.tasks),
+        meta: latest.meta,
+    };
+}
+
+function defaultUI(): ProjectManagerState["ui"] {
+    return {
+        selectedProjectIds: [], selectedTaskId: null, view: "list", listGrouping: "none",
+        statusFilter: [], tagFilter: [], priorityFilter: [], search: "", showArchived: false,
+        sort: "manual", dueFilter: "all", boardShowAllTasks: false,
+    };
+}
+
 function buildDefaultState(): ProjectManagerState {
     const projectId = uuid();
     const project: Project = {
@@ -57,20 +83,7 @@ function buildDefaultState(): ProjectManagerState {
     return {
         projects: { [projectId]: project },
         tasks: {},
-        ui: {
-            selectedProjectIds: [projectId],
-            selectedTaskId: null,
-            view: "list",
-            listGrouping: "none",
-            statusFilter: [],
-            tagFilter: [],
-            priorityFilter: [],
-            search: "",
-            showArchived: false,
-            sort: "manual",
-            dueFilter: "all",
-            boardShowAllTasks: false,
-        },
+        ui: { ...defaultUI(), selectedProjectIds: [projectId] },
         meta: { initializedAt: now() },
     };
 }
@@ -255,7 +268,7 @@ export const ProjectManagerProvider: React.FC<{
         [],
     );
     const applyServerState = useCallback((remote: SyncedPMState | null, localUI: ProjectManagerState["ui"]): ProjectManagerState => {
-        const normalized = normalizeState(remote ? { ...remote, ui: buildDefaultState().ui } : null);
+        const normalized = normalizeState(remote ? { ...remote, ui: defaultUI() } : null);
         // Keep device-local UI preferences but drop project references that no
         // longer exist in the freshly loaded server snapshot; otherwise a project
         // deleted on another device leaves an empty list/board. If every selection
@@ -330,8 +343,11 @@ export const ProjectManagerProvider: React.FC<{
         // Keep the React view ahead of the staged copy until the write really
         // succeeds. A later revision then retries this exact snapshot instead
         // of reloading stale data over an unsaved edit.
-        void data
-            .savePMState(synced)
+        const previous = lastServerSerializedRef.current;
+        void data.loadPMState()
+            .then(latest => data.savePMState(latest && previous
+                ? editedBoard(JSON.parse(previous), synced, latest)
+                : synced))
             .then(() => {
                 if (pendingServerSerializedRef.current === serialized) {
                     lastServerSerializedRef.current = serialized;
@@ -503,10 +519,6 @@ export const ProjectManagerProvider: React.FC<{
         persist((prev) => {
             if (!prev.projects[id]) return prev;
             const { [id]: _removed, ...restProjects } = prev.projects;
-            const tasks = { ...prev.tasks };
-            Object.values(tasks).forEach((t) => {
-                if (t.projectId === id) t.projectId = null;
-            });
             // Adjust selection
             let selected = prev.ui.selectedProjectIds.filter((pid) => pid !== id);
             if (selected.length === 0) {
@@ -516,7 +528,6 @@ export const ProjectManagerProvider: React.FC<{
             return {
                 ...prev,
                 projects: restProjects,
-                tasks,
                 ui: { ...prev.ui, selectedProjectIds: selected },
             };
         });
@@ -558,8 +569,8 @@ export const ProjectManagerProvider: React.FC<{
 
         const id = options.id || uuid();
         const status = opts.status || "Backlog";
-        let created: PMTask | null = null;
-        persist((prev) => {
+        const createdAt = now();
+        const buildTask = (prev: ProjectManagerState): PMTask => {
             // App task creation updates AppState before this async command
             // resumes. StateSyncBridge may therefore have already created the
             // PM metadata row for the same app task. Deduplicate against the
@@ -578,14 +589,9 @@ export const ProjectManagerProvider: React.FC<{
                     waiting: Object.prototype.hasOwnProperty.call(opts, "waiting")
                         ? normalizeWaiting((opts as any).waiting)
                         : normalizeWaiting(linked.waiting),
-                    updatedAt: now(),
+                    updatedAt: createdAt,
                 };
-                const normalizedTask = withWaitingInvariant(withCompletionStamp(linked, task, task.updatedAt));
-                created = normalizedTask;
-                return {
-                    ...prev,
-                    tasks: { ...prev.tasks, [linked.id]: normalizedTask },
-                };
+                return withWaitingInvariant(withCompletionStamp(linked, task, task.updatedAt));
             }
             const sortOrder = Object.values(prev.tasks).filter((t) => t.status === status).length;
             const task: PMTask = {
@@ -606,21 +612,23 @@ export const ProjectManagerProvider: React.FC<{
                 checklist: opts.checklist || [],
                 sortOrder,
                 isArchived: opts.isArchived ?? false,
-                createdAt: now(),
-                updatedAt: now(),
+                createdAt,
+                updatedAt: createdAt,
                 appTaskId: (opts as any).appTaskId,
                 relatedTo: (opts as any).relatedTo || [],
                 waiting: normalizeWaiting((opts as any).waiting),
             };
-            const normalizedTask = withWaitingInvariant(withCompletionStamp(undefined, task, task.updatedAt));
-            created = normalizedTask;
-            const next = {
-                ...prev,
-                tasks: { ...prev.tasks, [id]: normalizedTask },
-            };
-            return next;
+            return withWaitingInvariant(withCompletionStamp(undefined, task, task.updatedAt));
+        };
+        // Creating General can queue the Task update behind the Project.
+        // Callers need the Task id even before React runs that update.
+        const current = stateRef.current;
+        const created = buildTask(current);
+        persist((prev) => {
+            const task = prev.tasks === current.tasks ? created : buildTask(prev);
+            return { ...prev, tasks: { ...prev.tasks, [task.id]: task } };
         });
-        return created!;
+        return created;
     };
 
     const createTask = async (title: string, opts: Partial<PMTask> = {}): Promise<PMTask> => {
@@ -866,7 +874,7 @@ function record(input: unknown): Record<string, any> | null {
 }
 
 export function normalizeLocalUI(input: unknown): ProjectManagerState["ui"] {
-    const base = buildDefaultState().ui;
+    const base = defaultUI();
     const source = record(record(input)?.ui) ?? record(input) ?? {};
     const statuses: TaskStatus[] = ["Backlog", "Next", "In Progress", "Blocked", "Done"];
     const priorities: TaskPriority[] = ["Low", "Medium", "High"];
@@ -892,26 +900,22 @@ export function normalizeLocalUI(input: unknown): ProjectManagerState["ui"] {
 }
 
 export function normalizeState(input?: unknown): ProjectManagerState {
-    const base = buildDefaultState();
-    const source = record(input) ?? {};
-    const sourceProjects = record(source?.projects) && Object.keys(source.projects).length > 0 ? source.projects : base.projects;
+    const source = record(input);
+    if (!source) return buildDefaultState();
+    const sourceProjects = record(source.projects) ?? {};
 
     const projects: Record<string, Project> = {};
     Object.entries(sourceProjects as Record<string, any>).forEach(([id, project]) => {
         project = record(project) ?? {};
-        const createdAt = typeof project.createdAt === "string" && project.createdAt.length > 0 ? project.createdAt : now();
-        const updatedAt = typeof project.updatedAt === "string" && project.updatedAt.length > 0 ? project.updatedAt : createdAt;
         const priority = normalizeProjectPriority(project.priority);
         const normalized: Project = {
             ...project,
             name: project.name || "Untitled",
-            color: project.color || randomColor(),
+            color: project.color || "#6366f1",
             description: project.description ?? "",
             ...normalizeProjectSchedule(project),
             isArchived: Boolean(project.isArchived),
             sortOrder: typeof project.sortOrder === "number" && Number.isFinite(project.sortOrder) ? project.sortOrder : 0,
-            createdAt,
-            updatedAt,
         };
         if (priority === undefined) delete normalized.priority;
         else normalized.priority = priority;
@@ -932,7 +936,7 @@ export function normalizeState(input?: unknown): ProjectManagerState {
             const checklist = Array.isArray(task.checklist)
                 ? task.checklist.map((item: any) => {
                       const entry = record(item) ?? {};
-                      return { id: typeof entry.id === "string" && entry.id ? entry.id : uuid(), title: typeof entry.title === "string" ? entry.title : "", done: Boolean(entry.done) };
+                      return { ...entry, title: typeof entry.title === "string" ? entry.title : "", done: Boolean(entry.done) };
                   })
                 : [];
             const sortOrder = Number.isFinite(Number((task as any).sortOrder)) ? Number((task as any).sortOrder) : 0;
@@ -946,8 +950,6 @@ export function normalizeState(input?: unknown): ProjectManagerState {
                 const v = Math.max(1, Math.round(n));
                 return v;
             })();
-            const createdAt = typeof task.createdAt === "string" && task.createdAt.length > 0 ? task.createdAt : now();
-            const updatedAt = typeof task.updatedAt === "string" && task.updatedAt.length > 0 ? task.updatedAt : createdAt;
 
             tasks[id] = {
                 ...task,
@@ -963,8 +965,6 @@ export function normalizeState(input?: unknown): ProjectManagerState {
                 timeSpentMinutes,
                 workedPomos,
                 estimatePomos,
-                createdAt,
-                updatedAt,
                 relatedTo: Array.isArray(task.relatedTo) ? task.relatedTo.filter((value: unknown): value is string => typeof value === "string") : [],
                 waiting: status === "Done" || Boolean(task.isArchived) ? null : waiting,
             };
@@ -996,7 +996,7 @@ export function normalizeState(input?: unknown): ProjectManagerState {
     const boardShowAllTasks = Boolean((uiSource as any).boardShowAllTasks);
 
     const ui: ProjectManagerState["ui"] = {
-        ...base.ui,
+        ...defaultUI(),
         ...uiSource,
         selectedProjectIds,
         statusFilter,
@@ -1019,11 +1019,7 @@ export function normalizeState(input?: unknown): ProjectManagerState {
         }
     }
 
-    const meta = {
-        ...base.meta,
-        ...(record(source?.meta) ?? {}),
-    };
-    meta.initializedAt = typeof meta.initializedAt === "string" && meta.initializedAt.length > 0 ? meta.initializedAt : now();
+    const meta = (record(source.meta) ?? {}) as ProjectManagerState["meta"];
 
     return {
         projects,

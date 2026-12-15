@@ -109,7 +109,11 @@ export interface AcknowledgedChanges {
     petNotableEventTombstones?: Record<string, { deletedAt: string }>;
     settings: VersionedValue<Settings> | null;
     timerState: VersionedValue<TimerStateSlice> | null;
-    pmState: VersionedValue<SyncedPMState> | null;
+    pmProjectUpserts: Record<string, { value: SyncedPMState["projects"][string]; updatedAt: string }>;
+    pmProjectTombstones: Record<string, { deletedAt: string }>;
+    pmTaskUpserts: Record<string, { value: SyncedPMState["tasks"][string]; updatedAt: string }>;
+    pmTaskTombstones: Record<string, { deletedAt: string }>;
+    pmMeta: VersionedValue<SyncedPMState["meta"]> | null;
     fullWipe: { createdAt: string } | null;
 }
 
@@ -175,7 +179,11 @@ export interface PushPlan {
     petNotableEventTombstones?: Array<{ id: string; deletedAt: string }>;
     settings: VersionedValue<Settings> | null;
     timerState: (VersionedValue<TimerStateSlice> & { newGeneration: boolean }) | null;
-    pmState: VersionedValue<SyncedPMState> | null;
+    pmProjectUpserts: Array<{ value: SyncedPMState["projects"][string]; updatedAt: string }>;
+    pmProjectTombstones: Array<{ id: string; deletedAt: string }>;
+    pmTaskUpserts: Array<{ value: SyncedPMState["tasks"][string]; updatedAt: string }>;
+    pmTaskTombstones: Array<{ id: string; deletedAt: string }>;
+    pmMeta: VersionedValue<SyncedPMState["meta"]> | null;
     fullWipe: boolean;
     acknowledged: AcknowledgedChanges;
 }
