@@ -167,6 +167,39 @@ describe("SupabaseDataAccess transport", () => {
         });
     });
 
+    it("pages live Projects and Tasks and reads metadata separately", async () => {
+        user = await createLocalUser();
+        const { meta } = PM_STATE;
+        await user.client.from("pm_state").insert({ data: { meta }, updated_at: T0 }).throwOnError();
+        for (const table of ["pm_projects", "pm_tasks"]) {
+            const rows = Array.from({ length: 502 }, (_, index) => ({
+                id: String(index), data: { id: String(index), table }, updated_at: LATER,
+                deleted_at: index === 0 ? LATER : null,
+            }));
+            await user.client.from(table).insert(rows).throwOnError();
+        }
+        const { pmState } = await new SupabaseDataAccess(user.client).pull(user.userId);
+        expect(epoch(pmState.updatedAt)).toBe(epoch(LATER));
+        expect(pmState.value?.meta).toEqual(meta);
+        for (const key of ["projects", "tasks"] as const) {
+            const items = pmState.value![key];
+            expect(Object.keys(items)).toHaveLength(501);
+            expect(items["0"]).toBeUndefined();
+            expect(items["99"]).toEqual({ id: "99", table: `pm_${key}` });
+        }
+    });
+
+    it("reports a failed Project Manager Task by id while saving its Project and metadata", async () => {
+        user = await createLocalUser();
+        const remote = new SupabaseDataAccess(user.client);
+        const project = { id: "p", updatedAt: T0 };
+        const value = { projects: { p: project }, tasks: { t: { id: "t", updatedAt: "bad" } }, meta: PM_STATE.meta };
+        const result = await remote.push(user.userId, { ...emptyPlan(), pmState: { value, updatedAt: LATER } as PushPlan["pmState"] });
+        expect(result).toEqual({ rejectedOlder: [], failed: [{ entity: "pmState", id: "t", reason: "invalid_value" }] });
+        expect((await remote.pull(user.userId)).pmState.value).toEqual({ ...value, tasks: {} });
+        expect((await user.client.from("pm_state").select("data").single()).data?.data).toEqual({ meta: PM_STATE.meta });
+    });
+
     it("returns an empty versioned snapshot for a fresh owner", async () => {
         user = await createLocalUser();
         const snapshot = await new SupabaseDataAccess(user.client).pull(user.userId);

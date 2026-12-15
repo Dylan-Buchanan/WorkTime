@@ -1,3 +1,5 @@
+import { spawnSync } from "node:child_process";
+import { readFileSync } from "node:fs";
 import { StagedDataAccess } from "../src/lib/data/StagedDataAccess";
 import { composeEnergyEntry } from "../src/lib/energy";
 import { createGoalTracker, createGoal, createGoalCheckIn } from "../src/lib/goals/factories";
@@ -267,7 +269,7 @@ describe("local-first staged sync transport", () => {
         await owner.client.from("tasks").update({ name: "Newer name" }).eq("owner_id", owner.userId);
         await owner.client.from("settings").update({ data: { ...staleSettings, work_minutes: 30 } }).eq("owner_id", owner.userId);
         await owner.client.from("timer_state").update({ data: { active_task: TASK_A, current_cycle_pomodoros: 2, timer: null } }).eq("owner_id", owner.userId);
-        await owner.client.from("pm_state").update({ data: { projects: {}, tasks: {}, meta: { initializedAt: "2026-03-01T00:00:00.000Z" } } }).eq("owner_id", owner.userId);
+        await owner.client.from("pm_state").update({ data: { meta: { initializedAt: "2026-03-01T00:00:00.000Z" } } }).eq("owner_id", owner.userId);
 
         // Re-push the stale snapshot: every LWW gate must reject it.
         await data.push(owner.userId, {
@@ -697,11 +699,111 @@ describe("per-record staged sync outcome", () => {
             "pet_nap_upserts", "pet_nap_tombstones", "pet_weight_upserts", "pet_weight_tombstones",
             "pet_training_skill_upserts", "pet_training_skill_tombstones", "pet_fixation_upserts", "pet_fixation_tombstones",
             "pet_notable_event_upserts", "pet_notable_event_tombstones", "settings_data", "settings_updated_at",
-            "timer_data", "timer_updated_at", "pm_data", "pm_updated_at", "goal_tracker_upserts", "goal_tracker_tombstones",
+            "timer_data", "timer_updated_at", "pm_project_upserts", "pm_task_upserts", "pm_project_tombstones",
+            "pm_task_tombstones", "pm_meta", "goal_tracker_upserts", "goal_tracker_tombstones",
             "goal_upserts", "goal_tombstones", "goal_check_in_upserts", "goal_check_in_tombstones", "energy_upserts",
         ];
         return { ...Object.fromEntries(names.map((name) => [`p_${name}`, null])), p_timer_new_generation: false, p_full_wipe: false };
     }
+
+    it("moves legacy documents twice without losing data or changing per-item Edit times", async () => {
+        const owner = track(await createLocalUser());
+        const migration = readFileSync("supabase/migrations/20261214000000_pm_records.sql", "utf8");
+        const move = migration.match(/do \$move\$[\s\S]*?end \$move\$;/)?.[0];
+        expect(move).toBeDefined();
+        const items = { a: { id: "a", updatedAt: T0 }, b: { id: "b" } };
+        const document = { projects: items, tasks: items, meta: { initializedAt: T0 } };
+        const sql = `
+            begin;
+            insert into public.pm_state (owner_id, data, updated_at)
+            values ('${owner.userId}', '${JSON.stringify(document)}', '${LATER}');
+            ${move}
+            update public.pm_state set data = '${JSON.stringify(document)}' where owner_id = '${owner.userId}';
+            ${move}
+            select data from public.pm_state where owner_id = '${owner.userId}';
+            ${["pm_projects", "pm_tasks"].map(table => `
+                select jsonb_agg(data order by id), bool_and(deleted_at is null and
+                    updated_at = case id when 'a' then '${T0}'::timestamptz else '${LATER}'::timestamptz end)
+                from public.${table} where owner_id = '${owner.userId}';
+            `).join("")}
+            rollback;
+        `;
+        const result = spawnSync("docker", ["exec", "-i", "supabase_db_worktime", "psql", "-U", "postgres", "-d", "postgres", "-v", "ON_ERROR_STOP=1", "-qAt"], { input: sql, encoding: "utf8" });
+        expect(result.status, result.stderr).toBe(0);
+        const [state, projects, tasks] = result.stdout.trim().split(/\r?\n/);
+        expect(JSON.parse(state)).toEqual({ meta: document.meta });
+        for (const line of [projects, tasks]) {
+            const [data, valid] = line.split("|");
+            expect(JSON.parse(data)).toEqual(Object.values(items));
+            expect(valid).toBe("t");
+        }
+    });
+
+    it("scopes Project Manager writes to the caller even when a row names another owner", async () => {
+        const owner = track(await createLocalUser());
+        const other = track(await createLocalUser());
+        const row = { owner_id: other.userId, id: "shared", data: { id: "shared" }, updated_at: T0 };
+        await owner.client.rpc("apply_staged_sync", {
+            ...nullArgs(), p_pm_project_upserts: [row], p_pm_task_upserts: [row],
+        }).throwOnError();
+        for (const table of ["pm_projects", "pm_tasks"]) {
+            expect((await owner.client.from(table).select("owner_id,id").single().throwOnError()).data)
+                .toEqual({ owner_id: owner.userId, id: row.id });
+            expect((await other.client.from(table).select("*").throwOnError()).data).toEqual([]);
+        }
+    });
+
+    it("judges Projects and Tasks independently and preserves Tasks when their Project is deleted", async () => {
+        const owner = track(await createLocalUser());
+        const push = async (changes: Record<string, unknown>) =>
+            (await owner.client.rpc("apply_staged_sync", { ...nullArgs(), ...changes }).throwOnError()).data;
+        const project = { id: "p", data: { name: "Original" }, updated_at: T0 };
+        const task = { id: "t", data: { projectId: "p" }, updated_at: LATER };
+        const accepted = { failed: [], rejected_older: [] };
+        const rejected = { failed: [], rejected_older: [{ entity: "pm_task", id: "t" }] };
+        expect(await push({ p_pm_project_upserts: [project], p_pm_task_upserts: [task] })).toEqual(accepted);
+        expect(await push({
+            p_pm_project_upserts: [{ ...project, updated_at: LATER, data: { name: "New" } }],
+            p_pm_task_upserts: [{ ...task, updated_at: T0 }],
+        })).toEqual(rejected);
+        expect(await push({ p_pm_task_upserts: [task] })).toEqual(rejected);
+        expect(await push({ p_pm_task_tombstones: [{ id: "t", deleted_at: T0 }] })).toEqual(rejected);
+        expect(await push({ p_pm_project_tombstones: [{ id: "p", deleted_at: LATER }] })).toEqual(accepted);
+        const stored = await owner.client.from("pm_projects").select("data,deleted_at").single().throwOnError();
+        expect(stored.data.data).toEqual({ name: "New" });
+        expect(compareTimestamps(stored.data.deleted_at, LATER)).toBe(0);
+        expect((await remote(owner).pull(owner.userId)).pmState.value).toMatchObject({ projects: {}, tasks: { t: task.data } });
+    });
+
+    it.each(["pm_project", "pm_task"])("remembers %s deletions across calls until a strictly newer edit", async (entity) => {
+        const owner = track(await createLocalUser());
+        const call = async (upserts: unknown[], tombstones: unknown[] = []) =>
+            (await owner.client.rpc("apply_staged_sync", {
+                ...nullArgs(), [`p_${entity}_upserts`]: upserts, [`p_${entity}_tombstones`]: tombstones,
+            }).throwOnError()).data;
+        const edit = (updated_at: string, id = "x") => ({ id, updated_at, data: { updatedAt: updated_at } });
+        const accepted = { rejected_older: [], failed: [] };
+        const rejected = (id = "x") => ({ rejected_older: [{ entity, id }], failed: [] });
+        const between = "2026-01-15T00:00:00.000Z";
+        const newer = "2026-02-01T00:01:00.000Z";
+        const row = async (id: string) => (await owner.client.from(`${entity}s`).select("*").eq("id", id).single().throwOnError()).data;
+        expect(await call([edit(T0)])).toEqual(accepted);
+        expect(await call([edit(between)], [{ id: "x", deleted_at: LATER }, { id: "missing", deleted_at: LATER }])).toEqual(rejected());
+        expect(await call([], [{ id: "x", deleted_at: T0 }])).toEqual(accepted);
+        expect(await call([edit(between)])).toEqual(rejected());
+        expect(await call([edit(LATER)])).toEqual(rejected());
+        expect(await call([edit(T0, "missing")])).toEqual(rejected("missing"));
+        const missing = await row("missing");
+        expect(missing.data).toEqual({});
+        expect(compareTimestamps(missing.updated_at, LATER)).toBe(0);
+        expect(missing.deleted_at).toBe(missing.updated_at);
+        const deleted = await row("x");
+        expect(deleted.data).toEqual(edit(T0).data);
+        expect(compareTimestamps(deleted.deleted_at, LATER)).toBe(0);
+        expect(await call([edit(newer)])).toEqual(accepted);
+        expect(await row("x")).toMatchObject({ data: edit(newer).data, deleted_at: null });
+        expect(await call([edit("invalid")])).toEqual({ rejected_older: [], failed: [{ entity, id: "x", reason: "invalid_value" }] });
+    });
 
     it("returns empty outcome lists from the raw RPC when every record is accepted", async () => {
         const owner = track(await createLocalUser());

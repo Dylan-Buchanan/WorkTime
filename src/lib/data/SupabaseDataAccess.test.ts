@@ -178,6 +178,26 @@ describe("SupabaseDataAccess habit transport mapping", () => {
             .rejects.toThrow(/invalid settings row/);
     });
 
+    it("sends Project Manager items by Edit time and never infers deletions from the document", async () => {
+        const { client, rpc } = mockClient();
+        const updatedAt = "2026-02-01T00:00:00.000Z";
+        const project = { id: "p", updatedAt: "2026-01-01T00:00:00.000Z" };
+        const task = { id: "t", title: "Legacy" };
+        const meta = { initializedAt: project.updatedAt };
+        const plan = emptyPlan();
+        plan.pmState = { value: { projects: { p: project }, tasks: { t: task }, meta }, updatedAt } as unknown as PushPlan["pmState"];
+        await new SupabaseDataAccess(client).push(OWNER, plan);
+        const args = rpc.mock.calls[0][1];
+        expect(args).toMatchObject({
+            p_pm_project_upserts: [{ id: "p", data: project, updated_at: project.updatedAt }],
+            p_pm_task_upserts: [{ id: "t", data: task, updated_at: updatedAt }],
+            p_pm_project_tombstones: null, p_pm_task_tombstones: null, p_pm_meta: meta,
+        });
+        expect(args).not.toHaveProperty("p_pm_data");
+        expect(args).not.toHaveProperty("p_pm_updated_at");
+        expect(() => parsePushOutcome({ rejected_older: [{ entity: "pm_task", id: "p" }], failed: [] }, plan)).toThrow(/was not sent/);
+    });
+
     it("maps habit deltas to apply_staged_sync and sends empty arrays as null", async () => {
         const { client, rpc } = mockClient();
         const data = new SupabaseDataAccess(client);
@@ -510,7 +530,7 @@ describe("goal row transport", () => {
         ],
         goal_check_ins: [{ id: check.id, goal_id: check.goalId, period_start: check.periodStart, did: check.did, current: check.current, planned: check.planned, status_pill: check.statusPill, miss_reason: check.missReason, is_focus: check.isFocus, evidence_task_ids: check.evidenceTaskIds, created_at: t, updated_at: t }],
     };
-    it("round trips every row field and sends exactly 43 named RPC inputs", async () => {
+    it("round trips every row field and sends exactly 46 named RPC inputs", async () => {
         const pulled = await new SupabaseDataAccess(pullClient({ work_minutes: 25, short_break_minutes: 5, long_break_minutes: 20, segment_length: 4, start_of_day: "00:00", end_of_day: "22:00" }, rows)).pull(OWNER);
         expect(pulled.goalTrackers.tracker).toEqual({ value: tracker, updatedAt: t });
         for (const value of [goal, inherit, none]) expect(pulled.goals[value.id]).toEqual({ value, updatedAt: t });
@@ -518,7 +538,7 @@ describe("goal row transport", () => {
         const { client, rpc } = mockClient(); const data = new SupabaseDataAccess(client);
         await data.push(OWNER, { ...emptyPlan(), goalTrackerUpserts: [pulled.goalTrackers.tracker], goalUpserts: Object.values(pulled.goals), goalCheckInUpserts: [pulled.goalCheckIns.check] });
         const args = rpc.mock.calls[0][1];
-        expect(Object.keys(args)).toHaveLength(43);
+        expect(Object.keys(args)).toHaveLength(46);
         expect(args.p_goal_tracker_upserts).toEqual(rows.goal_trackers);
         expect(args.p_goal_upserts).toEqual(rows.goals);
         expect(args.p_goal_check_in_upserts).toEqual(rows.goal_check_ins);
@@ -667,7 +687,7 @@ describe("staged sync push outcome", () => {
     )].sort();
     const SQL_ENTITIES = [...new Set(
         [...readFileSync(
-            resolve(process.cwd(), "supabase/migrations/20261201010000_per_record_staged_sync.sql"),
+            resolve(process.cwd(), "supabase/migrations/20261214000000_pm_records.sql"),
             "utf8",
         ).matchAll(/staged_sync_(?:entry|failure)\('([a-z_]+)'/g)].map((match) => match[1]),
     )].sort();
@@ -687,6 +707,8 @@ describe("staged sync push outcome", () => {
             settings: "settings",
             timer_state: "timerState",
             pm_state: "pmState",
+            pm_project: "pmState",
+            pm_task: "pmState",
             pet_profiles: "petProfile",
             pet_activity_records: "petActivityUpserts",
             pet_schedule_items: "petScheduleUpserts",
@@ -710,6 +732,10 @@ describe("staged sync push outcome", () => {
             case "settings":
             case "timer_state":
             case "pm_state": plan[entity === "settings" ? "settings" : entity === "timer_state" ? "timerState" : "pmState"] = valueRow; break;
+            case "pm_project":
+            case "pm_task":
+                plan.pmState = { value: { [entity === "pm_project" ? "projects" : "tasks"]: { [id]: { id } } }, updatedAt: T };
+                break;
             case "pet_profiles": plan.petProfile = valueRow; break;
             case "pet_activity_records": plan.petActivityUpserts = [valueRow]; break;
             case "pet_schedule_items": plan.petScheduleUpserts = [valueRow]; break;
