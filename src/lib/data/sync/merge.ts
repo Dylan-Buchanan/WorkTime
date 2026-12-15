@@ -4,7 +4,7 @@ import type {
     GoalTracker, PetWeightEntry, PomodoroLogEntry, Settings, Task,
 } from "../../../state/types";
 import { emptyPMRecords, type PMRecords } from "../staging/types";
-import { mergePM, projects, tasks, type Collection } from "./pmRecords";
+import { committedPM, mergePM, projects, tasks, tasks as pmTasksOf, type Collection } from "./pmRecords";
 import { defaultAppState } from "../../engine";
 import { creditValuesEqual, deepValuesEqual, isCreditValueKey } from "../staging/serialization";
 import type { StagedOwnerRecord, SyncSnapshot, TimerStateSlice, VersionedValue, HabitCompletionTombstone, TodoCompletionTombstone } from "../staging/types";
@@ -1076,6 +1076,55 @@ function sanitizeRemoteTimer(
 }
 
 /**
+ * `sanitizeRemoteRows` for one Project Manager collection, whose pulled rows
+ * and stored deletions each carry an Edit time. A skipped row or deletion falls
+ * back to its Last-synced row or deletion. Without one, a pending local
+ * deletion keeps the pulled row at that deletion's readable time; otherwise
+ * the item is dropped. Returns `remote` itself when every time reads.
+ */
+function sanitizeRemotePM<T>(
+    upsertEntity: AcknowledgedEntity,
+    tombstoneEntity: AcknowledgedEntity,
+    remote: Collection<T>,
+    base: Collection<T>,
+    localTombstones: Record<string, { id: string; deletedAt: string }>,
+    skipped: UnsyncedRecord[],
+    now: Date,
+): Collection<T> {
+    const unreadable = (stamp: string | undefined) => stamp !== undefined && !stampIsReadable(stamp);
+    const badRows = Object.keys(remote.values).filter(id => unreadable(remote.stamps[id]));
+    const badTombstones = Object.keys(remote.tombstones).filter(id => unreadable(remote.tombstones[id].deletedAt));
+    if (badRows.length === 0 && badTombstones.length === 0) return remote;
+    const next: Collection<T> = {
+        values: { ...remote.values }, stamps: { ...remote.stamps }, tombstones: { ...remote.tombstones },
+    };
+    const fallBack = (id: string, value: T | undefined) => {
+        delete next.values[id];
+        delete next.stamps[id];
+        delete next.tombstones[id];
+        const tombstone = localTombstones[id];
+        if (base.values[id] !== undefined) {
+            next.values[id] = base.values[id];
+            if (base.stamps[id] !== undefined) next.stamps[id] = base.stamps[id];
+        } else if (base.tombstones[id]) {
+            next.tombstones[id] = base.tombstones[id];
+        } else if (tombstone && value !== undefined) {
+            next.values[id] = value;
+            next.stamps[id] = readableStamp(tombstone.deletedAt) ?? nowTimestamp(now);
+        }
+    };
+    for (const id of badRows) {
+        skipped.push({ entity: upsertEntity, id, reason: UNREADABLE_SERVER_EDIT_TIME });
+        fallBack(id, remote.values[id]);
+    }
+    for (const id of badTombstones) {
+        skipped.push({ entity: tombstoneEntity, id, reason: UNREADABLE_SERVER_EDIT_TIME });
+        fallBack(id, undefined);
+    }
+    return next;
+}
+
+/**
  * Rewrites a pulled snapshot so no unreadable server **Edit time** ever reaches
  * an ordering decision. Every skipped row keeps its local value, local stamp,
  * local tombstone and its **Last-synced copy**: the merge treats the record as
@@ -1124,6 +1173,10 @@ function sanitizeRemoteSnapshot(record: StagedOwnerRecord, remote: SyncSnapshot,
     const settings = sanitizeRemoteSingleton("settings", remote.settings, base.settings, skipped);
     const timerState = sanitizeRemoteTimer(remote.timerState, base.timerState, skipped);
     const meta = sanitizeRemoteSingleton("pmMeta", metaRow(remote), metaRow(base), skipped);
+    const pmProjects = sanitizeRemotePM("pmProjectUpserts", "pmProjectTombstones",
+        projects(remote), projects(base), record.pmProjectTombstones, skipped, now);
+    const pmTasks = sanitizeRemotePM("pmTaskUpserts", "pmTaskTombstones",
+        pmTasksOf(remote), pmTasksOf(base), record.pmTaskTombstones, skipped, now);
     const petProfile = sanitizeRemoteSingleton("petProfile", remote.petProfile, base.petProfile, skipped);
 
     if (skipped.length === 0) return { remote, skipped };
@@ -1147,6 +1200,8 @@ function sanitizeRemoteSnapshot(record: StagedOwnerRecord, remote: SyncSnapshot,
             settings,
             timerState,
             pmMeta: meta.value, pmMetaUpdatedAt: meta.updatedAt,
+            pmProjects: pmProjects.values, pmProjectUpdatedAt: pmProjects.stamps, pmProjectTombstones: pmProjects.tombstones,
+            pmTasks: pmTasks.values, pmTaskUpdatedAt: pmTasks.stamps, pmTaskTombstones: pmTasks.tombstones,
             petProfile,
         },
         skipped,
@@ -1691,16 +1746,17 @@ function pmEntries(record: StagedOwnerRecord, base: SyncSnapshot, parts: PlanPar
         for (const [id, value] of Object.entries(local.values)) {
             if (valuesEqual(value, baseline.values[id])) continue;
             entries.push({ key: `${prefix}:${id}`, write(now) {
-                const updatedAt = recoveredEditTime(local.stamps[id], baseline.stamps[id] ?? baseline.tombstones[id]?.deletedAt, now);
+                const updatedAt = recoveredEditTime(local.stamps[id], laterReadableStamp(baseline.stamps[id], baseline.tombstones[id]?.deletedAt), now);
                 ack[id] = { value, updatedAt };
                 upserts.push(ack[id]);
             } });
         }
         for (const [id, { deletedAt }] of Object.entries(local.tombstones)) {
             if (sameTimestamp(deletedAt, baseline.tombstones[id]?.deletedAt)) continue;
-            entries.push({ key: `${prefix}:${id}`, write() {
-                deletes.push({ id, deletedAt });
-                removed[id] = { deletedAt };
+            entries.push({ key: `${prefix}:${id}`, write(now) {
+                const sent = recoveredEditTime(deletedAt, laterReadableStamp(baseline.stamps[id], baseline.tombstones[id]?.deletedAt), now);
+                deletes.push({ id, deletedAt: sent });
+                removed[id] = { deletedAt: sent };
             } });
         }
     }
@@ -2002,7 +2058,9 @@ export function withoutRejected(plan: PushPlan, outcome: PushOutcome): PushPlan 
  * Advances the baseline to the pushed snapshot and clears each acknowledged
  * item only when the current stored value/tombstone still equals the value
  * acknowledged by the plan. Edits made after the plan was built (or by another
- * tab) leave their pending markers intact against the new baseline.
+ * tab) leave their pending markers intact against the new baseline. A Project
+ * or Task keeps its Edit time instead: one still equal to what was sent takes
+ * the accepted Edit time or deletion time.
  */
 export function commitAcknowledgedPush(record: StagedOwnerRecord, plan: PushPlan, pushed: SyncSnapshot): StagedOwnerRecord {
     let next: StagedOwnerRecord = { ...record, lastSynced: pushed, initialized: true };
@@ -2150,6 +2208,8 @@ export function commitAcknowledgedPush(record: StagedOwnerRecord, plan: PushPlan
             next = { ...next, timerUpdatedAt: null };
         }
     }
+
+    next = { ...next, ...committedPM(next, ack), pmMeta: next.pmMeta, pmMetaUpdatedAt: next.pmMetaUpdatedAt };
 
     if (ack.pmMeta) {
         if (

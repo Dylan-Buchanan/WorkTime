@@ -13,7 +13,7 @@ import {
     type StoreChangeOrigin,
 } from "./LocalStagingStore";
 import { parseStagedOwnerRecord, isSyncSnapshot, MAX_PENDING_COMPLETIONS, STAGING_SCHEMA_VERSION, StagingStorageError, type StagedOwnerRecord, type SyncSnapshot } from "./types";
-import { canonicalizeTimestampFields, VALUE_TIMESTAMP_FIELDS } from "../sync/timestamps";
+import { canonicalizeTimestampFields, compareTimestamps, strictlyAfter, VALUE_TIMESTAMP_FIELDS } from "../sync/timestamps";
 
 const OWNER_A = "owner-a";
 const OWNER_B = "owner-b";
@@ -227,7 +227,10 @@ describe("LocalStagingStore", () => {
         window.localStorage.setItem(stagingKey(OWNER_A), JSON.stringify(raw));
         const record = store.read(OWNER_A);
         expect(record.schemaVersion).toBe(14);
-        expect(record.pmTaskUpdatedAt.t).toBe("2026-02-01T00:00:00.000000Z");
+        // The edited Task kept its old item time; its Edit time must still
+        // follow the Last-synced one, so the document time is used.
+        expect(record.pmTaskUpdatedAt.t).toBe("2026-03-01T00:00:00.000000Z");
+        expect(compareTimestamps(record.pmTaskUpdatedAt.t, record.lastSynced!.pmTaskUpdatedAt.t)).toBeGreaterThan(0);
         expect(record.pmMetaUpdatedAt).toBe(record.lastSynced?.pmMetaUpdatedAt);
         expect(store.pendingCount(OWNER_A)).toBe(2);
         expect(record.pmProjectTombstones.p.deletedAt).toBe("2026-03-01T00:00:00.000000Z");
@@ -239,6 +242,46 @@ describe("LocalStagingStore", () => {
         expect(restored.pmProjects).toEqual(board.projects);
         expect(restored.pmTasks).toEqual(board.tasks);
         expect(restored.pmProjectTombstones).toEqual({});
+        expect(store.pendingCount(OWNER_A)).toBe(0);
+    });
+
+    it.each([
+        ["no later than the Last-synced copy", "2026-02-01T00:00:00Z"],
+        ["unreadable", "garbage"],
+        ["missing", undefined],
+    ])("gives every changed v13 item a later readable Edit time when the document time is %s", (_label, pmUpdatedAt) => {
+        const store = new LocalStagingStore(window.localStorage);
+        const time = "2026-02-01T00:00:00.000Z";
+        const after = strictlyAfter(time);
+        const item = (id: string) => ({ id, updatedAt: time, checklist: [{ id: "x" }, { id: "y" }] });
+        const board = { projects: { p: { id: "p", updatedAt: time }, gone: { id: "gone", updatedAt: time } },
+            tasks: { same: item("same"), moved: item("moved"), bad: item("bad") }, meta: { initializedAt: time } };
+        const working = { ...board, projects: { p: board.projects.p, fresh: { id: "fresh", updatedAt: "nope" } },
+            tasks: { same: board.tasks.same, moved: { ...item("moved"), checklist: [{ id: "y" }, { id: "x" }] },
+                bad: { ...item("bad"), title: "Edited", updatedAt: "nope" } } };
+        const raw = { ...store.read(OWNER_A), initialized: true, schemaVersion: 13, pmState: working,
+            ...(pmUpdatedAt === undefined ? {} : { pmUpdatedAt }),
+            lastSynced: { ...makeBaseline(), pmState: { value: board, updatedAt: time } } };
+        window.localStorage.setItem(stagingKey(OWNER_A), JSON.stringify(raw));
+        const record = store.read(OWNER_A);
+        expect(record.pmTaskUpdatedAt).toEqual({ same: "2026-02-01T00:00:00.000000Z", moved: after, bad: after });
+        // A new item has no Last-synced time; it takes a readable document time or none.
+        expect(record.pmProjectUpdatedAt).toEqual({ p: "2026-02-01T00:00:00.000000Z",
+            ...(pmUpdatedAt?.startsWith("2026") ? { fresh: "2026-02-01T00:00:00.000000Z" } : {}) });
+        expect(record.pmProjectTombstones).toEqual({ gone: { id: "gone", deletedAt: after } });
+        expect(store.pendingCount(OWNER_A)).toBe(4);
+    });
+
+    it("never keeps an unreadable time in the migrated Last-synced copy", () => {
+        const store = new LocalStagingStore(window.localStorage);
+        const board = { projects: {}, tasks: { t: { id: "t", updatedAt: "garbage" }, u: { id: "u", updatedAt: "garbage" } },
+            meta: { initializedAt: "2026-02-01T00:00:00Z" } };
+        const raw = { ...store.read(OWNER_A), initialized: true, schemaVersion: 13, pmState: board,
+            lastSynced: { ...makeBaseline(), pmState: { value: board, updatedAt: "2026-02-01T00:00:00Z" } } };
+        window.localStorage.setItem(stagingKey(OWNER_A), JSON.stringify(raw));
+        const record = store.read(OWNER_A);
+        expect(record.lastSynced!.pmTaskUpdatedAt).toEqual({ t: "2026-02-01T00:00:00.000000Z", u: "2026-02-01T00:00:00.000000Z" });
+        expect(record.pmTaskUpdatedAt).toEqual(record.lastSynced!.pmTaskUpdatedAt);
         expect(store.pendingCount(OWNER_A)).toBe(0);
     });
 

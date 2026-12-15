@@ -426,6 +426,32 @@ describe("StagedDataAccess", () => {
         expect(store.read(OWNER_A)).toEqual(before);
     });
 
+    it("saves a Project Manager edit after its Last-synced Edit time when the working stamp is unreadable", async () => {
+        const store = new LocalStagingStore(window.localStorage);
+        const data = new StagedDataAccess(OWNER_A, store, makeSyncExecutor().executor, {
+            now: () => new Date("2026-01-01T00:00:00.000Z"),
+        });
+        const accepted = "2026-02-01T00:00:00.000000Z";
+        const pmTask = {
+            id: "t", title: "Plan", projectId: null, status: "Next" as const, priority: "Medium" as const,
+            timeSpentMinutes: 0, tags: [], links: [], checklist: [], relatedTo: [],
+            sortOrder: 0, isArchived: false, createdAt: accepted, updatedAt: "2026-01-01T00:00:00.000Z",
+        };
+        const pm = { ...emptyPMRecords(), pmTasks: { t: pmTask }, pmTaskUpdatedAt: { t: accepted },
+            pmMeta: { initializedAt: accepted }, pmMetaUpdatedAt: accepted };
+        await store.update(OWNER_A, current => ({ ...current, initialized: true, ...pm,
+            pmTaskUpdatedAt: { t: "garbage" }, lastSynced: makeBaseline(null, pm) }));
+
+        const loaded = await data.loadPMState();
+        await data.savePMState({ ...loaded!, tasks: { t: { ...loaded!.tasks.t, title: "Edited" } } });
+
+        const record = store.read(OWNER_A);
+        expect(record.pmTaskUpdatedAt.t).toBe("2026-02-01T00:00:00.000001Z");
+        expect(buildPushPlan(record, new Date("2026-01-01T00:00:00.000Z")).pmTaskUpserts)
+            .toEqual([{ value: { ...pmTask, title: "Edited" }, updatedAt: "2026-02-01T00:00:00.000001Z" }]);
+        expect([...pendingRecordKeys(record)].filter(key => key.startsWith("pm"))).toEqual(["pm_task:t"]);
+    });
+
     it("executes representative commands locally with zero sync calls", async () => {
         const { executor, sync } = makeSyncExecutor();
         const store = new LocalStagingStore(window.localStorage);
