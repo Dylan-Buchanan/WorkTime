@@ -1,3 +1,4 @@
+import { emptyPMRecords } from "../lib/data/staging/types";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, render, waitFor } from "@testing-library/react";
 import { GOAL_UI_STORAGE_KEY, GoalProvider, rekeyCheckIns, useGoals, type GoalContextValue } from "./GoalContext";
@@ -92,7 +93,7 @@ function emptySnapshot(): SyncSnapshot {
         tasks: {}, logs: {}, habits: {}, habitCompletions: {}, todos: {}, todoCompletions: {},
         settings: { value: defaultAppState().settings, updatedAt: STAGING_T0 },
         timerState: { value: { active_task: null, current_cycle_pomodoros: 0, timer: null }, updatedAt: STAGING_T0, completed: false },
-        pmState: { value: { projects: {}, tasks: {}, meta: { initializedAt: STAGING_T0 } }, updatedAt: STAGING_T0 },
+        ...emptyPMRecords(), pmMeta: { initializedAt: STAGING_T0 }, pmMetaUpdatedAt: STAGING_T0,
         petActivityRecords: {}, petProfile: { value: null, updatedAt: null }, petScheduleItems: {},
         petNapRecords: {}, energyEntries: {}, petWeightEntries: {}, petTrainingSkills: {}, petFixations: {},
         petNotableEvents: {},
@@ -606,7 +607,7 @@ describe("GoalContext staged batches", () => {
 
         // The store moves on, the revision bumps, and the discarded edit is gone.
         await act(async () => {
-            await store.update(STAGING_OWNER, record => ({ ...record, pmUpdatedAt: STAGING_LATER }));
+            await store.update(STAGING_OWNER, record => ({ ...record, pmMetaUpdatedAt: STAGING_LATER }));
         });
         await waitFor(() => expect(api.state.goals[first.id].notes).toBe(""));
         expect(flaky.applied).toBe(0);

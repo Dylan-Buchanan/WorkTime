@@ -3,7 +3,8 @@ import type {
     PetNapRecord, PetNotableEvent, PetScheduleItem, PetTrainingSkill,
     GoalTracker, PetWeightEntry, PomodoroLogEntry, Settings, Task,
 } from "../../../state/types";
-import type { SyncedPMState } from "../DataAccess";
+import { emptyPMRecords, type PMRecords } from "../staging/types";
+import { mergePM, projects, tasks, type Collection } from "./pmRecords";
 import { defaultAppState } from "../../engine";
 import { creditValuesEqual, deepValuesEqual, isCreditValueKey } from "../staging/serialization";
 import type { StagedOwnerRecord, SyncSnapshot, TimerStateSlice, VersionedValue, HabitCompletionTombstone, TodoCompletionTombstone } from "../staging/types";
@@ -52,7 +53,7 @@ const EMPTY_SNAPSHOT: SyncSnapshot = {
     todoCompletions: {},
     settings: { value: null, updatedAt: null },
     timerState: { value: null, updatedAt: null, completed: false },
-    pmState: { value: null, updatedAt: null },
+    ...emptyPMRecords(),
     petActivityRecords: {},
     petProfile: { value: null, updatedAt: null },
     petScheduleItems: {},
@@ -155,8 +156,8 @@ function timerSliceOf(state: AppStateData): TimerStateSlice {
     };
 }
 
-function pmDiffers(record: StagedOwnerRecord, base: SyncSnapshot): boolean {
-    return versionedChanged(record.pmUpdatedAt, base.pmState.updatedAt, record.pmState, base.pmState.value);
+function metaRow(pm: PMRecords) {
+    return { value: pm.pmMeta, updatedAt: pm.pmMetaUpdatedAt };
 }
 
 /**
@@ -773,7 +774,7 @@ function mergeTodoCompletions(
 }
 
 /**
- * Whole-row three-way merge for settings/timer/PM singleton rows. An unchanged
+ * Whole-row three-way merge for settings/timer/Project Manager metadata singleton rows. An unchanged
  * branch yields to the changed branch; a true conflict uses `updatedAt` with
  * the remote value winning ties. `forceLocal` keeps the complete local value
  * regardless of timestamps (live-timer protection). `changed` is true only when
@@ -1122,7 +1123,7 @@ function sanitizeRemoteSnapshot(record: StagedOwnerRecord, remote: SyncSnapshot,
     );
     const settings = sanitizeRemoteSingleton("settings", remote.settings, base.settings, skipped);
     const timerState = sanitizeRemoteTimer(remote.timerState, base.timerState, skipped);
-    const pmState = sanitizeRemoteSingleton("pmState", remote.pmState, base.pmState, skipped);
+    const meta = sanitizeRemoteSingleton("pmMeta", metaRow(remote), metaRow(base), skipped);
     const petProfile = sanitizeRemoteSingleton("petProfile", remote.petProfile, base.petProfile, skipped);
 
     if (skipped.length === 0) return { remote, skipped };
@@ -1145,7 +1146,7 @@ function sanitizeRemoteSnapshot(record: StagedOwnerRecord, remote: SyncSnapshot,
             petNotableEvents,
             settings,
             timerState,
-            pmState,
+            pmMeta: meta.value, pmMetaUpdatedAt: meta.updatedAt,
             petProfile,
         },
         skipped,
@@ -1164,12 +1165,23 @@ export function mergePulledSnapshot(record: StagedOwnerRecord, pulledRemote: Syn
     const { remote, skipped } = sanitizeRemoteSnapshot(record, pulledRemote, now);
     const base = record.lastSynced ?? EMPTY_SNAPSHOT;
 
+    const pm = mergePM(record, base, remote, now);
+    // A newer metadata write can repeat the baseline value. The RPC still
+    // rejects a competing edit at or before that Edit time.
+    const localMetaTime = readableStamp(record.pmMetaUpdatedAt ?? undefined);
+    const remoteMetaTime = readableStamp(remote.pmMetaUpdatedAt ?? undefined);
+    const meta = localMetaTime && remoteMetaTime && compareTimestamps(localMetaTime, remoteMetaTime) <= 0
+        ? { value: remote.pmMeta, stamp: null }
+        : mergeSingletonValue(record.pmMeta, record.pmMetaUpdatedAt, metaRow(remote), metaRow(base), now);
+    pm.pmMeta = meta.value;
+    pm.pmMetaUpdatedAt = meta.stamp;
+
     if (record.fullWipe) {
         // A scoped full wipe overrides remote tasks/logs/settings/timer with
         // engine defaults, retains the wipe marker, and merges PM normally.
         // Habits and completions are outside the wipe scope and merge against
         // base and remote exactly like an ordinary pull.
-        const pm = mergeSingletonValue(record.pmState, record.pmUpdatedAt, remote.pmState, base.pmState, now);
+
         const habits = mergeHabits(record.habits, record.habitUpdatedAt, record.habitTombstones, base, remote, now);
         const completions = mergeHabitCompletions(
             record.habitCompletions,
@@ -1190,8 +1202,7 @@ export function mergePulledSnapshot(record: StagedOwnerRecord, pulledRemote: Syn
             logTombstones: {},
             settingsUpdatedAt: record.fullWipe.createdAt,
             timerUpdatedAt: record.fullWipe.createdAt,
-            pmState: pm.value,
-            pmUpdatedAt: pm.stamp,
+            ...pm,
             habits: habits.habits,
             habitCompletions: completions.habitCompletions,
             habitUpdatedAt: habits.stamps,
@@ -1236,7 +1247,7 @@ export function mergePulledSnapshot(record: StagedOwnerRecord, pulledRemote: Syn
         now,
         liveTimer,
     );
-    const pm = mergeSingletonValue<SyncedPMState>(record.pmState, record.pmUpdatedAt, remote.pmState, base.pmState, now);
+
     const pets = mergePetPatch(record, base, remote, now);
 
     // An absent remote timer row represents the default empty timer slice. Do
@@ -1266,8 +1277,7 @@ export function mergePulledSnapshot(record: StagedOwnerRecord, pulledRemote: Syn
         settingsUpdatedAt: settings.stamp,
         timerUpdatedAt: timer.stamp,
         timerCompleted,
-        pmState: pm.value,
-        pmUpdatedAt: pm.stamp,
+        ...pm,
         habits: habits.habits,
         habitCompletions: completions.habitCompletions,
         habitUpdatedAt: habits.stamps,
@@ -1325,7 +1335,11 @@ interface PlanParts {
     goalCheckInTombstones: NonNullable<PushPlan["goalCheckInTombstones"]>;
     settings: PushPlan["settings"];
     timerState: PushPlan["timerState"];
-    pmState: PushPlan["pmState"];
+    pmProjectUpserts: PushPlan["pmProjectUpserts"];
+    pmProjectTombstones: PushPlan["pmProjectTombstones"];
+    pmTaskUpserts: PushPlan["pmTaskUpserts"];
+    pmTaskTombstones: PushPlan["pmTaskTombstones"];
+    pmMeta: PushPlan["pmMeta"];
     fullWipe: boolean;
     acknowledged: Required<AcknowledgedChanges>;
 }
@@ -1347,7 +1361,8 @@ function emptyPlanParts(): PlanParts {
         goalCheckInUpserts: [], goalCheckInTombstones: [],
         settings: null,
         timerState: null,
-        pmState: null,
+        pmProjectUpserts: [], pmProjectTombstones: [], pmTaskUpserts: [], pmTaskTombstones: [],
+        pmMeta: null,
         fullWipe: false,
         acknowledged: {
             taskUpserts: {}, taskTombstones: {}, logUpserts: {}, logTombstones: {},
@@ -1363,7 +1378,8 @@ function emptyPlanParts(): PlanParts {
             goalTrackerUpserts: {}, goalTrackerTombstones: {},
             goalUpserts: {}, goalTombstones: {},
             goalCheckInUpserts: {}, goalCheckInTombstones: {},
-            settings: null, timerState: null, pmState: null, fullWipe: null,
+            pmProjectUpserts: {}, pmProjectTombstones: {}, pmTaskUpserts: {}, pmTaskTombstones: {},
+            settings: null, timerState: null, pmMeta: null, fullWipe: null,
         },
     };
 }
@@ -1666,33 +1682,45 @@ function petEntries(record: StagedOwnerRecord, base: SyncSnapshot, parts: PlanPa
     return entries;
 }
 
-/** The whole-value PM row, shared by the ordinary and full-wipe plans. */
-function pmEntry(
-    record: StagedOwnerRecord,
-    base: SyncSnapshot,
-    parts: PlanParts,
-    wipeCreatedAt?: string,
-): PlanEntry {
-    const value = record.pmState as SyncedPMState;
-    return {
-        key: "pm",
-        write(now) {
-            const row = {
-                value,
-                updatedAt: wipeCreatedAt === undefined
-                    ? recoveredEditTime(
-                        record.pmUpdatedAt ?? undefined,
-                        base.pmState.updatedAt ?? undefined,
-                        now,
-                    )
-                    // The full-wipe branch falls back to the wipe's own time for
-                    // an unreadable local PM stamp.
-                    : readableStamp(record.pmUpdatedAt ?? undefined) ?? wipeCreatedAt,
+function pmEntries(record: StagedOwnerRecord, base: SyncSnapshot, parts: PlanParts): PlanEntry[] {
+    const entries: PlanEntry[] = [];
+    type Row<T> = { value: T; updatedAt: string };
+    function add<T>(prefix: string, local: Collection<T>, baseline: Collection<T>,
+        upserts: Row<T>[], deletes: PushPlan["pmTaskTombstones"],
+        ack: Record<string, Row<T>>, removed: AcknowledgedChanges["pmTaskTombstones"]) {
+        for (const [id, value] of Object.entries(local.values)) {
+            if (valuesEqual(value, baseline.values[id])) continue;
+            entries.push({ key: `${prefix}:${id}`, write(now) {
+                const updatedAt = recoveredEditTime(local.stamps[id], baseline.stamps[id] ?? baseline.tombstones[id]?.deletedAt, now);
+                ack[id] = { value, updatedAt };
+                upserts.push(ack[id]);
+            } });
+        }
+        for (const [id, { deletedAt }] of Object.entries(local.tombstones)) {
+            if (sameTimestamp(deletedAt, baseline.tombstones[id]?.deletedAt)) continue;
+            entries.push({ key: `${prefix}:${id}`, write() {
+                deletes.push({ id, deletedAt });
+                removed[id] = { deletedAt };
+            } });
+        }
+    }
+    const ack = parts.acknowledged;
+    add("pm_project", projects(record), projects(base), parts.pmProjectUpserts, parts.pmProjectTombstones,
+        ack.pmProjectUpserts, ack.pmProjectTombstones);
+    add("pm_task", tasks(record), tasks(base), parts.pmTaskUpserts, parts.pmTaskTombstones,
+        ack.pmTaskUpserts, ack.pmTaskTombstones);
+    if (record.pmMeta && versionedChanged(record.pmMetaUpdatedAt, base.pmMetaUpdatedAt, record.pmMeta, base.pmMeta)) {
+        entries.push({ key: "pmMeta", write(now) {
+            parts.pmMeta = {
+                value: record.pmMeta,
+                updatedAt: record.fullWipe
+                    ? readableStamp(record.pmMetaUpdatedAt ?? undefined) ?? record.fullWipe.createdAt
+                    : recoveredEditTime(record.pmMetaUpdatedAt ?? undefined, base.pmMetaUpdatedAt ?? undefined, now),
             };
-            parts.pmState = row;
-            parts.acknowledged.pmState = { ...row };
-        },
-    };
+            ack.pmMeta = { ...parts.pmMeta };
+        } });
+    }
+    return entries;
 }
 
 /**
@@ -1732,7 +1760,7 @@ function planEntries(record: StagedOwnerRecord, parts: PlanParts): PlanEntry[] {
                 parts.acknowledged.fullWipe = { createdAt };
             },
         });
-        if (record.pmState !== null && pmDiffers(record, base)) entries.push(pmEntry(record, base, parts, createdAt));
+        entries.push(...pmEntries(record, base, parts));
         // Habit/completion deltas are outside the wipe scope and still ride the
         // wipe request so durable habit work is never dropped by a reset.
         entries.push(
@@ -1847,7 +1875,7 @@ function planEntries(record: StagedOwnerRecord, parts: PlanParts): PlanEntry[] {
         });
     }
 
-    if (record.pmState !== null && pmDiffers(record, base)) entries.push(pmEntry(record, base, parts));
+    entries.push(...pmEntries(record, base, parts));
 
     // Habit/completion deltas never depend on the completion mask, so they are
     // built outside the masked task/log/timer section.
@@ -1937,7 +1965,7 @@ function clearAcknowledgedCollection<T>(
 
 /** `AcknowledgedChanges` keys that hold one value rather than a map by id. */
 const SINGLE_ACKNOWLEDGEMENTS: ReadonlySet<AcknowledgedEntity> = new Set<AcknowledgedEntity>([
-    "settings", "timerState", "pmState", "petProfile", "petProfileTombstone", "fullWipe",
+    "settings", "timerState", "pmMeta", "petProfile", "petProfileTombstone", "fullWipe",
 ]);
 
 /**
@@ -1946,7 +1974,7 @@ const SINGLE_ACKNOWLEDGEMENTS: ReadonlySet<AcknowledgedEntity> = new Set<Acknowl
  * `commitAcknowledgedPush` record only accepted records as uploaded. An
  * excluded record keeps its old Last-synced copy and its Edit time (or
  * tombstone), so it stays a Pending item and is retried on the next sync. A
- * singleton (settings, timer, PM, pet profile) is excluded as a whole. The
+ * singleton (settings, timer, Project Manager metadata, pet profile) is excluded as a whole. The
  * sent lists themselves are left unchanged: they describe what was sent.
  */
 export function withoutRejected(plan: PushPlan, outcome: PushOutcome): PushPlan {
@@ -2123,13 +2151,13 @@ export function commitAcknowledgedPush(record: StagedOwnerRecord, plan: PushPlan
         }
     }
 
-    if (ack.pmState) {
+    if (ack.pmMeta) {
         if (
-            valuesEqual(next.pmState, ack.pmState.value) &&
-            (sameTimestamp(next.pmUpdatedAt, ack.pmState.updatedAt) ||
-                readableStamp(next.pmUpdatedAt ?? undefined) === undefined)
+            valuesEqual(next.pmMeta, ack.pmMeta.value) &&
+            (sameTimestamp(next.pmMetaUpdatedAt, ack.pmMeta.updatedAt) ||
+                readableStamp(next.pmMetaUpdatedAt ?? undefined) === undefined)
         ) {
-            next = { ...next, pmUpdatedAt: null };
+            next = { ...next, pmMetaUpdatedAt: null };
         }
     }
 

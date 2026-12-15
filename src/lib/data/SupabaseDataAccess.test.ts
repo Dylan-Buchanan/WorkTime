@@ -123,7 +123,7 @@ function emptyPlan(): PushPlan {
         todoCompletionTombstones: [],
         settings: null,
         timerState: null,
-        pmState: null,
+        pmProjectUpserts: [], pmTaskUpserts: [], pmProjectTombstones: [], pmTaskTombstones: [], pmMeta: null,
         fullWipe: false,
         acknowledged: {
             taskUpserts: {},
@@ -140,7 +140,7 @@ function emptyPlan(): PushPlan {
             todoCompletionTombstones: {},
             settings: null,
             timerState: null,
-            pmState: null,
+            pmProjectUpserts: {}, pmTaskUpserts: {}, pmProjectTombstones: {}, pmTaskTombstones: {}, pmMeta: null,
             fullWipe: null,
         },
     };
@@ -185,7 +185,9 @@ describe("SupabaseDataAccess habit transport mapping", () => {
         const task = { id: "t", title: "Legacy" };
         const meta = { initializedAt: project.updatedAt };
         const plan = emptyPlan();
-        plan.pmState = { value: { projects: { p: project }, tasks: { t: task }, meta }, updatedAt } as unknown as PushPlan["pmState"];
+        plan.pmProjectUpserts = [{ value: project, updatedAt: project.updatedAt }] as PushPlan["pmProjectUpserts"];
+        plan.pmTaskUpserts = [{ value: task, updatedAt }] as PushPlan["pmTaskUpserts"];
+        plan.pmMeta = { value: meta, updatedAt };
         await new SupabaseDataAccess(client).push(OWNER, plan);
         const args = rpc.mock.calls[0][1];
         expect(args).toMatchObject({
@@ -199,10 +201,9 @@ describe("SupabaseDataAccess habit transport mapping", () => {
         expect(() => parsePushOutcome({ rejected_older: [{ entity: "pm_task", id: "p" }], failed: [] }, plan)).toThrow(/was not sent/);
     });
 
-    it("compares Project Manager items with the last pulled stored rows before sending", async () => {
+    it("pulls live items and stored deletions separately", async () => {
         const T0 = "2026-01-01T00:00:00.000Z";
         const T1 = "2026-02-01T00:00:00.000Z";
-        const T2 = "2026-03-01T00:00:00.000Z";
         const T3 = "2026-04-01T00:00:00.000Z";
         const { rpc } = mockClient();
         const client = pullClient({ work_minutes: 25, short_break_minutes: 5, long_break_minutes: 20, segment_length: 4 }, {
@@ -219,33 +220,30 @@ describe("SupabaseDataAccess habit transport mapping", () => {
         });
         (client as unknown as { rpc: typeof rpc }).rpc = rpc;
         const data = new SupabaseDataAccess(client);
-        await data.pull(OWNER);
+        const pulled = await data.pull(OWNER);
+        expect(pulled.pmProjects.p.id).toBe("p");
+        expect(pulled.pmTaskUpdatedAt.older).toBe("2026-04-01T00:00:00.000000Z");
+        expect(pulled.pmTasks.gone).toBeUndefined();
+        expect(pulled.pmTaskTombstones.gone).toEqual({ id: "gone", deletedAt: "2026-04-01T00:00:00.000000Z" });
+        expect(pulled.pmMetaUpdatedAt).toBeNull();
+    });
+
+    it("maps deletion outcomes to the sent lists", async () => {
+        const { client, rpc } = mockClient();
         const plan = emptyPlan();
-        plan.pmState = { value: {
-            projects: {
-                p: { id: "p", updatedAt: T2 },
-                // Key order differs from the stored jsonb; the data is identical.
-                same: { updatedAt: T1, name: "Kept", id: "same" },
-            },
-            tasks: {
-                reordered: { id: "reordered", checklist: [{ id: "b" }, { id: "a" }], updatedAt: T1 },
-                identical: { id: "identical", title: "Same", updatedAt: T1 },
-                older: { id: "older", title: "Local", updatedAt: T0 },
-                gone: { id: "gone", updatedAt: T1 },
-                fresh: { id: "fresh", updatedAt: T0 },
-            },
-            meta: {},
-        }, updatedAt: T2 } as unknown as PushPlan["pmState"];
-        await data.push(OWNER, plan);
-        const args = rpc.mock.calls[0][1];
-        expect(args.p_pm_project_upserts).toEqual([{ id: "p", data: { id: "p", updatedAt: T2 }, updated_at: T2 }]);
-        // A changed item at an equal stamp carries the document Edit time; an
-        // identical item, a genuinely older local value, and an item whose
-        // deletion beats both stamps are skipped; an unknown item keeps its own.
-        expect(args.p_pm_task_upserts).toEqual([
-            { id: "reordered", data: { id: "reordered", checklist: [{ id: "b" }, { id: "a" }], updatedAt: T1 }, updated_at: T2 },
-            { id: "fresh", data: { id: "fresh", updatedAt: T0 }, updated_at: T0 },
-        ]);
+        const deletedAt = "2026-01-01T00:00:00.000Z";
+        plan.pmProjectTombstones = [{ id: "p", deletedAt }];
+        plan.pmTaskTombstones = [{ id: "t", deletedAt }];
+        await new SupabaseDataAccess(client).push(OWNER, plan);
+        expect(rpc.mock.calls[0][1]).toMatchObject({
+            p_pm_task_tombstones: [{ id: "t", deleted_at: deletedAt }],
+            p_pm_project_tombstones: [{ id: "p", deleted_at: deletedAt }],
+        });
+        expect(parsePushOutcome({ rejected_older: [{ entity: "pm_project", id: "p" }],
+            failed: [{ entity: "pm_task", id: "t", reason: "invalid_value" }] }, plan)).toEqual({
+            rejectedOlder: [{ entity: "pmProjectTombstones", id: "p" }],
+            failed: [{ entity: "pmTaskTombstones", id: "t", reason: "invalid_value" }],
+        });
     });
 
     it("sends every Project Manager item by its own Edit time before any pull", async () => {
@@ -253,9 +251,10 @@ describe("SupabaseDataAccess habit transport mapping", () => {
         const T2 = "2026-03-01T00:00:00.000Z";
         const { client, rpc } = mockClient();
         const plan = emptyPlan();
-        plan.pmState = { value: {
-            projects: {}, tasks: { t: { id: "t", updatedAt: T1 }, legacy: { id: "legacy" } }, meta: {},
-        }, updatedAt: T2 } as unknown as PushPlan["pmState"];
+        plan.pmTaskUpserts = [
+            { value: { id: "t", updatedAt: T1 }, updatedAt: T1 },
+            { value: { id: "legacy" }, updatedAt: T2 },
+        ] as PushPlan["pmTaskUpserts"];
         await new SupabaseDataAccess(client).push(OWNER, plan);
         expect(rpc.mock.calls[0][1].p_pm_task_upserts).toEqual([
             { id: "t", data: { id: "t", updatedAt: T1 }, updated_at: T1 },
@@ -771,9 +770,9 @@ describe("staged sync push outcome", () => {
             todo_completions: "todoCompletionUpserts",
             settings: "settings",
             timer_state: "timerState",
-            pm_state: "pmState",
-            pm_project: "pmState",
-            pm_task: "pmState",
+            pm_state: "pmMeta",
+            pm_project: "pmProjectUpserts",
+            pm_task: "pmTaskUpserts",
             pet_profiles: "petProfile",
             pet_activity_records: "petActivityUpserts",
             pet_schedule_items: "petScheduleUpserts",
@@ -796,11 +795,9 @@ describe("staged sync push outcome", () => {
             case "todo_completions": plan.todoCompletionUpserts = [{ id }]; break;
             case "settings":
             case "timer_state":
-            case "pm_state": plan[entity === "settings" ? "settings" : entity === "timer_state" ? "timerState" : "pmState"] = valueRow; break;
-            case "pm_project":
-            case "pm_task":
-                plan.pmState = { value: { [entity === "pm_project" ? "projects" : "tasks"]: { [id]: { id } } }, updatedAt: T };
-                break;
+            case "pm_state": plan[entity === "settings" ? "settings" : entity === "timer_state" ? "timerState" : "pmMeta"] = valueRow; break;
+            case "pm_project": plan.pmProjectUpserts = [valueRow]; break;
+            case "pm_task": plan.pmTaskUpserts = [valueRow]; break;
             case "pet_profiles": plan.petProfile = valueRow; break;
             case "pet_activity_records": plan.petActivityUpserts = [valueRow]; break;
             case "pet_schedule_items": plan.petScheduleUpserts = [valueRow]; break;

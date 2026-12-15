@@ -1,3 +1,4 @@
+import { emptyPMRecords } from "../staging/types";
 import { composeEnergyEntry } from "../../energy";
 import { describe, expect, it } from "vitest";
 import type { ActiveTimer, Goal, Habit, HabitCompletion, PetActivityRecord, PetFixation, PetNapRecord, PetNotableEvent, PetProfile, PetScheduleItem, PetTrainingSkill, PetWeightEntry, PomodoroLogEntry, Task } from "../../../state/types";
@@ -113,7 +114,7 @@ function snapshot(overrides: Partial<SyncSnapshot> = {}): SyncSnapshot {
         todoCompletions: {},
         settings: { value: { ...defaultAppState().settings }, updatedAt: T1 },
         timerState: { value: { active_task: null, current_cycle_pomodoros: 0, timer: null }, updatedAt: T1, completed: false },
-        pmState: { value: null, updatedAt: null },
+        ...emptyPMRecords(),
         petActivityRecords: {}, petProfile: { value: null, updatedAt: null }, petScheduleItems: {},
         goalTrackers: {}, goalTrackerUpdatedAt: {}, goalTrackerTombstones: {}, goals: {}, goalUpdatedAt: {}, goalTombstones: {}, goalCheckIns: {}, goalCheckInUpdatedAt: {}, goalCheckInTombstones: {},
         petNapRecords: {}, energyEntries: {}, petWeightEntries: {}, petTrainingSkills: {}, petFixations: {}, petNotableEvents: {},
@@ -125,7 +126,7 @@ function snapshot(overrides: Partial<SyncSnapshot> = {}): SyncSnapshot {
 function recordFromBaseline(baseline: SyncSnapshot, overrides: Partial<StagedOwnerRecord> = {}): StagedOwnerRecord {
     const slice = baseline.timerState.value ?? { active_task: null, current_cycle_pomodoros: 0, timer: null };
     return {
-        schemaVersion: 13,
+        schemaVersion: 14,
         ownerId: "owner-a",
         revision: 1,
         initialized: true,
@@ -137,11 +138,14 @@ function recordFromBaseline(baseline: SyncSnapshot, overrides: Partial<StagedOwn
             current_cycle_pomodoros: slice.current_cycle_pomodoros,
             timer: slice.timer ? { ...slice.timer } : null,
         },
-        pmState: baseline.pmState.value ? { ...baseline.pmState.value } : null,
+        pmProjects: baseline.pmProjects, pmProjectUpdatedAt: baseline.pmProjectUpdatedAt,
+        pmTasks: baseline.pmTasks, pmTaskUpdatedAt: baseline.pmTaskUpdatedAt,
+        pmTaskTombstones: baseline.pmTaskTombstones, pmProjectTombstones: baseline.pmProjectTombstones,
+        pmMeta: baseline.pmMeta,
         taskUpdatedAt: {},
         settingsUpdatedAt: baseline.settings.updatedAt,
         timerUpdatedAt: baseline.timerState.updatedAt,
-        pmUpdatedAt: baseline.pmState.updatedAt,
+        pmMetaUpdatedAt: baseline.pmMetaUpdatedAt,
         timerCompleted: baseline.timerState.completed,
         taskTombstones: {},
         logTombstones: {},
@@ -193,17 +197,16 @@ function recordFromBaseline(baseline: SyncSnapshot, overrides: Partial<StagedOwn
 
 function uninitializedRecord(overrides: Partial<StagedOwnerRecord> = {}): StagedOwnerRecord {
     return {
-        schemaVersion: 13,
+        schemaVersion: 14,
         ownerId: "owner-a",
         revision: 0,
         initialized: false,
         state: defaultAppState(),
-        pmState: null,
+        ...emptyPMRecords(),
         petProfileTombstone: null,
         taskUpdatedAt: {},
         settingsUpdatedAt: null,
         timerUpdatedAt: null,
-        pmUpdatedAt: null,
         timerCompleted: false,
         taskTombstones: {},
         logTombstones: {},
@@ -1002,7 +1005,7 @@ describe("singleton whole-row merges", () => {
         const absent = snapshot({
             settings: { value: null, updatedAt: null },
             timerState: { value: null, updatedAt: null, completed: false },
-            pmState: { value: null, updatedAt: null },
+            ...emptyPMRecords(),
         });
         const record = recordFromBaseline(absent);
 
@@ -1017,7 +1020,7 @@ describe("singleton whole-row merges", () => {
         const absent = snapshot({
             settings: { value: null, updatedAt: null },
             timerState: { value: null, updatedAt: null, completed: false },
-            pmState: { value: null, updatedAt: null },
+            ...emptyPMRecords(),
         });
         const record = recordFromBaseline(absent, {
             state: { ...recordFromBaseline(absent).state, settings: { ...localSettings } },
@@ -1031,23 +1034,23 @@ describe("singleton whole-row merges", () => {
         expect(buildPushPlan(merged.record, NOW).settings).toEqual({ value: localSettings, updatedAt: C2 });
     });
 
-    it("merges PM as a whole-row singleton and keeps its timestamp", () => {
+    it("merges Project Manager metadata as a singleton and keeps its timestamp", () => {
         const pm = { projects: {}, tasks: {}, meta: { initializedAt: T1 } };
-        const basePm = snapshot({ pmState: { value: null, updatedAt: null } });
+        const basePm = snapshot();
         const record = recordFromBaseline(basePm, {
-            pmState: { ...pm, meta: { initializedAt: "2026-01-04T00:00:00.000Z" } },
-            pmUpdatedAt: T2,
+            pmMeta: { initializedAt: "2026-01-04T00:00:00.000Z" },
+            pmMetaUpdatedAt: T2,
         });
         const remotePm = snapshot({
-            pmState: { value: { ...pm }, updatedAt: T3 },
+            pmMeta: pm.meta, pmMetaUpdatedAt: T3,
         });
 
         // Local stamp T2 is older than remote T3, so the remote PM wins.
         const merged = mergePulledSnapshot(record, remotePm, NOW);
-        expect(merged.record.pmState).toEqual({ ...pm });
-        expect(merged.record.pmUpdatedAt).toBeNull();
+        expect(merged.record.pmMeta).toEqual(pm.meta);
+        expect(merged.record.pmMetaUpdatedAt).toBeNull();
         expect(pendingRecordKeys(merged.record).size).toBe(0);
-        expect(buildPushPlan(merged.record, NOW).pmState).toBeNull();
+        expect(buildPushPlan(merged.record, NOW).pmMeta).toBeNull();
     });
 });
 
@@ -1142,8 +1145,8 @@ describe("full wipe", () => {
             timerUpdatedAt: null,
             taskTombstones: {},
             logTombstones: {},
-            pmState: { ...pm },
-            pmUpdatedAt: "2026-01-04T00:00:00.000Z",
+            pmMeta: pm.meta,
+            pmMetaUpdatedAt: "2026-01-04T00:00:00.000Z",
         });
         const remote = base;
 
@@ -1153,8 +1156,8 @@ describe("full wipe", () => {
         expect(merged.record.fullWipe).toEqual({ createdAt: W });
         expect(merged.record.lastSynced).toBe(remote);
         // PM merges normally and survives the wipe.
-        expect(merged.record.pmState).toEqual({ ...pm });
-        expect(merged.record.pmUpdatedAt).toBe("2026-01-04T00:00:00.000000Z");
+        expect(merged.record.pmMeta).toEqual(pm.meta);
+        expect(merged.record.pmMetaUpdatedAt).toBe("2026-01-04T00:00:00.000000Z");
         expect(pendingRecordKeys(merged.record).size).toBe(2); // wipe + PM
 
         const plan = buildPushPlan(merged.record, NOW);
@@ -1168,7 +1171,7 @@ describe("full wipe", () => {
             updatedAt: W,
             newGeneration: true,
         });
-        expect(plan.pmState).toEqual({ value: { ...pm }, updatedAt: "2026-01-04T00:00:00.000000Z" });
+        expect(plan.pmMeta).toEqual({ value: pm.meta, updatedAt: "2026-01-04T00:00:00.000000Z" });
         expect(plan.acknowledged.fullWipe).toEqual({ createdAt: W });
 
         // After a successful wipe push the marker and default stamps clear.
@@ -1177,13 +1180,13 @@ describe("full wipe", () => {
             logs: {},
             settings: { value: defaultAppState().settings, updatedAt: W },
             timerState: { value: { active_task: null, current_cycle_pomodoros: 0, timer: null }, updatedAt: W, completed: false },
-            pmState: { value: { ...pm }, updatedAt: "2026-01-04T00:00:00.000Z" },
+            pmMeta: pm.meta, pmMetaUpdatedAt: "2026-01-04T00:00:00.000Z",
         });
         const committed = commitAcknowledgedPush(merged.record, plan, pushed);
         expect(committed.fullWipe).toBeNull();
         expect(committed.settingsUpdatedAt).toBeNull();
         expect(committed.timerUpdatedAt).toBeNull();
-        expect(committed.pmUpdatedAt).toBeNull();
+        expect(committed.pmMetaUpdatedAt).toBeNull();
         expect(committed.lastSynced).toBe(pushed);
     });
 
@@ -1193,9 +1196,9 @@ describe("full wipe", () => {
             state: defaultAppState(),
         });
         const merged = mergePulledSnapshot(record, snapshot(), NOW);
-        expect(merged.record.pmState).toBeNull();
+        expect(merged.record.pmMeta).toBeNull();
         expect(pendingRecordKeys(merged.record).size).toBe(1);
-        expect(buildPushPlan(merged.record, NOW).pmState).toBeNull();
+        expect(buildPushPlan(merged.record, NOW).pmMeta).toBeNull();
     });
 
     it("rides habit and completion deltas on a full wipe and never resets them", () => {
@@ -1658,7 +1661,7 @@ describe("missing or unreadable Edit-time recovery", () => {
         habits: { h1: HROW(H("h1", { name: "Base" }), T1) },
         todos: { td1: { value: TD("td1", { title: "Base" }), updatedAt: T1 } },
         petActivityRecords: { "pet-a": { value: PA("pet-a", T1), updatedAt: T1 } },
-        pmState: { value: { projects: {}, tasks: {}, meta: { initializedAt: T1 } }, updatedAt: T1 },
+        pmMeta: { initializedAt: T1 }, pmMetaUpdatedAt: T1,
     });
 
     function fromRecoveryBase(overrides: Partial<StagedOwnerRecord> = {}): StagedOwnerRecord {
@@ -1735,9 +1738,9 @@ describe("missing or unreadable Edit-time recovery", () => {
 
     it("recovers unstamped PM state with the sync's Edit time", () => {
         const localPm = { projects: {}, tasks: {}, meta: { initializedAt: T2 } };
-        const record = fromRecoveryBase({ pmState: localPm, pmUpdatedAt: null });
-        expect(buildPushPlan(record, NOW).pmState).toEqual({
-            value: localPm,
+        const record = fromRecoveryBase({ pmMeta: localPm.meta, pmMetaUpdatedAt: null });
+        expect(buildPushPlan(record, NOW).pmMeta).toEqual({
+            value: localPm.meta,
             updatedAt: nowTimestamp(NOW),
         });
     });
@@ -1778,13 +1781,13 @@ describe("missing or unreadable Edit-time recovery", () => {
             timerUpdatedAt: null,
             taskTombstones: {},
             logTombstones: {},
-            pmState: localPm,
-            pmUpdatedAt: "not-a-date",
+            pmMeta: localPm.meta,
+            pmMetaUpdatedAt: "not-a-date",
         });
         const plan = buildPushPlan(record, NOW);
         expect(plan.fullWipe).toBe(true);
-        expect(plan.pmState).toEqual({ value: localPm, updatedAt: T2 });
-        expect(plan.acknowledged.pmState).toEqual({ value: localPm, updatedAt: T2 });
+        expect(plan.pmMeta).toEqual({ value: localPm.meta, updatedAt: T2 });
+        expect(plan.acknowledged.pmMeta).toEqual({ value: localPm.meta, updatedAt: T2 });
     });
 
     it("stamps locally created task, habit, to-do and collection rows with the merge's now", () => {
@@ -2256,7 +2259,88 @@ describe("work-window log identity merge", () => {
     });
 });
 
-describe("PM waiting whole-blob merge", () => {
+describe("Project Manager item merge", () => {
+    const task = (id: string, title = id) => ({
+        id, title, projectId: "p", status: "Next" as const, priority: "Medium" as const,
+        tags: [], links: [], checklist: [], relatedTo: [], sortOrder: 0, isArchived: false,
+        timeSpentMinutes: 0, createdAt: T1, updatedAt: T1,
+    });
+    const project = (id: string, name = id) => ({
+        id, name, color: "#ffffff", workableDays: [], workableStart: "09:00", workableEnd: "17:00",
+        isArchived: false, sortOrder: 0, createdAt: T1, updatedAt: T1,
+    });
+    const base = snapshot({
+        pmProjects: { p: project("p") }, pmProjectUpdatedAt: { p: T1 },
+        pmTasks: { a: task("a"), b: task("b") }, pmTaskUpdatedAt: { a: T1, b: T1 },
+    });
+
+    it("keeps independent edits, adopts remote-only records and pushes only local winners during a wipe", () => {
+        const local = recordFromBaseline(base, {
+            pmTasks: { ...base.pmTasks, a: task("a", "Mine"), c: task("c") },
+            pmTaskUpdatedAt: { a: T2, b: T1, c: T2 },
+            pmProjects: { ...base.pmProjects, q: project("q") }, pmProjectUpdatedAt: { p: T1, q: T2 },
+            fullWipe: { createdAt: T3 },
+        });
+        const remote = snapshot({
+            pmTasks: { ...base.pmTasks, b: task("b", "Theirs"), d: task("d") },
+            pmTaskUpdatedAt: { a: T1, b: T3, d: T3 },
+            pmProjects: { p: project("p", "Updated") }, pmProjectUpdatedAt: { p: T3 },
+        });
+        const { record } = mergePulledSnapshot(local, remote, NOW);
+        expect(record.pmTasks).toEqual({ ...remote.pmTasks, a: local.pmTasks.a, c: local.pmTasks.c });
+        expect(record.pmProjects).toEqual({ ...remote.pmProjects, q: local.pmProjects.q });
+        expect(pendingRecordKeys(record)).toEqual(new Set(["fullWipe", "pm_project:q", "pm_task:a", "pm_task:c"]));
+        expect(buildPushPlan(record, NOW).pmTaskUpserts).toHaveLength(2);
+    });
+
+    it("adopts the account on exact ties and respects absence from a previously populated account", () => {
+        const local = recordFromBaseline(base, {
+            pmTasks: { ...base.pmTasks, a: task("a", "Local") }, pmTaskUpdatedAt: { a: T2, b: T1 },
+            pmMeta: { initializedAt: T1 }, pmMetaUpdatedAt: T2,
+        });
+        const remote = snapshot({ pmTasks: { a: task("a", "Account") }, pmTaskUpdatedAt: { a: C2 },
+            pmMeta: { initializedAt: T2 }, pmMetaUpdatedAt: C2 });
+        const { record } = mergePulledSnapshot(local, remote, NOW);
+        expect(record.pmTasks).toEqual(remote.pmTasks);
+        expect(record.pmMeta).toEqual(remote.pmMeta);
+        expect(record.pmProjects).toEqual({});
+        expect(pendingRecordKeys(record).size).toBe(0);
+    });
+
+    it("adopts metadata on a tie even when the account rewrote its previous value", () => {
+        const previous = snapshot({ pmMeta: { initializedAt: T1 }, pmMetaUpdatedAt: T1 });
+        const local = recordFromBaseline(previous, { pmMeta: { initializedAt: T2 }, pmMetaUpdatedAt: T2 });
+        const { record } = mergePulledSnapshot(local, { ...previous, pmMetaUpdatedAt: C2 }, NOW);
+        expect(record.pmMeta).toEqual(previous.pmMeta);
+        expect(buildPushPlan(record, NOW).pmMeta).toBeNull();
+    });
+
+    it.each([T1, T2, T3])("compares an identical retained Task at %s with a stored deletion", stamp => {
+        const local = recordFromBaseline(base, { pmTaskUpdatedAt: { a: stamp, b: T1 } });
+        const remote = snapshot({ pmTaskTombstones: { a: { id: "a", deletedAt: C2 } },
+            pmProjectTombstones: { p: { id: "p", deletedAt: C2 } },
+            pmTasks: { b: base.pmTasks.b }, pmTaskUpdatedAt: { b: T1 } });
+        const { record } = mergePulledSnapshot(local, remote, NOW);
+        expect(record.pmProjects).toEqual({});
+        expect(record.pmTasks.b.projectId).toBe("p");
+        expect(record.pmTasks.a).toEqual(stamp === T3 ? base.pmTasks.a : undefined);
+        expect(buildPushPlan(record, NOW).pmTaskUpserts).toEqual(stamp === T3 ? [{ value: base.pmTasks.a, updatedAt: C3 }] : []);
+    });
+
+    it("keeps a local deletion on a tie and adopts a strictly newer edit", () => {
+        const local = recordFromBaseline(base, { pmTasks: {}, pmTaskUpdatedAt: {},
+            pmTaskTombstones: { a: { id: "a", deletedAt: C2 }, b: { id: "b", deletedAt: C2 } } });
+        const { record } = mergePulledSnapshot(local, { ...base, pmTaskUpdatedAt: { a: T2, b: T3 } }, NOW);
+        expect(record.pmTasks).toEqual({ b: base.pmTasks.b });
+        expect(pendingRecordKeys(record)).toEqual(new Set(["pm_task:a"]));
+        const plan = buildPushPlan(record, NOW);
+        expect(plan.pmTaskTombstones).toEqual([{ id: "a", deletedAt: C2 }]);
+        const committed = commitAcknowledgedPush(record, plan, pushedSnapshotFromPlan(record, plan));
+        expect(pendingRecordKeys(committed).size).toBe(0);
+    });
+});
+
+describe("Task Waiting merge", () => {
     it.each(["local", "remote"] as const)("keeps the %s winner's waiting value intact", (winner) => {
         const pm = (type: "agent" | "person", since: string) => ({
             projects: {},
@@ -2268,16 +2352,16 @@ describe("PM waiting whole-blob merge", () => {
             } },
             meta: { initializedAt: T1 },
         });
-        const base = snapshot({ pmState: { value: pm("agent", T1), updatedAt: T1 } });
+        const base = snapshot({ pmTasks: pm("agent", T1).tasks, pmTaskUpdatedAt: { waiting: T1 } });
         const localPm = pm("person", T2);
         const remotePm = pm("agent", T3);
-        const record = recordFromBaseline(base, { pmState: localPm, pmUpdatedAt: winner === "local" ? T3_LATER : T2 });
-        const merged = mergePulledSnapshot(record, snapshot({ pmState: { value: remotePm, updatedAt: T3 } }), NOW);
+        const record = recordFromBaseline(base, { pmTasks: localPm.tasks, pmTaskUpdatedAt: { waiting: winner === "local" ? T3_LATER : T2 } });
+        const merged = mergePulledSnapshot(record, snapshot({ pmTasks: remotePm.tasks, pmTaskUpdatedAt: { waiting: T3 } }), NOW);
         const expected = winner === "local" ? localPm : remotePm;
-        expect(merged.record.pmState).toEqual(expected);
-        expect(merged.record.pmState?.tasks.waiting.waiting).toEqual(expected.tasks.waiting.waiting);
+        expect(merged.record.pmTasks).toEqual(expected.tasks);
+        expect(merged.record.pmTasks.waiting.waiting).toEqual(expected.tasks.waiting.waiting);
         expect(pendingRecordKeys(merged.record).size).toBe(winner === "local" ? 1 : 0);
-        expect(buildPushPlan(merged.record, NOW).pmState?.value ?? null).toEqual(winner === "local" ? localPm : null);
+        expect(buildPushPlan(merged.record, NOW).pmTaskUpserts[0]?.value ?? null).toEqual(winner === "local" ? localPm.tasks.waiting : null);
     });
 });
 
@@ -2642,7 +2726,7 @@ function planKeys(plan: PushPlan): Set<string> {
     for (const row of plan.goalCheckInTombstones ?? []) keys.add(`goalCheckInTombstone:${row.id}`);
     if (plan.settings && !plan.fullWipe) keys.add("settings");
     if (plan.timerState && !plan.fullWipe) keys.add("timer");
-    if (plan.pmState) keys.add("pm");
+    if (plan.pmMeta) keys.add("pmMeta");
     return keys;
 }
 
@@ -2712,19 +2796,19 @@ describe("pendingRecordKeys and the push plan share one rule", () => {
         // A full wipe counts once, plus the habit and PM record riding with it.
         const wipeBaseline = snapshot({
             habits: { h1: { value: H("h1"), updatedAt: T1 } },
-            pmState: { value: { projects: {}, tasks: {}, meta: { initializedAt: T1 } }, updatedAt: T1 },
+            pmMeta: { initializedAt: T1 }, pmMetaUpdatedAt: T1,
         });
         const wipe = recordFromBaseline(wipeBaseline, {
             fullWipe: { createdAt: T2 },
             habits: { h1: H("h1", { name: "Staged during wipe" }) },
             habitUpdatedAt: { h1: T2 },
-            pmState: { projects: {}, tasks: {}, meta: { initializedAt: T2 } },
-            pmUpdatedAt: T2,
+            pmMeta: { initializedAt: T2 },
+            pmMetaUpdatedAt: T2,
         });
-        expect([...pendingRecordKeys(wipe)].sort()).toEqual(["fullWipe", "habit:h1", "pm"]);
+        expect([...pendingRecordKeys(wipe)].sort()).toEqual(["fullWipe", "habit:h1", "pmMeta"]);
         expectPlanMatchesKeys(wipe);
 
-        // A null PM document is never pending.
+        // A never-stored board has no Pending items.
         const nullPm = recordFromBaseline(snapshot());
         expect(pendingRecordKeys(nullPm).size).toBe(0);
         expectPlanMatchesKeys(nullPm);

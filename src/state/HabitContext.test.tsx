@@ -1,3 +1,4 @@
+import { emptyPMRecords } from "../lib/data/staging/types";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { act, render, screen, waitFor } from "@testing-library/react";
 import { HabitProvider, useHabits } from "./HabitContext";
@@ -117,7 +118,7 @@ function syncSnapshot(record: StagedOwnerRecord, stamp: string): SyncSnapshot {
             updatedAt: stamp,
             completed: false,
         },
-        pmState: { value: record.pmState, updatedAt: null },
+        ...emptyPMRecords(), pmMeta: record.pmMeta,
         petActivityRecords: {},
         petProfile: { value: null, updatedAt: null },
         petScheduleItems: {},

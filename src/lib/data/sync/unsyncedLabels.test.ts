@@ -1,3 +1,5 @@
+import { fallbackUnsyncedLabel } from "./unsyncedLabels";
+import { emptyPMRecords } from "../staging/types";
 import { describe, expect, it } from "vitest";
 import type {
     EnergyEntry, Goal, GoalCheckIn, GoalTracker, Habit, HabitCompletion, PetActivityRecord,
@@ -25,7 +27,7 @@ function snapshot(overrides: Partial<SyncSnapshot> = {}): SyncSnapshot {
         tasks: {}, logs: {}, habits: {}, habitCompletions: {}, todos: {}, todoCompletions: {},
         settings: { value: { ...defaultAppState().settings }, updatedAt: T1 },
         timerState: { value: { active_task: null, current_cycle_pomodoros: 0, timer: null }, updatedAt: T1, completed: false },
-        pmState: { value: null, updatedAt: null },
+        ...emptyPMRecords(),
         petActivityRecords: {}, petProfile: { value: null, updatedAt: null }, petScheduleItems: {},
         goalTrackers: {}, goalTrackerUpdatedAt: {}, goalTrackerTombstones: {},
         goals: {}, goalUpdatedAt: {}, goalTombstones: {},
@@ -213,11 +215,17 @@ describe("describeUnsynced labels", () => {
             .toBe("Energy check-in");
     });
 
+    it("names Projects and Tasks separately for both kinds of Pending item", () => {
+        for (const entity of ["pmProjectUpserts", "pmProjectTombstones", "pmTaskUpserts", "pmTaskTombstones"] as const) {
+            expect(fallbackUnsyncedLabel(entity)).toBe(entity.startsWith("pmProject") ? "Project (unnamed)" : "Task (unnamed)");
+        }
+    });
+
     it("uses the fixed Settings, Timer and Project Manager labels", () => {
         const record = baseRecord();
         expect(describeUnsynced(record, { entity: "settings", id: OWNER, reason: "check_violation" }).label).toBe("Settings");
         expect(describeUnsynced(record, { entity: "timerState", id: OWNER, reason: "check_violation" }).label).toBe("Timer");
-        expect(describeUnsynced(record, { entity: "pmState", id: OWNER, reason: "check_violation" }).label).toBe("Project Manager");
+        expect(describeUnsynced(record, { entity: "pmMeta", id: OWNER, reason: "check_violation" }).label).toBe("Project Manager");
     });
 
     it("names a deletion from the Last-synced copy", () => {

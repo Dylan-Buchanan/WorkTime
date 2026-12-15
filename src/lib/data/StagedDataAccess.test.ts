@@ -1,3 +1,4 @@
+import { emptyPMRecords } from "./staging/types";
 import { composeEnergyEntry } from "../energy";
 import { describe, expect, it, vi } from "vitest";
 import { LocalStagingStore, type StorageLike } from "./staging/LocalStagingStore";
@@ -218,7 +219,7 @@ function makeBaseline(timer: ActiveTimer | null, overrides: Partial<SyncSnapshot
             updatedAt: "2026-01-01T00:00:00.000000Z",
             completed: false,
         },
-        pmState: { value: null, updatedAt: null },
+        ...emptyPMRecords(),
         petActivityRecords: {}, petProfile: { value: null, updatedAt: null }, petScheduleItems: {},
         goalTrackers: {}, goalTrackerUpdatedAt: {}, goalTrackerTombstones: {}, goals: {}, goalUpdatedAt: {}, goalTombstones: {}, goalCheckIns: {}, goalCheckInUpdatedAt: {}, goalCheckInTombstones: {},
         petNapRecords: {}, energyEntries: {}, petWeightEntries: {}, petTrainingSkills: {}, petFixations: {}, petNotableEvents: {},
@@ -413,6 +414,18 @@ describe("StagedDataAccess", () => {
         expect(after.state).toEqual(before.state);
     });
 
+    it("reads a board containing only stored deletions without staging a write", async () => {
+        const store = new LocalStagingStore(window.localStorage);
+        const data = new StagedDataAccess(OWNER_A, store, makeSyncExecutor().executor);
+        expect(await data.loadPMState()).toBeNull();
+        await store.update(OWNER_A, current => ({ ...current, pmTaskTombstones: {
+            t: { id: "t", deletedAt: "2026-01-01T00:00:00.000000Z" },
+        } }));
+        const before = store.read(OWNER_A);
+        expect(await data.loadPMState()).toEqual({ projects: {}, tasks: {}, meta: {} });
+        expect(store.read(OWNER_A)).toEqual(before);
+    });
+
     it("executes representative commands locally with zero sync calls", async () => {
         const { executor, sync } = makeSyncExecutor();
         const store = new LocalStagingStore(window.localStorage);
@@ -439,7 +452,7 @@ describe("StagedDataAccess", () => {
         const record = store.read(OWNER_A);
         expect(record.state.tasks[created.value.id]).toBeDefined();
         expect(record.taskUpdatedAt[created.value.id]).toBe("2026-01-01T00:00:00.000000Z");
-        expect(record.pmState).toEqual({ projects: {}, tasks: {}, meta: { initializedAt: "2026-01-01T00:00:00.000000Z" } });
+        expect(record.pmMeta).toEqual({ initializedAt: "2026-01-01T00:00:00.000000Z" });
         expect(await data.loadPMState()).toEqual({ projects: {}, tasks: {}, meta: { initializedAt: "2026-01-01T00:00:00.000000Z" } });
     });
 
@@ -801,9 +814,9 @@ describe("StagedDataAccess", () => {
         expect(record.logTombstones).toEqual({});
         expect(record.pendingCompletions).toEqual([]);
 
-        // PM state and its timestamp survive the wipe untouched.
+        // Project Manager metadata and its Edit time survive the wipe untouched.
         expect(await data.loadPMState()).toEqual({ projects: {}, tasks: {}, meta: { initializedAt: "pm-time" } });
-        expect(record.pmUpdatedAt).toBe("2026-01-03T00:00:00.000000Z");
+        expect(record.pmMetaUpdatedAt).toBe("2026-01-03T00:00:00.000000Z");
 
         // Habits and completions are outside the wipe scope and survive too.
         expect(record.habits.h1.name).toBe("Survivor habit");

@@ -14,7 +14,7 @@ import { isRequestTimeoutMessage } from "../supabaseFetch";
 import type { PendingTimerCompletion, SyncSnapshot, TimerStateSlice } from "./staging/types";
 import type { AcknowledgedEntity, GoalCadenceEditOutcome, GoalCadenceEditRequest, PushOutcome, PushPlan, SyncRemote } from "./sync/types";
 import { completionRpcPayload } from "./sync/timerCompletions";
-import { canonicalTimestamp, canonicalizeTimestampFields, compareTimestamps } from "./sync/timestamps";
+import { canonicalTimestamp, canonicalizeTimestampFields } from "./sync/timestamps";
 import { isValidRule } from "../todos";
 import type { Todo, TodoCompletion, TodoRule } from "../todos";
 import { parsePersistedSettings } from "../settings";
@@ -271,9 +271,11 @@ const PUSH_OUTCOME_ENTITIES: Record<string, Array<{ key: AcknowledgedEntity; sen
     todo_completions: [{ key: "todoCompletionUpserts", sent: (plan) => ids(plan.todoCompletionUpserts, (row) => row.id) }, { key: "todoCompletionTombstones", sent: (plan) => tombstoneIds(plan.todoCompletionTombstones) }],
     settings: [{ key: "settings", sent: (plan) => (plan.settings ? [undefined] : []), singleton: true }],
     timer_state: [{ key: "timerState", sent: (plan) => (plan.timerState ? [undefined] : []), singleton: true }],
-    pm_project: [{ key: "pmState", sent: (plan) => Object.keys(plan.pmState?.value?.projects ?? {}) }],
-    pm_task: [{ key: "pmState", sent: (plan) => Object.keys(plan.pmState?.value?.tasks ?? {}) }],
-    pm_state: [{ key: "pmState", sent: (plan) => (plan.pmState ? [undefined] : []), singleton: true }],
+    pm_project: [{ key: "pmProjectUpserts", sent: plan => valueIds(plan.pmProjectUpserts) },
+        { key: "pmProjectTombstones", sent: plan => tombstoneIds(plan.pmProjectTombstones) }],
+    pm_task: [{ key: "pmTaskUpserts", sent: plan => valueIds(plan.pmTaskUpserts) },
+        { key: "pmTaskTombstones", sent: plan => tombstoneIds(plan.pmTaskTombstones) }],
+    pm_state: [{ key: "pmMeta", sent: (plan) => (plan.pmMeta ? [undefined] : []), singleton: true }],
     pet_profiles: [{ key: "petProfile", sent: (plan) => (plan.petProfile ? [plan.petProfile.value.id] : []) }, { key: "petProfileTombstone", sent: (plan) => (plan.petProfileTombstone ? [plan.petProfileTombstone.id] : []) }],
     pet_activity_records: [{ key: "petActivityUpserts", sent: (plan) => valueIds(plan.petActivityUpserts) }, { key: "petActivityTombstones", sent: (plan) => tombstoneIds(plan.petActivityTombstones) }],
     pet_schedule_items: [{ key: "petScheduleUpserts", sent: (plan) => valueIds(plan.petScheduleUpserts) }, { key: "petScheduleTombstones", sent: (plan) => tombstoneIds(plan.petScheduleTombstones) }],
@@ -334,28 +336,6 @@ export function parsePushOutcome(data: unknown, plan: PushPlan): PushOutcome {
     return outcome;
 }
 
-/** Last pulled stored data, Edit time and deletion time of one Project or Task. */
-interface PmBaselineRow {
-    data: unknown;
-    updatedAt: string;
-    deletedAt: string | null;
-}
-
-/** Normalizes a value the way jsonb stores it, so key order is irrelevant. */
-function jsonbCanonical(value: unknown): unknown {
-    if (Array.isArray(value)) return value.map((item) => item === undefined ? null : jsonbCanonical(item));
-    if (isRecord(value)) {
-        return Object.fromEntries(Object.keys(value).sort()
-            .filter((key) => value[key] !== undefined)
-            .map((key) => [key, jsonbCanonical(value[key])]));
-    }
-    return value;
-}
-
-function jsonbEqual(left: unknown, right: unknown): boolean {
-    return JSON.stringify(jsonbCanonical(left)) === JSON.stringify(jsonbCanonical(right));
-}
-
 /**
  * Authenticated, paginated remote transport used only by the sync coordinator.
  * It no longer owns per-interaction application state: `pull` returns a complete
@@ -366,12 +346,6 @@ function jsonbEqual(left: unknown, right: unknown): boolean {
  */
 export class SupabaseDataAccess implements SyncRemote {
     private readonly client: SupabaseClient;
-    /** Last pulled Project Manager records (data and times), per owner id. */
-    private readonly pmBaselines = new Map<string, {
-        projects: Record<string, PmBaselineRow>;
-        tasks: Record<string, PmBaselineRow>;
-    }>();
-
     constructor(client: SupabaseClient) {
         this.client = client;
     }
@@ -757,27 +731,17 @@ export class SupabaseDataAccess implements SyncRemote {
         if (pmData !== undefined && !isRecord(pmData)) {
             this.fail("pm_state", new Error(`invalid PM row for ${ownerId}`));
         }
-        // Until staging tracks individual items, use the latest Edit time for the document.
-        let pmUpdatedAt = pmResponse.data?.updated_at ?? null;
-        const liveItems = (rows: Array<{ id: string; data: any; updated_at: string; deleted_at: string | null }>) => {
-            const live = rows.filter(row => row.deleted_at === null);
-            for (const row of live) {
-                if (!pmUpdatedAt || compareTimestamps(row.updated_at, pmUpdatedAt) > 0) pmUpdatedAt = row.updated_at;
-            }
-            return Object.fromEntries(live.map(row => [row.id, clone(row.data)]));
+        const items = (rows: Array<{ id: string; data: any; updated_at: string; deleted_at: string | null }>) => {
+            const live = rows.filter(row => !row.deleted_at);
+            return {
+                values: Object.fromEntries(live.map(row => [row.id, clone(row.data)])),
+                stamps: Object.fromEntries(live.map(row => [row.id, row.updated_at])),
+                tombstones: Object.fromEntries(rows.flatMap(({ id, deleted_at }) =>
+                    deleted_at ? [[id, { id, deletedAt: deleted_at }]] : [])),
+            };
         };
-        const projects = liveItems(pmProjects);
-        const liveTasks = liveItems(pmTasks);
-        const baselineRows = (rows: Array<{ id: string; data: unknown; updated_at: string; deleted_at: string | null }>) =>
-            Object.fromEntries(rows.map(row => [row.id, {
-                data: clone(row.data),
-                updatedAt: row.updated_at,
-                deletedAt: row.deleted_at ?? null,
-            }]));
-        this.pmBaselines.set(ownerId, {
-            projects: baselineRows(pmProjects),
-            tasks: baselineRows(pmTasks),
-        });
+        const projects = items(pmProjects);
+        const boardTasks = items(pmTasks);
         const versionedMap = <T>(rows: any[], validate: (row: any) => T): Record<string, { value: T; updatedAt: string }> =>
             Object.fromEntries(rows.map((row) => [row.id, { value: validate(row), updatedAt: row.updated_at }]));
         const energyEntries: SyncSnapshot["energyEntries"] = Object.fromEntries(energyRows.flatMap(row => {
@@ -810,10 +774,10 @@ export class SupabaseDataAccess implements SyncRemote {
                 updatedAt: timerResponse.data?.updated_at ?? null,
                 completed: Boolean(timerResponse.data?.completed ?? false),
             },
-            pmState: {
-                value: pmUpdatedAt ? { projects, tasks: liveTasks, meta: clone(pmData?.meta ?? {}) } : null,
-                updatedAt: pmUpdatedAt,
-            },
+            pmProjects: projects.values, pmProjectUpdatedAt: projects.stamps, pmProjectTombstones: projects.tombstones,
+            pmTasks: boardTasks.values, pmTaskUpdatedAt: boardTasks.stamps, pmTaskTombstones: boardTasks.tombstones,
+            pmMeta: clone(pmData?.meta ?? null),
+            pmMetaUpdatedAt: pmResponse.data?.updated_at ?? null,
             petActivityRecords: versionedMap(petActivityRows, (row) => this.validatePetActivity(row)),
             petProfile: profileRow ? { value: this.validatePetProfile(profileRow), updatedAt: profileRow.updated_at } : { value: null, updatedAt: null },
             petScheduleItems: versionedMap(petScheduleRows, (row) => this.validatePetSchedule(row)),
@@ -919,51 +883,8 @@ export class SupabaseDataAccess implements SyncRemote {
         const todoCompletionTombstones = plan.todoCompletionTombstones ?? [];
         const tombstones = (items: Array<{ id: string; deletedAt: string }> | undefined) =>
             items?.length ? items.map(({ id, deletedAt }) => ({ id, deleted_at: deletedAt })) : null;
-        const pm = plan.pmState?.value;
-        // Transitional until #293 sends per-item changes: the whole document is
-        // exploded into upserts and each item is compared with its last pulled
-        // stored row. Unchanged items are skipped. A changed item keeps its own
-        // Edit time when that beats the stored row, otherwise it carries the
-        // document Edit time (some edits, such as a checklist reorder, change an
-        // item without a new time). An item that beats neither is a genuinely
-        // older local value and is skipped, so it cannot hold back the document.
-        const baseline = this.pmBaselines.get(ownerId);
-        const documentUpdatedAt = plan.pmState?.updatedAt;
-        const isLater = (candidate: string | null | undefined, gate: string): boolean => {
-            if (!candidate) return false;
-            try {
-                return compareTimestamps(candidate, gate) > 0;
-            } catch {
-                // Let the RPC report malformed per-item timestamps as failed.
-                return true;
-            }
-        };
-        const pmSendTime = (kind: "projects" | "tasks", id: string, data: { updatedAt?: string }): string | null | undefined => {
-            const own = data.updatedAt ?? documentUpdatedAt;
-            const prior = baseline?.[kind][id];
-            if (!prior) return own;
-            const { deletedAt, updatedAt: priorUpdatedAt } = prior;
-            let gate = priorUpdatedAt;
-            try {
-                if (deletedAt !== null && compareTimestamps(deletedAt, priorUpdatedAt) > 0) gate = deletedAt;
-            } catch {
-                return own;
-            }
-            if (jsonbEqual(data, prior.data)) {
-                // Unchanged live items are skipped. Unchanged data under a stored
-                // deletion returns only with its own later Edit time.
-                return deletedAt === null || !isLater(own, gate) ? null : own;
-            }
-            if (isLater(own, gate)) return own;
-            return isLater(documentUpdatedAt, gate) ? documentUpdatedAt : null;
-        };
-        const pmUpserts = (kind: "projects" | "tasks", items?: Record<string, { updatedAt?: string }>) => {
-            const rows = Object.entries(items ?? {}).flatMap(([id, data]) => {
-                const updatedAt = pmSendTime(kind, id, data);
-                return updatedAt === null ? [] : [{ id, data, updated_at: updatedAt }];
-            });
-            return rows.length ? rows : null;
-        };
+        const pmUpserts = (rows: Array<{ value: { id: string }; updatedAt: string }>) =>
+            rows.length ? rows.map(({ value, updatedAt }) => ({ id: value.id, data: value, updated_at: updatedAt })) : null;
         const response = await this.client.rpc("apply_staged_sync", {
             p_task_upserts: plan.taskUpserts.length
                 ? plan.taskUpserts.map(({ value, updatedAt }) => taskRow(ownerId, value, updatedAt))
@@ -1024,12 +945,12 @@ export class SupabaseDataAccess implements SyncRemote {
             p_timer_data: plan.timerState?.value ?? null,
             p_timer_updated_at: plan.timerState?.updatedAt ?? null,
             p_timer_new_generation: plan.timerState?.newGeneration ?? false,
-            p_pm_project_upserts: pmUpserts("projects", pm?.projects),
-            p_pm_task_upserts: pmUpserts("tasks", pm?.tasks),
-            p_pm_project_tombstones: null,
-            p_pm_task_tombstones: null,
-            p_pm_meta: pm?.meta ?? null,
-            p_pm_meta_updated_at: plan.pmState?.updatedAt ?? null,
+            p_pm_project_upserts: pmUpserts(plan.pmProjectUpserts),
+            p_pm_task_upserts: pmUpserts(plan.pmTaskUpserts),
+            p_pm_project_tombstones: tombstones(plan.pmProjectTombstones),
+            p_pm_task_tombstones: tombstones(plan.pmTaskTombstones),
+            p_pm_meta: plan.pmMeta?.value ?? null,
+            p_pm_meta_updated_at: plan.pmMeta?.updatedAt ?? null,
             p_goal_tracker_upserts: plan.goalTrackerUpserts?.length ? plan.goalTrackerUpserts.map(({ value, updatedAt }) => goalTrackerRow(value, updatedAt)) : null,
             p_goal_tracker_tombstones: tombstones(plan.goalTrackerTombstones),
             p_goal_upserts: plan.goalUpserts?.length ? plan.goalUpserts.map(({ value, updatedAt }) => goalRow(value, updatedAt)) : null,

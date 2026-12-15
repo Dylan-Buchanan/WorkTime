@@ -159,18 +159,8 @@ test.describe("two Surfaces editing one Task", () => {
             await syncOnce(pageA);
             await syncOnce(pageB);
 
-            // D2 accepted known behavior: the Project Manager document is
-            // whole-value, not merged per Task. A adopts B's newer document and
-            // re-derives its Project Manager title from its own Task (the
-            // rename), which is a local write made while A's own sync is in
-            // flight. Since #256 R-5 that write schedules exactly one automatic
-            // `followup` sync, which pushes the re-derived document, so A
-            // reaches 0 Pending without the explicit sync it used to need. The
-            // server's Project Manager document is the observable proof: it
-            // carries A's re-derived title. (The follow-up is the observed
-            // trigger; the timeout also tolerates the 30 s after-edit trigger
-            // if the re-derivation lands just after the sync settles.) A
-            // per-task Project Manager merge is a follow-up.
+            // A adopts the newer Estimate and derives the title from the
+            // renamed Task. Auto-sync uploads just that Project Manager Task.
             const aBadge = pageA.getByTestId("pending-badge");
             await expect.poll(async () => {
                 const pm = await backendPMState(app);
@@ -178,11 +168,8 @@ test.describe("two Surfaces editing one Task", () => {
             }, { timeout: 45_000 }).toBe("Renamed task");
             await expect(aBadge).toHaveCount(0, { timeout: 45_000 });
 
-            // The same B/A/B order makes B pull A's renamed Task and A's
-            // re-derived whole-value Project Manager document. B's document
-            // already carries the renamed title (or B re-derives it from the
-            // renamed Task), so the same automatic sync drains it instead of
-            // leaving a Pending item behind.
+            // B pulls the renamed Task. If it derives the title locally,
+            // Auto-sync drains that Pending item too.
             await expect(pageB.getByTestId("pending-badge")).toHaveCount(0, { timeout: 45_000 });
 
             // The explicit presses still succeed after the automatic drain; the
@@ -227,6 +214,62 @@ test.describe("two Surfaces editing one Task", () => {
             await app.cleanup();
         }
     });
+});
+
+test("different Project Manager edits converge and a stale Surface keeps a newly created Task", async ({ browser }) => {
+    test.setTimeout(120_000);
+    const { seed, pm } = sharedTaskFixture();
+    const original = pm.tasks["pm-task-244"];
+    const secondId = "00000000-0000-4000-8000-000000000245";
+    seed.tasks[secondId] = taskFixture(secondId, "Second");
+    const board = { ...pm, tasks: { ...pm.tasks, second: { ...original, appTaskId: secondId, id: "second", title: "Second" } } };
+    const app = await openApp(browser, seed, board);
+    let second: Awaited<ReturnType<typeof openSecondSurface>> | null = null;
+    try {
+        second = await openSecondSurface(browser, app);
+        const a = app.page;
+        const b = second.page;
+        const key = stagingKey(app.userId);
+        for (const page of [a, b]) {
+            await page.goto("/projects");
+            await syncData(page);
+        }
+        // Publish the same staging event as stageTaskName, using each
+        // Surface's own copy and the Edit time of each changed Task.
+        const stage = (page: Page, id: string, description: string, create: boolean) =>
+            page.evaluate(({ key, id, description, create }) => {
+                const record = JSON.parse(localStorage.getItem(key)!);
+                const stamp = new Date().toISOString();
+                record.pmTasks[id] = { ...record.pmTasks[id], description, updatedAt: stamp };
+                record.pmTaskUpdatedAt[id] = stamp;
+                if (create) {
+                    // Keep the new Task independent of automatic timer Task linking.
+                    record.pmTasks.fresh = { ...record.pmTasks.second, id: "fresh", title: "Fresh",
+                        appTaskId: undefined, isArchived: true, createdAt: stamp, updatedAt: stamp };
+                    record.pmTaskUpdatedAt.fresh = stamp;
+                }
+                record.revision++;
+                const newValue = JSON.stringify(record);
+                localStorage.setItem(key, newValue);
+                window.dispatchEvent(new StorageEvent("storage", { key, newValue, storageArea: localStorage }));
+            }, { key, id, description, create });
+        await stage(a, original.id, "A edited", true);
+        await syncData(a);
+        expect((await backendPMState(app))?.tasks.fresh.title).toBe("Fresh");
+        expect(await b.evaluate(key => JSON.parse(localStorage.getItem(key)!).pmTasks.fresh, key)).toBeUndefined();
+        await stage(b, "second", "B edited", false);
+        await syncData(b);
+        await syncData(a);
+        const expected = { [original.id]: { description: "A edited" }, second: { description: "B edited" }, fresh: { title: "Fresh" } };
+        expect((await backendPMState(app))?.tasks).toMatchObject(expected);
+        for (const page of [a, b]) {
+            expect(await page.evaluate(key => JSON.parse(localStorage.getItem(key)!).pmTasks, key)).toMatchObject(expected);
+            await expect(page.getByTestId("pending-badge")).toHaveCount(0);
+        }
+    } finally {
+        await second?.cleanup();
+        await app.cleanup();
+    }
 });
 
 test.describe("fractional Work period credit", () => {
