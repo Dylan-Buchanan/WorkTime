@@ -6,7 +6,7 @@ A **Task** exists twice: a timer Task the engine times, and a **Project Manager*
 
 **Issues Required**: #292, #293
 
-**Feature**: F-015 · **Executor**: opus-5.5 · **Covers**: AC-1, AC-2, AC-3, AC-4, AC-5, AC-10
+**Feature**: F-015 · **Executor**: deepseek-v4.1 · **Covers**: AC-1, AC-2, AC-3, AC-4, AC-5, AC-10
 
 ## Requirements to Complete the Issue
 
@@ -43,11 +43,7 @@ A **Task** exists twice: a timer Task the engine times, and a **Project Manager*
 - `src/lib/pm/taskLink.ts` — the pure resolver (R-1). Keep it beside `src/lib/pm/workStart.ts` so the work-start observer can use it too.
 
 ```ts
-export type TaskLinkMatch =
-    | { kind: "linked"; appTaskId: string }
-    | { kind: "unique"; appTaskId: string }
-    | { kind: "none" }
-    | { kind: "ambiguous"; candidates: string[] };
+export type TaskLinkMatch = { kind: "linked"; appTaskId: string } | { kind: "unique"; appTaskId: string } | { kind: "none" } | { kind: "ambiguous"; candidates: string[] };
 
 export function resolveTaskLink(input: {
     pmTask: { id: string; title: string; projectId: string | null; createdAt: string; appTaskId?: string };
