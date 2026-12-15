@@ -192,10 +192,38 @@ describe("SupabaseDataAccess habit transport mapping", () => {
             p_pm_project_upserts: [{ id: "p", data: project, updated_at: project.updatedAt }],
             p_pm_task_upserts: [{ id: "t", data: task, updated_at: updatedAt }],
             p_pm_project_tombstones: null, p_pm_task_tombstones: null, p_pm_meta: meta,
+            p_pm_meta_updated_at: updatedAt,
         });
         expect(args).not.toHaveProperty("p_pm_data");
         expect(args).not.toHaveProperty("p_pm_updated_at");
         expect(() => parsePushOutcome({ rejected_older: [{ entity: "pm_task", id: "p" }], failed: [] }, plan)).toThrow(/was not sent/);
+    });
+
+    it("skips Project Manager items that cannot beat the last pulled Edit or deletion time", async () => {
+        const T0 = "2026-01-01T00:00:00.000Z";
+        const T1 = "2026-02-01T00:00:00.000Z";
+        const T2 = "2026-03-01T00:00:00.000Z";
+        const { rpc } = mockClient();
+        const client = pullClient({ work_minutes: 25, short_break_minutes: 5, long_break_minutes: 20, segment_length: 4 }, {
+            pm_projects: [{ id: "p", data: { id: "p", updatedAt: T1 }, updated_at: T1, deleted_at: null }],
+            pm_tasks: [
+                { id: "same", data: { id: "same", updatedAt: T1 }, updated_at: T1, deleted_at: null },
+                { id: "gone", data: { id: "gone", updatedAt: T0 }, updated_at: T0, deleted_at: T2 },
+            ],
+        });
+        (client as unknown as { rpc: typeof rpc }).rpc = rpc;
+        const data = new SupabaseDataAccess(client);
+        await data.pull(OWNER);
+        const plan = emptyPlan();
+        plan.pmState = { value: {
+            projects: { p: { id: "p", updatedAt: T2 } },
+            tasks: { same: { id: "same", title: "normalized", updatedAt: T1 }, gone: { id: "gone", updatedAt: T1 }, fresh: { id: "fresh", updatedAt: T0 } },
+            meta: {},
+        }, updatedAt: T2 } as unknown as PushPlan["pmState"];
+        await data.push(OWNER, plan);
+        const args = rpc.mock.calls[0][1];
+        expect(args.p_pm_project_upserts).toEqual([{ id: "p", data: { id: "p", updatedAt: T2 }, updated_at: T2 }]);
+        expect(args.p_pm_task_upserts).toEqual([{ id: "fresh", data: { id: "fresh", updatedAt: T0 }, updated_at: T0 }]);
     });
 
     it("maps habit deltas to apply_staged_sync and sends empty arrays as null", async () => {
@@ -530,7 +558,7 @@ describe("goal row transport", () => {
         ],
         goal_check_ins: [{ id: check.id, goal_id: check.goalId, period_start: check.periodStart, did: check.did, current: check.current, planned: check.planned, status_pill: check.statusPill, miss_reason: check.missReason, is_focus: check.isFocus, evidence_task_ids: check.evidenceTaskIds, created_at: t, updated_at: t }],
     };
-    it("round trips every row field and sends exactly 46 named RPC inputs", async () => {
+    it("round trips every row field and sends exactly 47 named RPC inputs", async () => {
         const pulled = await new SupabaseDataAccess(pullClient({ work_minutes: 25, short_break_minutes: 5, long_break_minutes: 20, segment_length: 4, start_of_day: "00:00", end_of_day: "22:00" }, rows)).pull(OWNER);
         expect(pulled.goalTrackers.tracker).toEqual({ value: tracker, updatedAt: t });
         for (const value of [goal, inherit, none]) expect(pulled.goals[value.id]).toEqual({ value, updatedAt: t });
@@ -538,7 +566,7 @@ describe("goal row transport", () => {
         const { client, rpc } = mockClient(); const data = new SupabaseDataAccess(client);
         await data.push(OWNER, { ...emptyPlan(), goalTrackerUpserts: [pulled.goalTrackers.tracker], goalUpserts: Object.values(pulled.goals), goalCheckInUpserts: [pulled.goalCheckIns.check] });
         const args = rpc.mock.calls[0][1];
-        expect(Object.keys(args)).toHaveLength(46);
+        expect(Object.keys(args)).toHaveLength(47);
         expect(args.p_goal_tracker_upserts).toEqual(rows.goal_trackers);
         expect(args.p_goal_upserts).toEqual(rows.goals);
         expect(args.p_goal_check_in_upserts).toEqual(rows.goal_check_ins);

@@ -200,6 +200,28 @@ describe("SupabaseDataAccess transport", () => {
         expect((await user.client.from("pm_state").select("data").single()).data?.data).toEqual({ meta: PM_STATE.meta });
     });
 
+    it("accepts an idempotent Project Manager document replay and stamps meta with its Edit time", async () => {
+        user = await createLocalUser();
+        const remote = new SupabaseDataAccess(user.client);
+        const project = { id: "p", updatedAt: T0 };
+        const task = { id: "t", updatedAt: T0 };
+        const value = { projects: { p: project }, tasks: { t: task }, meta: PM_STATE.meta };
+        expect(await remote.push(user.userId, { ...emptyPlan(), pmState: { value, updatedAt: T0 } }))
+            .toEqual({ rejectedOlder: [], failed: [] });
+
+        const changed = { ...value, tasks: { t: { id: "t", updatedAt: LATER } } };
+        expect(await remote.push(user.userId, { ...emptyPlan(), pmState: { value: changed, updatedAt: LATER } }))
+            .toEqual({ rejectedOlder: [], failed: [] });
+        expect(await remote.push(user.userId, { ...emptyPlan(), pmState: { value: changed, updatedAt: LATER } }))
+            .toEqual({ rejectedOlder: [], failed: [] });
+
+        const stateRow = await user.client.from("pm_state").select("data, updated_at").single().throwOnError();
+        expect(stateRow.data.data).toEqual({ meta: PM_STATE.meta });
+        expect(epoch(stateRow.data.updated_at)).toBe(epoch(LATER));
+        const staleMeta = await remote.push(user.userId, { ...emptyPlan(), pmState: { value: changed, updatedAt: T0 } });
+        expect(staleMeta).toEqual({ rejectedOlder: [{ entity: "pmState", id: user.userId }], failed: [] });
+    });
+
     it("returns an empty versioned snapshot for a fresh owner", async () => {
         user = await createLocalUser();
         const snapshot = await new SupabaseDataAccess(user.client).pull(user.userId);
