@@ -222,6 +222,35 @@ describe("SupabaseDataAccess transport", () => {
         expect(staleMeta).toEqual({ rejectedOlder: [{ entity: "pmState", id: user.userId }], failed: [] });
     });
 
+    it("sends a changed Project Manager item with an unchanged Edit time at the document Edit time", async () => {
+        user = await createLocalUser();
+        const remote = new SupabaseDataAccess(user.client);
+        const tasks = {
+            reordered: { id: "reordered", checklist: ["a", "b"], updatedAt: T0 },
+            identical: { id: "identical", title: "Same", updatedAt: T0 },
+            newer: { id: "newer", title: "Server", updatedAt: "2026-04-01T00:00:00.000Z" },
+        };
+        expect(await remote.push(user.userId, { ...emptyPlan(), pmState: { value: { projects: {}, tasks, meta: PM_STATE.meta }, updatedAt: LATER } }))
+            .toEqual({ rejectedOlder: [], failed: [] });
+        await remote.pull(user.userId);
+
+        const DOC = "2026-03-01T00:00:00.000Z";
+        const local = {
+            reordered: { id: "reordered", checklist: ["b", "a"], updatedAt: T0 },
+            identical: { updatedAt: T0, title: "Same", id: "identical" },
+            newer: { id: "newer", title: "Stale local", updatedAt: T0 },
+        };
+        expect(await remote.push(user.userId, { ...emptyPlan(), pmState: { value: { projects: {}, tasks: local, meta: PM_STATE.meta }, updatedAt: DOC } }))
+            .toEqual({ rejectedOlder: [], failed: [] });
+        const rows = (await user.client.from("pm_tasks").select("id, data, updated_at").order("id").throwOnError()).data!;
+        const byId = Object.fromEntries(rows.map(row => [row.id, row]));
+        expect(byId.reordered.data).toEqual(local.reordered);
+        expect(epoch(byId.reordered.updated_at)).toBe(epoch(DOC));
+        expect(epoch(byId.identical.updated_at)).toBe(epoch(T0));
+        // A genuinely older local value is skipped, not rejected.
+        expect(byId.newer.data).toEqual(tasks.newer);
+    });
+
     it("returns an empty versioned snapshot for a fresh owner", async () => {
         user = await createLocalUser();
         const snapshot = await new SupabaseDataAccess(user.client).pull(user.userId);

@@ -334,10 +334,26 @@ export function parsePushOutcome(data: unknown, plan: PushPlan): PushOutcome {
     return outcome;
 }
 
-/** Last pulled per-item Edit and deletion times of one Project or Task. */
+/** Last pulled stored data, Edit time and deletion time of one Project or Task. */
 interface PmBaselineRow {
+    data: unknown;
     updatedAt: string;
     deletedAt: string | null;
+}
+
+/** Normalizes a value the way jsonb stores it, so key order is irrelevant. */
+function jsonbCanonical(value: unknown): unknown {
+    if (Array.isArray(value)) return value.map((item) => item === undefined ? null : jsonbCanonical(item));
+    if (isRecord(value)) {
+        return Object.fromEntries(Object.keys(value).sort()
+            .filter((key) => value[key] !== undefined)
+            .map((key) => [key, jsonbCanonical(value[key])]));
+    }
+    return value;
+}
+
+function jsonbEqual(left: unknown, right: unknown): boolean {
+    return JSON.stringify(jsonbCanonical(left)) === JSON.stringify(jsonbCanonical(right));
 }
 
 /**
@@ -350,7 +366,7 @@ interface PmBaselineRow {
  */
 export class SupabaseDataAccess implements SyncRemote {
     private readonly client: SupabaseClient;
-    /** Last pulled Project Manager per-record Edit times, per owner id. */
+    /** Last pulled Project Manager records (data and times), per owner id. */
     private readonly pmBaselines = new Map<string, {
         projects: Record<string, PmBaselineRow>;
         tasks: Record<string, PmBaselineRow>;
@@ -752,8 +768,9 @@ export class SupabaseDataAccess implements SyncRemote {
         };
         const projects = liveItems(pmProjects);
         const liveTasks = liveItems(pmTasks);
-        const baselineRows = (rows: Array<{ id: string; updated_at: string; deleted_at: string | null }>) =>
+        const baselineRows = (rows: Array<{ id: string; data: unknown; updated_at: string; deleted_at: string | null }>) =>
             Object.fromEntries(rows.map(row => [row.id, {
+                data: clone(row.data),
                 updatedAt: row.updated_at,
                 deletedAt: row.deleted_at ?? null,
             }]));
@@ -904,30 +921,47 @@ export class SupabaseDataAccess implements SyncRemote {
             items?.length ? items.map(({ id, deletedAt }) => ({ id, deleted_at: deletedAt })) : null;
         const pm = plan.pmState?.value;
         // Transitional until #293 sends per-item changes: the whole document is
-        // exploded into upserts, so skip items whose Edit time cannot beat the
-        // last pulled stored time. Stored times only grow, so the server would
-        // reject them anyway, and a rejection would hold back the whole document.
+        // exploded into upserts and each item is compared with its last pulled
+        // stored row. Unchanged items are skipped. A changed item keeps its own
+        // Edit time when that beats the stored row, otherwise it carries the
+        // document Edit time (some edits, such as a checklist reorder, change an
+        // item without a new time). An item that beats neither is a genuinely
+        // older local value and is skipped, so it cannot hold back the document.
         const baseline = this.pmBaselines.get(ownerId);
-        const pmCannotWin = (kind: "projects" | "tasks", id: string, updatedAt: string | null | undefined): boolean => {
-            const prior = baseline?.[kind][id];
-            if (!prior || !updatedAt) return false;
+        const documentUpdatedAt = plan.pmState?.updatedAt;
+        const isLater = (candidate: string | null | undefined, gate: string): boolean => {
+            if (!candidate) return false;
             try {
-                const { deletedAt, updatedAt: priorUpdatedAt } = prior;
-                const gate = deletedAt !== null && compareTimestamps(deletedAt, priorUpdatedAt) > 0
-                    ? deletedAt
-                    : priorUpdatedAt;
-                return compareTimestamps(updatedAt, gate) <= 0;
+                return compareTimestamps(candidate, gate) > 0;
             } catch {
                 // Let the RPC report malformed per-item timestamps as failed.
-                return false;
+                return true;
             }
         };
+        const pmSendTime = (kind: "projects" | "tasks", id: string, data: { updatedAt?: string }): string | null | undefined => {
+            const own = data.updatedAt ?? documentUpdatedAt;
+            const prior = baseline?.[kind][id];
+            if (!prior) return own;
+            const { deletedAt, updatedAt: priorUpdatedAt } = prior;
+            let gate = priorUpdatedAt;
+            try {
+                if (deletedAt !== null && compareTimestamps(deletedAt, priorUpdatedAt) > 0) gate = deletedAt;
+            } catch {
+                return own;
+            }
+            if (jsonbEqual(data, prior.data)) {
+                // Unchanged live items are skipped. Unchanged data under a stored
+                // deletion returns only with its own later Edit time.
+                return deletedAt === null || !isLater(own, gate) ? null : own;
+            }
+            if (isLater(own, gate)) return own;
+            return isLater(documentUpdatedAt, gate) ? documentUpdatedAt : null;
+        };
         const pmUpserts = (kind: "projects" | "tasks", items?: Record<string, { updatedAt?: string }>) => {
-            const rows = Object.entries(items ?? {}).filter(([id, data]) =>
-                !pmCannotWin(kind, id, data.updatedAt ?? plan.pmState?.updatedAt),
-            ).map(([id, data]) => ({
-                id, data, updated_at: data.updatedAt ?? plan.pmState?.updatedAt,
-            }));
+            const rows = Object.entries(items ?? {}).flatMap(([id, data]) => {
+                const updatedAt = pmSendTime(kind, id, data);
+                return updatedAt === null ? [] : [{ id, data, updated_at: updatedAt }];
+            });
             return rows.length ? rows : null;
         };
         const response = await this.client.rpc("apply_staged_sync", {

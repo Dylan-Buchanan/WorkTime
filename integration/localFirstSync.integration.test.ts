@@ -961,6 +961,83 @@ describe("per-record staged sync outcome", () => {
         expect(after.pmState.value?.projects[project.id]).toEqual(project);
     });
 
+    it("syncs a checklist reorder that keeps the Task Edit time and never reverts it on the next pull", async () => {
+        const owner = track(await createLocalUser());
+        const data = remote(owner);
+        const checklist = [
+            { id: "c1", title: "First", done: false },
+            { id: "c2", title: "Second", done: false },
+            { id: "c3", title: "Third", done: false },
+        ];
+        const pmTask = {
+            id: "t1", title: "Reorder", projectId: null, status: "Next" as const, priority: "Medium" as const,
+            timeSpentMinutes: 0, tags: [], links: [], checklist, relatedTo: [],
+            sortOrder: 0, isArchived: false, createdAt: T0, updatedAt: T0,
+        };
+        const seed = { projects: {}, tasks: { t1: pmTask }, meta: { initializedAt: T0 } };
+        expect(await data.push(owner.userId, { ...emptyPlan(), pmState: { value: seed, updatedAt: T0 } }))
+            .toEqual({ rejectedOlder: [], failed: [] });
+
+        const values = new Map<string, string>();
+        const store = new LocalStagingStore({
+            getItem: key => values.get(key) ?? null,
+            setItem: (key, value) => { values.set(key, value); },
+            removeItem: key => { values.delete(key); },
+        });
+        let clock = new Date("2026-03-01T00:00:00.000Z");
+        const client = new StagedDataAccess(
+            owner.userId,
+            store,
+            new SyncCoordinator(owner.userId, store, remote(owner), { now: () => clock }),
+            { now: () => clock },
+        );
+        await client.sync({ reason: "manual" });
+        expect(client.pendingCount()).toBe(0);
+
+        // Like reorderChecklist: the Task changes but keeps its old updatedAt.
+        const loaded = await client.loadPMState();
+        const reordered = [checklist[2], checklist[0], checklist[1]];
+        clock = new Date("2026-03-02T00:00:00.000Z");
+        await client.savePMState({ ...loaded!, tasks: { ...loaded!.tasks, t1: { ...loaded!.tasks.t1, checklist: reordered } } });
+        expect(client.pendingCount()).toBe(1);
+        await client.sync({ reason: "manual" });
+        expect(client.pendingCount()).toBe(0);
+        clock = new Date("2026-03-03T00:00:00.000Z");
+        await client.sync({ reason: "manual" });
+        expect(client.pendingCount()).toBe(0);
+
+        const row = await owner.client.from("pm_tasks").select("data, updated_at").eq("id", "t1").single().throwOnError();
+        expect(row.data.data.checklist).toEqual(reordered);
+        expect(compareTimestamps(row.data.updated_at, T0)).toBeGreaterThan(0);
+        expect((await client.loadPMState())?.tasks.t1.checklist).toEqual(reordered);
+        expect((await data.pull(owner.userId)).pmState.value?.tasks.t1.checklist).toEqual(reordered);
+    });
+
+    it("reports Project Manager meta without an Edit time as failed invalid_value", async () => {
+        const owner = track(await createLocalUser());
+        const response = await owner.client.rpc("apply_staged_sync", {
+            ...nullArgs(), p_pm_meta: { initializedAt: T0 }, p_pm_meta_updated_at: null,
+        }).throwOnError();
+        expect(response.data).toEqual({
+            rejected_older: [], failed: [{ entity: "pm_state", id: owner.userId, reason: "invalid_value" }],
+        });
+        const stored = await owner.client.from("pm_state").select("owner_id").throwOnError();
+        expect(stored.data).toEqual([]);
+
+        expect((await owner.client.rpc("apply_staged_sync", {
+            ...nullArgs(), p_pm_meta: { initializedAt: T0 }, p_pm_meta_updated_at: T0,
+        }).throwOnError()).data).toEqual({ rejected_older: [], failed: [] });
+        const conflicting = await owner.client.rpc("apply_staged_sync", {
+            ...nullArgs(), p_pm_meta: { initializedAt: LATER }, p_pm_meta_updated_at: null,
+        }).throwOnError();
+        expect(conflicting.data).toEqual({
+            rejected_older: [], failed: [{ entity: "pm_state", id: owner.userId, reason: "invalid_value" }],
+        });
+        const row = await owner.client.from("pm_state").select("data, updated_at").single().throwOnError();
+        expect(row.data.data).toEqual({ meta: { initializedAt: T0 } });
+        expect(compareTimestamps(row.data.updated_at, T0)).toBe(0);
+    });
+
     it("returns empty outcome lists from the raw RPC when every record is accepted", async () => {
         const owner = track(await createLocalUser());
         const id = uuid();

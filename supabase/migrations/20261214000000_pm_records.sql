@@ -560,9 +560,13 @@ begin
 
     -- pm_state holds only stamped meta. Write only when the sent Edit time is
     -- strictly later than the stored row; an identical replay at an equal Edit
-    -- time is an accepted no-op without firing the touch trigger.
+    -- time is an accepted no-op without firing the touch trigger. Meta without
+    -- an Edit time is reported failed (invalid_value) before any write.
     if p_pm_meta is not null then
         begin
+            if p_pm_meta_updated_at is null then
+                raise exception 'pm meta has no Edit time' using errcode = '22004';
+            end if;
             insert into public.pm_state as stored (owner_id, data, updated_at)
             values (v_owner, jsonb_build_object('meta', p_pm_meta), p_pm_meta_updated_at)
             on conflict (owner_id) do update

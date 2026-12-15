@@ -199,16 +199,22 @@ describe("SupabaseDataAccess habit transport mapping", () => {
         expect(() => parsePushOutcome({ rejected_older: [{ entity: "pm_task", id: "p" }], failed: [] }, plan)).toThrow(/was not sent/);
     });
 
-    it("skips Project Manager items that cannot beat the last pulled Edit or deletion time", async () => {
+    it("compares Project Manager items with the last pulled stored rows before sending", async () => {
         const T0 = "2026-01-01T00:00:00.000Z";
         const T1 = "2026-02-01T00:00:00.000Z";
         const T2 = "2026-03-01T00:00:00.000Z";
+        const T3 = "2026-04-01T00:00:00.000Z";
         const { rpc } = mockClient();
         const client = pullClient({ work_minutes: 25, short_break_minutes: 5, long_break_minutes: 20, segment_length: 4 }, {
-            pm_projects: [{ id: "p", data: { id: "p", updatedAt: T1 }, updated_at: T1, deleted_at: null }],
+            pm_projects: [
+                { id: "p", data: { id: "p", updatedAt: T1 }, updated_at: T1, deleted_at: null },
+                { id: "same", data: { id: "same", name: "Kept", updatedAt: T1 }, updated_at: T1, deleted_at: null },
+            ],
             pm_tasks: [
-                { id: "same", data: { id: "same", updatedAt: T1 }, updated_at: T1, deleted_at: null },
-                { id: "gone", data: { id: "gone", updatedAt: T0 }, updated_at: T0, deleted_at: T2 },
+                { id: "reordered", data: { id: "reordered", checklist: [{ id: "a" }, { id: "b" }], updatedAt: T1 }, updated_at: T1, deleted_at: null },
+                { id: "identical", data: { id: "identical", title: "Same", updatedAt: T1 }, updated_at: T1, deleted_at: null },
+                { id: "older", data: { id: "older", title: "Server", updatedAt: T3 }, updated_at: T3, deleted_at: null },
+                { id: "gone", data: { id: "gone", updatedAt: T0 }, updated_at: T0, deleted_at: T3 },
             ],
         });
         (client as unknown as { rpc: typeof rpc }).rpc = rpc;
@@ -216,14 +222,45 @@ describe("SupabaseDataAccess habit transport mapping", () => {
         await data.pull(OWNER);
         const plan = emptyPlan();
         plan.pmState = { value: {
-            projects: { p: { id: "p", updatedAt: T2 } },
-            tasks: { same: { id: "same", title: "normalized", updatedAt: T1 }, gone: { id: "gone", updatedAt: T1 }, fresh: { id: "fresh", updatedAt: T0 } },
+            projects: {
+                p: { id: "p", updatedAt: T2 },
+                // Key order differs from the stored jsonb; the data is identical.
+                same: { updatedAt: T1, name: "Kept", id: "same" },
+            },
+            tasks: {
+                reordered: { id: "reordered", checklist: [{ id: "b" }, { id: "a" }], updatedAt: T1 },
+                identical: { id: "identical", title: "Same", updatedAt: T1 },
+                older: { id: "older", title: "Local", updatedAt: T0 },
+                gone: { id: "gone", updatedAt: T1 },
+                fresh: { id: "fresh", updatedAt: T0 },
+            },
             meta: {},
         }, updatedAt: T2 } as unknown as PushPlan["pmState"];
         await data.push(OWNER, plan);
         const args = rpc.mock.calls[0][1];
         expect(args.p_pm_project_upserts).toEqual([{ id: "p", data: { id: "p", updatedAt: T2 }, updated_at: T2 }]);
-        expect(args.p_pm_task_upserts).toEqual([{ id: "fresh", data: { id: "fresh", updatedAt: T0 }, updated_at: T0 }]);
+        // A changed item at an equal stamp carries the document Edit time; an
+        // identical item, a genuinely older local value, and an item whose
+        // deletion beats both stamps are skipped; an unknown item keeps its own.
+        expect(args.p_pm_task_upserts).toEqual([
+            { id: "reordered", data: { id: "reordered", checklist: [{ id: "b" }, { id: "a" }], updatedAt: T1 }, updated_at: T2 },
+            { id: "fresh", data: { id: "fresh", updatedAt: T0 }, updated_at: T0 },
+        ]);
+    });
+
+    it("sends every Project Manager item by its own Edit time before any pull", async () => {
+        const T1 = "2026-02-01T00:00:00.000Z";
+        const T2 = "2026-03-01T00:00:00.000Z";
+        const { client, rpc } = mockClient();
+        const plan = emptyPlan();
+        plan.pmState = { value: {
+            projects: {}, tasks: { t: { id: "t", updatedAt: T1 }, legacy: { id: "legacy" } }, meta: {},
+        }, updatedAt: T2 } as unknown as PushPlan["pmState"];
+        await new SupabaseDataAccess(client).push(OWNER, plan);
+        expect(rpc.mock.calls[0][1].p_pm_task_upserts).toEqual([
+            { id: "t", data: { id: "t", updatedAt: T1 }, updated_at: T1 },
+            { id: "legacy", data: { id: "legacy" }, updated_at: T2 },
+        ]);
     });
 
     it("maps habit deltas to apply_staged_sync and sends empty arrays as null", async () => {
