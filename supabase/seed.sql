@@ -155,7 +155,7 @@ on conflict (id, owner_id) do update set
     archived = excluded.archived,
     updated_at = now();
 
-insert into public.pm_state (owner_id, data, updated_at)
+with board(owner_id, data) as (
 select
     u.id,
     jsonb_build_object(
@@ -345,13 +345,25 @@ select
             )
         ),
         'meta', jsonb_build_object('initializedAt', '2026-08-01T08:00:00.000Z')
-    ),
-    now()
+    )
 from auth.users u
 where u.email = 'dbuchananh@gmail.com'
-on conflict (owner_id) do update set
-    data = excluded.data,
-    updated_at = now();
+), projects as (
+    insert into public.pm_projects (owner_id, id, data, updated_at)
+    select owner_id, e.key, e.value, (e.value ->> 'updatedAt')::timestamptz
+    from board cross join lateral jsonb_each(data -> 'projects') e
+    on conflict (owner_id, id) do update set
+        data = excluded.data, updated_at = excluded.updated_at, deleted_at = null
+), tasks as (
+    insert into public.pm_tasks (owner_id, id, data, updated_at)
+    select owner_id, e.key, e.value, (e.value ->> 'updatedAt')::timestamptz
+    from board cross join lateral jsonb_each(data -> 'tasks') e
+    on conflict (owner_id, id) do update set
+        data = excluded.data, updated_at = excluded.updated_at, deleted_at = null
+)
+insert into public.pm_state (owner_id, data)
+select owner_id, jsonb_build_object('meta', data -> 'meta') from board
+on conflict (owner_id) do update set data = excluded.data;
 
 insert into public.habits (
     id,
