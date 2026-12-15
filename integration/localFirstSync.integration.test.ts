@@ -8,7 +8,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { SupabaseDataAccess } from "../src/lib/data/SupabaseDataAccess";
 import { defaultAppState } from "../src/lib/engine";
 import type { PushPlan } from "../src/lib/data/sync/types";
-import { LocalStagingStore, type StorageLike } from "../src/lib/data/staging/LocalStagingStore";
+import { LocalStagingStore, stagingKey, type StorageLike } from "../src/lib/data/staging/LocalStagingStore";
 import { SyncCoordinator } from "../src/lib/data/sync/SyncCoordinator";
 import { compareTimestamps } from "../src/lib/data/sync/timestamps";
 import { createLocalUser, type LocalUser } from "../tests/supabase/localSupabase";
@@ -1019,6 +1019,55 @@ describe("per-record staged sync outcome", () => {
         expect(compareTimestamps(row.data.updated_at, T0)).toBeGreaterThan(0);
         expect((await client.loadPMState())?.tasks.t1.checklist).toEqual(reordered);
         expect((await data.pull(owner.userId)).pmTasks.t1.checklist).toEqual(reordered);
+    });
+
+    it("accepts a migrated v13 Task edit whose item time trails the Last-synced time and keeps it after the next pull", async () => {
+        const owner = track(await createLocalUser());
+        const data = remote(owner);
+        const checklist = [{ id: "c1", title: "First", done: false }, { id: "c2", title: "Second", done: false }];
+        const pmTask = {
+            id: "t1", title: "Migrate", projectId: null, status: "Next" as const, priority: "Medium" as const,
+            timeSpentMinutes: 0, tags: [], links: [], checklist, relatedTo: [],
+            sortOrder: 0, isArchived: false, createdAt: T0, updatedAt: LATER,
+        };
+        const seed = { projects: {}, tasks: { t1: pmTask }, meta: { initializedAt: T0 } };
+        expect(await data.push(owner.userId, { ...emptyPlan(), ...pmRows(seed, LATER) }))
+            .toEqual({ rejectedOlder: [], failed: [] });
+
+        const values = new Map<string, string>();
+        const storage: StorageLike = {
+            getItem: key => values.get(key) ?? null,
+            setItem: (key, value) => { values.set(key, value); },
+            removeItem: key => { values.delete(key); },
+        };
+        // The device clock is behind the account's Edit time.
+        const clock = new Date("2026-01-10T00:00:00.000Z");
+        const client = (store: LocalStagingStore) => new StagedDataAccess(owner.userId, store,
+            new SyncCoordinator(owner.userId, store, remote(owner), { now: () => clock }), { now: () => clock });
+        await client(new LocalStagingStore(storage)).sync({ reason: "manual" });
+
+        // Rewrite the stored record as v13: a reordered checklist that kept the
+        // item time, under a document time equal to the Last-synced one.
+        const raw = JSON.parse(values.get(stagingKey(owner.userId))!);
+        const synced = { projects: raw.lastSynced.pmProjects, tasks: raw.lastSynced.pmTasks, meta: raw.lastSynced.pmMeta };
+        const reordered = [checklist[1], checklist[0]];
+        values.set(stagingKey(owner.userId), JSON.stringify({
+            ...raw, schemaVersion: 13, pmUpdatedAt: LATER,
+            pmState: { ...synced, tasks: { t1: { ...synced.tasks.t1, checklist: reordered } } },
+            lastSynced: { ...raw.lastSynced, pmState: { value: synced, updatedAt: LATER } },
+        }));
+
+        const migrated = client(new LocalStagingStore(storage));
+        expect(migrated.pendingCount()).toBe(1);
+        await migrated.sync({ reason: "manual" });
+        expect(migrated.pendingCount()).toBe(0);
+        const row = await owner.client.from("pm_tasks").select("data, updated_at").eq("id", "t1").single().throwOnError();
+        expect(row.data.data.checklist).toEqual(reordered);
+        expect(compareTimestamps(row.data.updated_at, LATER)).toBeGreaterThan(0);
+
+        await migrated.sync({ reason: "manual" });
+        expect(migrated.pendingCount()).toBe(0);
+        expect((await migrated.loadPMState())?.tasks.t1.checklist).toEqual(reordered);
     });
 
     it("reports Project Manager meta without an Edit time as failed invalid_value", async () => {

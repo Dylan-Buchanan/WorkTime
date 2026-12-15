@@ -27,7 +27,10 @@ import { isValidRule } from "../../todos";
 import type { Todo, TodoCompletion, TodoRule } from "../../todos";
 import { isCompleteSettings, parsePersistedSettings } from "../../settings";
 import {
+    canonicalTimestamp,
     canonicalizeTimestampFields,
+    compareTimestamps,
+    strictlyAfter,
     tryCanonicalTimestamp,
     VALUE_TIMESTAMP_FIELDS,
 } from "../sync/timestamps";
@@ -967,7 +970,34 @@ function upgradeTimestamps(record: Record<string, unknown>): Record<string, unkn
     return next;
 }
 
-/** Split the v13 board on both sides, including locally removed records. */
+function readableTime(value: unknown): string | undefined {
+    if (typeof value !== "string") return undefined;
+    try {
+        return canonicalTimestamp(value);
+    } catch {
+        return undefined;
+    }
+}
+
+function laterTime(a: string | undefined, b: string | undefined): string | undefined {
+    const first = readableTime(a);
+    const second = readableTime(b);
+    if (!first || !second) return first ?? second;
+    return compareTimestamps(first, second) >= 0 ? first : second;
+}
+
+/** The first readable candidate strictly after `floor`, else just after `floor`. */
+function firstAfter(candidates: Array<string | undefined>, floor: string | undefined): string | undefined {
+    const after = readableTime(floor);
+    const found = candidates.find(time => time && (!after || compareTimestamps(time, after) > 0));
+    return found ?? (after ? strictlyAfter(after) : undefined);
+}
+
+/**
+ * Split the v13 board on both sides, including locally removed records. Every
+ * stored item time and deletion time is readable. A changed working item or a
+ * removal gets an Edit time strictly after its Last-synced one.
+ */
 function upgradePM(source: Record<string, unknown>, baseline?: PMRecords): PMRecords {
     const result = emptyPMRecords();
     const row = source.pmState;
@@ -978,7 +1008,7 @@ function upgradePM(source: Record<string, unknown>, baseline?: PMRecords): PMRec
         throw new StagingStorageError("Invalid stored Project Manager document");
     }
     const stamp = snapshot && isObject(row) ? row.updatedAt : source.pmUpdatedAt;
-    const edited = typeof stamp === "string" ? tryCanonicalTimestamp(stamp) : null;
+    const edited = readableTime(stamp) ?? null;
     result.pmMeta = board.meta as SyncedPMState["meta"];
     result.pmMetaUpdatedAt = baseline && deepValuesEqual(board.meta, baseline.pmMeta)
         ? baseline.pmMetaUpdatedAt : edited;
@@ -988,14 +1018,25 @@ function upgradePM(source: Record<string, unknown>, baseline?: PMRecords): PMRec
         const items = result[`${kind}s`];
         const stamps = result[`${kind}UpdatedAt`];
         for (const [id, item] of Object.entries(items)) {
-            // Only the old account copy used the document time for missing item
-            // times. Never give a stale local item another item's Edit time.
-            const time = item.updatedAt ?? (snapshot ? edited : baseline?.[`${kind}UpdatedAt`][id]);
-            if (time) stamps[id] = tryCanonicalTimestamp(time);
+            const own = readableTime(item.updatedAt);
+            let time: string | undefined;
+            if (!baseline) {
+                // Only the old account copy used the document time for missing item times.
+                time = own ?? edited ?? undefined;
+            } else if (deepValuesEqual(item, baseline[`${kind}s`][id])) {
+                time = baseline[`${kind}UpdatedAt`][id];
+            } else {
+                // A Staged change can keep its old item time (a checklist
+                // reorder, say). Its Edit time must still follow the Last-synced one.
+                const floor = laterTime(baseline[`${kind}UpdatedAt`][id], baseline[`${kind}Tombstones`][id]?.deletedAt);
+                time = firstAfter([own, edited ?? undefined], floor);
+            }
+            if (time) stamps[id] = time;
         }
-        if (edited && baseline) {
+        if (baseline) {
             for (const id of Object.keys(baseline[`${kind}s`])) {
-                if (!items[id]) result[`${kind}Tombstones`][id] = { id, deletedAt: edited };
+                const deletedAt = items[id] ? undefined : firstAfter([edited ?? undefined], baseline[`${kind}UpdatedAt`][id]);
+                if (deletedAt) result[`${kind}Tombstones`][id] = { id, deletedAt };
             }
         }
     }

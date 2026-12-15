@@ -958,6 +958,95 @@ describe("SyncCoordinator", () => {
         expect(remote.push).toHaveBeenCalledTimes(1);
     });
 
+    it.each(["2026-03-01T00:00:00Z", "2026-02-01T00:00:00Z"])(
+        "accepts a migrated v13 Task edit under document time %s and keeps it after the next pull",
+        async (pmUpdatedAt) => {
+            const time = "2026-02-01T00:00:00.000000Z";
+            const task = (checklist: Array<{ id: string; title: string; done: boolean }>) => ({
+                id: "t", title: "t", projectId: null, priority: "Medium" as const, status: "Next" as const,
+                timeSpentMinutes: 0, tags: [], links: [], checklist, relatedTo: [],
+                isArchived: false, sortOrder: 0, createdAt: T0, updatedAt: time,
+            });
+            const items = [{ id: "x", title: "x", done: false }, { id: "y", title: "y", done: false }];
+            const board = { projects: {}, tasks: { t: task(items) }, meta: { initializedAt: T0 } };
+            const { remote, server } = makeRemote(snapshot({
+                pmTasks: clone(board.tasks), pmTaskUpdatedAt: { t: time },
+                pmMeta: clone(board.meta), pmMetaUpdatedAt: time,
+            }));
+            // Mirror the RPC: an upsert wins only when strictly later than the stored Edit time.
+            remote.push.mockImplementation(async (_, plan) => {
+                const rejectedOlder = plan.pmTaskUpserts
+                    .filter(row => server.pmTaskUpdatedAt[row.value.id] !== undefined &&
+                        compareTimestamps(row.updatedAt, server.pmTaskUpdatedAt[row.value.id]) <= 0)
+                    .map(row => ({ entity: "pmTaskUpserts" as const, id: row.value.id }));
+                const outcome: PushOutcome = { rejectedOlder, failed: [] };
+                applyPlanToServer(server, withoutRejected(plan, outcome));
+                return outcome;
+            });
+            const storage = makeStorage();
+            const fresh = new LocalStagingStore(storage).read(OWNER);
+            // A checklist reorder that kept the old item updatedAt.
+            const working = { ...board, tasks: { t: task([items[1], items[0]]) } };
+            storage.setItem(stagingKey(OWNER), JSON.stringify({
+                ...fresh, initialized: true, schemaVersion: 13, pmState: working, pmUpdatedAt,
+                lastSynced: { ...snapshot(), pmState: { value: board, updatedAt: time } },
+            }));
+            const store = new LocalStagingStore(storage);
+            expect(compareTimestamps(store.read(OWNER).pmTaskUpdatedAt.t, time)).toBeGreaterThan(0);
+            const coordinator = new SyncCoordinator(OWNER, store, remote, { now: () => NOW });
+
+            const first = await coordinator.sync({ reason: "manual" });
+            expect(first.pendingCount).toBe(0);
+            expect(server.pmTasks.t.checklist).toEqual([items[1], items[0]]);
+            expect(compareTimestamps(server.pmTaskUpdatedAt.t, time)).toBeGreaterThan(0);
+
+            const second = await coordinator.sync({ reason: "manual" });
+            expect(second.pendingCount).toBe(0);
+            expect(second.pmState?.tasks.t.checklist).toEqual([items[1], items[0]]);
+            expect(store.pendingCount(OWNER)).toBe(0);
+        },
+    );
+
+    it("reports unreadable server Project Manager rows and still syncs a good row and a local edit", async () => {
+        const task = (id: string, title = id) => ({
+            id, title, projectId: null, priority: "Medium" as const, status: "Next" as const,
+            timeSpentMinutes: 0, tags: [], links: [], checklist: [], relatedTo: [],
+            isArchived: false, sortOrder: 0, createdAt: T0, updatedAt: T1,
+        });
+        const { remote, server } = makeRemote(snapshot({
+            pmTasks: { a: task("a"), b: task("b") }, pmTaskUpdatedAt: { a: C1, b: C1 },
+        }));
+        const store = new LocalStagingStore(makeStorage());
+        const coordinator = new SyncCoordinator(OWNER, store, remote, { now: () => NOW });
+        expect((await coordinator.sync({ reason: "manual" })).pendingCount).toBe(0);
+
+        await store.update(OWNER, record => ({ ...record, pmTasks: { ...record.pmTasks, a: task("a", "Mine") },
+            pmTaskUpdatedAt: { ...record.pmTaskUpdatedAt, a: C2 } }));
+        server.pmTaskUpdatedAt.a = "garbage";
+        server.pmTasks.b = task("b", "Good");
+        server.pmTaskUpdatedAt.b = C2;
+        server.pmProjects.p = { id: "p", name: "Bad", color: "#ffffff", workableDays: [], workableStart: "09:00",
+            workableEnd: "17:00", isArchived: false, sortOrder: 0, createdAt: T0, updatedAt: T0 };
+        server.pmProjectUpdatedAt.p = "garbage";
+        server.pmTaskTombstones.z = { id: "z", deletedAt: "nope" };
+
+        const result = await coordinator.sync({ reason: "manual" });
+        const reason = "unreadable_server_edit_time";
+        expect(result.unsynced).toEqual(expect.arrayContaining([
+            { entity: "pmProjectUpserts", id: "p", reason },
+            { entity: "pmTaskUpserts", id: "a", reason },
+            { entity: "pmTaskTombstones", id: "z", reason },
+        ]));
+        expect(result.pmState?.tasks.b.title).toBe("Good");
+        expect(result.pmState?.tasks.a.title).toBe("Mine");
+        expect(result.pmState?.projects).toEqual({});
+        const record = store.read(OWNER);
+        expect(record.lastSynced?.pmProjects).toEqual({});
+        expect(record.lastSynced?.pmTaskTombstones).toEqual({});
+        expect(Object.values(record.lastSynced!.pmTaskUpdatedAt)).not.toContain("garbage");
+        expect(server.pmTasks.a.title).toBe("Mine");
+    });
+
     it("pushes a full wipe in one atomic plan and preserves PM, habits, and completions", async () => {
         const pm = { projects: {}, tasks: {}, meta: { initializedAt: T1 } };
         const { remote, server } = makeRemote(

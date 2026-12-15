@@ -11,6 +11,7 @@ import type { PushPlan } from "./types";
 import { buildPushPlan, commitAcknowledgedPush, isLiveTimer, mergePulledSnapshot, MergeError, pendingRecordKeys, withoutRejected } from "./merge";
 import { canonicalTimestamp, canonicalizeTimestampFields, compareTimestamps, nowTimestamp, strictlyAfter, VALUE_TIMESTAMP_FIELDS } from "./timestamps";
 import { isPlanNonEmpty, pushedSnapshotFromPlan } from "./SyncCoordinator";
+import { pmDocument, stagePM } from "./pmRecords";
 import type { Todo, TodoCompletion } from "../../todos";
 
 const NOW = new Date("2026-01-10T00:00:00.000Z");
@@ -3027,5 +3028,138 @@ describe("pendingRecordKeys and the push plan share one rule", () => {
         const committed = commitAcknowledgedPush(editedDuringSync, plan, pushedSnapshotFromPlan(record, plan));
         expect([...pendingRecordKeys(committed)]).toEqual(["task:t1"]);
         expectPlanMatchesKeys(committed);
+    });
+});
+
+describe("Project Manager Edit time discipline", () => {
+    const task = (id: string, title = id) => ({
+        id, title, projectId: "p", status: "Next" as const, priority: "Medium" as const,
+        tags: [], links: [], checklist: [], relatedTo: [], sortOrder: 0, isArchived: false,
+        timeSpentMinutes: 0, createdAt: T1, updatedAt: T1,
+    });
+    const project = (id: string, name = id) => ({
+        id, name, color: "#ffffff", workableDays: [], workableStart: "09:00", workableEnd: "17:00",
+        isArchived: false, sortOrder: 0, createdAt: T1, updatedAt: T1,
+    });
+    const base = snapshot({
+        pmProjects: { p: project("p") }, pmProjectUpdatedAt: { p: C2 },
+        pmTasks: { a: task("a"), b: task("b") }, pmTaskUpdatedAt: { a: C2, b: C2 },
+        pmTaskTombstones: { z: { id: "z", deletedAt: C2 } },
+    });
+
+    it("skips unreadable server Projects, Tasks and deletions while a good row in the same pull merges", () => {
+        const local = recordFromBaseline(base, {
+            pmTasks: { ...base.pmTasks, a: task("a", "Mine") }, pmTaskUpdatedAt: { a: C3, b: C2 },
+        });
+        const remote = snapshot({
+            pmProjects: { p: project("p", "Bad") }, pmProjectUpdatedAt: { p: "garbage" },
+            pmProjectTombstones: { q: { id: "q", deletedAt: "nope" } },
+            pmTasks: { a: task("a", "Bad"), b: task("b", "Good"), n: task("n", "Bad new") },
+            pmTaskUpdatedAt: { a: "garbage", b: C3, n: "garbage" },
+            pmTaskTombstones: { z: { id: "z", deletedAt: "nope" } },
+        });
+        const { record, skipped } = mergePulledSnapshot(local, remote, NOW);
+        const reason = "unreadable_server_edit_time";
+        expect(skipped).toEqual([
+            { entity: "pmProjectUpserts", id: "p", reason },
+            { entity: "pmProjectTombstones", id: "q", reason },
+            { entity: "pmTaskUpserts", id: "a", reason },
+            { entity: "pmTaskUpserts", id: "n", reason },
+            { entity: "pmTaskTombstones", id: "z", reason },
+        ]);
+        // The bad rows never reach the Last-synced copy; their Last-synced rows stay.
+        expect(record.lastSynced!.pmProjects).toEqual(base.pmProjects);
+        expect(record.lastSynced!.pmProjectUpdatedAt).toEqual({ p: C2 });
+        expect(record.lastSynced!.pmProjectTombstones).toEqual({});
+        expect(record.lastSynced!.pmTasks).toEqual({ a: base.pmTasks.a, b: task("b", "Good") });
+        expect(record.lastSynced!.pmTaskUpdatedAt).toEqual({ a: C2, b: C3 });
+        expect(record.lastSynced!.pmTaskTombstones).toEqual(base.pmTaskTombstones);
+        // The local edit stays a Pending item and the good row merged.
+        expect(record.pmTasks).toEqual({ a: task("a", "Mine"), b: task("b", "Good") });
+        expect(record.pmProjects).toEqual(base.pmProjects);
+        expect(pendingRecordKeys(record)).toEqual(new Set(["pm_task:a"]));
+    });
+
+    it("keeps a pending local deletion when the server row for it has an unreadable Edit time", () => {
+        const local = recordFromBaseline(snapshot(), {
+            pmTaskTombstones: { n: { id: "n", deletedAt: C3 } },
+        });
+        const remote = snapshot({ pmTasks: { n: task("n") }, pmTaskUpdatedAt: { n: "garbage" } });
+        const { record, skipped } = mergePulledSnapshot(local, remote, NOW);
+        expect(skipped).toEqual([{ entity: "pmTaskUpserts", id: "n", reason: "unreadable_server_edit_time" }]);
+        expect(record.lastSynced!.pmTaskUpdatedAt).toEqual({ n: C3 });
+        expect(record.pmTasks).toEqual({});
+        expect(buildPushPlan(record, NOW).pmTaskTombstones).toEqual([{ id: "n", deletedAt: C3 }]);
+    });
+
+    it.each([
+        ["an unreadable", "garbage", NOW],
+        ["a missing", undefined, NOW],
+        ["an unreadable", "garbage", new Date(T1)],
+    ])("keeps a changed item with %s local Edit time and recovers one (case %#)", (_label, stamp, clock) => {
+        const local = recordFromBaseline(base, {
+            pmTasks: { ...base.pmTasks, a: task("a", "Mine") },
+            pmTaskUpdatedAt: { b: C2, ...(stamp === undefined ? {} : { a: stamp }) },
+            pmProjects: {}, pmProjectUpdatedAt: {},
+            pmProjectTombstones: { p: { id: "p", deletedAt: "nope" } },
+        });
+        const remote = { ...base, pmTaskUpdatedAt: { a: C3, b: C2 }, pmProjectUpdatedAt: { p: C3 } };
+        const expected = compareTimestamps(nowTimestamp(clock), C3) > 0 ? nowTimestamp(clock) : strictlyAfter(C3);
+        const { record } = mergePulledSnapshot(local, remote, clock);
+        expect(record.pmTasks.a).toEqual(task("a", "Mine"));
+        expect(record.pmTaskUpdatedAt.a).toBe(expected);
+        expect(record.pmProjects).toEqual({});
+        expect(record.pmProjectTombstones).toEqual({ p: { id: "p", deletedAt: expected } });
+        const plan = buildPushPlan(record, clock);
+        expect(plan.pmTaskUpserts).toEqual([{ value: task("a", "Mine"), updatedAt: expected }]);
+        expect(plan.pmProjectTombstones).toEqual([{ id: "p", deletedAt: expected }]);
+    });
+
+    it("keeps a changed item with an unreadable Edit time when the account has no newer copy", () => {
+        const local = recordFromBaseline(base, {
+            pmTasks: { ...base.pmTasks, a: task("a", "Mine") }, pmTaskUpdatedAt: { a: "garbage", b: C2 },
+        });
+        const { record } = mergePulledSnapshot(local, base, NOW);
+        expect(record.pmTasks.a).toEqual(task("a", "Mine"));
+        expect(record.pmTaskUpdatedAt.a).toBe(nowTimestamp(NOW));
+        expect(pendingRecordKeys(record)).toEqual(new Set(["pm_task:a"]));
+    });
+
+    it("orders a save after a recovered push strictly after the accepted Edit time", () => {
+        const record = recordFromBaseline(base, {
+            pmTasks: { ...base.pmTasks, a: task("a", "Mine") }, pmTaskUpdatedAt: { a: "garbage", b: C2 },
+            pmProjects: {}, pmProjectUpdatedAt: {}, pmProjectTombstones: { p: { id: "p", deletedAt: "nope" } },
+        });
+        const accepted = nowTimestamp(NOW);
+        const plan = buildPushPlan(record, NOW);
+        expect(plan.pmTaskUpserts).toEqual([{ value: task("a", "Mine"), updatedAt: accepted }]);
+        expect(plan.pmProjectTombstones).toEqual([{ id: "p", deletedAt: accepted }]);
+        const committed = commitAcknowledgedPush(record, plan, pushedSnapshotFromPlan(record, plan));
+        expect(committed.pmTaskUpdatedAt).toEqual({ a: accepted, b: C2 });
+        expect(committed.pmProjectTombstones).toEqual({ p: { id: "p", deletedAt: accepted } });
+        expect(pendingRecordKeys(committed).size).toBe(0);
+
+        // The clock is behind the server and the embedded updatedAt is old.
+        const doc = pmDocument(committed)!;
+        const earlier = new Date(T1);
+        const saved = stagePM(committed, {
+            ...doc, projects: { p: project("p") }, tasks: { ...doc.tasks, a: task("a", "Again") },
+        }, earlier);
+        expect(saved.pmTaskUpdatedAt.a).toBe(strictlyAfter(accepted));
+        expect(saved.pmProjectUpdatedAt.p).toBe(strictlyAfter(accepted));
+        const next = buildPushPlan(saved, earlier);
+        expect(next.pmTaskUpserts).toEqual([{ value: task("a", "Again"), updatedAt: strictlyAfter(accepted) }]);
+        const pulled = mergePulledSnapshot(saved, committed.lastSynced!, earlier);
+        expect(pulled.record.pmTasks.a).toEqual(task("a", "Again"));
+        expect(pulled.record.pmProjects.p).toEqual(project("p"));
+    });
+
+    it("uses the Last-synced Edit time when a save finds an unreadable working stamp", () => {
+        const record = recordFromBaseline(base, { pmTaskUpdatedAt: { a: "garbage", b: C2 },
+            pmTaskTombstones: { z: { id: "z", deletedAt: "nope" } } });
+        const doc = pmDocument(record)!;
+        const saved = stagePM(record, { ...doc, tasks: { ...doc.tasks, a: task("a", "Edited"), z: task("z") } }, new Date(T1));
+        expect(saved.pmTaskUpdatedAt.a).toBe(strictlyAfter(C2));
+        expect(saved.pmTaskUpdatedAt.z).toBe(strictlyAfter(C2));
     });
 });
