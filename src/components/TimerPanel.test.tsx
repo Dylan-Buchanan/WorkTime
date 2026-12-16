@@ -204,6 +204,24 @@ beforeEach(() => {
     petMocks.activity = null;
 });
 
+it("starts focus when the Active task loads after the Start Focus click", async () => {
+    let release!: () => void;
+    const pull = new Promise<void>(resolve => { release = resolve; });
+    const data = new InMemoryDataAccess(makeAppState(), { onSync: () => pull });
+    vi.spyOn(data, "isInitialized").mockImplementation(() => data.store.state.active_task !== null);
+    render(wrap(data));
+    fireEvent.click(screen.getByRole("button", { name: "Start Focus" }));
+    await act(async () => { await Promise.resolve(); });
+    expect(screen.queryByText("Create a task first")).toBeNull();
+    expect(data.store.state.timer).toBeNull();
+
+    data.store.state = makeAppState({ active_task: "t1", tasks: { t1: makeAppTask("t1", "Loaded task") } });
+    release();
+    expect(await screen.findByRole("button", { name: "End focus" })).toBeVisible();
+    expect(data.store.state.timer?.task_id).toBe("t1");
+    expect(screen.queryByText("Create a task first")).toBeNull();
+});
+
 async function setupMemoTimer(zeroElapsed = false) {
     const now = Date.now();
     const started = new Date(now - (zeroElapsed ? 0 : 60_000)).toISOString();

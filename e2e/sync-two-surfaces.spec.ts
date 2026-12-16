@@ -455,3 +455,29 @@ test("starting the same Project Manager Task on two Surfaces leaves one timer Ta
         await app.cleanup();
     }
 });
+
+test("Start Focus waits for the initial Task pull on a fresh Surface", async ({ browser }) => {
+    const { seed, pm } = sharedTaskFixture();
+    const app = await openApp(browser, seed, pm);
+    const { page } = app;
+    let release!: () => void;
+    const held = new Promise<void>(resolve => { release = resolve; });
+    try {
+        const tasks = /\/rest\/v1\/tasks\?/;
+        await page.route(tasks, async route => {
+            await held;
+            await route.continue();
+        });
+        const pulling = page.waitForRequest(tasks);
+        await page.goto("/");
+        await pulling;
+        await page.getByRole("button", { name: "Start Focus" }).click();
+        await expect(page.getByText("Create a task first")).toHaveCount(0);
+        release();
+        await expect(page.getByRole("button", { name: "End focus" })).toBeVisible();
+        await expect(page.getByText("Create a task first")).toHaveCount(0);
+    } finally {
+        release();
+        await app.cleanup();
+    }
+});
