@@ -645,6 +645,21 @@ export class SupabaseDataAccess implements SyncRemote {
 
     // ---- SyncRemote transport ---------------------------------------------
 
+    /**
+     * The account's last-change marker: one single-row read with no writes,
+     * separate from `pull` so a Surface can learn it is Behind without pulling
+     * every table. Null when the account has never changed through sync.
+     */
+    async fetchAccountLastChangedAt(expectedOwnerId: string): Promise<string | null> {
+        const ownerId = await this.requireSessionOwner(expectedOwnerId);
+        const response = await this.client.from("sync_account_state").select("last_changed_at").eq("owner_id", ownerId).maybeSingle();
+        if (response.error) this.fail("sync_account_state", response.error, response.status);
+        const value: unknown = isRecord(response.data) ? response.data.last_changed_at : null;
+        if (value === null || value === undefined) return null;
+        if (typeof value !== "string") this.fail("sync_account_state", new Error("last_changed_at is not a timestamp"));
+        return canonicalTimestamp(value);
+    }
+
     async pull(expectedOwnerId: string): Promise<SyncSnapshot> {
         const ownerId = await this.requireSessionOwner(expectedOwnerId);
 

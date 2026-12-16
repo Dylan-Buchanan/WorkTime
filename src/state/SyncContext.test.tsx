@@ -1854,3 +1854,179 @@ describe("SyncContext review follow-ups", () => {
         expect(editCount(data)).toBe(1);
     });
 });
+
+describe("SyncContext Behind check and edit lock (#296)", () => {
+    const LAST_PULL = "2026-01-01T00:00:00.000000Z";
+    const ACCOUNT_CHANGE = "2026-01-08T00:00:00.000000Z";
+    const SUPERSEDED = {
+        key: "task:t1", entity: "task", id: "t1",
+        localValue: { kind: "value" as const, value: { name: "Mine" } },
+        accountValue: { kind: "value" as const, value: { name: "Theirs" } },
+        supersededAt: "2026-01-08T00:00:01.000000Z",
+    };
+
+    /** Records every lock value the provider published, in order. */
+    function BehindProbe({ seen }: { seen?: boolean[] }) {
+        const ctx = useSync();
+        seen?.push(ctx.lockActive);
+        return (
+            <div>
+                <div data-testid="behind">{ctx.isBehind ? "yes" : "no"}</div>
+                <div data-testid="behind-since">{ctx.behindSince ?? "none"}</div>
+                <div data-testid="lock">{ctx.lockActive ? "on" : "off"}</div>
+                <div data-testid="may-be-behind">{ctx.mayBeBehind ? "yes" : "no"}</div>
+                <div data-testid="status">{ctx.status}</div>
+                <div data-testid="superseded">{ctx.supersededChanges.length}</div>
+                <div data-testid="superseded-notice">{ctx.showSupersededNotice ? "yes" : "no"}</div>
+                <button onClick={ctx.dismissSupersededNotice}>dismiss-superseded</button>
+            </div>
+        );
+    }
+
+    it("reads the marker before the full sync on mount and locks a Behind Surface until the pull lands", async () => {
+        const order: string[] = [];
+        const gate = deferred();
+        const data = new InMemoryDataAccess(makeAppState(), {
+            onSync: async () => {
+                order.push("sync");
+                await gate.promise;
+            },
+        });
+        data.setAccountSyncState({ lastPulledAt: LAST_PULL, accountLastChangedAt: ACCOUNT_CHANGE });
+        const read = data.fetchAccountLastChangedAt.bind(data);
+        vi.spyOn(data, "fetchAccountLastChangedAt").mockImplementation(async () => {
+            order.push("marker");
+            return read();
+        });
+
+        render(wrap(data, <BehindProbe />));
+
+        await waitFor(() => expect(screen.getByTestId("lock")).toHaveTextContent("on"));
+        expect(screen.getByTestId("behind")).toHaveTextContent("yes");
+        expect(screen.getByTestId("behind-since")).toHaveTextContent(LAST_PULL);
+        expect(order).toEqual(["marker", "sync"]);
+        expect(data.accountMarkerReads).toBe(1);
+
+        await act(async () => gate.resolve());
+        await waitFor(() => expect(screen.getByTestId("lock")).toHaveTextContent("off"));
+        expect(screen.getByTestId("behind")).toHaveTextContent("no");
+        expect(screen.getByTestId("may-be-behind")).toHaveTextContent("no");
+        expect(screen.getByTestId("status")).toHaveTextContent("success");
+    });
+
+    it("lifts the lock at once when the Behind pull fails and says the Surface may be behind", async () => {
+        const data = new InMemoryDataAccess(makeAppState(), {
+            onSync: async () => {
+                throw new Error("server said no");
+            },
+        });
+        data.setAccountSyncState({ lastPulledAt: LAST_PULL, accountLastChangedAt: ACCOUNT_CHANGE });
+
+        render(wrap(data, <BehindProbe />));
+
+        await waitFor(() => expect(screen.getByTestId("may-be-behind")).toHaveTextContent("yes"));
+        expect(screen.getByTestId("lock")).toHaveTextContent("off");
+        expect(screen.getByTestId("status")).toHaveTextContent("error");
+    });
+
+    it("keeps the lock off and the quiet retry rules when a Behind pull fails briefly", async () => {
+        let attempts = 0;
+        const data = new InMemoryDataAccess(makeAppState(), {
+            onSync: async () => {
+                if (attempts++ === 0) throw new DataAccessNetworkError("network", "dropped");
+            },
+        });
+        data.setAccountSyncState({ lastPulledAt: LAST_PULL, accountLastChangedAt: ACCOUNT_CHANGE });
+
+        render(wrap(data, <BehindProbe />));
+
+        await waitFor(() => expect(screen.getByTestId("may-be-behind")).toHaveTextContent("yes"));
+        expect(screen.getByTestId("lock")).toHaveTextContent("off");
+        // Quiet: the brief failure is retried by Auto-sync, not shown as "Sync failed".
+        expect(screen.getByTestId("status")).not.toHaveTextContent("error");
+        // A later successful sync clears it.
+        act(() => window.dispatchEvent(new Event("online")));
+        await waitFor(() => expect(screen.getByTestId("may-be-behind")).toHaveTextContent("no"));
+        expect(screen.getByTestId("behind")).toHaveTextContent("no");
+    });
+
+    it("never locks a current Surface on ordinary Auto-sync, or a Surface syncing for the first time", async () => {
+        const seen: boolean[] = [];
+        const data = new InMemoryDataAccess(makeAppState(), {});
+        // First sync after sign-in: no last pull time, so no marker read and no lock.
+        data.setAccountSyncState({ lastPulledAt: null, accountLastChangedAt: ACCOUNT_CHANGE });
+        render(wrap(data, <BehindProbe seen={seen} />));
+        await waitFor(() => expect(data.syncCalls.some((call) => call.reason === "bootstrap")).toBe(true));
+        await waitFor(() => expect(screen.getByTestId("status")).toHaveTextContent("success"));
+        expect(data.accountMarkerReads).toBe(0);
+
+        // Now current: the last pull caught up to the marker.
+        act(() => window.dispatchEvent(new Event("focus")));
+        await waitFor(() => expect(data.syncCalls.some((call) => call.reason === "focus")).toBe(true));
+        expect(data.accountMarkerReads).toBe(1);
+        await data.createTask("Edited", 1);
+        act(() => window.dispatchEvent(new Event("online")));
+        await waitFor(() => expect(data.syncCalls.some((call) => call.reason === "online")).toBe(true));
+        await waitFor(() => expect(screen.getByTestId("status")).toHaveTextContent("success"));
+
+        expect(seen.every((locked) => !locked)).toBe(true);
+        expect(screen.getByTestId("behind")).toHaveTextContent("no");
+    });
+
+    it("runs the check on focus and visibility only, never on pagehide or online", async () => {
+        const data = new InMemoryDataAccess(makeAppState(), {});
+        data.setAccountSyncState({ lastPulledAt: ACCOUNT_CHANGE, accountLastChangedAt: ACCOUNT_CHANGE });
+        render(wrap(data, <BehindProbe />));
+        await waitFor(() => expect(screen.getByTestId("status")).toHaveTextContent("success"));
+        const afterMount = data.accountMarkerReads;
+        expect(afterMount).toBe(1);
+
+        act(() => window.dispatchEvent(new Event("pagehide")));
+        act(() => window.dispatchEvent(new Event("online")));
+        await waitFor(() => expect(data.syncCalls.some((call) => call.reason === "online")).toBe(true));
+        expect(data.accountMarkerReads).toBe(afterMount);
+
+        Object.defineProperty(document, "visibilityState", { configurable: true, value: "visible" });
+        act(() => document.dispatchEvent(new Event("visibilitychange")));
+        await waitFor(() => expect(data.accountMarkerReads).toBe(afterMount + 1));
+        act(() => window.dispatchEvent(new Event("focus")));
+        await waitFor(() => expect(data.accountMarkerReads).toBe(afterMount + 2));
+    });
+
+    it("treats a marker that cannot be read as not behind and runs the ordinary sync", async () => {
+        const seen: boolean[] = [];
+        const data = new InMemoryDataAccess(makeAppState(), {});
+        data.setAccountSyncState({ lastPulledAt: LAST_PULL, accountLastChangedAt: ACCOUNT_CHANGE });
+        vi.spyOn(data, "fetchAccountLastChangedAt").mockRejectedValue(new DataAccessNetworkError("offline", "offline"));
+
+        render(wrap(data, <BehindProbe seen={seen} />));
+
+        await waitFor(() => expect(data.syncCalls.some((call) => call.reason === "bootstrap")).toBe(true));
+        await waitFor(() => expect(screen.getByTestId("status")).toHaveTextContent("success"));
+        expect(seen.every((locked) => !locked)).toBe(true);
+        expect(screen.getByTestId("behind")).toHaveTextContent("no");
+    });
+
+    it("shows the superseded notice only for a non-empty journal and its Dismiss discards nothing", async () => {
+        const data = new InMemoryDataAccess(makeAppState(), {});
+        render(wrap(data, <BehindProbe />));
+        await waitFor(() => expect(screen.getByTestId("status")).toHaveTextContent("success"));
+        expect(screen.getByTestId("superseded-notice")).toHaveTextContent("no");
+
+        act(() => data.setAccountSyncState({ supersededChanges: [SUPERSEDED] }));
+        await waitFor(() => expect(screen.getByTestId("superseded-notice")).toHaveTextContent("yes"));
+        expect(screen.getByTestId("superseded")).toHaveTextContent("1");
+
+        act(() => screen.getByText("dismiss-superseded").click());
+        expect(screen.getByTestId("superseded-notice")).toHaveTextContent("no");
+        expect(screen.getByTestId("superseded")).toHaveTextContent("1");
+        expect(data.supersededChanges()).toHaveLength(1);
+        expect(data.pendingCount()).toBe(0);
+
+        // A newer loss brings the notice back.
+        act(() => data.setAccountSyncState({
+            supersededChanges: [SUPERSEDED, { ...SUPERSEDED, key: "settings", entity: "settings", id: null }],
+        }));
+        await waitFor(() => expect(screen.getByTestId("superseded-notice")).toHaveTextContent("yes"));
+    });
+});

@@ -215,3 +215,82 @@ describe("App /goals routing", () => {
         expect(screen.queryByRole("link", { name: "Goals" })).not.toBeInTheDocument();
     });
 });
+
+describe("App synced-data lock while a Behind Surface pulls (#296)", () => {
+    const at = "2026-11-09T14:00:00.000Z";
+
+    function behindData(onSync: () => Promise<void>) {
+        const data = new InMemoryDataAccess(makeAppState({ active_task: "A", tasks: { A: {
+            id: "A", name: "Locked task", target_pomodoros: 2, completed_pomodoros: 0, completed_at: null,
+            archived: false, break_skips: 0, created_at: at,
+        } }, timer: makeActiveTimer({ task_id: "A", started_at: at, window_started_at: at,
+            ends_at: "2099-11-09T14:25:00.000Z", paused: true, paused_remaining_secs: 1500 }) }), { onSync });
+        data.setAccountSyncState({ lastPulledAt: "2026-11-01T00:00:00.000Z", accountLastChangedAt: "2026-11-08T00:00:00.000Z" });
+        return data;
+    }
+
+    function desktop() {
+        return vi.spyOn(window, "matchMedia").mockImplementation(query => ({
+            matches: true, media: query, onchange: null, addListener() {}, removeListener() {},
+            addEventListener() {}, removeEventListener() {}, dispatchEvent: () => false,
+        }));
+    }
+
+    it("makes synced content unavailable while locked, keeps Surface-local controls operable, and unlocks after success", async () => {
+        const media = desktop();
+        let release!: () => void;
+        const gate = new Promise<void>(resolve => { release = resolve; });
+        const data = behindData(() => gate);
+        vi.mocked(createDefaultDataAccess).mockReturnValueOnce(data);
+        window.history.pushState({}, "", "/");
+        try {
+            render(<App />);
+            const content = await screen.findByTestId("synced-content");
+            await waitFor(() => expect(content).toHaveAttribute("aria-busy", "true"));
+            expect(content).toHaveAttribute("aria-disabled", "true");
+            expect(content).toHaveClass("pointer-events-none");
+            expect(content).not.toHaveAttribute("inert");
+            expect(await screen.findByTestId("sync-lock-spinner")).toHaveTextContent("Updating to the account source of truth…");
+
+            // A synced-data control does nothing, by pointer or keyboard, and cannot keep focus.
+            const resume = await screen.findByRole("button", { name: "Resume" });
+            fireEvent.click(resume);
+            fireEvent.keyDown(resume, { key: "Enter" });
+            expect(data.store.state.timer?.paused).toBe(true);
+            resume.focus();
+            expect(document.activeElement).not.toBe(resume);
+
+            // Surface-local preferences stay operable.
+            const appearance = screen.getByRole("button", { name: "Appearance" });
+            expect(appearance.closest("[data-surface-local]")).not.toBeNull();
+            fireEvent.click(appearance);
+            expect(appearance).toHaveAttribute("aria-expanded", "true");
+            const projections = screen.getByRole("button", { name: /projections/i });
+            const shown = projections.getAttribute("aria-pressed");
+            fireEvent.click(projections);
+            expect(screen.getByRole("button", { name: /projections/i }).getAttribute("aria-pressed")).not.toBe(shown);
+
+            await act(async () => release());
+            await waitFor(() => expect(content).not.toHaveAttribute("aria-busy"));
+            expect(content).not.toHaveAttribute("aria-disabled");
+            expect(content).not.toHaveClass("pointer-events-none");
+            fireEvent.click(screen.getByRole("button", { name: "Resume" }));
+            await waitFor(() => expect(data.store.state.timer?.paused).toBeFalsy());
+        } finally {
+            media.mockRestore();
+        }
+    });
+
+    it("unlocks at once after a failed pull and says the Surface may be behind", async () => {
+        const data = behindData(async () => { throw new Error("refused"); });
+        vi.mocked(createDefaultDataAccess).mockReturnValueOnce(data);
+        window.history.pushState({}, "", "/");
+        render(<App />);
+        expect(await screen.findByText("This Surface may be behind.")).toBeInTheDocument();
+        const content = screen.getByTestId("synced-content");
+        expect(content).not.toHaveAttribute("aria-busy");
+        expect(content).not.toHaveClass("pointer-events-none");
+        fireEvent.click(await screen.findByRole("button", { name: "Resume" }));
+        await waitFor(() => expect(data.store.state.timer?.paused).toBeFalsy());
+    });
+});

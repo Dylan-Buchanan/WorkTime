@@ -1,12 +1,59 @@
 import React, { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { OFFLINE_STATUS_TEXT, useSync } from "../state/SyncContext";
+import { Loader2 } from "lucide-react";
+import { MAY_BE_BEHIND_TEXT, OFFLINE_STATUS_TEXT, UPDATING_TO_ACCOUNT_TEXT, useSync } from "../state/SyncContext";
+import type { SupersededChange } from "../lib/data/staging/types";
 
 /** Stable id for the Details list, referenced by the button's `aria-controls`. */
 export const UNSYNCED_DETAILS_ID = "sync-unsynced-details";
 
 /** How many Pending items the Delete Changes confirmation names by default. */
 export const DELETE_CHANGES_ITEM_LIMIT = 10;
+
+/** Stable id for the superseded-changes Review list. */
+export const SUPERSEDED_REVIEW_ID = "sync-superseded-review";
+
+const MINUTE_MS = 60_000;
+const HOUR_MS = 60 * MINUTE_MS;
+const DAY_MS = 24 * HOUR_MS;
+
+/**
+ * "This Surface is N days behind": how long ago this Surface last pulled, in
+ * whole days, or hours or minutes when it is less than a day.
+ */
+export function behindText(lastPulledAt: string, now: Date): string {
+    const elapsed = Math.max(0, now.getTime() - Date.parse(lastPulledAt));
+    const [count, unit] = elapsed >= DAY_MS
+        ? [Math.floor(elapsed / DAY_MS), "day"]
+        : elapsed >= HOUR_MS
+            ? [Math.floor(elapsed / HOUR_MS), "hour"]
+            : [Math.max(1, Math.floor(elapsed / MINUTE_MS)), "minute"];
+    return `This Surface is ${count} ${unit}${count === 1 ? "" : "s"} behind`;
+}
+
+/** The amber notice sentence for a non-empty superseded-changes journal. */
+export function supersededNoticeText(count: number): string {
+    return `${count} of your changes were replaced by newer account changes`;
+}
+
+const SUPERSEDED_ENTITY_WORDS: Readonly<Record<string, string>> = {
+    task: "Task", log: "Work period", habit: "Habit", habitCompletion: "Habit check-off",
+    todo: "To-do", todoCompletion: "To-do completion", goalTracker: "Goal tracker", goal: "Goal",
+    goalCheckIn: "Check-in", petActivity: "Pet activity", petSchedule: "Pet schedule item", petNap: "Pet nap",
+    energy: "Energy rating", petWeight: "Pet weight", petTrainingSkill: "Training skill", petFixation: "Fixation",
+    petNotableEvent: "Pet event", pm_project: "Project", pm_task: "Task", settings: "Settings", timer: "Timer",
+    pmMeta: "Project Manager settings", petProfile: "Pet profile",
+};
+
+/** One Review row: the record's type word and the name this Surface gave it. */
+function supersededLabel(change: SupersededChange): string {
+    const word = SUPERSEDED_ENTITY_WORDS[change.entity] ?? "Record";
+    const side = change.localValue.kind === "value" ? change.localValue.value : null;
+    const named = side && typeof side === "object" ? side as Record<string, unknown> : null;
+    const name = [named?.name, named?.title, named?.label].find((candidate) => typeof candidate === "string" && candidate !== "");
+    const label = typeof name === "string" ? `${word} '${name}'` : word;
+    return change.localValue.kind === "deleted" ? `${label} (your deletion)` : label;
+}
 
 /**
  * Global authenticated sync controls: an accessible "Sync data" button with a
@@ -26,8 +73,10 @@ export const DELETE_CHANGES_ITEM_LIMIT = 10;
 export const SyncControls: React.FC = () => {
     const {
         status, error, errorKind, notice, pendingCount, initialized, hasUnsyncedWork, unsynced, pendingItems, sync,
-        discardPendingChanges,
+        discardPendingChanges, isBehind, behindSince, lockActive, mayBeBehind, supersededChanges,
+        showSupersededNotice, dismissSupersededNotice, takeAccountSourceOfTruth,
     } = useSync();
+    const [showSupersededReview, setShowSupersededReview] = useState(false);
     const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
     const [deleteItems, setDeleteItems] = useState<string[]>([]);
     const [confirmation, setConfirmation] = useState("");
@@ -91,25 +140,50 @@ export const SyncControls: React.FC = () => {
     // would claim 0; show no number at all instead.
     const badgeCount = initialized ? pendingCount : 0;
 
+    // A failed Behind pull says "may be behind"; while the check knows the
+    // Surface is Behind the line says by how much.
+    const behindLine = mayBeBehind
+        ? MAY_BE_BEHIND_TEXT
+        : isBehind && behindSince !== null ? behindText(behindSince, new Date()) : null;
+
+    useEffect(() => {
+        if (!showSupersededNotice) setShowSupersededReview(false);
+    }, [showSupersededNotice]);
+
     return (
         <div className="flex flex-wrap items-center gap-2">
-            <button
-                type="button"
-                onClick={handleSync}
-                disabled={status === "syncing"}
-                aria-label={`Sync data${badgeCount > 0 ? ` (${badgeCount} pending changes)` : ""}`}
-                className="relative rounded px-2.5 py-1.5 sm:px-2 sm:py-1 text-neutral-400 hover:bg-neutral-800 hover:text-neutral-100 disabled:opacity-50"
-            >
-                Sync data
-                {badgeCount > 0 && (
-                    <span
-                        data-testid="pending-badge"
-                        className="ml-1 rounded-full bg-amber-500/90 px-1.5 py-0.5 text-[10px] font-semibold text-black"
-                    >
-                        {badgeCount}
-                    </span>
-                )}
-            </button>
+            {lockActive ? (
+                <span
+                    role="status"
+                    aria-live="polite"
+                    data-testid="sync-lock-spinner"
+                    className="inline-flex items-center gap-1 rounded px-2.5 py-1.5 sm:px-2 sm:py-1 text-sky-300"
+                >
+                    <Loader2 size={12} aria-hidden className="animate-spin" />
+                    {UPDATING_TO_ACCOUNT_TEXT}
+                </span>
+            ) : (
+                <button
+                    type="button"
+                    onClick={handleSync}
+                    disabled={status === "syncing"}
+                    aria-label={`Sync data${badgeCount > 0 ? ` (${badgeCount} pending changes)` : ""}`}
+                    className="relative rounded px-2.5 py-1.5 sm:px-2 sm:py-1 text-neutral-400 hover:bg-neutral-800 hover:text-neutral-100 disabled:opacity-50"
+                >
+                    Sync data
+                    {badgeCount > 0 && (
+                        <span
+                            data-testid="pending-badge"
+                            className="ml-1 rounded-full bg-amber-500/90 px-1.5 py-0.5 text-[10px] font-semibold text-black"
+                        >
+                            {badgeCount}
+                        </span>
+                    )}
+                </button>
+            )}
+            {behindLine !== null && (
+                <span data-testid="sync-behind" className="text-amber-300">{behindLine}</span>
+            )}
             <button
                 type="button"
                 onClick={() => {
@@ -164,6 +238,49 @@ export const SyncControls: React.FC = () => {
                     </button>
                 )}
             </span>
+            {showSupersededNotice && (
+                <div
+                    role="region"
+                    aria-label="Superseded changes"
+                    data-testid="superseded-notice"
+                    className="flex w-full flex-wrap items-center gap-x-2 gap-y-1 rounded border border-amber-900/60 bg-amber-950/40 px-2 py-1 text-amber-200"
+                >
+                    <span data-testid="superseded-notice-text">{supersededNoticeText(supersededChanges.length)}</span>
+                    <button
+                        type="button"
+                        onClick={() => {
+                            if (takeAccountSourceOfTruth) void takeAccountSourceOfTruth().catch(() => undefined);
+                        }}
+                        disabled={takeAccountSourceOfTruth === null}
+                        className="rounded bg-amber-600 px-2 py-0.5 font-medium text-black hover:bg-amber-500 disabled:cursor-not-allowed disabled:opacity-50"
+                    >
+                        Take the account source of truth
+                    </button>
+                    <button
+                        type="button"
+                        onClick={() => setShowSupersededReview((open) => !open)}
+                        aria-expanded={showSupersededReview}
+                        aria-controls={SUPERSEDED_REVIEW_ID}
+                        className="rounded px-2 py-0.5 text-amber-300 underline hover:bg-amber-900/60"
+                    >
+                        Review
+                    </button>
+                    <button
+                        type="button"
+                        onClick={dismissSupersededNotice}
+                        className="rounded px-2 py-0.5 text-amber-300 hover:bg-amber-900/60"
+                    >
+                        Dismiss
+                    </button>
+                    {showSupersededReview && (
+                        <ul id={SUPERSEDED_REVIEW_ID} data-testid="superseded-review" className="w-full space-y-0.5 text-xs text-neutral-200">
+                            {supersededChanges.map((change) => (
+                                <li key={change.key} data-testid="superseded-review-item">{supersededLabel(change)}</li>
+                            ))}
+                        </ul>
+                    )}
+                </div>
+            )}
             {showUnsyncedWarning && showUnsyncedDetails && (
                 <div
                     id={UNSYNCED_DETAILS_ID}

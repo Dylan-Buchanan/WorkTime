@@ -1,6 +1,6 @@
 import { emptyPMRecords } from "./types";
 import { defaultAppState } from "../../engine";
-import { pendingRecordKeys } from "../sync/merge";
+import { pendingRecordKeys, withoutReeditedSuperseded } from "../sync/merge";
 import {
     STAGING_SCHEMA_VERSION,
     MAX_PENDING_COMPLETIONS,
@@ -51,6 +51,8 @@ function freshRecord(ownerId: string): StagedOwnerRecord {
         pendingCompletions: [],
         unbootstrapped: false,
         lastSynced: null,
+        lastPulledAt: null,
+        supersededChanges: {},
         habits: {},
         habitCompletions: {},
         habitUpdatedAt: {},
@@ -217,8 +219,11 @@ export class LocalStagingStore {
             // empty after the caller's out-of-lock pre-check, so writing would
             // bump `revision` and notify subscribers for nothing.
             if (next === current) return { record: current, wrote: false };
+            // Editing a record again settles its superseded entry: the new
+            // edit is now the Surface's intent for that record.
+            const edited = (options?.origin ?? "local") === "sync" ? next : withoutReeditedSuperseded(current, next);
             const stored: StagedOwnerRecord = {
-                ...next,
+                ...edited,
                 ownerId,
                 schemaVersion: STAGING_SCHEMA_VERSION,
                 revision: current.revision + 1,
@@ -241,8 +246,10 @@ export class LocalStagingStore {
 
     /**
      * Replaces the local view with the last synced snapshot and removes every
-     * pending marker. Before the first successful pull there is no baseline to
-     * restore, so discarding returns the owner to a fresh uninitialized record.
+     * pending marker and superseded entry. Before the first successful pull
+     * there is no baseline to restore, so discarding returns the owner to a
+     * fresh uninitialized record. The last pull time survives a discard: the
+     * Surface still holds what it last pulled.
      */
     async discardPendingChanges(ownerId: string): Promise<StagedOwnerRecord> {
         const persisted = await this.withOwnerLock(ownerId, () => {
@@ -279,6 +286,7 @@ export class LocalStagingStore {
                     pmTaskTombstones: baseline.pmTaskTombstones,
                     timerCompleted: baseline.timerState.completed,
                     lastSynced: baseline,
+                    lastPulledAt: current.lastPulledAt,
                     habits: Object.fromEntries(
                         Object.entries(baseline.habits).map(([id, row]) => [id, row.value]),
                     ),

@@ -112,7 +112,9 @@ function snapshot(overrides: Partial<SyncSnapshot> = {}): SyncSnapshot {
 function record(overrides: Partial<StagedOwnerRecord> = {}): StagedOwnerRecord {
     const base = snapshot();
     return {
-        schemaVersion: 14,
+        schemaVersion: 15,
+        lastPulledAt: null,
+        supersededChanges: {},
         ownerId: "owner-a",
         revision: 1,
         initialized: true,

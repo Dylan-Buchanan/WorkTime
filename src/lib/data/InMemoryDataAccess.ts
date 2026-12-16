@@ -67,6 +67,7 @@ import type { UnsyncedRecord } from "./sync/types";
 import { fallbackUnsyncedLabel, unsyncedReasonText } from "./sync/unsyncedLabels";
 import type { UnsyncedItem } from "./sync/unsyncedLabels";
 import type { StoreChangeEvent, StoreChangeOrigin } from "./staging/LocalStagingStore";
+import type { SupersededChange } from "./staging/types";
 
 function clone<T>(value: T): T {
     return value === undefined ? value : (JSON.parse(JSON.stringify(value)) as T);
@@ -147,6 +148,13 @@ export class InMemoryDataAccess implements DataAccess {
     private readonly listeners = new Set<(event: StoreChangeEvent) => void>();
     protected pending = 0;
     private baseline: InMemoryDataStore;
+    /** The Surface's last pull time; null until a sync succeeds (or a test sets it). */
+    private pulledAt: string | null = null;
+    /** The account's last-change marker; null (never changed) by default. */
+    private accountLastChangedAt: string | null = null;
+    private superseded: SupersededChange[] = [];
+    /** How many marker reads were made; each is one read and no write. */
+    accountMarkerReads = 0;
 
     constructor(initial?: Partial<AppStateData> | InMemoryDataStore, options: InMemoryDataAccessOptions = {}) {
         if (initial && "state" in initial && "completed" in initial && "pmState" in initial) {
@@ -394,9 +402,43 @@ export class InMemoryDataAccess implements DataAccess {
         this.notify();
     }
 
+    /**
+     * Test setter for the Behind comparison: the Surface's last pull time, the
+     * account's marker and the superseded-changes journal. Omitted fields keep
+     * their value.
+     */
+    setAccountSyncState(state: {
+        lastPulledAt?: string | null;
+        accountLastChangedAt?: string | null;
+        supersededChanges?: SupersededChange[];
+    }): void {
+        if (state.lastPulledAt !== undefined) this.pulledAt = state.lastPulledAt;
+        if (state.accountLastChangedAt !== undefined) this.accountLastChangedAt = state.accountLastChangedAt;
+        if (state.supersededChanges !== undefined) this.superseded = clone(state.supersededChanges);
+        if (state.supersededChanges !== undefined) this.notify();
+    }
+
+    async fetchAccountLastChangedAt(): Promise<string | null> {
+        this.accountMarkerReads += 1;
+        return this.accountLastChangedAt;
+    }
+
+    lastPulledAt(): string | null {
+        return this.pulledAt;
+    }
+
+    supersededChanges(): SupersededChange[] {
+        return clone(this.superseded);
+    }
+
     async sync(options: SyncOptions): Promise<SyncResult> {
         this.syncCalls.push(options);
         if (this.onSync) await this.onSync(options);
+        // A successful sync has caught up to the account's last change.
+        const now = this.now().toISOString();
+        this.pulledAt = this.accountLastChangedAt !== null && Date.parse(this.accountLastChangedAt) > Date.parse(now)
+            ? this.accountLastChangedAt
+            : now;
         if (this.pendingAfterSync !== undefined) {
             this.pending = this.pendingAfterSync;
         } else {
@@ -703,6 +745,7 @@ export class InMemoryDataAccess implements DataAccess {
         this.store.goalCheckIns = clone(this.baseline.goalCheckIns);
         this.store.completed = this.baseline.completed;
         this.pending = 0;
+        this.superseded = [];
         this.notify();
     }
 

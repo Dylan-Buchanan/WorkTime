@@ -5,7 +5,7 @@ import { LocalStagingStore, type StorageLike } from "./staging/LocalStagingStore
 import { StagingStorageError } from "./staging/types";
 import type { SyncSnapshot } from "./staging/types";
 import { StagedDataAccess } from "./StagedDataAccess";
-import type { SyncExecutor, SyncOptions, SyncResult } from "./DataAccess";
+import { isSurfaceBehind, type SyncExecutor, type SyncOptions, type SyncResult } from "./DataAccess";
 import { makeActiveTimer, makeAppState, defaultSettings } from "../../test/mockTauri";
 import { applyCompletionWinner, completionRpcPayload } from "./sync/timerCompletions";
 import { buildPushPlan, pendingRecordKeys } from "./sync/merge";
@@ -226,6 +226,74 @@ function makeBaseline(timer: ActiveTimer | null, overrides: Partial<SyncSnapshot
         ...overrides,
     };
 }
+
+describe("account marker and Behind (#296)", () => {
+    it("reads the marker once through the sync transport and writes nothing", async () => {
+        const fetchAccountLastChangedAt = vi.fn<NonNullable<SyncExecutor["fetchAccountLastChangedAt"]>>(
+            async () => "2026-01-05T00:00:00.000000Z",
+        );
+        const sync = vi.fn<SyncExecutor["sync"]>();
+        const storage = window.localStorage;
+        const store = new LocalStagingStore(storage);
+        const listener = vi.fn();
+        const data = new StagedDataAccess(OWNER_A, store, { sync, fetchAccountLastChangedAt });
+        data.subscribe(listener);
+        const setItem = vi.spyOn(Storage.prototype, "setItem");
+        try {
+            expect(await data.fetchAccountLastChangedAt()).toBe("2026-01-05T00:00:00.000000Z");
+        } finally {
+            setItem.mockRestore();
+        }
+        expect(fetchAccountLastChangedAt).toHaveBeenCalledTimes(1);
+        expect(sync).not.toHaveBeenCalled();
+        expect(setItem).not.toHaveBeenCalled();
+        expect(listener).not.toHaveBeenCalled();
+    });
+
+    it("reports an unknown marker when the executor cannot read one", async () => {
+        const data = new StagedDataAccess(OWNER_A, new LocalStagingStore(window.localStorage), makeSyncExecutor().executor);
+        expect(await data.fetchAccountLastChangedAt()).toBeNull();
+    });
+
+    it("exposes the last pull time and the superseded journal newest first without counting them", async () => {
+        const store = new LocalStagingStore(window.localStorage);
+        const data = new StagedDataAccess(OWNER_A, store, makeSyncExecutor().executor);
+        const entry = (key: string, supersededAt: string) => ({
+            key, entity: key.split(":")[0], id: key.split(":")[1] ?? null,
+            localValue: { kind: "value" as const, value: 1 }, accountValue: { kind: "value" as const, value: 2 }, supersededAt,
+        });
+        expect(data.lastPulledAt()).toBeNull();
+        expect(data.supersededChanges()).toEqual([]);
+        await store.update(OWNER_A, (record) => ({
+            ...record,
+            initialized: true,
+            lastSynced: makeBaseline(null),
+            state: makeAppState({ tasks: { t1: { ...TASK_T1 } }, active_task: "t1", settings: { ...defaultSettings } }),
+            lastPulledAt: "2026-01-05T00:00:00.000000Z",
+            supersededChanges: {
+                "task:t1": entry("task:t1", "2026-01-04T00:00:00.000000Z"),
+                settings: entry("settings", "2026-01-05T00:00:00.000000Z"),
+            },
+        }), { origin: "sync" });
+        expect(data.lastPulledAt()).toBe("2026-01-05T00:00:00.000000Z");
+        expect(data.supersededChanges().map((change) => change.key)).toEqual(["settings", "task:t1"]);
+        expect(data.pendingCount()).toBe(0);
+    });
+
+    it("decides Behind by moment, not by text", () => {
+        // Same moment in two text forms: not behind.
+        expect(isSurfaceBehind("2026-01-05T01:00:00+01:00", "2026-01-05T00:00:00.000000Z")).toBe(false);
+        // Text order says behind ("2026-01-05T00:30:00+02:00" > "2026-01-05T00:00..."), the moment is earlier.
+        expect(isSurfaceBehind("2026-01-05T00:30:00+02:00", "2026-01-05T00:00:00.000000Z")).toBe(false);
+        // Text order says not behind, the moment is later.
+        expect(isSurfaceBehind("2026-01-04T23:30:00-02:00", "2026-01-05T00:00:00.000000Z")).toBe(true);
+        expect(isSurfaceBehind("2026-01-05T00:00:00.000001Z", "2026-01-05T00:00:00.000000Z")).toBe(true);
+        // A Surface that never synced is initializing; an unknown marker proves nothing.
+        expect(isSurfaceBehind("2026-01-05T00:00:00.000000Z", null)).toBe(false);
+        expect(isSurfaceBehind(null, "2026-01-05T00:00:00.000000Z")).toBe(false);
+        expect(isSurfaceBehind("not a time", "2026-01-05T00:00:00.000000Z")).toBe(false);
+    });
+});
 
 describe("StagedDataAccess", () => {
     it("describes unsynced records from the current staging record", async () => {

@@ -33,6 +33,11 @@ export interface SyncRemote {
     /** Refreshes the GoTrue session and verifies it still belongs to the owner. */
     refreshSession(expectedOwnerId: string): Promise<void>;
     /**
+     * Reads the account's last-change marker in one single-row read with no
+     * writes; null when the account has never changed through sync.
+     */
+    fetchAccountLastChangedAt(expectedOwnerId: string): Promise<string | null>;
+    /**
      * Applies one Cadence change and its Check-in changes atomically, only when
      * the server's Check-ins for the tracker's Goals still match
      * `expectedCheckIns`. Clears the tracker's Built period.

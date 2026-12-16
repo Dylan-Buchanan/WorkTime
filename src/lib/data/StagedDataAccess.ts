@@ -50,10 +50,11 @@ import type { RecordChanges } from "./recordChanges";
 import type { LocalStagingStore } from "./staging/LocalStagingStore";
 import type { StoreChangeEvent } from "./staging/LocalStagingStore";
 import { deepValuesEqual } from "./staging/serialization";
-import type { PendingTimerCompletion, StagedOwnerRecord } from "./staging/types";
+import type { PendingTimerCompletion, StagedOwnerRecord, SupersededChange } from "./staging/types";
 import { timerGenerationKey } from "./sync/timerCompletions";
 import {
     canonicalizeTimestampFields,
+    compareTimestamps,
     nowTimestamp,
     tryCanonicalTimestamp,
     VALUE_TIMESTAMP_FIELDS,
@@ -1193,6 +1194,21 @@ export class StagedDataAccess implements DataAccess {
 
     async discardPendingChanges(): Promise<void> {
         await this.store.discardPendingChanges(this.ownerId);
+    }
+
+    /** One read of the account's marker through the sync transport; no local write. */
+    async fetchAccountLastChangedAt(): Promise<string | null> {
+        return (await this.syncExecutor.fetchAccountLastChangedAt?.()) ?? null;
+    }
+
+    lastPulledAt(): string | null {
+        return this.store.read(this.ownerId).lastPulledAt;
+    }
+
+    supersededChanges(): SupersededChange[] {
+        return Object.values(this.store.read(this.ownerId).supersededChanges)
+            .sort((a, b) => compareTimestamps(b.supersededAt, a.supersededAt) || a.key.localeCompare(b.key))
+            .map((entry) => clone(entry));
     }
 
     pendingCount(): number {

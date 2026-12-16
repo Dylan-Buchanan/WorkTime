@@ -4,10 +4,10 @@ import type {
     GoalTracker, PetWeightEntry, PomodoroLogEntry, Settings, Task,
 } from "../../../state/types";
 import { emptyPMRecords, type PMRecords } from "../staging/types";
-import { committedPM, mergePM, projects, tasks, tasks as pmTasksOf, type Collection } from "./pmRecords";
+import { committedPM, mergePM, pmItemSide, projects, tasks, tasks as pmTasksOf, type Collection } from "./pmRecords";
 import { defaultAppState } from "../../engine";
 import { creditValuesEqual, deepValuesEqual, isCreditValueKey } from "../staging/serialization";
-import type { StagedOwnerRecord, SyncSnapshot, TimerStateSlice, VersionedValue, HabitCompletionTombstone, TodoCompletionTombstone } from "../staging/types";
+import type { StagedOwnerRecord, SupersededChange, SupersededSide, SyncSnapshot, TimerStateSlice, VersionedValue, HabitCompletionTombstone, TodoCompletionTombstone } from "../staging/types";
 import type { AcknowledgedChanges, AcknowledgedEntity, MergeResult, PushOutcome, PushPlan, UnsyncedRecord } from "./types";
 import { UNREADABLE_SERVER_EDIT_TIME } from "./unsyncedLabels";
 import { completionMask } from "./timerCompletions";
@@ -1217,6 +1217,13 @@ function sanitizeRemoteSnapshot(record: StagedOwnerRecord, remote: SyncSnapshot,
  * before any ordering and reported in `skipped`.
  */
 export function mergePulledSnapshot(record: StagedOwnerRecord, pulledRemote: SyncSnapshot, now: Date): MergeResult {
+    const result = mergeRecord(record, pulledRemote, now);
+    const supersededChanges = journalSuperseded(record, result.record, result.remoteBaseline, now);
+    if (supersededChanges === result.record.supersededChanges) return result;
+    return { ...result, record: { ...result.record, supersededChanges } };
+}
+
+function mergeRecord(record: StagedOwnerRecord, pulledRemote: SyncSnapshot, now: Date): MergeResult {
     const { remote, skipped } = sanitizeRemoteSnapshot(record, pulledRemote, now);
     const base = record.lastSynced ?? EMPTY_SNAPSHOT;
 
@@ -2054,17 +2061,242 @@ export function withoutRejected(plan: PushPlan, outcome: PushOutcome): PushPlan 
     return { ...plan, acknowledged: acknowledged as unknown as AcknowledgedChanges };
 }
 
+// ---------------------------------------------------------------------------
+// Superseded-changes journal. A merge records every Staged change that lost to
+// a newer account value, one entry per record key; the latest loss wins. The
+// journal stays on this Surface: it is never part of the snapshot, the push or
+// the Pending item count.
+// ---------------------------------------------------------------------------
+
+type JournalMap = Record<string, unknown>;
+
+interface JournalCollection {
+    local(record: StagedOwnerRecord): JournalMap;
+    deleted(record: StagedOwnerRecord): Record<string, { deletedAt: string }>;
+    account(snapshot: SyncSnapshot): JournalMap;
+    /** True when the snapshot rows are `{ value, updatedAt }` rather than plain values. */
+    versioned: boolean;
+}
+
+function logsById(logs: PomodoroLogEntry[]): JournalMap {
+    return Object.fromEntries(logs.map((log) => [log.id, log]));
+}
+
+const JOURNAL_COLLECTIONS: Readonly<Record<string, JournalCollection>> = {
+    task: { local: r => r.state.tasks, deleted: r => r.taskTombstones, account: s => s.tasks, versioned: true },
+    log: { local: r => logsById(r.state.logs), deleted: r => r.logTombstones, account: s => s.logs, versioned: false },
+    habit: { local: r => r.habits, deleted: r => r.habitTombstones, account: s => s.habits, versioned: true },
+    habitCompletion: { local: r => r.habitCompletions, deleted: r => r.habitCompletionTombstones, account: s => s.habitCompletions, versioned: false },
+    todo: { local: r => r.todos, deleted: r => r.todoTombstones, account: s => s.todos, versioned: true },
+    todoCompletion: { local: r => r.todoCompletions, deleted: r => r.todoCompletionTombstones, account: s => s.todoCompletions, versioned: false },
+    goalTracker: { local: r => r.goalTrackers, deleted: r => r.goalTrackerTombstones, account: s => s.goalTrackers, versioned: true },
+    goal: { local: r => r.goals, deleted: r => r.goalTombstones, account: s => s.goals, versioned: true },
+    goalCheckIn: { local: r => r.goalCheckIns, deleted: r => r.goalCheckInTombstones, account: s => s.goalCheckIns, versioned: true },
+    petActivity: { local: r => r.petActivityRecords, deleted: r => r.petActivityTombstones, account: s => s.petActivityRecords, versioned: true },
+    petSchedule: { local: r => r.petScheduleItems, deleted: r => r.petScheduleTombstones, account: s => s.petScheduleItems, versioned: true },
+    petNap: { local: r => r.petNapRecords, deleted: r => r.petNapTombstones, account: s => s.petNapRecords, versioned: true },
+    energy: { local: r => r.energyEntries, deleted: () => ({}), account: s => s.energyEntries, versioned: true },
+    petWeight: { local: r => r.petWeightEntries, deleted: r => r.petWeightTombstones, account: s => s.petWeightEntries, versioned: true },
+    petTrainingSkill: { local: r => r.petTrainingSkills, deleted: r => r.petTrainingSkillTombstones, account: s => s.petTrainingSkills, versioned: true },
+    petFixation: { local: r => r.petFixations, deleted: r => r.petFixationTombstones, account: s => s.petFixations, versioned: true },
+    petNotableEvent: { local: r => r.petNotableEvents, deleted: r => r.petNotableEventTombstones, account: s => s.petNotableEvents, versioned: true },
+};
+
+/** Field-merged entities: the local side loses only the fields it changed. */
+const FIELD_MERGED: Readonly<Record<string, { entity: keyof typeof VALUE_TIMESTAMP_FIELDS; fields: readonly string[] }>> = {
+    task: { entity: "task", fields: TASK_FIELDS as readonly string[] },
+    habit: { entity: "habit", fields: (HABIT_FIELDS as readonly string[]).filter((field) => field !== "updatedAt") },
+    todo: { entity: "todo", fields: (TODO_FIELDS as readonly string[]).filter((field) => field !== "updatedAt") },
+};
+
+function splitJournalKey(key: string): { entity: string; id: string | null } {
+    const at = key.indexOf(":");
+    return at < 0 ? { entity: key, id: null } : { entity: key.slice(0, at), id: key.slice(at + 1) };
+}
+
+/** The journal key for a pending record key, or null when it names no single record. */
+function journalKeyOf(pendingKey: string): string | null {
+    const { entity, id } = splitJournalKey(pendingKey);
+    if (entity === "fullWipe" || entity === "completion") return null;
+    const base = entity.endsWith("Tombstone") ? entity.slice(0, -"Tombstone".length) : entity;
+    return id === null ? base : `${base}:${id}`;
+}
+
+function sideOf(value: unknown, deleted: { deletedAt: string } | undefined): SupersededSide | null {
+    if (value !== undefined) return { kind: "value", value };
+    return deleted ? { kind: "deleted", deletedAt: deleted.deletedAt } : null;
+}
+
+/** The record named by `key` as this Surface holds it, or null when it holds none. */
+function localSide(record: StagedOwnerRecord, key: string): SupersededSide | null {
+    const { entity, id } = splitJournalKey(key);
+    if (id === null) {
+        switch (entity) {
+            case "settings": return { kind: "value", value: record.state.settings };
+            case "timer": return { kind: "value", value: timerSliceOf(record.state) };
+            case "pmMeta": return record.pmMeta === null ? null : { kind: "value", value: record.pmMeta };
+            case "petProfile": return sideOf(record.petProfile ?? undefined, record.petProfileTombstone ?? undefined);
+            default: return null;
+        }
+    }
+    if (entity === "pm_project" || entity === "pm_task") return pmItemSide(record, entity, id);
+    const collection = JOURNAL_COLLECTIONS[entity];
+    if (!collection) return null;
+    return sideOf(collection.local(record)[id], collection.deleted(record)[id]);
+}
+
+/** The record named by `key` as the pulled account holds it; absence is a deletion. */
+function accountSide(snapshot: SyncSnapshot, key: string): SupersededSide {
+    const gone: SupersededSide = { kind: "deleted", deletedAt: null };
+    const { entity, id } = splitJournalKey(key);
+    if (id === null) {
+        const value = entity === "settings" ? snapshot.settings.value
+            : entity === "timer" ? snapshot.timerState.value
+                : entity === "pmMeta" ? snapshot.pmMeta
+                    : entity === "petProfile" ? snapshot.petProfile.value : null;
+        return value === null ? gone : { kind: "value", value };
+    }
+    if (entity === "pm_project" || entity === "pm_task") return pmItemSide(snapshot, entity, id) ?? gone;
+    const collection = JOURNAL_COLLECTIONS[entity];
+    const row = collection?.account(snapshot)[id];
+    if (row === undefined) return gone;
+    return { kind: "value", value: collection.versioned ? (row as { value: unknown }).value : row };
+}
+
+function baseValueOf(snapshot: SyncSnapshot, key: string): unknown {
+    const side = accountSide(snapshot, key);
+    return side.kind === "value" ? side.value : undefined;
+}
+
+/**
+ * True when the merge dropped any part of the local Staged change: a revived
+ * local deletion, a local value the account deleted or replaced, or, for the
+ * field-merged entities, a field this Surface changed that now holds another
+ * value. Fields only the account changed are not a loss.
+ */
+function localLost(key: string, before: SupersededSide, after: SupersededSide | null, base: SyncSnapshot): boolean {
+    if (before.kind === "deleted") return after?.kind === "value";
+    if (after === null || after.kind === "deleted") return true;
+    const fieldMerged = FIELD_MERGED[splitJournalKey(key).entity];
+    if (!fieldMerged) return !valuesEqual(after.value, before.value);
+    const timestamps = VALUE_TIMESTAMP_FIELDS[fieldMerged.entity];
+    const local = canonicalizeTimestampFields(before.value as object, timestamps) as Record<string, unknown>;
+    const merged = canonicalizeTimestampFields(after.value as object, timestamps) as Record<string, unknown>;
+    const baseValue = baseValueOf(base, key);
+    const baseline = baseValue === undefined
+        ? undefined
+        : canonicalizeTimestampFields(baseValue as object, timestamps) as Record<string, unknown>;
+    return fieldMerged.fields.some((field) => {
+        const changedLocally = baseline === undefined || !deepValuesEqual(local[field], baseline[field]);
+        return changedLocally && !deepValuesEqual(merged[field], local[field]);
+    });
+}
+
+/**
+ * Journals each Staged change of `before` that the merge into `after` did not
+ * keep, against the account value it lost to. Earlier entries for other
+ * records stay; an entry for the same record is replaced by the latest loss.
+ */
+function journalSuperseded(
+    before: StagedOwnerRecord,
+    after: StagedOwnerRecord,
+    remote: SyncSnapshot,
+    now: Date,
+): Record<string, SupersededChange> {
+    const journal = before.supersededChanges ?? {};
+    if (!before.initialized || before.lastSynced === null) return journal;
+    const base = before.lastSynced;
+    const supersededAt = nowTimestamp(now);
+    let next: Record<string, SupersededChange> | null = null;
+    for (const pendingKey of pendingRecordKeys(before)) {
+        const key = journalKeyOf(pendingKey);
+        if (key === null) continue;
+        const local = localSide(before, key);
+        if (local === null || !localLost(key, local, localSide(after, key), base)) continue;
+        const { entity, id } = splitJournalKey(key);
+        next ??= { ...journal };
+        next[key] = { key, entity, id, localValue: local, accountValue: accountSide(remote, key), supersededAt };
+    }
+    return next ?? journal;
+}
+
+/**
+ * Drops the superseded entry of every record a local write changed: editing a
+ * record again replaces the change that lost. Returns `next` unchanged when no
+ * entry is affected.
+ */
+export function withoutReeditedSuperseded(current: StagedOwnerRecord, next: StagedOwnerRecord): StagedOwnerRecord {
+    const journal = next.supersededChanges ?? {};
+    const keys = Object.keys(journal);
+    if (keys.length === 0) return next;
+    const edited = keys.filter((key) => !valuesEqual(localSide(current, key), localSide(next, key)));
+    if (edited.length === 0) return next;
+    const kept = { ...journal };
+    for (const key of edited) delete kept[key];
+    return { ...next, supersededChanges: kept };
+}
+
+/** The journal key of an acknowledged entity's record, or null for none. */
+function acknowledgedJournalEntity(entity: AcknowledgedEntity): string | null {
+    switch (entity) {
+        case "fullWipe": return null;
+        case "timerState": return "timer";
+        case "petProfileTombstone": return "petProfile";
+        case "pmProjectUpserts": case "pmProjectTombstones": return "pm_project";
+        case "pmTaskUpserts": case "pmTaskTombstones": return "pm_task";
+        default: return entity.replace(/(Upserts|Tombstones)$/, "");
+    }
+}
+
+/**
+ * Drops the superseded entry of every record the account just confirmed,
+ * except `retain`: entries this same sync recorded stay until a later sync
+ * confirms them.
+ */
+function withoutAcknowledgedSuperseded(
+    journal: Record<string, SupersededChange>,
+    ack: AcknowledgedChanges,
+    retain: ReadonlySet<string>,
+): Record<string, SupersededChange> {
+    if (Object.keys(journal).length === 0) return journal;
+    let next: Record<string, SupersededChange> | null = null;
+    const drop = (key: string) => {
+        if (!journal[key] || retain.has(key)) return;
+        next ??= { ...journal };
+        delete next[key];
+    };
+    for (const [entity, value] of Object.entries(ack) as Array<[AcknowledgedEntity, unknown]>) {
+        const journalEntity = acknowledgedJournalEntity(entity);
+        if (journalEntity === null || value === null || value === undefined) continue;
+        if (SINGLE_ACKNOWLEDGEMENTS.has(entity)) drop(journalEntity);
+        else for (const id of Object.keys(value as Record<string, unknown>)) drop(`${journalEntity}:${id}`);
+    }
+    return next ?? journal;
+}
+
 /**
  * Advances the baseline to the pushed snapshot and clears each acknowledged
  * item only when the current stored value/tombstone still equals the value
  * acknowledged by the plan. Edits made after the plan was built (or by another
  * tab) leave their pending markers intact against the new baseline. A Project
  * or Task keeps its Edit time instead: one still equal to what was sent takes
- * the accepted Edit time or deletion time.
+ * the accepted Edit time or deletion time. The account's confirmation also
+ * settles each acknowledged record's superseded entry, except the keys in
+ * `retainSuperseded`, which this same sync journaled.
  */
-export function commitAcknowledgedPush(record: StagedOwnerRecord, plan: PushPlan, pushed: SyncSnapshot): StagedOwnerRecord {
-    let next: StagedOwnerRecord = { ...record, lastSynced: pushed, initialized: true };
+export function commitAcknowledgedPush(
+    record: StagedOwnerRecord,
+    plan: PushPlan,
+    pushed: SyncSnapshot,
+    retainSuperseded: ReadonlySet<string> = new Set(),
+): StagedOwnerRecord {
     const ack = plan.acknowledged;
+    let next: StagedOwnerRecord = {
+        ...record,
+        lastSynced: pushed,
+        initialized: true,
+        supersededChanges: withoutAcknowledgedSuperseded(record.supersededChanges ?? {}, ack, retainSuperseded),
+    };
 
     let taskUpdatedAt = next.taskUpdatedAt;
     for (const [id, acknowledged] of Object.entries(ack.taskUpserts)) {

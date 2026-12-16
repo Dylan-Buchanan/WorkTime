@@ -324,3 +324,82 @@ test.describe("fractional Work period credit", () => {
         }
     });
 });
+
+test("a Behind Surface locks editing while it pulls, unlocks, and counts its superseded change", async ({ browser }) => {
+    test.setTimeout(120_000);
+    const fixture = sharedTaskFixture();
+    const app = await openApp(browser, fixture.seed, fixture.pm);
+    let second: Awaited<ReturnType<typeof openSecondSurface>> | null = null;
+    try {
+        second = await openSecondSurface(browser, app);
+        const a = app.page;
+        const b = second.page;
+        const key = stagingKey(app.userId);
+        await Promise.all([a.goto("/"), b.goto("/")]);
+        await expect(a.getByText("Shared task (0/4)")).toBeVisible();
+        await expect(b.getByText("Shared task (0/4)")).toBeVisible();
+        await syncData(a);
+        await syncData(b);
+
+        // Surface A goes quiet: its last pull is five days old and it staged a
+        // rename an hour ago that it never sent.
+        await a.evaluate(({ key, taskId }) => {
+            const record = JSON.parse(localStorage.getItem(key)!);
+            const hourAgo = new Date(Date.now() - 60 * 60 * 1000).toISOString();
+            record.state.tasks[taskId] = { ...record.state.tasks[taskId], name: "Old rename on A" };
+            record.taskUpdatedAt[taskId] = hourAgo;
+            record.lastPulledAt = new Date(Date.now() - 5 * 24 * 60 * 60 * 1000 - 60_000).toISOString();
+            record.revision++;
+            localStorage.setItem(key, JSON.stringify(record));
+        }, { key, taskId: TASK_ID });
+
+        // Surface B edits the same Task now and syncs, moving the account's marker.
+        await stageTaskName(b, app.userId, TASK_ID, "New name on B");
+        await syncOnce(b);
+        await expect.poll(async () => (await backendState(app)).tasks[TASK_ID]?.name).toBe("New name on B");
+
+        // Opening A: the marker read says Behind before the full sync. Hold the
+        // pull briefly so the lock can be observed.
+        let releasePull!: () => void;
+        const pullHeld = new Promise<void>((resolve) => { releasePull = resolve; });
+        await a.route(/\/rest\/v1\/tasks\?/, async (route) => {
+            await pullHeld;
+            await route.continue();
+        });
+        await a.reload();
+
+        const content = a.getByTestId("synced-content");
+        await expect(a.getByTestId("sync-lock-spinner")).toHaveText("Updating to the account source of truth…");
+        await expect(a.getByTestId("sync-behind")).toHaveText("This Surface is 5 days behind");
+        await expect(content).toHaveAttribute("aria-busy", "true");
+        await expect(content).toHaveAttribute("aria-disabled", "true");
+        await expect(a.getByRole("button", { name: /^Sync data/ })).toHaveCount(0);
+
+        // The pull lands: the lock lifts and the Behind line goes away.
+        releasePull();
+        await expect(a.getByTestId("sync-lock-spinner")).toHaveCount(0, { timeout: 20_000 });
+        await expect(content).not.toHaveAttribute("aria-busy");
+        await expect(content).not.toHaveAttribute("aria-disabled");
+        await expect(a.getByTestId("sync-behind")).toHaveCount(0);
+        await expect(a.getByRole("button", { name: /^Sync data/ })).toBeEnabled();
+
+        // A's older rename lost to B's newer one and is counted, never pushed.
+        await expect(a.getByText("New name on B (0/4)")).toBeVisible();
+        await expect(a.getByTestId("superseded-notice-text")).toHaveText("1 of your changes were replaced by newer account changes");
+        await expect(a.getByRole("button", { name: "Take the account source of truth" })).toBeVisible();
+        await expect(a.getByRole("button", { name: "Review" })).toBeVisible();
+        await expect(a.getByTestId("pending-badge")).toHaveCount(0);
+        await expect(a.getByText(/stale|out of date|conflict/i)).toHaveCount(0);
+        expect((await backendState(app)).tasks[TASK_ID]?.name).toBe("New name on B");
+
+        // Dismiss keeps the current state and restores nothing.
+        await a.getByTestId("superseded-notice").getByRole("button", { name: "Dismiss" }).click();
+        await expect(a.getByTestId("superseded-notice")).toHaveCount(0);
+        await expect(a.getByText("New name on B (0/4)")).toBeVisible();
+        expect(await a.evaluate((key) => Object.keys(JSON.parse(localStorage.getItem(key)!).supersededChanges), key))
+            .toEqual([`task:${TASK_ID}`]);
+    } finally {
+        await second?.cleanup();
+        await app.cleanup();
+    }
+});

@@ -7,6 +7,8 @@ import type { RecordChanges } from "./recordChanges";
 import type { UnsyncedRecord } from "./sync/types";
 import type { UnsyncedItem } from "./sync/unsyncedLabels";
 import type { StoreChangeEvent } from "./staging/LocalStagingStore";
+import type { SupersededChange } from "./staging/types";
+import { compareTimestamps } from "./sync/timestamps";
 import type {
     ActiveTimer,
     AppStateData,
@@ -81,8 +83,28 @@ export interface SyncResult {
  * this injected contract so local commands stay network-free; the production
  * implementation is the serialized coordinator, and tests inject a fake.
  */
+/**
+ * True when the account changed after this **Surface** last pulled, compared
+ * by moment, never as text. A Surface that has never synced (null last pull
+ * time) is initializing, not **Behind**; an unknown or unreadable marker
+ * cannot prove it is behind.
+ */
+export function isSurfaceBehind(accountLastChangedAt: string | null, lastPulledAt: string | null): boolean {
+    if (accountLastChangedAt === null || lastPulledAt === null) return false;
+    try {
+        return compareTimestamps(accountLastChangedAt, lastPulledAt) > 0;
+    } catch {
+        return false;
+    }
+}
+
 export interface SyncExecutor {
     sync(options: SyncOptions): Promise<SyncResult>;
+    /**
+     * The account's last-change marker (see `DataAccess.fetchAccountLastChangedAt`).
+     * An executor without one reports the marker as unknown.
+     */
+    fetchAccountLastChangedAt?(): Promise<string | null>;
 }
 
 export interface ReconciledTimer {
@@ -313,6 +335,23 @@ export interface DataAccess {
      */
     describeUnsynced(records: UnsyncedRecord[]): UnsyncedItem[];
     discardPendingChanges(): Promise<void>;
+    /**
+     * The account's last-change marker: one single-row read, separate from the
+     * full pull and with no writes. Null when the account has never changed.
+     * Compared with `lastPulledAt` to decide whether this **Surface** is
+     * **Behind** before the full sync runs.
+     */
+    fetchAccountLastChangedAt(): Promise<string | null>;
+    /**
+     * When this Surface last finished a successful sync, or null before its
+     * first one (an initialization, never Behind).
+     */
+    lastPulledAt(): string | null;
+    /**
+     * The Staged changes the account had already superseded, one per record,
+     * newest first. Never counted as Pending items.
+     */
+    supersededChanges(): SupersededChange[];
     /** Exactly the records the next sync would send. */
     pendingCount(): number;
     /**

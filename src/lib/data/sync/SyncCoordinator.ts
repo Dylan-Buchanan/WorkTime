@@ -5,7 +5,7 @@ import type { LocalStagingStore } from "../staging/LocalStagingStore";
 import type { PendingTimerCompletion, StagedOwnerRecord, SyncSnapshot } from "../staging/types";
 import type { PushPlan, SyncRemote, UnsyncedRecord } from "./types";
 import { buildPushPlan, commitAcknowledgedPush, mergePulledSnapshot, withoutRejected } from "./merge";
-import { compareTimestamps } from "./timestamps";
+import { compareTimestamps, nowTimestamp } from "./timestamps";
 import { applyCompletionLoser, applyCompletionWinner } from "./timerCompletions";
 import { cadenceEditRequest, commitCadenceEdit, dropCadenceEdit, returnCadenceEditForReview } from "./cadenceEdits";
 import type { GoalCadenceEditOutcome } from "./types";
@@ -233,6 +233,11 @@ export class SyncCoordinator implements SyncExecutor {
         this.delay = options?.delay ?? wait;
     }
 
+    /** One read of the account's last-change marker; nothing is pulled or written. */
+    fetchAccountLastChangedAt(): Promise<string | null> {
+        return this.remote.fetchAccountLastChangedAt(this.ownerId);
+    }
+
     sync(options: SyncOptions): Promise<SyncResult> {
         if (this.inFlight) {
             const shared = this.inFlight;
@@ -346,9 +351,14 @@ export class SyncCoordinator implements SyncExecutor {
         //    Check-ins the user reviewed. A change the server refuses comes back
         //    for review and the rest of the sync continues (F-006).
         await this.applyCadenceEdits(skipped);
+        // Superseded entries recorded by this sync's merges stay until a later
+        // sync confirms their records.
+        const journalAtStart = this.store.read(this.ownerId).supersededChanges;
 
         // 1. Pull first. A failed initial pull leaves `initialized` untouched and
-        //    no remote write method is ever reached.
+        //    no remote write method is ever reached. The account's marker is
+        //    read just before, so the pull holds every change up to it.
+        const markerBeforePull = await this.readAccountMarker();
         const pulled = await this.remote.pull(this.ownerId);
 
         // 2. Merge the pull into the latest stored revision and persist the real
@@ -390,6 +400,7 @@ export class SyncCoordinator implements SyncExecutor {
         const latest = this.store.read(this.ownerId);
         const plan = buildPushPlan(latest, this.now());
         let pushFailed: UnsyncedRecord[] = [];
+        let markerAfterPush: string | null = null;
         if (isPlanNonEmpty(plan)) {
             const outcome = await this.remote.push(this.ownerId, plan);
             const accepted = withoutRejected(plan, outcome);
@@ -399,11 +410,29 @@ export class SyncCoordinator implements SyncExecutor {
                 // fresh record has no baseline and must never be treated as
                 // the acknowledged owner of this push.
                 if (current.lastSynced === null) return current;
-                return commitAcknowledgedPush(current, accepted, pushedSnapshotFromPlan(current, accepted));
+                const journaledNow = new Set(Object.entries(current.supersededChanges)
+                    .filter(([key, entry]) => journalAtStart[key]?.supersededAt !== entry.supersededAt)
+                    .map(([key]) => key));
+                return commitAcknowledgedPush(current, accepted, pushedSnapshotFromPlan(current, accepted), journaledNow);
             }, { origin: "sync" });
+            // The push itself moved the marker; this Surface wrote it, so it
+            // must not read as Behind afterwards.
+            markerAfterPush = await this.readAccountMarker();
         }
 
-        // 5. Return the final local state, PM slice, pending count, and
+        // 5. Record the end of this successful sync as the Surface's last pull
+        //    time: after the push, so the last writer is never Behind. A failed
+        //    sync throws before reaching here and leaves it unchanged.
+        const pulledAt = [markerBeforePull, markerAfterPush]
+            .reduce<string>((latest, candidate) =>
+                candidate !== null && compareTimestamps(candidate, latest) > 0 ? candidate : latest, nowTimestamp(this.now()));
+        await this.store.update(this.ownerId, (current) => {
+            if (current.lastSynced === null) return current;
+            if (current.lastPulledAt !== null && compareTimestamps(current.lastPulledAt, pulledAt) >= 0) return current;
+            return { ...current, lastPulledAt: pulledAt };
+        }, { origin: "sync" });
+
+        // 6. Return the final local state, PM slice, pending count, and
         //    initialized flag plus every record the sync could not send.
         const final = this.store.read(this.ownerId);
         const result = {
@@ -418,6 +447,19 @@ export class SyncCoordinator implements SyncExecutor {
             completionPending: completionError !== null,
         };
         return result;
+    }
+
+    /**
+     * Best-effort marker read inside a sync. The marker only keeps this
+     * Surface's last pull time in the account's clock; a failed read never
+     * fails the sync, which then falls back to this device's clock.
+     */
+    private async readAccountMarker(): Promise<string | null> {
+        try {
+            return await this.remote.fetchAccountLastChangedAt(this.ownerId);
+        } catch {
+            return null;
+        }
     }
 
     private async applyCadenceEdits(skipped: UnsyncedRecord[]): Promise<void> {

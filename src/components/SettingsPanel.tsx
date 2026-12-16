@@ -72,7 +72,8 @@ export const SettingsPanel: React.FC = () => {
             <h3 className="text-[11px] font-semibold uppercase tracking-wide text-neutral-400">
                 Settings
             </h3>
-            <section className="rounded-md border border-neutral-800 bg-neutral-900/30">
+            {/* Appearance and sound are Surface-local: they stay operable while synced-data editing is locked. */}
+            <section data-surface-local className="pointer-events-auto rounded-md border border-neutral-800 bg-neutral-900/30">
                 <button type="button" aria-expanded={Boolean(expandedSections.appearance)} aria-controls="settings-appearance-content" onClick={() => toggleSection("appearance")} className="flex w-full items-center gap-2 px-2 py-2 text-left text-[11px] font-medium text-neutral-300 hover:bg-neutral-800/40">
                     {expandedSections.appearance ? <ChevronDown size={14} aria-hidden /> : <ChevronRight size={14} aria-hidden />}
                     <span>Appearance</span>
@@ -105,7 +106,7 @@ export const SettingsPanel: React.FC = () => {
                     </p>
                 </div>
             </section>
-            <section className="rounded-md border border-neutral-800 bg-neutral-900/30">
+            <section data-surface-local className="pointer-events-auto rounded-md border border-neutral-800 bg-neutral-900/30">
                 <button type="button" aria-expanded={Boolean(expandedSections.sound)} aria-controls="settings-sound-content" onClick={() => toggleSection("sound")} className="flex w-full items-center gap-2 px-2 py-2 text-left text-[11px] font-medium text-neutral-300 hover:bg-neutral-800/40">
                     {expandedSections.sound ? <ChevronDown size={14} aria-hidden /> : <ChevronRight size={14} aria-hidden />}
                     <span>Sound</span>

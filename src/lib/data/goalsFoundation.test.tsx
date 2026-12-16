@@ -75,7 +75,7 @@ describe("goals staged sync foundation", () => {
         const { pmState, pmUpdatedAt: _documentTime, ...working } = v8;
         const { pmState: last, ...base } = snapshot;
         const expected = { ...working, ...emptyGoals, ...emptyPMRecords(), pmMeta: pmState.meta, pmMetaUpdatedAt: last.updatedAt,
-            goalCadenceEdits: {}, goalCadenceReviews: {}, schemaVersion: 14,
+            goalCadenceEdits: {}, goalCadenceReviews: {}, schemaVersion: 15, lastPulledAt: null, supersededChanges: {},
             lastSynced: { ...base, ...emptyGoals, ...emptyPMRecords(), pmMeta: last.value.meta, pmMetaUpdatedAt: last.updatedAt } };
         expect(store.read(OWNER)).toEqual(expected);
         // Persist one goal row through the ordinary batch writer, then load from
@@ -89,7 +89,7 @@ describe("goals staged sync foundation", () => {
         expect(reloaded.revision).toBe(18);
         expect(reloaded.goalTrackers).toEqual({ created: { ...created, updatedAt: T1 } });
         expect(reloaded.goalTrackerUpdatedAt).toEqual({ created: T1 });
-        expect(JSON.parse(window.localStorage.getItem(stagingKey(OWNER))!).schemaVersion).toBe(14);
+        expect(JSON.parse(window.localStorage.getItem(stagingKey(OWNER))!).schemaVersion).toBe(15);
     });
 
     it("stamps changed rows only, clones inputs, isolates owners and rejects backwards built keys atomically", async () => {

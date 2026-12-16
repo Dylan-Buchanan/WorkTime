@@ -127,7 +127,9 @@ function snapshot(overrides: Partial<SyncSnapshot> = {}): SyncSnapshot {
 function recordFromBaseline(baseline: SyncSnapshot, overrides: Partial<StagedOwnerRecord> = {}): StagedOwnerRecord {
     const slice = baseline.timerState.value ?? { active_task: null, current_cycle_pomodoros: 0, timer: null };
     return {
-        schemaVersion: 14,
+        schemaVersion: 15,
+        lastPulledAt: null,
+        supersededChanges: {},
         ownerId: "owner-a",
         revision: 1,
         initialized: true,
@@ -198,7 +200,9 @@ function recordFromBaseline(baseline: SyncSnapshot, overrides: Partial<StagedOwn
 
 function uninitializedRecord(overrides: Partial<StagedOwnerRecord> = {}): StagedOwnerRecord {
     return {
-        schemaVersion: 14,
+        schemaVersion: 15,
+        lastPulledAt: null,
+        supersededChanges: {},
         ownerId: "owner-a",
         revision: 0,
         initialized: false,
@@ -3161,5 +3165,167 @@ describe("Project Manager Edit time discipline", () => {
         const saved = stagePM(record, { ...doc, tasks: { ...doc.tasks, a: task("a", "Edited"), z: task("z") } }, new Date(T1));
         expect(saved.pmTaskUpdatedAt.a).toBe(strictlyAfter(C2));
         expect(saved.pmTaskUpdatedAt.z).toBe(strictlyAfter(C2));
+    });
+});
+
+describe("superseded changes journal (R-6)", () => {
+    const pmTask = (id: string, title = id) => ({
+        id, title, projectId: "p", status: "Next" as const, priority: "Medium" as const,
+        tags: [], links: [], checklist: [], relatedTo: [], sortOrder: 0, isArchived: false,
+        timeSpentMinutes: 0, createdAt: T1, updatedAt: T1,
+    });
+    const settings = { ...defaultAppState().settings };
+    const base = snapshot({
+        tasks: { t1: { value: T("t1"), updatedAt: T1 } },
+        pmTasks: { a: pmTask("a") }, pmTaskUpdatedAt: { a: T1 },
+        settings: { value: settings, updatedAt: T1 },
+    });
+    const SUPERSEDED_AT = nowTimestamp(NOW);
+
+    it("journals a task, a Project Manager Task and a whole-value singleton that lost, against the account value", () => {
+        const local = recordFromBaseline(base, {
+            state: { ...recordFromBaseline(base).state, tasks: { t1: T("t1", { name: "Local" }) }, settings: { ...settings, work_minutes: 50 } },
+            taskUpdatedAt: { t1: T2 },
+            settingsUpdatedAt: T2,
+            pmTasks: { a: pmTask("a", "Local") }, pmTaskUpdatedAt: { a: T2 },
+        });
+        const remote = snapshot({
+            tasks: { t1: { value: T("t1", { name: "Account" }), updatedAt: T3 } },
+            pmTasks: { a: pmTask("a", "Account") }, pmTaskUpdatedAt: { a: T3 },
+            settings: { value: { ...settings, work_minutes: 30 }, updatedAt: T3 },
+        });
+
+        const { record } = mergePulledSnapshot(local, remote, NOW);
+
+        expect(record.state.tasks.t1.name).toBe("Account");
+        expect(record.supersededChanges).toEqual({
+            "task:t1": {
+                key: "task:t1", entity: "task", id: "t1",
+                localValue: { kind: "value", value: T("t1", { name: "Local" }) },
+                accountValue: { kind: "value", value: T("t1", { name: "Account" }) },
+                supersededAt: SUPERSEDED_AT,
+            },
+            "pm_task:a": {
+                key: "pm_task:a", entity: "pm_task", id: "a",
+                localValue: { kind: "value", value: pmTask("a", "Local") },
+                accountValue: { kind: "value", value: pmTask("a", "Account") },
+                supersededAt: SUPERSEDED_AT,
+            },
+            settings: {
+                key: "settings", entity: "settings", id: null,
+                localValue: { kind: "value", value: { ...settings, work_minutes: 50 } },
+                accountValue: { kind: "value", value: { ...settings, work_minutes: 30 } },
+                supersededAt: SUPERSEDED_AT,
+            },
+        });
+        // The journal is never a Pending item and never part of the push.
+        expect(pendingRecordKeys(record).size).toBe(0);
+        expect(isPlanNonEmpty(buildPushPlan(record, NOW))).toBe(false);
+    });
+
+    it("journals nothing when the local values won", () => {
+        const local = recordFromBaseline(base, {
+            state: { ...recordFromBaseline(base).state, tasks: { t1: T("t1", { name: "Local" }) }, settings: { ...settings, work_minutes: 50 } },
+            taskUpdatedAt: { t1: T3 },
+            settingsUpdatedAt: T3,
+            pmTasks: { a: pmTask("a", "Local") }, pmTaskUpdatedAt: { a: T3 },
+        });
+        const remote = snapshot({
+            tasks: { t1: { value: T("t1", { name: "Account" }), updatedAt: T2 } },
+            pmTasks: { a: pmTask("a", "Account") }, pmTaskUpdatedAt: { a: T2 },
+            settings: { value: { ...settings, work_minutes: 30 }, updatedAt: T2 },
+        });
+
+        const { record } = mergePulledSnapshot(local, remote, NOW);
+
+        expect(record.state.tasks.t1.name).toBe("Local");
+        expect(record.supersededChanges).toEqual({});
+        expect(pendingRecordKeys(record)).toEqual(new Set(["task:t1", "settings", "pm_task:a"]));
+    });
+
+    it("does not journal a field merge that kept every field this Surface changed", () => {
+        const local = recordFromBaseline(base, {
+            state: { ...recordFromBaseline(base).state, tasks: { t1: T("t1", { name: "Local" }) } },
+            taskUpdatedAt: { t1: T2 },
+        });
+        const remote = snapshot({ ...base, tasks: { t1: { value: T("t1", { target_pomodoros: 5 }), updatedAt: T3 } } });
+
+        const { record } = mergePulledSnapshot(local, remote, NOW);
+
+        expect(record.state.tasks.t1).toEqual(T("t1", { name: "Local", target_pomodoros: 5 }));
+        expect(record.supersededChanges).toEqual({});
+    });
+
+    it("journals a local deletion the account revived and a local edit the account deleted", () => {
+        const local = recordFromBaseline(base, {
+            pmTasks: {}, pmTaskUpdatedAt: {}, pmTaskTombstones: { a: { id: "a", deletedAt: C2 } },
+            state: { ...recordFromBaseline(base).state, tasks: { t1: T("t1", { name: "Local" }) } },
+            taskUpdatedAt: { t1: T2 },
+        });
+        const remote = snapshot({
+            ...base,
+            tasks: {},
+            pmTasks: { a: pmTask("a", "Revived") }, pmTaskUpdatedAt: { a: T3 },
+        });
+
+        const { record } = mergePulledSnapshot(local, remote, NOW);
+
+        expect(record.pmTasks.a.title).toBe("Revived");
+        expect(record.supersededChanges["pm_task:a"]).toMatchObject({
+            localValue: { kind: "deleted", deletedAt: C2 },
+            accountValue: { kind: "value", value: pmTask("a", "Revived") },
+        });
+        // A remote deletion only wins over an unchanged baseline; this edit is
+        // newer, so it is kept and not journaled.
+        expect(record.state.tasks.t1.name).toBe("Local");
+        expect(record.supersededChanges["task:t1"]).toBeUndefined();
+    });
+
+    it("keeps one entry per record, the latest loss winning, and keeps other entries", () => {
+        const earlier = {
+            key: "habit:h1", entity: "habit", id: "h1",
+            localValue: { kind: "value" as const, value: H("h1") },
+            accountValue: { kind: "deleted" as const, deletedAt: null },
+            supersededAt: C2,
+        };
+        const older = { ...earlier, key: "task:t1", entity: "task", id: "t1", supersededAt: C2 };
+        const local = recordFromBaseline(base, {
+            state: { ...recordFromBaseline(base).state, tasks: { t1: T("t1", { name: "Local" }) } },
+            taskUpdatedAt: { t1: T2 },
+            supersededChanges: { "habit:h1": earlier, "task:t1": older },
+        });
+        const remote = snapshot({ ...base, tasks: { t1: { value: T("t1", { name: "Account" }), updatedAt: T3 } } });
+
+        const { record } = mergePulledSnapshot(local, remote, NOW);
+
+        expect(Object.keys(record.supersededChanges).sort()).toEqual(["habit:h1", "task:t1"]);
+        expect(record.supersededChanges["habit:h1"]).toEqual(earlier);
+        expect(record.supersededChanges["task:t1"].supersededAt).toBe(SUPERSEDED_AT);
+    });
+
+    it("clears an acknowledged record's entry on commit unless this sync journaled it", () => {
+        const entry = (key: string, id: string | null) => ({
+            key, entity: key.split(":")[0], id,
+            localValue: { kind: "value" as const, value: null },
+            accountValue: { kind: "value" as const, value: null },
+            supersededAt: C2,
+        });
+        const local = recordFromBaseline(base, {
+            state: { ...recordFromBaseline(base).state, tasks: { t1: T("t1", { name: "Again" }) }, settings: { ...settings, work_minutes: 45 } },
+            taskUpdatedAt: { t1: T3 },
+            settingsUpdatedAt: T3,
+            pmTasks: { a: pmTask("a", "Again") }, pmTaskUpdatedAt: { a: T3 },
+            supersededChanges: {
+                "task:t1": entry("task:t1", "t1"),
+                settings: entry("settings", null),
+                "pm_task:a": entry("pm_task:a", "a"),
+                "habit:h9": entry("habit:h9", "h9"),
+            },
+        });
+        const plan = buildPushPlan(local, NOW);
+
+        const committed = commitAcknowledgedPush(local, plan, pushedSnapshotFromPlan(local, plan), new Set(["pm_task:a"]));
+
+        expect(Object.keys(committed.supersededChanges).sort()).toEqual(["habit:h9", "pm_task:a"]);
     });
 });
