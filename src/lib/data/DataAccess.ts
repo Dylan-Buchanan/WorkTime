@@ -3,6 +3,7 @@ import type { GoalTracker, Goal, GoalCadence, GoalCheckIn } from "../../state/ty
 import type { EngineResult } from "../engine";
 import type { DeferredFinalizeOutcome } from "../engine/pendingFinalize";
 import type { Todo, TodoCompletion } from "../todos";
+import type { DuplicateGroup } from "../pm/duplicates";
 import type { RecordChanges } from "./recordChanges";
 import type { UnsyncedRecord } from "./sync/types";
 import type { UnsyncedItem } from "./sync/unsyncedLabels";
@@ -285,6 +286,8 @@ export interface DataAccess {
     resetAppState(): Promise<EngineResult<AppStateData>>;
     savePMState(state: SyncedPMState): Promise<void>;
     loadPMState(): Promise<SyncedPMState | null>;
+    loadDuplicateGroups(): Promise<DuplicateGroup[]>;
+    resolveTaskDuplicate(groupKey: string, keeperId: string): Promise<void>;
     /** Applies only the listed tracker/goal/check-in creates, field patches and deletes in one write. */
     applyGoalChanges(changes: GoalChanges): Promise<void>;
     loadGoals(): Promise<{ trackers: GoalTracker[]; goals: Goal[]; checkIns: GoalCheckIn[] }>;

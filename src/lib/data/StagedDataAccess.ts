@@ -1,4 +1,6 @@
 import { pmDocument, stagePM } from "./sync/pmRecords";
+import { findDuplicateGroups, resolveDuplicateGroup } from "../pm/duplicates";
+import { getResumeNotes, saveResumeNote, type ResumeNote } from "../resume";
 import type { EnergyEntry, EnergyRatingPatch } from "../../state/types";
 import { applyEnergyRating } from "../energy";
 import { isGoalTracker, isGoal, isGoalCheckIn } from "../goals/factories";
@@ -977,6 +979,31 @@ export class StagedDataAccess implements DataAccess {
                 timerCompleted: false,
             }),
         );
+    }
+
+    private duplicateState(record: StagedOwnerRecord) {
+        return {
+            tasks: record.state.tasks, pmTasks: record.pmTasks, projects: record.pmProjects,
+            logs: record.state.logs, todos: record.todos, resumeNotes: getResumeNotes().notes,
+        };
+    }
+
+    async loadDuplicateGroups() {
+        return findDuplicateGroups(this.duplicateState(this.store.read(this.ownerId)));
+    }
+
+    async resolveTaskDuplicate(groupKey: string, keeperId: string): Promise<void> {
+        let note: ResumeNote | undefined;
+        await this.store.update(this.ownerId, current => {
+            const state = this.duplicateState(current);
+            const next = resolveDuplicateGroup(state, groupKey, keeperId);
+            if (!state.resumeNotes[keeperId]) note = next.resumeNotes[keeperId];
+            return stagePM(current, { ...pmDocument(current)!, tasks: next.pmTasks }, this.now());
+        });
+        // Surface-local notes live outside staging. Only copy after the board write succeeds.
+        if (note && !saveResumeNote(keeperId, note).ok) {
+            throw new Error("The other Tasks were archived, but the Resume note could not be copied.");
+        }
     }
 
     async savePMState(state: SyncedPMState): Promise<void> {
