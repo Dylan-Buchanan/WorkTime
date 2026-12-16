@@ -131,13 +131,13 @@ describe("resolveTaskLink", () => {
         expect(resolveTaskLink({ pmTask: archived, tasks, pmTasks: { u2: archived } })).toEqual({ kind: "none" });
     });
 
-    it("ignores an Archived Project Manager Task's link when another Task claims the timer Task", () => {
+    it("never matches a timer Task already linked to an Archived Project Manager Task", () => {
         const tasks = { t1: timerTask({ id: "t1" }) };
         const pmTasks = {
             a: pmTask({ id: "a" }),
             retired: pmTask({ id: "retired", appTaskId: "t1", isArchived: true }),
         };
-        expect(resolveTaskLink({ pmTask: pmTasks.a, tasks, pmTasks })).toEqual({ kind: "unique", appTaskId: "t1" });
+        expect(resolveTaskLink({ pmTask: pmTasks.a, tasks, pmTasks })).toEqual({ kind: "none" });
     });
 
     it("keeps an active Project Manager Task linked to an Archived timer Task", () => {
@@ -249,6 +249,20 @@ describe("ensureLinkedTimerTask", () => {
         await expect(ensureLinkedTimerTask(setup.value)).resolves.toEqual({ appTaskId: "created-Fresh task", created: true });
         expect(setup.createTimerTask).toHaveBeenCalledExactlyOnceWith("Fresh task", 2, id);
         expect(setup.writeLink).toHaveBeenCalledExactlyOnceWith("created-Fresh task");
+    });
+
+    it("creates a deterministic timer Task for an unlinked Archived Task despite a same-title same-day match", async () => {
+        const archived = pmTask({ id: "ensure-archived", isArchived: true });
+        const id = await timerTaskIdForPMTask(archived.id);
+        const setup = input({
+            pmTask: archived,
+            pmTasks: { [archived.id]: archived },
+            tasks: { t1: timerTask({ id: "t1" }) },
+        });
+        setup.createTimerTask.mockResolvedValue({ id });
+        await expect(ensureLinkedTimerTask(setup.value)).resolves.toEqual({ appTaskId: id, created: true });
+        expect(setup.createTimerTask).toHaveBeenCalledExactlyOnceWith(archived.title, 1, id);
+        expect(setup.writeLink).toHaveBeenCalledExactlyOnceWith(id);
     });
 
     it("does nothing for an ambiguous match", async () => {
