@@ -2,7 +2,7 @@ import { act, fireEvent, render, screen, waitFor } from "@testing-library/react"
 import type { DragEndEvent } from "@dnd-kit/core";
 import { MemoryRouter } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import type { PMTask } from "../../state/types";
+import type { AppStateData, PMTask } from "../../state/types";
 import { AppStateProvider } from "../../state/AppStateContext";
 import { DataProvider } from "../../state/DataContext";
 import { ProjectManagerProvider, usePM } from "../../state/ProjectManagerContext";
@@ -49,14 +49,22 @@ function task(patch: Partial<PMTask> = {}): PMTask {
     };
 }
 
-async function seededData(patch: Partial<PMTask> = {}) {
-    const data = new InMemoryDataAccess(makeAppState());
+async function seededData(patch: Partial<PMTask> = {}, appState?: Partial<AppStateData>) {
+    const data = new InMemoryDataAccess(makeAppState(appState));
     await data.savePMState({
         projects: {},
         tasks: { pt1: task(patch) },
         meta: { initializedAt: "2026-01-01T00:00:00Z" },
     });
     return data;
+}
+
+function backendTask(id: string, name: string, overrides: Partial<AppStateData["tasks"][string]> = {}) {
+    return {
+        id, name, target_pomodoros: 2, completed_pomodoros: 0,
+        created_at: "2026-01-01T10:00:00Z", completed_at: null, break_skips: 0, archived: false,
+        ...overrides,
+    };
 }
 
 async function renderInspector(data: InMemoryDataAccess, children?: React.ReactNode) {
@@ -245,6 +253,30 @@ describe("TaskInspector waiting control", () => {
     });
 });
 
+
+it("links and starts a unique matching timer Task without creating another", async () => {
+    const data = await seededData({}, { tasks: { "bt-match": backendTask("bt-match", "Task") } });
+    await renderInspector(data);
+    const create = vi.spyOn(data, "createTask");
+    await act(async () => screen.getByRole("button", { name: "Start" }).click());
+    await waitFor(() => expect(data.store.state.timer?.task_id).toBe("bt-match"));
+    expect(create).not.toHaveBeenCalled();
+    expect(Object.keys(data.store.state.tasks)).toEqual(["bt-match"]);
+    await waitFor(async () => expect((await data.loadPMState())?.tasks.pt1.appTaskId).toBe("bt-match"));
+});
+
+it("resumes an Archived linked timer Task on Start without minting a replacement", async () => {
+    const data = await seededData({ appTaskId: "bt-archived" }, {
+        tasks: { "bt-archived": backendTask("bt-archived", "Task", { archived: true }) },
+    });
+    await renderInspector(data);
+    const create = vi.spyOn(data, "createTask");
+    await act(async () => screen.getByRole("button", { name: "Start" }).click());
+    await waitFor(() => expect(data.store.state.timer?.task_id).toBe("bt-archived"));
+    expect(create).not.toHaveBeenCalled();
+    expect((await data.loadPMState())?.tasks.pt1.appTaskId).toBe("bt-archived");
+    expect(Object.keys(data.store.state.tasks)).toEqual(["bt-archived"]);
+});
 
 it("disables Inspector Start while pending and creates only once on a double click", async () => {
     const data = await seededData();
