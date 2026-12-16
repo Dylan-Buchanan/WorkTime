@@ -1,6 +1,7 @@
 import { act, renderHook, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { useWindowHandoff } from "./useWindowHandoff";
+import { timerTaskIdForPMTask } from "../lib/pm/taskLink";
 import { makeActiveTimer, makeAppState } from "../test/mockTauri";
 
 const contexts = vi.hoisted(() => ({ app: {} as any, pm: {} as any }));
@@ -93,7 +94,7 @@ describe("useWindowHandoff", () => {
         const { result } = renderHook(() => useWindowHandoff(close));
         await act(async () => { result.current.select("candidate"); });
         await waitFor(() => expect(contexts.app.startTaskWork).toHaveBeenCalledWith("new-b"));
-        expect(contexts.app.createTask).toHaveBeenCalledExactlyOnceWith("Candidate", 2);
+        expect(contexts.app.createTask).toHaveBeenCalledExactlyOnceWith("Candidate", 2, await timerTaskIdForPMTask("candidate"));
         expect(contexts.pm.updateTask).toHaveBeenCalledWith("candidate", { appTaskId: "new-b" });
         expect(close).toHaveBeenCalledOnce();
     });

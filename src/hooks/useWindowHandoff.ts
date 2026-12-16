@@ -58,7 +58,7 @@ export function useWindowHandoff(onSuccess: () => void, sheet?: { reference: Dat
                     pmTask: task,
                     pmTasks: latestPM.state.tasks,
                     tasks: latest.state.tasks ?? {},
-                    createTimerTask: (title, target) => latest.createTask(title, target),
+                    createTimerTask: (title, target, id) => latest.createTask(title, target, id),
                     writeLink: (linkedId) => latestPM.updateTask(id, { appTaskId: linkedId }),
                 });
                 appTaskId = result.appTaskId;

@@ -198,7 +198,7 @@ export const TodaySurface: React.FC<TodaySurfaceProps> = ({ onSelectTask }) => {
                 pmTask: latestTask,
                 pmTasks: pmState.tasks,
                 tasks: state?.tasks ?? {},
-                createTimerTask: (title, target) => createTask(title, target),
+                createTimerTask: (title, target, id) => createTask(title, target, id),
                 writeLink: (id) => updateTask(latestTask.id, { appTaskId: id }),
             });
             await startTaskWork(appTaskId);

@@ -14,6 +14,7 @@ import { stagingKey } from "../lib/data/staging/LocalStagingStore";
 import { makeActiveTimer, makeAppState } from "../test/mockTauri";
 import type { PMTask, Task, TaskPriority, TaskStatus } from "./types";
 import { TaskInspector } from "../components/ProjectManager/TaskInspector";
+import { timerTaskIdForPMTask } from "../lib/pm/taskLink";
 
 const OWNER = "owner-1";
 
@@ -903,6 +904,48 @@ describe("StateSyncBridge", () => {
         expect(Object.values(view.current.pm.state.tasks).filter((task) => task.appTaskId === "bt1")).toHaveLength(1);
     });
 
+    it("links at most one of two same-title same-day PM Tasks in different Projects to a timer Task", async () => {
+        const data = new InMemoryDataAccess(makeAppState({
+            tasks: { bt1: workStartBackend({ name: "Shared title", created_at: "2026-01-01T10:00:00Z" }) },
+        }));
+        await data.savePMState({
+            ...serverState(["p1", "p2"]),
+            tasks: {
+                a: makePMTask({ id: "a", title: "Shared title", projectId: "p1" }),
+                b: makePMTask({ id: "b", title: "Shared title", projectId: "p2" }),
+            },
+        });
+        const create = vi.spyOn(data, "createTask");
+        const view = await renderWorkStart(data);
+        await waitFor(() => expect(Object.keys(view.current.pm.state.tasks)).toEqual(expect.arrayContaining(["a", "b"])));
+        await act(async () => { await view.current.app.refresh(); });
+        const tasks = view.current.pm.state.tasks;
+        expect(Object.values(tasks).filter((task) => task.appTaskId === "bt1").length).toBeLessThanOrEqual(1);
+        expect(tasks.a.appTaskId).toBeUndefined();
+        expect(tasks.b.appTaskId).toBeUndefined();
+        expect(tasks.a.isArchived).toBe(false);
+        expect(tasks.b.isArchived).toBe(false);
+        expect(create).not.toHaveBeenCalled();
+        expect(Object.keys(data.store.state.tasks)).toEqual(["bt1"]);
+    });
+
+    it("copies derived progress from the linked timer Task when load repairs a link", async () => {
+        const finishedAt = "2026-01-01T11:00:00.000Z";
+        const data = new InMemoryDataAccess(makeAppState({
+            tasks: { bt1: workStartBackend({ name: "Repaired", created_at: "2026-01-01T10:00:00Z", completed_pomodoros: 2 }) },
+            logs: [{ id: "l1", task_id: "bt1", duration_minutes: 25, finished_at: finishedAt, was_break: false, break_skipped: false }],
+        }));
+        await data.savePMState({
+            ...serverState(["p1"]),
+            tasks: { pt1: makePMTask({ id: "pt1", title: "Repaired", projectId: "p1", workedPomos: 0, timeSpentMinutes: 0 }) },
+        });
+        const view = await renderWorkStart(data);
+        const workMinutes = data.store.state.settings.work_minutes;
+        await waitFor(() => expect(view.current.pm.state.tasks.pt1).toMatchObject({
+            appTaskId: "bt1", workedPomos: 2, timeSpentMinutes: 2 * workMinutes, lastWorkedAt: finishedAt,
+        }));
+    });
+
     it("writes derived progress fields only to linked Tasks whose values differ", async () => {
         const data = new InMemoryDataAccess(makeAppState({
             tasks: { bt1: workStartBackend({ name: "Synced", created_at: "2026-01-01T10:00:00Z" }) },
@@ -1218,6 +1261,7 @@ describe("StateSyncBridge", () => {
 
     it("advances an initially unlinked inspector task when Start creates its timer task and clears waiting", async () => {
         const data = new InMemoryDataAccess(makeAppState(), { createTaskId: () => "created-backend" });
+        const createdId = await timerTaskIdForPMTask("pt1");
         const since = "2026-11-08T09:00:00.000Z";
         await data.savePMState({ projects: {}, tasks: { pt1: makePMTask({
             id: "pt1", title: "Inspector task", estimatePomos: 3, waiting: { type: "agent", since },
@@ -1231,28 +1275,29 @@ describe("StateSyncBridge", () => {
         await act(async () => { view.current.pm.setSelectedTask("pt1"); });
         const startSpy = vi.spyOn(view.current.app, "startTaskWork");
         await act(async () => { screen.getByRole("button", { name: "Start", exact: true }).click(); });
-        expect(startSpy).toHaveBeenCalledExactlyOnceWith("created-backend");
+        expect(startSpy).toHaveBeenCalledExactlyOnceWith(createdId);
         await waitFor(() => expect(screen.getByTestId("work-start-status")).toHaveTextContent("In Progress"));
         await waitFor(() => expect(view.current.pm.state.tasks.pt1).toMatchObject({
-            status: "In Progress", waiting: null, appTaskId: "created-backend",
+            status: "In Progress", waiting: null, appTaskId: createdId,
         }));
-        expect(view.current.app.state?.timer?.task_id).toBe("created-backend");
+        expect(view.current.app.state?.timer?.task_id).toBe(createdId);
         expect(Object.keys(view.current.pm.state.tasks)).toEqual(["pt1"]);
         expect(screen.getByTestId("inspector-location")).toHaveTextContent("/");
     });
 
     it("creates and links an unlinked inspector task before starting work without an observer", async () => {
         const data = new InMemoryDataAccess(makeAppState(), { createTaskId: () => "created-backend" });
+        const createdId = await timerTaskIdForPMTask("pt1");
         await data.savePMState({ projects: {}, tasks: { pt1: makePMTask({ id: "pt1", title: "Inspector task", estimatePomos: 3 }) }, meta: { initializedAt: "2026-01-01T00:00:00Z" } });
         const view = await renderWorkStart(data, { inspector: true, withoutBridge: true });
         await act(async () => { view.current.pm.setSelectedTask("pt1"); });
         const startSpy = vi.spyOn(view.current.app, "startTaskWork");
         const createSpy = vi.spyOn(data, "createTask");
         await act(async () => { screen.getByRole("button", { name: "Start", exact: true }).click(); });
-        expect(startSpy).toHaveBeenCalledExactlyOnceWith("created-backend");
-        expect(createSpy).toHaveBeenCalledExactlyOnceWith("Inspector task", 3);
-        expect(view.current.app.state?.timer?.task_id).toBe("created-backend");
-        expect(view.current.pm.state.tasks.pt1.appTaskId).toBe("created-backend");
+        expect(startSpy).toHaveBeenCalledExactlyOnceWith(createdId);
+        expect(createSpy).toHaveBeenCalledExactlyOnceWith("Inspector task", 3, createdId);
+        expect(view.current.app.state?.timer?.task_id).toBe(createdId);
+        expect(view.current.pm.state.tasks.pt1.appTaskId).toBe(createdId);
         expect(screen.getByTestId("inspector-location")).toHaveTextContent("/");
     });
 

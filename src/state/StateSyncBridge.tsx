@@ -5,7 +5,7 @@ import { TaskStatus, PMTask } from "./types";
 import { useData } from "./DataContext";
 import { useSync } from "./SyncContext";
 import { findPMTasksWithMissingAppTask, findPMTaskByAppTaskId, registerSyncBridgeMount, workOccupantKey } from "../lib/pm/workStart";
-import { resolveTaskLink } from "../lib/pm/taskLink";
+import { isTimerTaskLinkPending, resolveTaskLink } from "../lib/pm/taskLink";
 
 /** One backend task whose estimate diverges from its PM metadata estimate. */
 interface PropagationTarget {
@@ -210,9 +210,11 @@ export const StateSyncBridge: React.FC = () => {
 
     // Ensure every backend task has corresponding PM metadata entry. Metadata
     // resolution links an existing unlinked PM Task before considering creation.
+    // A timer Task a Start is still linking gets its PM Task from that link.
     useEffect(() => {
         if (!appState) return;
         Object.values(appState.tasks).forEach((task) => {
+            if (isTimerTaskLinkPending(task.id)) return;
             const pending = pendingTargetsRef.current[task.id];
             const includeEstimate = pending === undefined || pending === task.target_pomodoros;
             ensureMetadataForAppTask(task.id, {
@@ -225,6 +227,8 @@ export const StateSyncBridge: React.FC = () => {
 
     // Repair missing or stale PM links by resolution only. Loading never
     // creates a timer Task or PM Task; ambiguous matches are left for review.
+    // Claims are computed before any write: a timer Task that more than one
+    // PM Task resolves to is left alone (never archived, deleted or relinked).
     useEffect(() => {
         if (!pmState || !appState) return;
         const timerTasks = appState.tasks;
@@ -232,10 +236,23 @@ export const StateSyncBridge: React.FC = () => {
         const toCheck = Object.values(pmState.tasks).filter(
             (task) => !task.isArchived && (!task.appTaskId || staleIds.has(task.id)),
         );
-        for (const pmTask of toCheck) {
-            const match = resolveTaskLink({ pmTask, tasks: timerTasks, pmTasks: pmState.tasks });
+        const matches = toCheck.map((pmTask) => ({
+            pmTask,
+            match: resolveTaskLink({ pmTask, tasks: timerTasks, pmTasks: pmState.tasks }),
+        }));
+        const claims = new Map<string, number>();
+        for (const { match } of matches) {
+            if (match.kind === "unique") claims.set(match.appTaskId, (claims.get(match.appTaskId) ?? 0) + 1);
+        }
+        for (const { pmTask, match } of matches) {
             if (match.kind === "linked") continue;
             if (match.kind === "unique") {
+                if ((claims.get(match.appTaskId) ?? 0) > 1) {
+                    // Several PM Tasks claim this timer Task: ambiguous, left
+                    // for the duplicate review. A stale pointer is still cleared.
+                    if (pmTask.appTaskId && staleIds.has(pmTask.id)) updateTaskRef.current(pmTask.id, { appTaskId: undefined });
+                    continue;
+                }
                 if (pmTask.appTaskId !== match.appTaskId) updateTaskRef.current(pmTask.id, { appTaskId: match.appTaskId });
             } else if (match.kind === "none") {
                 if (pmTask.appTaskId) updateTaskRef.current(pmTask.id, { appTaskId: undefined });
@@ -245,7 +262,9 @@ export const StateSyncBridge: React.FC = () => {
         }
     }, [pmState?.tasks, appState?.tasks]);
 
-    // Sync time spent & worked pomodoros to PM metadata.
+    // Sync time spent & worked pomodoros to PM metadata. Re-runs when PM Tasks
+    // change so a link written by the repair pass picks up its progress; each
+    // write is guarded by a value comparison, so it settles instead of looping.
     useEffect(() => {
         if (!appState || !pmState) return;
         const workMinutesSetting = appState.settings.work_minutes;
@@ -304,7 +323,7 @@ export const StateSyncBridge: React.FC = () => {
                 updateTaskRef.current(pmTask.id, patch);
             }
         });
-    }, [appState?.tasks, appState?.timer, appState?.settings.work_minutes, appState?.logs]);
+    }, [pmState?.tasks, appState?.tasks, appState?.timer, appState?.settings.work_minutes, appState?.logs]);
 
     // Mark PM tasks done when backend tasks complete.
     useEffect(() => {

@@ -74,7 +74,8 @@ export async function notifyNow(opts: { title: string; body?: string }): Promise
 interface AppContextShape {
     state: AppStateData | null;
     refresh: () => Promise<AppStateData>;
-    createTask: (name: string, target: number) => Promise<Task>;
+    /** Creates a timer Task; `id` is a caller-supplied id (a random UUID when omitted). */
+    createTask: (name: string, target: number, id?: string) => Promise<Task>;
     setActiveTask: (id: string) => Promise<void>;
     startWork: () => Promise<void>;
     startBreak: () => Promise<void>;
@@ -429,10 +430,10 @@ export const AppStateProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         }
     };
 
-    const createTask = async (name: string, target: number) => {
+    const createTask = async (name: string, target: number, id?: string) => {
         try {
             setError(null);
-            const result = await data.createTask(name, target);
+            const result = id === undefined ? await data.createTask(name, target) : await data.createTask(name, target, id);
             commandAdoptionSeqRef.current += 1;
             stateRef.current = result.state;
             setState(result.state);

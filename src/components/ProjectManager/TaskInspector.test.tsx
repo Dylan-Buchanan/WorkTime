@@ -288,7 +288,7 @@ it("disables Inspector Start while pending and creates only once on a double cli
     const start = screen.getByRole("button", { name: "Start" });
     act(() => { start.click(); start.click(); });
     expect(start).toBeDisabled();
-    expect(create).toHaveBeenCalledOnce();
+    await waitFor(() => expect(create).toHaveBeenCalledOnce());
     await act(async () => { release(); });
     await waitFor(() => expect(data.store.state.timer?.kind).toBe("Work"));
     expect(Object.keys(data.store.state.tasks)).toHaveLength(1);

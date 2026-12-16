@@ -649,7 +649,7 @@ describe("TodaySurface", () => {
         });
         const button = await screen.findByRole("button", { name: "Start focus on Unlinked task" });
         act(() => { button.click(); button.click(); });
-        expect(create).toHaveBeenCalledOnce();
+        await waitFor(() => expect(create).toHaveBeenCalledOnce());
         await act(async () => { release(); });
         await waitFor(() => expect(data.store.state.timer?.kind).toBe("Work"));
         expect(Object.keys(data.store.state.tasks)).toHaveLength(1);

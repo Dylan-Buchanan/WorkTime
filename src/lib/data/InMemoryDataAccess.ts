@@ -275,8 +275,12 @@ export class InMemoryDataAccess implements DataAccess {
         return { state: cloneAppState(this.store.state), value: cloneAppState(this.store.state), reconciledTimer: null };
     }
 
-    async createTask(name: string, targetPomodoros: number) {
-        return this.result(createTask(this.store.state, name, targetPomodoros, this.now(), this.createTaskId()));
+    async createTask(name: string, targetPomodoros: number, id?: string) {
+        // A caller-supplied id makes creation idempotent: an existing timer
+        // Task with that id (Archived included) is returned unchanged.
+        const existing = id === undefined ? undefined : this.store.state.tasks[id];
+        if (existing) return this.current(existing);
+        return this.result(createTask(this.store.state, name, targetPomodoros, this.now(), id ?? this.createTaskId()));
     }
 
     async setActiveTask(taskId: string) {
