@@ -8,7 +8,7 @@ import { defaultAppState } from "../../engine";
 import { LocalStagingStore, stagingKey, type StorageLike } from "../staging/LocalStagingStore";
 import type { StoreChangeOrigin } from "../staging/LocalStagingStore";
 import type { PendingTimerCompletion, SyncSnapshot, TimerStateSlice } from "../staging/types";
-import { DataAccessAuthError, DataAccessJwtTimingError, DataAccessNetworkError } from "../DataAccess";
+import { DataAccessAuthError, DataAccessJwtTimingError, DataAccessNetworkError, isSurfaceBehind } from "../DataAccess";
 import type { PushOutcome, PushPlan, SyncRemote } from "./types";
 import { timerGenerationKey } from "./timerCompletions";
 import { withoutRejected } from "./merge";
@@ -2137,6 +2137,47 @@ describe("last pull time and superseded changes (#296)", () => {
         expect(store.pendingCount(OWNER)).toBe(0);
     });
 
+    it("replaces a fast Surface clock with the account marker so a later write is visible", async () => {
+        const { store, coordinator, account } = await bootstrapped();
+        await coordinator.sync({ reason: "bootstrap" });
+        expect(store.read(OWNER).lastPulledAt).toBe(NOW_STAMP);
+
+        account.lastChangedAt = canonicalTimestamp(T1);
+        await coordinator.sync({ reason: "focus" });
+        expect(store.read(OWNER).lastPulledAt).toBe(account.lastChangedAt);
+
+        account.lastChangedAt = canonicalTimestamp(T2);
+        expect(isSurfaceBehind(await coordinator.fetchAccountLastChangedAt(), store.read(OWNER).lastPulledAt)).toBe(true);
+    });
+
+    it("stays behind when another Surface writes between pull and push", async () => {
+        const { store, coordinator, account, remote, server } = await bootstrapped();
+        account.lastChangedAt = SERVER_AHEAD;
+        await coordinator.sync({ reason: "bootstrap" });
+        await store.update(OWNER, (record) => ({
+            ...record,
+            state: { ...record.state, tasks: { t1: T("t1", { name: "Pushed" }) } },
+            taskUpdatedAt: { t1: T1 },
+        }));
+        remote.pull.mockImplementationOnce(async () => {
+            const pulled = clone(server);
+            account.lastChangedAt = canonicalTimestamp("2026-01-10T00:28:00.000Z");
+            server.tasks.t2 = { value: T("t2"), updatedAt: account.lastChangedAt };
+            return pulled;
+        });
+        remote.push.mockImplementationOnce(async () => {
+            account.lastChangedAt = canonicalTimestamp("2026-01-10T00:29:00.000Z");
+            return ACCEPTED_ALL();
+        });
+
+        await coordinator.sync({ reason: "manual" });
+
+        expect(remote.push).toHaveBeenCalledTimes(1);
+        expect(store.read(OWNER).state.tasks.t2).toBeUndefined();
+        expect(store.read(OWNER).lastPulledAt).toBe(SERVER_AHEAD);
+        expect(isSurfaceBehind(await coordinator.fetchAccountLastChangedAt(), store.read(OWNER).lastPulledAt)).toBe(true);
+    });
+
     it("persists the fresh account Task after Take discards a staged edit and pulls manually", async () => {
         const { store, coordinator, server, account, remote } = await bootstrapped();
         await coordinator.sync({ reason: "bootstrap" });
@@ -2203,6 +2244,23 @@ describe("last pull time and superseded changes (#296)", () => {
         await coordinator.sync({ reason: "bootstrap" });
 
         expect(store.read(OWNER).initialized).toBe(true);
+        expect(store.read(OWNER).lastPulledAt).toBe(NOW_STAMP);
+    });
+
+    it("uses the Surface clock after a push when no account marker is readable", async () => {
+        const { store, coordinator, account, remote } = await bootstrapped();
+        account.lastChangedAt = canonicalTimestamp(T0);
+        await coordinator.sync({ reason: "bootstrap" });
+        await store.update(OWNER, (record) => ({
+            ...record,
+            state: { ...record.state, tasks: { t1: T("t1", { name: "Pushed" }) } },
+            taskUpdatedAt: { t1: T1 },
+        }));
+        remote.fetchAccountLastChangedAt.mockRejectedValue(new DataAccessNetworkError("offline", "offline"));
+
+        await coordinator.sync({ reason: "manual" });
+
+        expect(remote.push).toHaveBeenCalledTimes(1);
         expect(store.read(OWNER).lastPulledAt).toBe(NOW_STAMP);
     });
 
