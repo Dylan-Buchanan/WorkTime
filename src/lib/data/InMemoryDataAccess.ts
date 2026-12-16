@@ -44,6 +44,8 @@ import type {
     Task,
 } from "../../state/types";
 import type { Todo, TodoCompletion } from "../todos";
+import { findDuplicateGroups, resolveDuplicateGroup } from "../pm/duplicates";
+import { getResumeNotes, saveResumeNote } from "../resume";
 import type {
     CompleteTimerResult,
     DataAccess,
@@ -356,6 +358,29 @@ export class InMemoryDataAccess implements DataAccess {
         if (index === -1) throw new EngineError("Log not found");
         next.logs.splice(index, 1);
         return this.result({ state: next, value: undefined });
+    }
+
+    private duplicateState() {
+        return {
+            tasks: this.store.state.tasks, pmTasks: this.store.pmState?.tasks ?? {},
+            projects: this.store.pmState?.projects ?? {}, logs: this.store.state.logs,
+            todos: Object.fromEntries(this.store.todos.map(todo => [todo.id, todo])),
+            resumeNotes: getResumeNotes().notes,
+        };
+    }
+
+    async loadDuplicateGroups() {
+        return findDuplicateGroups(this.duplicateState());
+    }
+
+    async resolveTaskDuplicate(groupKey: string, keeperId: string): Promise<void> {
+        const state = this.duplicateState();
+        const next = resolveDuplicateGroup(state, groupKey, keeperId);
+        await this.savePMState({ ...this.store.pmState!, tasks: next.pmTasks });
+        const note = next.resumeNotes[keeperId];
+        if (!state.resumeNotes[keeperId] && note && !saveResumeNote(keeperId, note).ok) {
+            throw new Error("The other Tasks were archived, but the Resume note could not be copied.");
+        }
     }
 
     async savePMState(state: SyncedPMState): Promise<void> {

@@ -482,6 +482,55 @@ describe("StagedDataAccess", () => {
         expect(after.state).toEqual(before.state);
     });
 
+    it("reviews without writing and stages only the latest keeper and Archived Task in one local update", async () => {
+        const store = new LocalStagingStore(window.localStorage);
+        const data = new StagedDataAccess(OWNER_A, store, makeSyncExecutor().executor, {
+            now: () => new Date("2026-01-01T00:00:00Z"),
+        });
+        const stamp = "2026-02-01T00:00:00.000000Z";
+        const task = {
+            id: "a", title: "Plan", projectId: null, status: "Next" as const, priority: "Medium" as const,
+            timeSpentMinutes: 25, workedPomos: 1, tags: [], links: [], checklist: [], relatedTo: [],
+            sortOrder: 0, isArchived: false, createdAt: stamp, updatedAt: stamp,
+        };
+        const pm = { ...emptyPMRecords(), pmMeta: { initializedAt: stamp }, pmMetaUpdatedAt: stamp,
+            pmTasks: { a: task, b: { ...task, id: "b" }, c: { ...task, id: "c", title: "Other", appTaskId: "t1" } },
+            pmTaskUpdatedAt: { a: stamp, b: stamp, c: stamp } };
+        await store.update(OWNER_A, current => ({
+            ...current, ...pm, initialized: true, lastSynced: makeBaseline(null, pm),
+            state: { ...current.state, tasks: { t1: TASK_T1 }, active_task: "t1" }, taskUpdatedAt: { t1: stamp },
+            todos: { t: TD("t", { currentTaskId: "t1" }) }, todoUpdatedAt: { t: stamp },
+        }));
+        const update = vi.spyOn(store, "update");
+        const listener = vi.fn();
+        data.subscribe(listener);
+        const [group] = await data.loadDuplicateGroups();
+        expect(update).not.toHaveBeenCalled();
+        expect(listener).not.toHaveBeenCalled();
+        await store.update(OWNER_A, current => ({ ...current,
+            pmTasks: { ...current.pmTasks, b: { ...current.pmTasks.b, workedPomos: 3, timeSpentMinutes: 75 } },
+        }));
+        const before = store.read(OWNER_A);
+        update.mockClear();
+        listener.mockClear();
+        await data.resolveTaskDuplicate(group.key, "a");
+        expect(update).toHaveBeenCalledTimes(1);
+        expect(listener).toHaveBeenCalledTimes(1);
+        expect(listener).toHaveBeenCalledWith(expect.objectContaining({ origin: "local" }));
+        const after = store.read(OWNER_A);
+        expect(after.pmTasks.a).toMatchObject({ workedPomos: 4, timeSpentMinutes: 100 });
+        expect(after.pmTasks.b.isArchived).toBe(true);
+        expect(after.pmTasks.c).toEqual(before.pmTasks.c);
+        expect(after.pmTaskUpdatedAt).toEqual({ a: strictlyAfter(stamp), b: strictlyAfter(stamp), c: stamp });
+        expect(after).toMatchObject({
+            pmTaskTombstones: {}, pmMetaUpdatedAt: stamp, state: before.state, taskUpdatedAt: before.taskUpdatedAt,
+            todos: before.todos, todoUpdatedAt: before.todoUpdatedAt, lastSynced: before.lastSynced,
+        });
+        expect(await data.loadDuplicateGroups()).toEqual([]);
+        await expect(data.resolveTaskDuplicate(group.key, "b")).rejects.toThrow();
+        expect(store.read(OWNER_A)).toEqual(after);
+    });
+
     it("reads a board containing only stored deletions without staging a write", async () => {
         const store = new LocalStagingStore(window.localStorage);
         const data = new StagedDataAccess(OWNER_A, store, makeSyncExecutor().executor);
