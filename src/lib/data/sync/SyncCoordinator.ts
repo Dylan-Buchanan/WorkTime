@@ -400,8 +400,10 @@ export class SyncCoordinator implements SyncExecutor {
         const latest = this.store.read(this.ownerId);
         const plan = buildPushPlan(latest, this.now());
         let pushFailed: UnsyncedRecord[] = [];
+        let markerBeforePush: string | null = null;
         let markerAfterPush: string | null = null;
         if (isPlanNonEmpty(plan)) {
+            markerBeforePush = await this.readAccountMarker();
             const outcome = await this.remote.push(this.ownerId, plan);
             const accepted = withoutRejected(plan, outcome);
             pushFailed = outcome.failed.map(({ entity, id, reason }) => ({ entity, id, reason }));
@@ -415,20 +417,17 @@ export class SyncCoordinator implements SyncExecutor {
                     .map(([key]) => key));
                 return commitAcknowledgedPush(current, accepted, pushedSnapshotFromPlan(current, accepted), journaledNow);
             }, { origin: "sync" });
-            // The push itself moved the marker; this Surface wrote it, so it
-            // must not read as Behind afterwards.
-            markerAfterPush = await this.readAccountMarker();
+            // A change between pull and push may be missing from this Surface.
+            // Only credit the push when the account marker was unchanged.
+            if (markerBeforePush === markerBeforePull) {
+                markerAfterPush = await this.readAccountMarker();
+            }
         }
 
-        // 5. Record the end of this successful sync as the Surface's last pull
-        //    time: after the push, so the last writer is never Behind. A failed
-        //    sync throws before reaching here and leaves it unchanged.
-        const pulledAt = [markerBeforePull, markerAfterPush]
-            .reduce<string>((latest, candidate) =>
-                candidate !== null && compareTimestamps(candidate, latest) > 0 ? candidate : latest, nowTimestamp(this.now()));
+        // 5. A readable account marker supersedes even a later Surface clock.
+        const pulledAt = markerAfterPush ?? markerBeforePull ?? (markerBeforePush === null ? nowTimestamp(this.now()) : null);
         await this.store.update(this.ownerId, (current) => {
-            if (current.lastSynced === null) return current;
-            if (current.lastPulledAt !== null && compareTimestamps(current.lastPulledAt, pulledAt) >= 0) return current;
+            if (current.lastSynced === null || pulledAt === null || current.lastPulledAt === pulledAt) return current;
             return { ...current, lastPulledAt: pulledAt };
         }, { origin: "sync" });
 
@@ -450,9 +449,8 @@ export class SyncCoordinator implements SyncExecutor {
     }
 
     /**
-     * Best-effort marker read inside a sync. The marker only keeps this
-     * Surface's last pull time in the account's clock; a failed read never
-     * fails the sync, which then falls back to this device's clock.
+     * A failed marker read never fails the sync. Use the Surface clock only
+     * when no account marker is readable.
      */
     private async readAccountMarker(): Promise<string | null> {
         try {
