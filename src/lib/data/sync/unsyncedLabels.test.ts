@@ -271,7 +271,7 @@ describe("describeUnsynced labels", () => {
         expect(item.reason).not.toBe("unreadable_server_edit_time");
     });
 
-    it("names a full wipe and an unconfirmed finished Work period for the dialog", () => {
+    it("names a full wipe and an unconfirmed finished Work period for the Pending items list", () => {
         const record = baseRecord({
             state: {
                 ...defaultAppState(),
