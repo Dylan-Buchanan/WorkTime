@@ -542,19 +542,19 @@ test("a behind Surface takes the account source of truth, shows the Task placeme
         await syncData(a);
         await syncData(b);
 
-        // A stages an older local title while it has not pulled for days.
+        // A stages an older local description while it has not pulled for days.
         await stagePmTask(
             a,
-            { title: "Old title on A" },
+            { description: "Old description on A" },
             new Date(Date.now() - 60 * 60 * 1000).toISOString(),
             new Date(Date.now() - 5 * 24 * 60 * 60 * 1000 - 60_000).toISOString(),
         );
         // B makes a newer account change, so A's old edit is superseded.
-        await stagePmTask(b, { title: "New title on B" }, new Date().toISOString());
+        await stagePmTask(b, { description: "New description on B" }, new Date().toISOString());
         await syncData(b);
-        await expect.poll(async () => (await backendPMState(app))?.tasks[pmTaskId]?.title).toBe("New title on B");
+        await expect.poll(async () => (await backendPMState(app))?.tasks[pmTaskId]?.description).toBe("New description on B");
 
-        // A opens behind, pulls B's newer title, and sees the superseded notice.
+        // A opens behind, pulls B's newer description, and sees the superseded notice.
         await a.reload();
         await expect(a.getByTestId("superseded-notice-text")).toHaveText(
             "1 of your changes were replaced by newer account changes",
@@ -574,6 +574,9 @@ test("a behind Surface takes the account source of truth, shows the Task placeme
         await expect.poll(async () => a.evaluate(({ key, pmTaskId }) => {
             return JSON.parse(localStorage.getItem(key)!).pmTasks[pmTaskId]?.projectId;
         }, { key, pmTaskId })).toBe(projectB);
+        expect(await a.evaluate(({ key, pmTaskId }) => {
+            return JSON.parse(localStorage.getItem(key)!).pmTasks[pmTaskId]?.description;
+        }, { key, pmTaskId })).toBe("New description on B");
         await expect(a.getByTestId("pending-badge")).toHaveCount(0);
         await expect(a.getByTestId("project-list").getByRole("button", { name: /Placement Beta/ }))
             .toContainText("0/1");
@@ -584,13 +587,13 @@ test("a behind Surface takes the account source of truth, shows the Task placeme
         // Second run: A stages an older edit, B wins, then Review keeps A's Task.
         await stagePmTask(
             a,
-            { title: "Kept title on A" },
+            { description: "Kept description on A" },
             new Date(Date.now() - 60 * 60 * 1000).toISOString(),
             new Date(Date.now() - 5 * 24 * 60 * 60 * 1000 - 60_000).toISOString(),
         );
-        await stagePmTask(b, { title: "Newer title on B" }, new Date().toISOString());
+        await stagePmTask(b, { description: "Newer description on B" }, new Date().toISOString());
         await syncData(b);
-        await expect.poll(async () => (await backendPMState(app))?.tasks[pmTaskId]?.title).toBe("Newer title on B");
+        await expect.poll(async () => (await backendPMState(app))?.tasks[pmTaskId]?.description).toBe("Newer description on B");
 
         await a.reload();
         await expect(a.getByTestId("superseded-notice-text")).toHaveText(
@@ -600,22 +603,22 @@ test("a behind Surface takes the account source of truth, shows the Task placeme
         await a.getByTestId("superseded-notice").getByRole("button", { name: "Review" }).click();
         const review = a.getByRole("dialog", { name: "Superseded changes" });
         await expect(review).toBeVisible();
-        await expect(review).toContainText("Kept title on A");
-        await expect(review).toContainText("Newer title on B");
+        await expect(review).toContainText("Kept description on A");
+        await expect(review).toContainText("Newer description on B");
         await review.getByRole("button", { name: "Keep mine" }).click();
         await expect(a.getByTestId("superseded-notice")).toHaveCount(0);
         await expect(a.getByTestId("pending-badge")).toHaveText("1");
 
         await syncData(a);
-        await expect.poll(async () => (await backendPMState(app))?.tasks[pmTaskId]?.title, { timeout: 20_000 })
-            .toBe("Kept title on A");
+        await expect.poll(async () => (await backendPMState(app))?.tasks[pmTaskId]?.description, { timeout: 20_000 })
+            .toBe("Kept description on A");
         expect((await backendPMState(app))?.tasks[pmTaskId]?.projectId).toBe(projectB);
         await expect(a.getByTestId("pending-badge")).toHaveCount(0);
 
         await syncData(b);
         await expect.poll(async () => b.evaluate(({ key, pmTaskId }) => {
-            return JSON.parse(localStorage.getItem(key)!).pmTasks[pmTaskId]?.title;
-        }, { key, pmTaskId })).toBe("Kept title on A");
+            return JSON.parse(localStorage.getItem(key)!).pmTasks[pmTaskId]?.description;
+        }, { key, pmTaskId })).toBe("Kept description on A");
         await expect(b.getByTestId("pending-badge")).toHaveCount(0);
     } finally {
         await second?.cleanup();
