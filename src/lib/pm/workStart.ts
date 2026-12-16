@@ -11,7 +11,12 @@ export function findPMTaskByAppTaskId(tasks: Readonly<Record<string, PMTask>>, a
     const compareText = (a: string, b: string) => a < b ? -1 : a > b ? 1 : 0;
     return Object.values(tasks)
         .filter((task) => task.appTaskId === appTaskId)
-        .sort((a, b) => a.sortOrder - b.sortOrder || compareText(a.createdAt, b.createdAt) || compareText(a.id, b.id))[0] ?? null;
+        .sort((a, b) =>
+            Number(a.isArchived) - Number(b.isArchived) ||
+            a.sortOrder - b.sortOrder ||
+            compareText(a.createdAt, b.createdAt) ||
+            compareText(a.id, b.id)
+        )[0] ?? null;
 }
 
 /** Project Manager Tasks whose appTaskId points at no existing timer Task. */

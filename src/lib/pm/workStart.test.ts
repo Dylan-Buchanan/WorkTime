@@ -49,6 +49,18 @@ describe("findPMTaskByAppTaskId", () => {
         expect(findPMTaskByAppTaskId({ other: task({ appTaskId: "other" }) }, "backend")).toBeNull();
     });
 
+    it.each([[1, 0], [0, 1]])("prefers the active Task (sortOrder %i) over its Archived duplicate (sortOrder %i)", (activeOrder, archivedOrder) => {
+        const active = task({ id: "active", appTaskId: "backend", sortOrder: activeOrder });
+        const archived = task({ id: "archived", appTaskId: "backend", sortOrder: archivedOrder, isArchived: true });
+        expect(findPMTaskByAppTaskId({ archived, active }, "backend")).toBe(active);
+        expect(findPMTaskByAppTaskId({ active, archived }, "backend")).toBe(active);
+    });
+
+    it("returns an Archived Task when it alone holds the link", () => {
+        const archived = task({ id: "archived", appTaskId: "backend", isArchived: true });
+        expect(findPMTaskByAppTaskId({ archived }, "backend")).toBe(archived);
+    });
+
     it("selects duplicates by sortOrder, then createdAt, then id regardless of insertion order", () => {
         const candidates = [
             task({ id: "low-order", appTaskId: "backend", sortOrder: 1, createdAt: now }),
