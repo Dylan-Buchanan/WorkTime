@@ -195,7 +195,7 @@ export const AppStateProvider: React.FC<{ children: React.ReactNode }> = ({ chil
             : undefined;
         const result = { ...fetched, reconciledTimer: reconciled ? { ...reconciled, windowId } : null };
         stateRef.current = result.state;
-        setSnapshotRevision(readRevision);
+        setSnapshotRevision(r => Math.max(r, readRevision));
         setState((current) => {
             if (current && JSON.stringify(current) === JSON.stringify(result.state)) return current;
             return result.state;
