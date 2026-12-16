@@ -542,6 +542,9 @@ test("a behind Surface takes the account source of truth, shows the Task placeme
         await syncData(a);
         await syncData(b);
 
+        // Uses description rather than title because the metadata bridge
+        // re-derives a linked Project Manager Task's title from the Task it is
+        // linked to (tracked separately as issue #299).
         // A stages an older local description while it has not pulled for days.
         await stagePmTask(
             a,
