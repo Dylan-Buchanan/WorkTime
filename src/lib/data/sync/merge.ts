@@ -2173,8 +2173,19 @@ function baseValueOf(snapshot: SyncSnapshot, key: string): unknown {
  * local deletion, a local value the account deleted or replaced, or, for the
  * field-merged entities, a field this Surface changed that now holds another
  * value. Fields only the account changed are not a loss.
+ *
+ * One narrow exception: a timer Task that this Surface and the account both
+ * created under the same id with no Last-synced row (two Surfaces starting the
+ * same Project Manager Task, whose timer Task id is derived from it) is one
+ * creation, not a conflict, so its differing `created_at` is not a loss.
  */
-function localLost(key: string, before: SupersededSide, after: SupersededSide | null, base: SyncSnapshot): boolean {
+function localLost(
+    key: string,
+    before: SupersededSide,
+    after: SupersededSide | null,
+    base: SyncSnapshot,
+    remote: SyncSnapshot,
+): boolean {
     if (before.kind === "deleted") return after?.kind === "value";
     if (after === null || after.kind === "deleted") return true;
     const fieldMerged = FIELD_MERGED[splitJournalKey(key).entity];
@@ -2186,7 +2197,10 @@ function localLost(key: string, before: SupersededSide, after: SupersededSide | 
     const baseline = baseValue === undefined
         ? undefined
         : canonicalizeTimestampFields(baseValue as object, timestamps) as Record<string, unknown>;
+    const sameIdCreation = fieldMerged.entity === "task" && baseline === undefined
+        && accountSide(remote, key).kind === "value";
     return fieldMerged.fields.some((field) => {
+        if (sameIdCreation && field === "created_at") return false;
         const changedLocally = baseline === undefined || !deepValuesEqual(local[field], baseline[field]);
         return changedLocally && !deepValuesEqual(merged[field], local[field]);
     });
@@ -2212,7 +2226,7 @@ function journalSuperseded(
         const key = journalKeyOf(pendingKey);
         if (key === null) continue;
         const local = localSide(before, key);
-        if (local === null || !localLost(key, local, localSide(after, key), base)) continue;
+        if (local === null || !localLost(key, local, localSide(after, key), base, remote)) continue;
         const { entity, id } = splitJournalKey(key);
         next ??= { ...journal };
         next[key] = { key, entity, id, localValue: local, accountValue: accountSide(remote, key), supersededAt };

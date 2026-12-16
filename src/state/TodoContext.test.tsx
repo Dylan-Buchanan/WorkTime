@@ -639,6 +639,29 @@ describe("TodoContext start link resolution", () => {
             vi.useRealTimers();
         }
     });
+
+    it("coalesces two concurrent starts of the same To-do into one timer Task", async () => {
+        vi.useFakeTimers({ toFake: ["Date"] });
+        vi.setSystemTime(new Date("2026-08-12T09:00:00.000Z"));
+        try {
+            let next = 0;
+            const data = new InMemoryDataAccess(makeAppState(), { createTaskId: () => `created-${++next}` });
+            await seedCollections(data, { todos: [todo("td1", "Concurrent job")] });
+            const context = await agendaContext(data);
+            const create = vi.spyOn(data, "createTask");
+            await act(async () => {
+                const first = context.todos().startPomodoro("td1");
+                const second = context.todos().startPomodoro("td1");
+                await Promise.all([first, second]);
+            });
+            expect(create).toHaveBeenCalledOnce();
+            expect((await data.loadTodos()).todos[0].currentTaskId).toBe("created-1");
+            expect(Object.keys(data.store.state.tasks)).toEqual(["created-1"]);
+            expect(data.store.state.timer?.task_id).toBe("created-1");
+        } finally {
+            vi.useRealTimers();
+        }
+    });
 });
 
 describe("to-do start occupation", () => {

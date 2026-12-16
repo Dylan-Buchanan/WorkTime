@@ -403,3 +403,55 @@ test("a Behind Surface locks editing while it pulls, unlocks, and counts its sup
         await app.cleanup();
     }
 });
+
+test("starting the same Project Manager Task on two Surfaces leaves one timer Task and one Project Manager Task", async ({ browser }) => {
+    test.setTimeout(120_000);
+    const seed = baseState({ settings: { ...defaultSettings } });
+    const pm = {
+        projects: {
+            p1: {
+                id: "p1", name: "Shared project", color: "#6366F1", isArchived: false,
+                sortOrder: 0, createdAt: CREATED_AT, updatedAt: CREATED_AT,
+            },
+        },
+        tasks: {
+            "pm-task-294": {
+                id: "pm-task-294", title: "Started on both", projectId: "p1",
+                status: "Next", priority: "Medium", estimatePomos: 2,
+                timeSpentMinutes: 0, workedPomos: 0, tags: [], links: [], checklist: [], relatedTo: [],
+                sortOrder: 0, isArchived: false, createdAt: CREATED_AT, updatedAt: CREATED_AT,
+            },
+        },
+        meta: { initializedAt: CREATED_AT },
+    };
+    const app = await openApp(browser, seed, pm);
+    let second: Awaited<ReturnType<typeof openSecondSurface>> | null = null;
+    try {
+        second = await openSecondSurface(browser, app);
+        const a = app.page;
+        const b = second.page;
+        await Promise.all([a.goto("/projects"), b.goto("/projects")]);
+
+        // Open the same unlinked Project Manager Task on both Surfaces and
+        // start it on both before either syncs.
+        for (const page of [a, b]) {
+            await page.getByText("Started on both", { exact: true }).first().click();
+            await page.getByRole("button", { name: "Start", exact: true }).click();
+            await expect(page.getByRole("button", { name: "End focus" })).toBeVisible();
+        }
+        await syncData(a);
+        await syncData(b);
+
+        const state = await backendState(app);
+        const timerTaskIds = Object.keys(state.tasks);
+        expect(timerTaskIds).toHaveLength(1);
+        const pmState = await backendPMState(app);
+        const pmTasks = Object.values(pmState?.tasks ?? {});
+        expect(pmTasks).toHaveLength(1);
+        expect(pmTasks[0].id).toBe("pm-task-294");
+        expect(pmTasks[0].appTaskId).toBe(timerTaskIds[0]);
+    } finally {
+        await second?.cleanup();
+        await app.cleanup();
+    }
+});

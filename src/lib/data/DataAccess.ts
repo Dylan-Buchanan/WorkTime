@@ -260,7 +260,8 @@ export class DataAccessNetworkError extends Error {
 
 export interface DataAccess {
     fetchState(): Promise<FetchStateResult>;
-    createTask(name: string, targetPomodoros: number): Promise<EngineResult<Task>>;
+    /** Creates a timer Task; `id` is a caller-supplied id (a random UUID when omitted). */
+    createTask(name: string, targetPomodoros: number, id?: string): Promise<EngineResult<Task>>;
     setActiveTask(taskId: string): Promise<EngineResult<void>>;
     startWorkTimer(): Promise<EngineResult<ActiveTimer>>;
     startBreakTimer(): Promise<EngineResult<ActiveTimer>>;

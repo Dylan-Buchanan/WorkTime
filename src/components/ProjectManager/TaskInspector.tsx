@@ -267,7 +267,7 @@ export const TaskInspector: React.FC<TaskInspectorProps> = ({
                                         pmTask: latestTask,
                                         pmTasks: state.tasks,
                                         tasks: app.state?.tasks ?? {},
-                                        createTimerTask: (title, target) => app.createTask(title, target),
+                                        createTimerTask: (title, target, id) => app.createTask(title, target, id),
                                         writeLink: (id) => updateTask(latestTask.id, { appTaskId: id }),
                                     });
                                     await app.startTaskWork(appTaskId);

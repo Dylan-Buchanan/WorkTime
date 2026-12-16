@@ -3256,6 +3256,55 @@ describe("superseded changes journal (R-6)", () => {
         expect(record.supersededChanges).toEqual({});
     });
 
+    it("does not journal a timer Task both sides created under the same id with no Last-synced row", () => {
+        // Two Surfaces started the same Project Manager Task before syncing, so
+        // both created its derived timer Task id; only created_at differs.
+        const local = recordFromBaseline(base, {
+            state: {
+                ...recordFromBaseline(base).state,
+                tasks: { t1: T("t1"), shared: T("shared", { name: "Shared", created_at: "2026-01-02T09:00:00.000Z" }) },
+            },
+            taskUpdatedAt: { shared: T2 },
+        });
+        const remote = snapshot({
+            ...base,
+            tasks: {
+                ...base.tasks,
+                shared: { value: T("shared", { name: "Shared", created_at: "2026-01-02T08:00:00.000Z" }), updatedAt: T3 },
+            },
+        });
+
+        const { record } = mergePulledSnapshot(local, remote, NOW);
+
+        expect(Object.keys(record.state.tasks).sort()).toEqual(["shared", "t1"]);
+        expect(record.state.tasks.shared.name).toBe("Shared");
+        expect(record.supersededChanges).toEqual({});
+    });
+
+    it("still journals a same-id timer Task creation whose other fields lost", () => {
+        const local = recordFromBaseline(base, {
+            state: {
+                ...recordFromBaseline(base).state,
+                tasks: { t1: T("t1"), shared: T("shared", { name: "Local", created_at: "2026-01-02T09:00:00.000Z" }) },
+            },
+            taskUpdatedAt: { shared: T2 },
+        });
+        const remote = snapshot({
+            ...base,
+            tasks: {
+                ...base.tasks,
+                shared: { value: T("shared", { name: "Account", created_at: "2026-01-02T08:00:00.000Z" }), updatedAt: T3 },
+            },
+        });
+
+        const { record } = mergePulledSnapshot(local, remote, NOW);
+
+        expect(record.state.tasks.shared.name).toBe("Account");
+        expect(record.supersededChanges["task:shared"]).toMatchObject({
+            localValue: { kind: "value", value: T("shared", { name: "Local", created_at: "2026-01-02T09:00:00.000Z" }) },
+        });
+    });
+
     it("journals a local deletion the account revived and a local edit the account deleted", () => {
         const local = recordFromBaseline(base, {
             pmTasks: {}, pmTaskUpdatedAt: {}, pmTaskTombstones: { a: { id: "a", deletedAt: C2 } },

@@ -50,27 +50,21 @@ test("starting one Project Manager Task on two Surfaces leaves one timer Task", 
         await syncData(pageA);
         await syncData(pageB);
 
-        // Surface A starts the unlinked Project Manager Task, creating its one timer Task.
-        await pageA.getByText("Shared start task", { exact: true }).first().click();
-        await pageA.getByRole("button", { name: "Start", exact: true }).click();
-        await expect(pageA.getByRole("button", { name: "End focus" })).toBeVisible();
+        // Both Surfaces start the same unlinked Project Manager Task before
+        // either syncs, so neither can see the other's timer Task.
+        for (const page of [pageA, pageB]) {
+            await page.getByText("Shared start task", { exact: true }).first().click();
+            await page.getByRole("button", { name: "Start", exact: true }).click();
+            await expect(page.getByRole("button", { name: "End focus" })).toBeVisible();
+        }
         await syncData(pageA);
-        const afterA = await backendState(app);
-        const timerTaskIds = Object.keys(afterA.tasks);
-        expect(timerTaskIds).toHaveLength(1);
-        const timerTaskId = timerTaskIds[0];
-
-        // Surface B pulls the link before starting the same Project Manager Task.
-        await syncData(pageB);
-        await pageB.reload();
-        await pageB.getByText("Shared start task", { exact: true }).first().click();
-        await pageB.getByRole("button", { name: "Start", exact: true }).click();
-        await expect(pageB.getByRole("button", { name: "End focus" })).toBeVisible();
         await syncData(pageB);
         await syncData(pageA);
 
         const state = await backendState(app);
-        expect(Object.keys(state.tasks)).toEqual([timerTaskId]);
+        const timerTaskIds = Object.keys(state.tasks);
+        expect(timerTaskIds).toHaveLength(1);
+        const timerTaskId = timerTaskIds[0];
         const pmState = await backendPMState(app);
         const pmTasks = Object.values(pmState?.tasks ?? {});
         expect(pmTasks).toHaveLength(1);
