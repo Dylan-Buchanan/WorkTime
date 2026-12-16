@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import {
     ensureLinkedTimerTask,
     isTimerTaskLinkPending,
+    matchesTaskLink,
     resolveTaskLink,
     resolveTodoTaskLink,
     timerTaskIdForPMTask,
@@ -113,12 +114,67 @@ describe("resolveTaskLink", () => {
         expect(resolveTaskLink({ pmTask: pmTasks.a, tasks, pmTasks })).toEqual({ kind: "none" });
     });
 
+    it("does not count an Archived Project Manager Task as another claimant", () => {
+        const t1 = timerTask({ id: "t1" });
+        const t2 = timerTask({ id: "t2", created_at: "2026-01-01T11:00:00.000Z" });
+        const pmTasks = {
+            u1: pmTask({ id: "u1", projectId: "p1" }),
+            u2: pmTask({ id: "u2", projectId: "p1", isArchived: true }),
+        };
+        expect(resolveTaskLink({ pmTask: pmTasks.u1, tasks: { t1 }, pmTasks })).toEqual({ kind: "unique", appTaskId: "t1" });
+        expect(resolveTaskLink({ pmTask: pmTasks.u1, tasks: { t1, t2 }, pmTasks })).toEqual({ kind: "ambiguous", candidates: ["t1", "t2"] });
+    });
+
+    it("never resolves an unlinked Archived Project Manager Task to a candidate", () => {
+        const tasks = { t1: timerTask({ id: "t1" }) };
+        const archived = pmTask({ id: "u2", isArchived: true });
+        expect(resolveTaskLink({ pmTask: archived, tasks, pmTasks: { u2: archived } })).toEqual({ kind: "none" });
+    });
+
+    it("ignores an Archived Project Manager Task's link when another Task claims the timer Task", () => {
+        const tasks = { t1: timerTask({ id: "t1" }) };
+        const pmTasks = {
+            a: pmTask({ id: "a" }),
+            retired: pmTask({ id: "retired", appTaskId: "t1", isArchived: true }),
+        };
+        expect(resolveTaskLink({ pmTask: pmTasks.a, tasks, pmTasks })).toEqual({ kind: "unique", appTaskId: "t1" });
+    });
+
+    it("keeps an active Project Manager Task linked to an Archived timer Task", () => {
+        const tasks = { t1: timerTask({ id: "t1", archived: true }) };
+        const linked = pmTask({ appTaskId: "t1" });
+        expect(resolveTaskLink({ pmTask: linked, tasks, pmTasks: { [linked.id]: linked } })).toEqual({ kind: "linked", appTaskId: "t1" });
+    });
+
     it("returns none when no candidate matches and never mutates input", () => {
         const tasks = { other: timerTask({ id: "other", name: "Other", projectId: "p1" }) };
         const input = { pmTask: Object.freeze(pmTask()), tasks: Object.freeze(tasks) };
         const before = structuredClone(input);
         expect(resolveTaskLink(input)).toEqual({ kind: "none" });
         expect(input).toEqual(before);
+    });
+});
+
+describe("matchesTaskLink", () => {
+    it("matches the normalised title and UTC creation day regardless of links", () => {
+        const task = timerTask({ id: "t1", name: "  write THE   report " });
+        expect(matchesTaskLink(pmTask(), task)).toBe(true);
+        expect(matchesTaskLink(pmTask({ appTaskId: "t9" }), task)).toBe(true);
+        expect(matchesTaskLink(pmTask({ projectId: null }), task)).toBe(true);
+    });
+
+    it("rejects a different title, a different UTC day or an Archived Project Manager Task", () => {
+        const task = timerTask({ id: "t1" });
+        expect(matchesTaskLink(pmTask({ title: "Other" }), task)).toBe(false);
+        expect(matchesTaskLink(pmTask({ createdAt: "2026-01-02T00:00:00.000Z" }), task)).toBe(false);
+        expect(matchesTaskLink(pmTask({ isArchived: true }), task)).toBe(false);
+        expect(matchesTaskLink(pmTask({ createdAt: "not a date" }), task)).toBe(false);
+    });
+
+    it("requires the same Project only when the timer Task carries a Project hint", () => {
+        expect(matchesTaskLink(pmTask({ projectId: "p1" }), timerTask({ id: "t1", projectId: "p1" }))).toBe(true);
+        expect(matchesTaskLink(pmTask({ projectId: "p2" }), timerTask({ id: "t1", projectId: "p1" }))).toBe(false);
+        expect(matchesTaskLink(pmTask({ projectId: null }), timerTask({ id: "t1", projectId: null }))).toBe(true);
     });
 });
 

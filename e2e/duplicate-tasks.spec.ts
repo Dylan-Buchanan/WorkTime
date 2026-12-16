@@ -65,3 +65,51 @@ test("keeping a Task archives its duplicate on both Surfaces and preserves their
         await app.cleanup();
     }
 });
+
+test("keeping one of two legacy unlinked Tasks mints no new Task for same-named timer Tasks", async ({ browser }) => {
+    test.setTimeout(120_000);
+    const [t1, t2] = [randomUUID(), randomUUID()];
+    const keeper = randomUUID();
+    const retired = randomUUID();
+    const projectId = randomUUID();
+    const createdAt = "2026-01-01T08:00:00Z";
+    const task = {
+        projectId, status: "Next", priority: "Medium", workedPomos: 0, timeSpentMinutes: 0, tags: [], links: [],
+        checklist: [], relatedTo: [], waiting: null, isArchived: false, createdAt, updatedAt: createdAt,
+    };
+    const app = await openApp(browser, {
+        tasks: {
+            [t1]: taskFixture(t1, "Legacy work", { created_at: "2026-01-01T09:00:00Z" }),
+            [t2]: taskFixture(t2, "Legacy work", { created_at: "2026-01-01T11:00:00Z" }),
+        },
+    }, {
+        projects: { [projectId]: { id: projectId, name: "Launch", color: "#6366F1",
+            sortOrder: 0, isArchived: false, createdAt, updatedAt: createdAt } },
+        tasks: {
+            [keeper]: { ...task, id: keeper, title: "Legacy work", sortOrder: 0 },
+            [retired]: { ...task, id: retired, title: "legacy  work", sortOrder: 1 },
+        },
+        meta: { initializedAt: createdAt },
+    });
+    try {
+        const page = app.page;
+        await page.goto("/projects");
+        await page.getByRole("button", { name: "Possible duplicates (1)" }).click();
+        const dialog = page.getByRole("dialog", { name: "Possible duplicates" });
+        await dialog.getByRole("radio", { name: /Legacy work/ }).check();
+        await dialog.getByRole("button", { name: "Keep", exact: true }).click();
+        await expect(dialog).toHaveCount(0);
+        await syncData(page);
+        await expect(page.getByRole("button", { name: /Possible duplicates/ })).toHaveCount(0);
+        const board = await backendPMState(app);
+        expect(Object.keys(board?.tasks ?? {}).sort()).toEqual([keeper, retired].sort());
+        expect(board?.tasks[keeper]).toMatchObject({ isArchived: false });
+        expect(board?.tasks[retired]).toMatchObject({ isArchived: true });
+        const state = await backendState(app);
+        expect(Object.keys(state.tasks).sort()).toEqual([t1, t2].sort());
+        expect(state.tasks[t1]).toMatchObject({ archived: false });
+        expect(state.tasks[t2]).toMatchObject({ archived: false });
+    } finally {
+        await app.cleanup();
+    }
+});

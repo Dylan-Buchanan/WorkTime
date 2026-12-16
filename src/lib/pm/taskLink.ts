@@ -14,6 +14,8 @@ export interface TaskLinkPMTask {
     projectId: string | null;
     createdAt: string;
     appTaskId?: string | null;
+    /** An Archived Project Manager Task is never a link claimant or candidate. */
+    isArchived?: boolean;
 }
 
 export type TaskLinkMatch =
@@ -46,13 +48,31 @@ function findTimerTask(
 }
 
 /**
- * Whether a timer Task can be the counterpart of `pmTask` by Project. A timer
- * Task already linked to a different Project Manager Task never matches. A
- * timer Task with a Project hint matches only that Project. An unknown Project
- * is not a wildcard: the timer Task matches only when `pmTask` is the one
- * unlinked Project Manager Task (in any Project, or Project-less) with the same
- * normalised title and UTC creation day that claims it; two or more claimants
- * leave it unlinked.
+ * Narrow match rule between a Project Manager Task and a timer Task: same
+ * normalised title, same UTC creation day, and the same Project when the timer
+ * Task carries a Project hint. An Archived Project Manager Task never matches.
+ * It ignores links and other claimants, and never mutates its input.
+ */
+export function matchesTaskLink(pmTask: TaskLinkPMTask, task: TaskLinkTimerTask): boolean {
+    if (pmTask.isArchived) return false;
+    const day = utcDay(task.created_at);
+    if (!day || utcDay(pmTask.createdAt) !== day) return false;
+    if (normalizeTitle(pmTask.title) !== normalizeTitle(task.name)) return false;
+    if (Object.prototype.hasOwnProperty.call(task, "projectId")) {
+        return (task.projectId ?? null) === (pmTask.projectId ?? null);
+    }
+    return true;
+}
+
+/**
+ * Whether a timer Task can be the counterpart of `pmTask` by Project. Archived
+ * Project Manager Tasks are ignored throughout. A timer Task already linked to
+ * a different active Project Manager Task never matches. A timer Task with a
+ * Project hint matches only that Project. An unknown Project is not a
+ * wildcard: the timer Task matches only when `pmTask` is the one active,
+ * unlinked Project Manager Task (in any Project, or Project-less) with the
+ * same normalised title and UTC creation day that claims it; two or more
+ * claimants leave it unlinked.
  */
 function sameProject(
     task: TaskLinkTimerTask,
@@ -60,17 +80,14 @@ function sameProject(
     tasks: Readonly<Record<string, TaskLinkTimerTask>>,
     pmTasks?: Readonly<Record<string, TaskLinkPMTask>>,
 ): boolean {
-    const others = Object.values(pmTasks ?? {}).filter((other) => other.id !== pmTask.id);
+    const others = Object.values(pmTasks ?? {}).filter((other) => other.id !== pmTask.id && !other.isArchived);
     if (others.some((other) => other.appTaskId === task.id)) return false;
     if (Object.prototype.hasOwnProperty.call(task, "projectId")) {
         return (task.projectId ?? null) === (pmTask.projectId ?? null);
     }
-    const title = normalizeTitle(task.name);
-    const day = utcDay(task.created_at);
     const otherClaimant = others.some((other) =>
         !(other.appTaskId && findTimerTask(tasks, other.appTaskId))
-        && normalizeTitle(other.title) === title
-        && utcDay(other.createdAt) === day);
+        && matchesTaskLink(other, task));
     return !otherClaimant;
 }
 
@@ -78,9 +95,10 @@ function sameProject(
  * Pure resolver for the link between a Project Manager Task and its timer Task.
  * It checks an existing appTaskId first (including an Archived timer Task),
  * then matches the same Project, the normalised title, and the UTC creation
- * day. A timer Task with no known Project matches only when this is the one
+ * day. An Archived Project Manager Task is never a candidate or a claimant. A
+ * timer Task with no known Project matches only when this is the one active,
  * unlinked Project Manager Task claiming it, and a timer Task linked to
- * another Project Manager Task never matches. It never mutates its input.
+ * another active Project Manager Task never matches. It never mutates input.
  */
 export function resolveTaskLink(input: {
     pmTask: TaskLinkPMTask;
@@ -94,14 +112,9 @@ export function resolveTaskLink(input: {
         if (linkedTask) return { kind: "linked", appTaskId: linkedTask.id };
     }
 
-    const pmDay = utcDay(pmTask.createdAt);
-    const pmTitle = normalizeTitle(pmTask.title);
-    if (!pmDay) return { kind: "none" };
-
     const candidates = Object.values(tasks)
         .filter((task) => !task.archived)
-        .filter((task) => normalizeTitle(task.name) === pmTitle)
-        .filter((task) => utcDay(task.created_at) === pmDay)
+        .filter((task) => matchesTaskLink(pmTask, task))
         .filter((task) => sameProject(task, pmTask, tasks, pmTasks))
         .map((task) => task.id)
         .sort();

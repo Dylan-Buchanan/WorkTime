@@ -9,7 +9,7 @@ import type { AgentProjectSnapshot, AgentSnapshotConflict } from "../lib/agent/s
 import { normalizeProjectSchedule } from "../lib/projectSchedule";
 import { normalizeTaskDueDate } from "../lib/taskDueDate";
 import { applyWorkStart, findPMTaskByAppTaskId } from "../lib/pm/workStart";
-import { resolveTaskLink, type TaskLinkTimerTask } from "../lib/pm/taskLink";
+import { matchesTaskLink, resolveTaskLink, type TaskLinkTimerTask } from "../lib/pm/taskLink";
 import { normalizeWaiting, withWaitingInvariant } from "../lib/pm/waiting";
 import { withCompletionStamp } from "../lib/pm/completion";
 import { reorderChecklistItems, type ChecklistZone } from "../lib/pm/checklistOrder";
@@ -754,6 +754,8 @@ export const ProjectManagerProvider: React.FC<{
             const candidate: PMTask[] = [];
             let ambiguousTask: PMTask | undefined;
             for (const pmTask of Object.values(prev.tasks)) {
+                // An Archived PM Task is never linked or patched here.
+                if (pmTask.isArchived) continue;
                 if (pmTask.appTaskId && allTimerTasks[pmTask.appTaskId]) continue;
                 const match = resolveTaskLink({ pmTask, tasks: allTimerTasks, pmTasks: prev.tasks });
                 if (match.kind === "unique" && match.appTaskId === appTaskId) {
@@ -777,6 +779,15 @@ export const ProjectManagerProvider: React.FC<{
                 const task = withWaitingInvariant(withCompletionStamp(matched, merged, merged.updatedAt));
                 return { next: { ...prev, tasks: { ...prev.tasks, [matched.id]: task } }, task, changed: true };
             }
+
+            // An active PM Task, linked or not, that already matches this timer
+            // Task by title, UTC creation day and Project hint is its metadata
+            // (or a duplicate left for review): never mint another PM Task.
+            const matchingTimerTask = allTimerTasks[appTaskId];
+            const existing = Object.values(prev.tasks)
+                .filter((pmTask) => matchesTaskLink(pmTask, matchingTimerTask))
+                .sort((a, b) => a.sortOrder - b.sortOrder || a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id));
+            if (existing.length > 0) return { next: prev, task: existing[0], changed: false };
 
             const sortOrder = Object.values(prev.tasks).filter((task) => task.status === "Backlog").length;
             const created: PMTask = {
