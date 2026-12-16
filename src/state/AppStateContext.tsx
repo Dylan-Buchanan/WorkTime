@@ -1,4 +1,4 @@
-import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from "react";
+import React, { createContext, useCallback, useContext, useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { AppStateData, Settings, Task, TimerKind, ActiveTimer } from "./types";
 import { useSounds } from "../hooks/useSounds";
 import { computeRemainingMs } from "../lib/timer";
@@ -73,8 +73,10 @@ export async function notifyNow(opts: { title: string; body?: string }): Promise
 
 interface AppContextShape {
     state: AppStateData | null;
+    snapshotRevision: number;
     refresh: () => Promise<AppStateData>;
-    createTask: (name: string, target: number) => Promise<Task>;
+    /** Creates a timer Task; `id` is a caller-supplied id (a random UUID when omitted). */
+    createTask: (name: string, target: number, id?: string) => Promise<Task>;
     setActiveTask: (id: string) => Promise<void>;
     startWork: () => Promise<void>;
     startBreak: () => Promise<void>;
@@ -106,10 +108,13 @@ const AppStateContext = createContext<AppContextShape | undefined>(undefined);
 export const AppStateProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
     const data = useData();
     // SyncProvider owns the bootstrap/focus/visibility lifecycle triggers. This
-    // provider only consumes the revision so it can re-read its staged local
-    // view after any same-tab or cross-tab write.
-    const { revision } = useSync();
+    // provider reads the staged view on revision changes and joins bootstrap
+    // if Start needs the Active task before initialization.
+    const { revision, sync } = useSync();
     const [state, setState] = useState<AppStateData | null>(null);
+    const [snapshotRevision, setSnapshotRevision] = useState(-1);
+    const revisionRef = useRef(revision);
+    useLayoutEffect(() => { revisionRef.current = revision; }, [revision]);
     const [tick, setTick] = useState(0);
     const [error, setError] = useState<string | null>(null);
     const pendingFinalizeRef = useRef<PendingFinalize[]>([]);
@@ -177,9 +182,9 @@ export const AppStateProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
     // Same-tab commands already adopt their staged result, so the revision
     // effect's follow-up fetch usually returns an identical view. Skip the
-    // redundant setState (and its extra render) while still returning the fresh
-    // clone for progression/reconciliation callers.
+    // redundant state replacement but advance the revision even for equal data.
     const fetchAndSetState = useCallback(async () => {
+        const readRevision = revisionRef.current;
         const captured = stateRef.current?.timer;
         const fetched = await data.fetchState();
         const reconciled = fetched.reconciledTimer;
@@ -190,6 +195,7 @@ export const AppStateProvider: React.FC<{ children: React.ReactNode }> = ({ chil
             : undefined;
         const result = { ...fetched, reconciledTimer: reconciled ? { ...reconciled, windowId } : null };
         stateRef.current = result.state;
+        setSnapshotRevision(r => Math.max(r, readRevision));
         setState((current) => {
             if (current && JSON.stringify(current) === JSON.stringify(result.state)) return current;
             return result.state;
@@ -429,10 +435,10 @@ export const AppStateProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         }
     };
 
-    const createTask = async (name: string, target: number) => {
+    const createTask = async (name: string, target: number, id?: string) => {
         try {
             setError(null);
-            const result = await data.createTask(name, target);
+            const result = id === undefined ? await data.createTask(name, target) : await data.createTask(name, target, id);
             commandAdoptionSeqRef.current += 1;
             stateRef.current = result.state;
             setState(result.state);
@@ -489,8 +495,15 @@ export const AppStateProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         await flushPendingFinalizes();
     };
     const ensureActiveTask = async () => {
-        if (!state?.active_task) {
-            const tasks = Object.values(state?.tasks || {}).filter((task) => !task.archived);
+        const initializing = !data.isInitialized();
+        if (initializing) await sync({ reason: "bootstrap" }).catch(() => undefined);
+        // Storage can finish bootstrap before the revision refresh reaches React.
+        if (initializing || !stateRef.current?.active_task) {
+            await refresh();
+        }
+        const current = stateRef.current;
+        if (!current?.active_task) {
+            const tasks = Object.values(current?.tasks || {}).filter((task) => !task.archived);
             if (tasks.length === 1) await data.setActiveTask(tasks[0].id);
             else if (tasks.length === 0) throw new Error("Create a task first");
             else throw new Error("Select a task first");
@@ -690,7 +703,7 @@ export const AppStateProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         }
     };
 
-    return <AppStateContext.Provider value={{ state, refresh, createTask, setActiveTask, startWork, startBreak, completeTimer, stopWork, skipBreak, updateSettings, remainingMs: () => computeRemainingMs(state?.timer, Date.now()), error, finalizeTask, completeTaskKeepingWindow, requestFinalize, pendingFinalizeTaskIds, archiveTask, startTaskWork, subscribeTaskCompletions, subscribeTimerTransitions, pauseTimer, resumeTimer, isPaused: !!state?.timer?.paused, tick, resetAll }}>{children}</AppStateContext.Provider>;
+    return <AppStateContext.Provider value={{ state, snapshotRevision, refresh, createTask, setActiveTask, startWork, startBreak, completeTimer, stopWork, skipBreak, updateSettings, remainingMs: () => computeRemainingMs(state?.timer, Date.now()), error, finalizeTask, completeTaskKeepingWindow, requestFinalize, pendingFinalizeTaskIds, archiveTask, startTaskWork, subscribeTaskCompletions, subscribeTimerTransitions, pauseTimer, resumeTimer, isPaused: !!state?.timer?.paused, tick, resetAll }}>{children}</AppStateContext.Provider>;
 };
 
 export const useAppState = () => {

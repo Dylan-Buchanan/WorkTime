@@ -51,6 +51,8 @@ const TIMESTAMP_COLUMNS: Record<string, readonly string[]> = {
     settings: ["updated_at"],
     timer_state: ["updated_at"],
     pm_state: ["updated_at"],
+    pm_projects: ["updated_at", "deleted_at"],
+    pm_tasks: ["updated_at", "deleted_at"],
 };
 
 /**
@@ -254,7 +256,7 @@ const valueIds = (items: Array<{ value: { id: string } }> | undefined) => ids(it
 const tombstoneIds = (items: Array<{ id: string }> | undefined) => ids(items, (item) => item.id);
 
 /**
- * Server `entity` (table name) -> the `AcknowledgedChanges` key for each plan
+ * Server `entity` -> the `AcknowledgedChanges` key for each plan
  * list that writes that table, with the ids the plan sent in that list. The
  * client tells an upsert from a tombstone by which list the id was sent in.
  * Singletons accept any id (the server reports the owner id) but only when the
@@ -269,7 +271,11 @@ const PUSH_OUTCOME_ENTITIES: Record<string, Array<{ key: AcknowledgedEntity; sen
     todo_completions: [{ key: "todoCompletionUpserts", sent: (plan) => ids(plan.todoCompletionUpserts, (row) => row.id) }, { key: "todoCompletionTombstones", sent: (plan) => tombstoneIds(plan.todoCompletionTombstones) }],
     settings: [{ key: "settings", sent: (plan) => (plan.settings ? [undefined] : []), singleton: true }],
     timer_state: [{ key: "timerState", sent: (plan) => (plan.timerState ? [undefined] : []), singleton: true }],
-    pm_state: [{ key: "pmState", sent: (plan) => (plan.pmState ? [undefined] : []), singleton: true }],
+    pm_project: [{ key: "pmProjectUpserts", sent: plan => valueIds(plan.pmProjectUpserts) },
+        { key: "pmProjectTombstones", sent: plan => tombstoneIds(plan.pmProjectTombstones) }],
+    pm_task: [{ key: "pmTaskUpserts", sent: plan => valueIds(plan.pmTaskUpserts) },
+        { key: "pmTaskTombstones", sent: plan => tombstoneIds(plan.pmTaskTombstones) }],
+    pm_state: [{ key: "pmMeta", sent: (plan) => (plan.pmMeta ? [undefined] : []), singleton: true }],
     pet_profiles: [{ key: "petProfile", sent: (plan) => (plan.petProfile ? [plan.petProfile.value.id] : []) }, { key: "petProfileTombstone", sent: (plan) => (plan.petProfileTombstone ? [plan.petProfileTombstone.id] : []) }],
     pet_activity_records: [{ key: "petActivityUpserts", sent: (plan) => valueIds(plan.petActivityUpserts) }, { key: "petActivityTombstones", sent: (plan) => tombstoneIds(plan.petActivityTombstones) }],
     pet_schedule_items: [{ key: "petScheduleUpserts", sent: (plan) => valueIds(plan.petScheduleUpserts) }, { key: "petScheduleTombstones", sent: (plan) => tombstoneIds(plan.petScheduleTombstones) }],
@@ -340,7 +346,6 @@ export function parsePushOutcome(data: unknown, plan: PushPlan): PushOutcome {
  */
 export class SupabaseDataAccess implements SyncRemote {
     private readonly client: SupabaseClient;
-
     constructor(client: SupabaseClient) {
         this.client = client;
     }
@@ -640,10 +645,25 @@ export class SupabaseDataAccess implements SyncRemote {
 
     // ---- SyncRemote transport ---------------------------------------------
 
+    /**
+     * The account's last-change marker: one single-row read with no writes,
+     * separate from `pull` so a Surface can learn it is Behind without pulling
+     * every table. Null when the account has never changed through sync.
+     */
+    async fetchAccountLastChangedAt(expectedOwnerId: string): Promise<string | null> {
+        const ownerId = await this.requireSessionOwner(expectedOwnerId);
+        const response = await this.client.from("sync_account_state").select("last_changed_at").eq("owner_id", ownerId).maybeSingle();
+        if (response.error) this.fail("sync_account_state", response.error, response.status);
+        const value: unknown = isRecord(response.data) ? response.data.last_changed_at : null;
+        if (value === null || value === undefined) return null;
+        if (typeof value !== "string") this.fail("sync_account_state", new Error("last_changed_at is not a timestamp"));
+        return canonicalTimestamp(value);
+    }
+
     async pull(expectedOwnerId: string): Promise<SyncSnapshot> {
         const ownerId = await this.requireSessionOwner(expectedOwnerId);
 
-        const [taskRows, logRows, habitRows, completionRows, todoRows, todoCompletionRows, settingsResponse, timerResponse, pmResponse,
+        const [taskRows, logRows, habitRows, completionRows, todoRows, todoCompletionRows, settingsResponse, timerResponse, pmResponse, pmProjects, pmTasks,
             petActivityRows, petProfileRows, petScheduleRows, petNapRows, petWeightRows, petTrainingRows, petFixationRows, petEventRows, goalTrackerRows, goalRows, goalCheckInRows, energyRows] = await Promise.all([
             this.page("tasks", ownerId, [{ column: "id" }]),
             this.page("pomodoro_logs", ownerId, [{ column: "finished_at" }, { column: "id" }]),
@@ -654,6 +674,8 @@ export class SupabaseDataAccess implements SyncRemote {
             this.client.from("settings").select("data, updated_at").eq("owner_id", ownerId).maybeSingle(),
             this.client.from("timer_state").select("data, completed, updated_at").eq("owner_id", ownerId).maybeSingle(),
             this.client.from("pm_state").select("data, updated_at").eq("owner_id", ownerId).maybeSingle(),
+            this.page("pm_projects", ownerId, [{ column: "id" }]),
+            this.page("pm_tasks", ownerId, [{ column: "id" }]),
             this.page("pet_activity_records", ownerId, [{ column: "id" }]),
             this.page("pet_profiles", ownerId, [{ column: "id" }]),
             this.page("pet_schedule_items", ownerId, [{ column: "id" }]),
@@ -724,6 +746,17 @@ export class SupabaseDataAccess implements SyncRemote {
         if (pmData !== undefined && !isRecord(pmData)) {
             this.fail("pm_state", new Error(`invalid PM row for ${ownerId}`));
         }
+        const items = (rows: Array<{ id: string; data: any; updated_at: string; deleted_at: string | null }>) => {
+            const live = rows.filter(row => !row.deleted_at);
+            return {
+                values: Object.fromEntries(live.map(row => [row.id, clone(row.data)])),
+                stamps: Object.fromEntries(live.map(row => [row.id, row.updated_at])),
+                tombstones: Object.fromEntries(rows.flatMap(({ id, deleted_at }) =>
+                    deleted_at ? [[id, { id, deletedAt: deleted_at }]] : [])),
+            };
+        };
+        const projects = items(pmProjects);
+        const boardTasks = items(pmTasks);
         const versionedMap = <T>(rows: any[], validate: (row: any) => T): Record<string, { value: T; updatedAt: string }> =>
             Object.fromEntries(rows.map((row) => [row.id, { value: validate(row), updatedAt: row.updated_at }]));
         const energyEntries: SyncSnapshot["energyEntries"] = Object.fromEntries(energyRows.flatMap(row => {
@@ -756,10 +789,10 @@ export class SupabaseDataAccess implements SyncRemote {
                 updatedAt: timerResponse.data?.updated_at ?? null,
                 completed: Boolean(timerResponse.data?.completed ?? false),
             },
-            pmState: {
-                value: pmResponse.data ? clone(pmData) : null,
-                updatedAt: pmResponse.data?.updated_at ?? null,
-            },
+            pmProjects: projects.values, pmProjectUpdatedAt: projects.stamps, pmProjectTombstones: projects.tombstones,
+            pmTasks: boardTasks.values, pmTaskUpdatedAt: boardTasks.stamps, pmTaskTombstones: boardTasks.tombstones,
+            pmMeta: clone(pmData?.meta ?? null),
+            pmMetaUpdatedAt: pmResponse.data?.updated_at ?? null,
             petActivityRecords: versionedMap(petActivityRows, (row) => this.validatePetActivity(row)),
             petProfile: profileRow ? { value: this.validatePetProfile(profileRow), updatedAt: profileRow.updated_at } : { value: null, updatedAt: null },
             petScheduleItems: versionedMap(petScheduleRows, (row) => this.validatePetSchedule(row)),
@@ -865,6 +898,8 @@ export class SupabaseDataAccess implements SyncRemote {
         const todoCompletionTombstones = plan.todoCompletionTombstones ?? [];
         const tombstones = (items: Array<{ id: string; deletedAt: string }> | undefined) =>
             items?.length ? items.map(({ id, deletedAt }) => ({ id, deleted_at: deletedAt })) : null;
+        const pmUpserts = (rows: Array<{ value: { id: string }; updatedAt: string }>) =>
+            rows.length ? rows.map(({ value, updatedAt }) => ({ id: value.id, data: value, updated_at: updatedAt })) : null;
         const response = await this.client.rpc("apply_staged_sync", {
             p_task_upserts: plan.taskUpserts.length
                 ? plan.taskUpserts.map(({ value, updatedAt }) => taskRow(ownerId, value, updatedAt))
@@ -925,8 +960,12 @@ export class SupabaseDataAccess implements SyncRemote {
             p_timer_data: plan.timerState?.value ?? null,
             p_timer_updated_at: plan.timerState?.updatedAt ?? null,
             p_timer_new_generation: plan.timerState?.newGeneration ?? false,
-            p_pm_data: plan.pmState?.value ?? null,
-            p_pm_updated_at: plan.pmState?.updatedAt ?? null,
+            p_pm_project_upserts: pmUpserts(plan.pmProjectUpserts),
+            p_pm_task_upserts: pmUpserts(plan.pmTaskUpserts),
+            p_pm_project_tombstones: tombstones(plan.pmProjectTombstones),
+            p_pm_task_tombstones: tombstones(plan.pmTaskTombstones),
+            p_pm_meta: plan.pmMeta?.value ?? null,
+            p_pm_meta_updated_at: plan.pmMeta?.updatedAt ?? null,
             p_goal_tracker_upserts: plan.goalTrackerUpserts?.length ? plan.goalTrackerUpserts.map(({ value, updatedAt }) => goalTrackerRow(value, updatedAt)) : null,
             p_goal_tracker_tombstones: tombstones(plan.goalTrackerTombstones),
             p_goal_upserts: plan.goalUpserts?.length ? plan.goalUpserts.map(({ value, updatedAt }) => goalRow(value, updatedAt)) : null,

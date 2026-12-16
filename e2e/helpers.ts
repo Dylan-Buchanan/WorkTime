@@ -45,7 +45,16 @@ export async function openApp(browser: Browser, seed?: Partial<AppStateData>, pm
     };
     try {
         if (seed) await seedState(user.client, seed);
-        if (pmSeed) await user.client.from("pm_state").upsert({ data: { projects: pmSeed.projects ?? {}, tasks: pmSeed.tasks ?? {}, meta: pmSeed.meta ?? {} } });
+        if (pmSeed) {
+            const updatedAt = new Date().toISOString();
+            for (const key of ["projects", "tasks"] as const) {
+                const rows = Object.entries<{ updatedAt?: string }>(pmSeed[key] ?? {}).map(([id, data]) => ({
+                    id, data, updated_at: data.updatedAt ?? updatedAt,
+                }));
+                if (rows.length) await user.client.from(`pm_${key}`).insert(rows).throwOnError();
+            }
+            await user.client.from("pm_state").insert({ data: { meta: pmSeed.meta ?? {} }, updated_at: updatedAt }).throwOnError();
+        }
         const config = localSupabaseConfig();
         context = await browser.newContext(options?.viewport ? { viewport: options.viewport } : {});
         await context.addInitScript(({ key, session }) => localStorage.setItem(key, JSON.stringify(session)), { key: supabaseAuthStorageKey(config.url), session: user.session });
@@ -93,8 +102,17 @@ export async function backendState(app: TestApp): Promise<AppStateData> {
 }
 
 export async function backendPMState(app: TestApp) {
-    const response = await app.client.from("pm_state").select("data").maybeSingle();
-    return response.data?.data ?? null;
+    const liveItems = async (table: "pm_projects" | "pm_tasks") => {
+        const { data } = await app.client.from(table).select("id,data").is("deleted_at", null).throwOnError();
+        return Object.fromEntries(data.map(row => [row.id, row.data]));
+    };
+    const [state, projects, tasks] = await Promise.all([
+        app.client.from("pm_state").select("data").maybeSingle().throwOnError(),
+        liveItems("pm_projects"),
+        liveItems("pm_tasks"),
+    ]);
+    if (!state.data && !Object.keys(projects).length && !Object.keys(tasks).length) return null;
+    return { projects, tasks, meta: state.data?.data.meta ?? {} };
 }
 
 export async function backendHabitState(app: TestApp): Promise<{

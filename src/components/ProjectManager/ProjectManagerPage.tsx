@@ -5,6 +5,10 @@ import { TasksListView } from "./TasksListView";
 import { TasksBoardView } from "./TasksBoardView";
 import { TaskInspector } from "./TaskInspector";
 import { usePM } from "../../state/ProjectManagerContext";
+import { useData } from "../../state/DataContext";
+import { useSync } from "../../state/SyncContext";
+import type { DuplicateGroup } from "../../lib/pm/duplicates";
+import { DuplicateTasksDialog } from "./DuplicateTasksDialog";
 import { AgentPanel } from "./AgentPanel";
 import { useMediaQuery } from "../../hooks/useMediaQuery";
 import type { GoogleCalendarDataAccess } from "../../lib/data/GoogleCalendarDataAccess";
@@ -17,6 +21,19 @@ export interface ProjectManagerPageProps {
 
 export const ProjectManagerPage: React.FC<ProjectManagerPageProps> = ({ googleCalendarDataAccess }) => {
     const { state, createTask, quickAddParse, setFilters, setView } = usePM();
+    const data = useData();
+    const { revision } = useSync();
+    const [groups, setGroups] = useState<DuplicateGroup[]>([]);
+    const [reviewing, setReviewing] = useState(false);
+    useEffect(() => {
+        let current = true;
+        void data.loadDuplicateGroups().then(next => {
+            if (!current) return;
+            setGroups(next);
+            if (!next.length) setReviewing(false);
+        }).catch(error => console.warn("Could not load possible duplicates", error));
+        return () => { current = false; };
+    }, [data, revision]);
     const location = useLocation();
     const navigate = useNavigate();
     const [quick, setQuick] = useState("");
@@ -167,6 +184,16 @@ export const ProjectManagerPage: React.FC<ProjectManagerPageProps> = ({ googleCa
                     Add
                 </button>
                 <div className="ml-auto flex flex-wrap items-center gap-1">
+                    {groups.length > 0 && (
+                        <button type="button" aria-haspopup="dialog" onClick={() => setReviewing(true)}
+                            className="rounded border border-amber-900/70 bg-amber-950/30 px-2 py-1 text-[10px] text-amber-200 hover:bg-amber-900/40">
+                            Possible duplicates ({groups.length})
+                        </button>
+                    )}
+                    {reviewing && groups.length > 0 && (
+                        <DuplicateTasksDialog groups={groups} onClose={() => setReviewing(false)}
+                            onKeep={(key, keeperId) => data.resolveTaskDuplicate(key, keeperId)} />
+                    )}
                     {state.ui.view === "board" && (
                         <button
                             onClick={() =>

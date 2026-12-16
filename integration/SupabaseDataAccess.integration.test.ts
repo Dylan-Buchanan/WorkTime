@@ -1,3 +1,4 @@
+import { pmDocument } from "../src/lib/data/sync/pmRecords";
 import { createGoalTracker, createGoal, createGoalCheckIn } from "../src/lib/goals/factories";
 import { composeEnergyEntry } from "../src/lib/energy";
 import { spawnSync } from "node:child_process";
@@ -41,6 +42,14 @@ const PM_STATE = { projects: {}, tasks: {}, meta: { initializedAt: T0 } };
 let user: LocalUser | null = null;
 afterEach(async () => { await user?.cleanup(); user = null; });
 
+function pmRows(board: { projects: Record<string, { updatedAt: string }>; tasks: Record<string, { updatedAt: string }>; meta: { initializedAt: string } }, updatedAt: string) {
+    return {
+        pmProjectUpserts: Object.values(board.projects).map(value => ({ value, updatedAt: value.updatedAt })) as PushPlan["pmProjectUpserts"],
+        pmTaskUpserts: Object.values(board.tasks).map(value => ({ value, updatedAt: value.updatedAt })) as PushPlan["pmTaskUpserts"],
+        pmMeta: { value: board.meta, updatedAt },
+    };
+}
+
 function emptyPlan(): PushPlan {
     return {
         baseRevision: 1,
@@ -62,7 +71,7 @@ function emptyPlan(): PushPlan {
         petFixationUpserts: [], petFixationTombstones: [], petNotableEventUpserts: [], petNotableEventTombstones: [],
         settings: null,
         timerState: null,
-        pmState: null,
+        pmProjectUpserts: [], pmTaskUpserts: [], pmProjectTombstones: [], pmTaskTombstones: [], pmMeta: null,
         fullWipe: false,
         acknowledged: {
             taskUpserts: {},
@@ -83,7 +92,7 @@ function emptyPlan(): PushPlan {
             petFixationUpserts: {}, petFixationTombstones: {}, petNotableEventUpserts: {}, petNotableEventTombstones: {},
             settings: null,
             timerState: null,
-            pmState: null,
+            pmProjectUpserts: {}, pmTaskUpserts: {}, pmProjectTombstones: {}, pmTaskTombstones: {}, pmMeta: null,
             fullWipe: null,
         },
     };
@@ -167,6 +176,92 @@ describe("SupabaseDataAccess transport", () => {
         });
     });
 
+    it("pages live Projects and Tasks and reads metadata separately", async () => {
+        user = await createLocalUser();
+        const { meta } = PM_STATE;
+        await user.client.from("pm_state").insert({ data: { meta }, updated_at: T0 }).throwOnError();
+        for (const table of ["pm_projects", "pm_tasks"]) {
+            const rows = Array.from({ length: 502 }, (_, index) => ({
+                id: String(index), data: { id: String(index), table }, updated_at: LATER,
+                deleted_at: index === 0 ? LATER : null,
+            }));
+            await user.client.from(table).insert(rows).throwOnError();
+        }
+        const snapshot = await new SupabaseDataAccess(user.client).pull(user.userId);
+        expect(epoch(snapshot.pmMetaUpdatedAt)).toBe(epoch(T0));
+        expect(snapshot.pmMeta).toEqual(meta);
+        for (const key of ["projects", "tasks"] as const) {
+            const items = key === "projects" ? snapshot.pmProjects : snapshot.pmTasks;
+            const deleted = key === "projects" ? snapshot.pmProjectTombstones : snapshot.pmTaskTombstones;
+            expect(epoch(deleted["0"].deletedAt)).toBe(epoch(LATER));
+            expect(Object.keys(items)).toHaveLength(501);
+            expect(items["0"]).toBeUndefined();
+            expect(items["99"]).toEqual({ id: "99", table: `pm_${key}` });
+        }
+    });
+
+    it("reports a failed Project Manager Task by id while saving its Project and metadata", async () => {
+        user = await createLocalUser();
+        const remote = new SupabaseDataAccess(user.client);
+        const project = { id: "p", updatedAt: T0 };
+        const value = { projects: { p: project }, tasks: { t: { id: "t", updatedAt: "bad" } }, meta: PM_STATE.meta };
+        const result = await remote.push(user.userId, { ...emptyPlan(), ...pmRows(value, LATER) });
+        expect(result).toEqual({ rejectedOlder: [], failed: [{ entity: "pmTaskUpserts", id: "t", reason: "invalid_value" }] });
+        expect(pmDocument(await remote.pull(user.userId))).toEqual({ ...value, tasks: {} });
+        expect((await user.client.from("pm_state").select("data").single()).data?.data).toEqual({ meta: PM_STATE.meta });
+    });
+
+    it("accepts an idempotent Project Manager item replay and stamps meta with its Edit time", async () => {
+        user = await createLocalUser();
+        const remote = new SupabaseDataAccess(user.client);
+        const project = { id: "p", updatedAt: T0 };
+        const task = { id: "t", updatedAt: T0 };
+        const value = { projects: { p: project }, tasks: { t: task }, meta: PM_STATE.meta };
+        expect(await remote.push(user.userId, { ...emptyPlan(), ...pmRows(value, T0) }))
+            .toEqual({ rejectedOlder: [], failed: [] });
+
+        const changed = { ...value, tasks: { t: { id: "t", updatedAt: LATER } } };
+        expect(await remote.push(user.userId, { ...emptyPlan(), ...pmRows(changed, LATER) }))
+            .toEqual({ rejectedOlder: [], failed: [] });
+        expect(await remote.push(user.userId, { ...emptyPlan(), ...pmRows(changed, LATER) }))
+            .toEqual({ rejectedOlder: [], failed: [] });
+
+        const stateRow = await user.client.from("pm_state").select("data, updated_at").single().throwOnError();
+        expect(stateRow.data.data).toEqual({ meta: PM_STATE.meta });
+        expect(epoch(stateRow.data.updated_at)).toBe(epoch(LATER));
+        const staleMeta = await remote.push(user.userId, { ...emptyPlan(), ...pmRows(changed, T0) });
+        expect(staleMeta).toEqual({ rejectedOlder: [{ entity: "pmMeta", id: user.userId }], failed: [] });
+    });
+
+    it("sends a checklist reorder at the planned Edit time and leaves other Tasks untouched", async () => {
+        user = await createLocalUser();
+        const remote = new SupabaseDataAccess(user.client);
+        const tasks = {
+            reordered: { id: "reordered", checklist: ["a", "b"], updatedAt: T0 },
+            identical: { id: "identical", title: "Same", updatedAt: T0 },
+            newer: { id: "newer", title: "Server", updatedAt: "2026-04-01T00:00:00.000Z" },
+        };
+        expect(await remote.push(user.userId, { ...emptyPlan(), ...pmRows({ projects: {}, tasks, meta: PM_STATE.meta }, LATER) }))
+            .toEqual({ rejectedOlder: [], failed: [] });
+        await remote.pull(user.userId);
+
+        const DOC = "2026-03-01T00:00:00.000Z";
+        const local = {
+            reordered: { id: "reordered", checklist: ["b", "a"], updatedAt: T0 },
+            identical: { updatedAt: T0, title: "Same", id: "identical" },
+            newer: { id: "newer", title: "Stale local", updatedAt: T0 },
+        };
+        expect(await remote.push(user.userId, { ...emptyPlan(), pmTaskUpserts: [{ value: local.reordered, updatedAt: DOC }] as unknown as PushPlan["pmTaskUpserts"] }))
+            .toEqual({ rejectedOlder: [], failed: [] });
+        const rows = (await user.client.from("pm_tasks").select("id, data, updated_at").order("id").throwOnError()).data!;
+        const byId = Object.fromEntries(rows.map(row => [row.id, row]));
+        expect(byId.reordered.data).toEqual(local.reordered);
+        expect(epoch(byId.reordered.updated_at)).toBe(epoch(DOC));
+        expect(epoch(byId.identical.updated_at)).toBe(epoch(T0));
+        // The plan omitted the older local value.
+        expect(byId.newer.data).toEqual(tasks.newer);
+    });
+
     it("returns an empty versioned snapshot for a fresh owner", async () => {
         user = await createLocalUser();
         const snapshot = await new SupabaseDataAccess(user.client).pull(user.userId);
@@ -177,7 +272,7 @@ describe("SupabaseDataAccess transport", () => {
         expect(snapshot.todos).toEqual({});
         expect(snapshot.settings).toEqual({ value: null, updatedAt: null });
         expect(snapshot.timerState).toEqual({ value: null, updatedAt: null, completed: false });
-        expect(snapshot.pmState).toEqual({ value: null, updatedAt: null });
+        expect(pmDocument(snapshot)).toBeNull();
     });
 
     it("rejects a session that does not match the expected owner", async () => {
@@ -210,7 +305,7 @@ describe("SupabaseDataAccess transport", () => {
             todoUpserts: [{ value: pushedTodo, updatedAt: T0 }],
             settings: { value: settings, updatedAt: T0 },
             timerState: { value: timerSlice, updatedAt: T0, newGeneration: false },
-            pmState: { value: PM_STATE, updatedAt: T0 },
+            ...pmRows(PM_STATE, T0),
         };
 
         await remote.push(user.userId, plan);
@@ -261,8 +356,8 @@ describe("SupabaseDataAccess transport", () => {
         expect(first.timerState.value).toEqual(timerSlice);
         expect(epoch(first.timerState.updatedAt)).toBe(epoch(T0));
         expect(first.timerState.completed).toBe(false);
-        expect(first.pmState.value).toEqual(PM_STATE);
-        expect(epoch(first.pmState.updatedAt)).toBe(epoch(T0));
+        expect(pmDocument(first)).toEqual(PM_STATE);
+        expect(epoch(first.pmMetaUpdatedAt)).toBe(epoch(T0));
 
         // Replaying the same plan creates no duplicate tasks, logs, habits, or
         // completion rows.
@@ -375,7 +470,7 @@ describe("SupabaseDataAccess transport", () => {
             fullWipe: true,
             settings: { value: { ...defaults.settings }, updatedAt: LATER },
             timerState: { value: { active_task: null, current_cycle_pomodoros: 0, timer: null }, updatedAt: LATER, newGeneration: true },
-            pmState: { value: PM_STATE, updatedAt: LATER },
+            ...pmRows(PM_STATE, LATER),
         };
         await remote.push(user.userId, wipePlan);
 
@@ -386,7 +481,7 @@ describe("SupabaseDataAccess transport", () => {
         expect(snapshot.timerState.value).toEqual({ active_task: null, current_cycle_pomodoros: 0, timer: null });
         expect(epoch(snapshot.timerState.updatedAt)).toBe(epoch(LATER));
         expect(snapshot.timerState.completed).toBe(false);
-        expect(snapshot.pmState.value).toEqual(PM_STATE);
+        expect(pmDocument(snapshot)).toEqual(PM_STATE);
         // Habits and completions survive the wipe untouched.
         expect(snapshot.habits[HABIT_ID].value.name).toBe("Survivor habit");
         expect(epoch(snapshot.habits[HABIT_ID].updatedAt)).toBe(epoch(T0));
@@ -722,12 +817,12 @@ describe("goals RPC and RLS", () => {
         await expect(data.push(user.userId, { ...emptyPlan(),
             goalTrackerUpserts: [{ value: tracker, updatedAt: T0 }],
             goalUpserts: [{ value: goal, updatedAt: T0 }],
-            pmState: { value: PM_STATE, updatedAt: T0 },
+            ...pmRows(PM_STATE, T0),
         })).rejects.toThrow("GOAL_PROJECT_LINK_MODE_REQUIRED");
         const pulled = await data.pull(user.userId);
         expect(pulled.goalTrackers).toEqual({});
         expect(pulled.goals).toEqual({});
-        expect(pulled.pmState).toEqual({ value: null, updatedAt: null });
+        expect(pmDocument(pulled)).toBeNull();
     });
 
     it("replays the actual metric migration while preserving existing rows and a validated check", () => {

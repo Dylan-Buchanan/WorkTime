@@ -1,3 +1,4 @@
+import { emptyPMRecords } from "../staging/types";
 import { describe, expect, it } from "vitest";
 import type { ActiveTimer, Habit, HabitCompletion, PomodoroLogEntry, Task } from "../../../state/types";
 import { defaultAppState } from "../../engine";
@@ -100,7 +101,7 @@ function snapshot(overrides: Partial<SyncSnapshot> = {}): SyncSnapshot {
             updatedAt: T1,
             completed: false,
         },
-        pmState: { value: null, updatedAt: null },
+        ...emptyPMRecords(),
         petActivityRecords: {}, petProfile: { value: null, updatedAt: null }, petScheduleItems: {},
         goalTrackers: {}, goalTrackerUpdatedAt: {}, goalTrackerTombstones: {}, goals: {}, goalUpdatedAt: {}, goalTombstones: {}, goalCheckIns: {}, goalCheckInUpdatedAt: {}, goalCheckInTombstones: {},
         petNapRecords: {}, energyEntries: {}, petWeightEntries: {}, petTrainingSkills: {}, petFixations: {}, petNotableEvents: {},
@@ -111,7 +112,9 @@ function snapshot(overrides: Partial<SyncSnapshot> = {}): SyncSnapshot {
 function record(overrides: Partial<StagedOwnerRecord> = {}): StagedOwnerRecord {
     const base = snapshot();
     return {
-        schemaVersion: 13,
+        schemaVersion: 15,
+        lastPulledAt: null,
+        supersededChanges: {},
         ownerId: "owner-a",
         revision: 1,
         initialized: true,
@@ -123,12 +126,11 @@ function record(overrides: Partial<StagedOwnerRecord> = {}): StagedOwnerRecord {
             current_cycle_pomodoros: 0,
             timer: null,
         },
-        pmState: null,
+        ...emptyPMRecords(),
         petProfileTombstone: null,
         taskUpdatedAt: {},
         settingsUpdatedAt: base.settings.updatedAt,
         timerUpdatedAt: base.timerState.updatedAt,
-        pmUpdatedAt: base.pmState.updatedAt,
         timerCompleted: false,
         taskTombstones: {},
         logTombstones: {},

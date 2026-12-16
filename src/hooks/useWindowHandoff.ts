@@ -1,7 +1,8 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useAppState } from "../state/AppStateContext";
 import { isWhatsNextCandidate } from "../lib/whatsNext";
-import { findPMTaskByAppTaskId } from "../lib/pm/workStart";
+import { findPMTaskByAppTaskId, isSyncBridgeMounted } from "../lib/pm/workStart";
+import { ensureLinkedTimerTask } from "../lib/pm/taskLink";
 import { usePM } from "../state/ProjectManagerContext";
 
 /** Observe the existing linker; all timer commands use the latest contexts. */
@@ -44,27 +45,47 @@ export function useWindowHandoff(onSuccess: () => void, sheet?: { reference: Dat
         return task;
     };
 
-    const join = async (id: string, token: number) => {
-        const task = current.current.pm.state.tasks[id];
-        if (!task?.appTaskId || joining.current) return;
+    const start = async (id: string, token: number) => {
         joining.current = true;
-        pendingId.current = null;
         try {
             const task = eligibleTask(id);
-            if (!task.appTaskId) throw new Error("This task is still being prepared. Try again.");
-            const { app: latest } = current.current;
+            const latest = current.current.app;
+            const latestPM = current.current.pm;
             if (!latest.state) throw new Error("Timer state is still loading. Try again.");
-            if (latest.state.timer && latest.state.timer.kind !== "Work") {
-                await latest.setActiveTask(task.appTaskId);
-                if (operation.current === token) setNotice(`${task.title} is lined up for the next focus window.`);
-            } else {
-                if (latest.state.timer?.paused) await latest.resumeTimer({ handoff: true });
-                // Closing during an awaited resume cancels the pending choice.
-                if (operation.current !== token) return;
+            let appTaskId: string;
+            try {
+                const result = await ensureLinkedTimerTask({
+                    pmTask: task,
+                    pmTasks: latestPM.state.tasks,
+                    tasks: latest.state.tasks ?? {},
+                    createTimerTask: (title, target, id) => latest.createTask(title, target, id),
+                    writeLink: (linkedId) => latestPM.updateTask(id, { appTaskId: linkedId }),
+                });
+                appTaskId = result.appTaskId;
+            } catch (err) {
+                if (operation.current === token) {
+                    setLinkErrors((prev) => ({ ...prev, [id]: err instanceof Error ? err.message : String(err) }));
+                }
+                return;
+            }
+            // Closing during an awaited create/link cancels the pending choice.
+            if (operation.current !== token) return;
+            try {
                 const ready = eligibleTask(id);
-                if (!ready.appTaskId) throw new Error("This task is still being prepared. Try again.");
-                await current.current.app.startTaskWork(ready.appTaskId);
-                if (operation.current === token) current.current.onSuccess();
+                const timerState = current.current.app.state ?? latest.state;
+                if (timerState.timer && timerState.timer.kind !== "Work") {
+                    await current.current.app.setActiveTask(appTaskId);
+                    if (operation.current === token) setNotice(`${ready.title} is lined up for the next focus window.`);
+                } else {
+                    if (timerState.timer?.paused) await current.current.app.resumeTimer({ handoff: true });
+                    // Closing during an awaited resume cancels the pending choice.
+                    if (operation.current !== token) return;
+                    eligibleTask(id);
+                    await current.current.app.startTaskWork(appTaskId);
+                    if (operation.current === token) current.current.onSuccess();
+                }
+            } catch (err) {
+                if (operation.current === token) setError(err instanceof Error ? err.message : String(err));
             }
         } catch (err) {
             if (operation.current === token) setError(err instanceof Error ? err.message : String(err));
@@ -75,8 +96,9 @@ export function useWindowHandoff(onSuccess: () => void, sheet?: { reference: Dat
             }
         }
     };
+
     const select = (id: string) => {
-        if (pendingId.current || joining.current) return;
+        if (joining.current || pendingId.current) return;
         const token = ++operation.current;
         setError(null);
         setNotice(null);
@@ -85,10 +107,16 @@ export function useWindowHandoff(onSuccess: () => void, sheet?: { reference: Dat
             return;
         }
         setBusyTaskId(id);
-        if (current.current.pm.state.tasks[id]?.appTaskId) void join(id, token);
-        else pendingId.current = id;
+        const legacySheetWait = sheet !== undefined && !isSyncBridgeMounted() && !!current.current.pm.state.meta;
+        if (legacySheetWait && !current.current.pm.state.tasks[id]?.appTaskId) {
+            pendingId.current = id;
+            return;
+        }
+        void start(id, token);
     };
-    // No polling: linkage and failures arrive through the PM context.
+
+    // Without the mounted bridge, keep the sheet's out-of-band link wait only
+    // for legacy harnesses; the app's mounted bridge always uses the helper.
     useEffect(() => {
         if (!busyTaskId || pendingId.current !== busyTaskId) return;
         try { eligibleTask(busyTaskId); } catch (err) {
@@ -103,11 +131,12 @@ export function useWindowHandoff(onSuccess: () => void, sheet?: { reference: Dat
             pendingId.current = null;
             setBusyTaskId(null);
         } else if (pm.state.tasks[busyTaskId]?.appTaskId) {
-            void join(busyTaskId, operation.current);
+            pendingId.current = null;
+            void start(busyTaskId, operation.current);
         }
     });
     useEffect(() => {
-        if (!busyTaskId) return;
+        if (!busyTaskId || pendingId.current !== busyTaskId) return;
         const id = busyTaskId;
         const timeout = window.setTimeout(() => {
             if (pendingId.current !== id) return;
@@ -124,7 +153,7 @@ export function useWindowHandoff(onSuccess: () => void, sheet?: { reference: Dat
         linkErrorOf: (id: string) => linkErrors[id] ?? pm.linkFailures[id],
         linkStateOf: (id: string): "ready" | "preparing" | "failed" => {
             if (linkErrors[id] !== undefined || pm.linkFailures[id] !== undefined) return "failed";
-            return pm.state.tasks[id]?.appTaskId ? "ready" : "preparing";
+            return busyTaskId === id ? "preparing" : "ready";
         },
         retry: (id: string) => {
             setLinkErrors((prev) => { const next = { ...prev }; delete next[id]; return next; });

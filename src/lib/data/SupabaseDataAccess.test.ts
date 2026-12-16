@@ -123,7 +123,7 @@ function emptyPlan(): PushPlan {
         todoCompletionTombstones: [],
         settings: null,
         timerState: null,
-        pmState: null,
+        pmProjectUpserts: [], pmTaskUpserts: [], pmProjectTombstones: [], pmTaskTombstones: [], pmMeta: null,
         fullWipe: false,
         acknowledged: {
             taskUpserts: {},
@@ -140,7 +140,7 @@ function emptyPlan(): PushPlan {
             todoCompletionTombstones: {},
             settings: null,
             timerState: null,
-            pmState: null,
+            pmProjectUpserts: {}, pmTaskUpserts: {}, pmProjectTombstones: {}, pmTaskTombstones: {}, pmMeta: null,
             fullWipe: null,
         },
     };
@@ -176,6 +176,90 @@ describe("SupabaseDataAccess habit transport mapping", () => {
             .rejects.toThrow(/invalid settings row/);
         await expect(new SupabaseDataAccess(pullClient({ ...legacy, start_of_day: "24:00" })).pull(OWNER))
             .rejects.toThrow(/invalid settings row/);
+    });
+
+    it("sends Project Manager items by Edit time and never infers deletions from the document", async () => {
+        const { client, rpc } = mockClient();
+        const updatedAt = "2026-02-01T00:00:00.000Z";
+        const project = { id: "p", updatedAt: "2026-01-01T00:00:00.000Z" };
+        const task = { id: "t", title: "Legacy" };
+        const meta = { initializedAt: project.updatedAt };
+        const plan = emptyPlan();
+        plan.pmProjectUpserts = [{ value: project, updatedAt: project.updatedAt }] as PushPlan["pmProjectUpserts"];
+        plan.pmTaskUpserts = [{ value: task, updatedAt }] as PushPlan["pmTaskUpserts"];
+        plan.pmMeta = { value: meta, updatedAt };
+        await new SupabaseDataAccess(client).push(OWNER, plan);
+        const args = rpc.mock.calls[0][1];
+        expect(args).toMatchObject({
+            p_pm_project_upserts: [{ id: "p", data: project, updated_at: project.updatedAt }],
+            p_pm_task_upserts: [{ id: "t", data: task, updated_at: updatedAt }],
+            p_pm_project_tombstones: null, p_pm_task_tombstones: null, p_pm_meta: meta,
+            p_pm_meta_updated_at: updatedAt,
+        });
+        expect(args).not.toHaveProperty("p_pm_data");
+        expect(args).not.toHaveProperty("p_pm_updated_at");
+        expect(() => parsePushOutcome({ rejected_older: [{ entity: "pm_task", id: "p" }], failed: [] }, plan)).toThrow(/was not sent/);
+    });
+
+    it("pulls live items and stored deletions separately", async () => {
+        const T0 = "2026-01-01T00:00:00.000Z";
+        const T1 = "2026-02-01T00:00:00.000Z";
+        const T3 = "2026-04-01T00:00:00.000Z";
+        const { rpc } = mockClient();
+        const client = pullClient({ work_minutes: 25, short_break_minutes: 5, long_break_minutes: 20, segment_length: 4 }, {
+            pm_projects: [
+                { id: "p", data: { id: "p", updatedAt: T1 }, updated_at: T1, deleted_at: null },
+                { id: "same", data: { id: "same", name: "Kept", updatedAt: T1 }, updated_at: T1, deleted_at: null },
+            ],
+            pm_tasks: [
+                { id: "reordered", data: { id: "reordered", checklist: [{ id: "a" }, { id: "b" }], updatedAt: T1 }, updated_at: T1, deleted_at: null },
+                { id: "identical", data: { id: "identical", title: "Same", updatedAt: T1 }, updated_at: T1, deleted_at: null },
+                { id: "older", data: { id: "older", title: "Server", updatedAt: T3 }, updated_at: T3, deleted_at: null },
+                { id: "gone", data: { id: "gone", updatedAt: T0 }, updated_at: T0, deleted_at: T3 },
+            ],
+        });
+        (client as unknown as { rpc: typeof rpc }).rpc = rpc;
+        const data = new SupabaseDataAccess(client);
+        const pulled = await data.pull(OWNER);
+        expect(pulled.pmProjects.p.id).toBe("p");
+        expect(pulled.pmTaskUpdatedAt.older).toBe("2026-04-01T00:00:00.000000Z");
+        expect(pulled.pmTasks.gone).toBeUndefined();
+        expect(pulled.pmTaskTombstones.gone).toEqual({ id: "gone", deletedAt: "2026-04-01T00:00:00.000000Z" });
+        expect(pulled.pmMetaUpdatedAt).toBeNull();
+    });
+
+    it("maps deletion outcomes to the sent lists", async () => {
+        const { client, rpc } = mockClient();
+        const plan = emptyPlan();
+        const deletedAt = "2026-01-01T00:00:00.000Z";
+        plan.pmProjectTombstones = [{ id: "p", deletedAt }];
+        plan.pmTaskTombstones = [{ id: "t", deletedAt }];
+        await new SupabaseDataAccess(client).push(OWNER, plan);
+        expect(rpc.mock.calls[0][1]).toMatchObject({
+            p_pm_task_tombstones: [{ id: "t", deleted_at: deletedAt }],
+            p_pm_project_tombstones: [{ id: "p", deleted_at: deletedAt }],
+        });
+        expect(parsePushOutcome({ rejected_older: [{ entity: "pm_project", id: "p" }],
+            failed: [{ entity: "pm_task", id: "t", reason: "invalid_value" }] }, plan)).toEqual({
+            rejectedOlder: [{ entity: "pmProjectTombstones", id: "p" }],
+            failed: [{ entity: "pmTaskTombstones", id: "t", reason: "invalid_value" }],
+        });
+    });
+
+    it("sends every Project Manager item by its own Edit time before any pull", async () => {
+        const T1 = "2026-02-01T00:00:00.000Z";
+        const T2 = "2026-03-01T00:00:00.000Z";
+        const { client, rpc } = mockClient();
+        const plan = emptyPlan();
+        plan.pmTaskUpserts = [
+            { value: { id: "t", updatedAt: T1 }, updatedAt: T1 },
+            { value: { id: "legacy" }, updatedAt: T2 },
+        ] as PushPlan["pmTaskUpserts"];
+        await new SupabaseDataAccess(client).push(OWNER, plan);
+        expect(rpc.mock.calls[0][1].p_pm_task_upserts).toEqual([
+            { id: "t", data: { id: "t", updatedAt: T1 }, updated_at: T1 },
+            { id: "legacy", data: { id: "legacy" }, updated_at: T2 },
+        ]);
     });
 
     it("maps habit deltas to apply_staged_sync and sends empty arrays as null", async () => {
@@ -510,7 +594,7 @@ describe("goal row transport", () => {
         ],
         goal_check_ins: [{ id: check.id, goal_id: check.goalId, period_start: check.periodStart, did: check.did, current: check.current, planned: check.planned, status_pill: check.statusPill, miss_reason: check.missReason, is_focus: check.isFocus, evidence_task_ids: check.evidenceTaskIds, created_at: t, updated_at: t }],
     };
-    it("round trips every row field and sends exactly 43 named RPC inputs", async () => {
+    it("round trips every row field and sends exactly 47 named RPC inputs", async () => {
         const pulled = await new SupabaseDataAccess(pullClient({ work_minutes: 25, short_break_minutes: 5, long_break_minutes: 20, segment_length: 4, start_of_day: "00:00", end_of_day: "22:00" }, rows)).pull(OWNER);
         expect(pulled.goalTrackers.tracker).toEqual({ value: tracker, updatedAt: t });
         for (const value of [goal, inherit, none]) expect(pulled.goals[value.id]).toEqual({ value, updatedAt: t });
@@ -518,7 +602,7 @@ describe("goal row transport", () => {
         const { client, rpc } = mockClient(); const data = new SupabaseDataAccess(client);
         await data.push(OWNER, { ...emptyPlan(), goalTrackerUpserts: [pulled.goalTrackers.tracker], goalUpserts: Object.values(pulled.goals), goalCheckInUpserts: [pulled.goalCheckIns.check] });
         const args = rpc.mock.calls[0][1];
-        expect(Object.keys(args)).toHaveLength(43);
+        expect(Object.keys(args)).toHaveLength(47);
         expect(args.p_goal_tracker_upserts).toEqual(rows.goal_trackers);
         expect(args.p_goal_upserts).toEqual(rows.goals);
         expect(args.p_goal_check_in_upserts).toEqual(rows.goal_check_ins);
@@ -667,7 +751,7 @@ describe("staged sync push outcome", () => {
     )].sort();
     const SQL_ENTITIES = [...new Set(
         [...readFileSync(
-            resolve(process.cwd(), "supabase/migrations/20261201010000_per_record_staged_sync.sql"),
+            resolve(process.cwd(), "supabase/migrations/20261214000000_pm_records.sql"),
             "utf8",
         ).matchAll(/staged_sync_(?:entry|failure)\('([a-z_]+)'/g)].map((match) => match[1]),
     )].sort();
@@ -686,7 +770,9 @@ describe("staged sync push outcome", () => {
             todo_completions: "todoCompletionUpserts",
             settings: "settings",
             timer_state: "timerState",
-            pm_state: "pmState",
+            pm_state: "pmMeta",
+            pm_project: "pmProjectUpserts",
+            pm_task: "pmTaskUpserts",
             pet_profiles: "petProfile",
             pet_activity_records: "petActivityUpserts",
             pet_schedule_items: "petScheduleUpserts",
@@ -709,7 +795,9 @@ describe("staged sync push outcome", () => {
             case "todo_completions": plan.todoCompletionUpserts = [{ id }]; break;
             case "settings":
             case "timer_state":
-            case "pm_state": plan[entity === "settings" ? "settings" : entity === "timer_state" ? "timerState" : "pmState"] = valueRow; break;
+            case "pm_state": plan[entity === "settings" ? "settings" : entity === "timer_state" ? "timerState" : "pmMeta"] = valueRow; break;
+            case "pm_project": plan.pmProjectUpserts = [valueRow]; break;
+            case "pm_task": plan.pmTaskUpserts = [valueRow]; break;
             case "pet_profiles": plan.petProfile = valueRow; break;
             case "pet_activity_records": plan.petActivityUpserts = [valueRow]; break;
             case "pet_schedule_items": plan.petScheduleUpserts = [valueRow]; break;

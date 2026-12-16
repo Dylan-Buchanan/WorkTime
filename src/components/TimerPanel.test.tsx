@@ -204,6 +204,24 @@ beforeEach(() => {
     petMocks.activity = null;
 });
 
+it("starts focus when the Active task loads after the Start Focus click", async () => {
+    let release!: () => void;
+    const pull = new Promise<void>(resolve => { release = resolve; });
+    const data = new InMemoryDataAccess(makeAppState(), { onSync: () => pull });
+    vi.spyOn(data, "isInitialized").mockImplementation(() => data.store.state.active_task !== null);
+    render(wrap(data));
+    fireEvent.click(screen.getByRole("button", { name: "Start Focus" }));
+    await act(async () => { await Promise.resolve(); });
+    expect(screen.queryByText("Create a task first")).toBeNull();
+    expect(data.store.state.timer).toBeNull();
+
+    data.store.state = makeAppState({ active_task: "t1", tasks: { t1: makeAppTask("t1", "Loaded task") } });
+    release();
+    expect(await screen.findByRole("button", { name: "End focus" })).toBeVisible();
+    expect(data.store.state.timer?.task_id).toBe("t1");
+    expect(screen.queryByText("Create a task first")).toBeNull();
+});
+
 async function setupMemoTimer(zeroElapsed = false) {
     const now = Date.now();
     const started = new Date(now - (zeroElapsed ? 0 : 60_000)).toISOString();
@@ -1398,6 +1416,18 @@ const resumeCard = () => screen.queryByRole("region", { name: "Resume Task A" })
 describe("TimerPanel resume card integration", () => {
     beforeEach(() => { vi.useFakeTimers({ toFake: ["Date"] }); vi.setSystemTime(new Date(CARD_NOW)); });
     afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks(); });
+
+    it("keeps the timer running and shows the Resume note after retiring the earlier duplicate", async () => {
+        resumeStore.saveResumeNote("a", CARD_MEMO);
+        const view = await setupResumeCard({ pmTasks: {
+            retired: makePMTask({ id: "retired", appTaskId: "a", sortOrder: 0, isArchived: true }),
+            keeper: makePMTask({ id: "keeper", appTaskId: "a", sortOrder: 1 }),
+        } });
+        await view.enter();
+        expect(screen.queryByText("Completed")).toBeNull();
+        expect(screen.getByRole("button", { name: "Pause" })).toBeVisible();
+        expect(resumeCard()).toHaveTextContent(CARD_MEMO.whereIAm);
+    });
 
     it.each([
         { reason: "resume", ageMs: 30 * 60_000, weight: "full" },

@@ -1,4 +1,5 @@
 import { isEnergyRating } from "../../energy";
+import { deepValuesEqual } from "./serialization";
 import type { EnergyEntry } from "../../../state/types";
 import { isGoalTracker, isGoal, isGoalCheckIn } from "../../goals/factories";
 import type { GoalTracker, Goal, GoalCheckIn } from "../../../state/types";
@@ -26,7 +27,10 @@ import { isValidRule } from "../../todos";
 import type { Todo, TodoCompletion, TodoRule } from "../../todos";
 import { isCompleteSettings, parsePersistedSettings } from "../../settings";
 import {
+    canonicalTimestamp,
     canonicalizeTimestampFields,
+    compareTimestamps,
+    strictlyAfter,
     tryCanonicalTimestamp,
     VALUE_TIMESTAMP_FIELDS,
 } from "../sync/timestamps";
@@ -53,13 +57,32 @@ export interface VersionedValue<T> {
     updatedAt: string | null;
 }
 
+export interface PMRecords {
+    pmProjects: SyncedPMState["projects"];
+    pmTasks: SyncedPMState["tasks"];
+    pmMeta: SyncedPMState["meta"] | null;
+    pmMetaUpdatedAt: string | null;
+    pmProjectUpdatedAt: Record<string, string>;
+    pmTaskUpdatedAt: Record<string, string>;
+    pmProjectTombstones: Record<string, { id: string; deletedAt: string }>;
+    pmTaskTombstones: Record<string, { id: string; deletedAt: string }>;
+}
+
+export function emptyPMRecords(): PMRecords {
+    return {
+        pmProjects: {}, pmProjectUpdatedAt: {}, pmProjectTombstones: {},
+        pmTasks: {}, pmTaskUpdatedAt: {}, pmTaskTombstones: {},
+        pmMeta: null, pmMetaUpdatedAt: null,
+    };
+}
+
 /**
  * The last successfully pulled/acknowledged remote snapshot. Acts as the
  * three-way merge baseline. Absent singleton rows are `{ value: null,
  * updatedAt: null }` so "never existed on the server" stays distinct from
  * default application values.
  */
-export interface SyncSnapshot {
+export interface SyncSnapshot extends PMRecords {
     energyEntries: Record<string, { value: EnergyEntry; updatedAt: string }>;
     goalTrackers: Record<string, { value: GoalTracker; updatedAt: string }>;
     goalTrackerUpdatedAt: Record<string, string>;
@@ -78,7 +101,6 @@ export interface SyncSnapshot {
     todoCompletions: Record<string, TodoCompletion>;
     settings: VersionedValue<Settings>;
     timerState: VersionedValue<TimerStateSlice> & { completed: boolean };
-    pmState: VersionedValue<SyncedPMState>;
     petActivityRecords: Record<string, { value: PetActivityRecord; updatedAt: string }>;
     petProfile: VersionedValue<PetProfile>;
     petScheduleItems: Record<string, { value: PetScheduleItem; updatedAt: string }>;
@@ -137,8 +159,41 @@ export interface GoalCadenceEditMarker {
     editedAt: string;
 }
 
+/**
+ * One side of a superseded record: its live value, or its deletion. A deletion
+ * the account holds without a time (the row is simply gone) has `deletedAt: null`.
+ */
+export type SupersededSide =
+    | { kind: "value"; value: unknown }
+    | { kind: "deleted"; deletedAt: string | null };
+
+/**
+ * A **Staged change** that lost to a newer account value during a merge. One
+ * entry per record key (`"task:<id>"`, `"pm_task:<id>"`, `"settings"`, ...);
+ * the latest loss wins. Kept only on this **Surface**: never synced, never part
+ * of the push and never counted as a Pending item.
+ */
+export interface SupersededChange {
+    key: string;
+    entity: string;
+    /** The record id, or null for a singleton such as settings. */
+    id: string | null;
+    localValue: SupersededSide;
+    accountValue: SupersededSide;
+    supersededAt: string;
+}
+
 /** The per-owner localStorage record for the staging store. */
-export interface StagedOwnerRecord {
+export interface StagedOwnerRecord extends PMRecords {
+    /**
+     * When this **Surface** last finished a successful sync (after its push),
+     * or null before the first one. Compared with the account's last change to
+     * decide whether the Surface is **Behind**. Never synced and never a
+     * Staged change.
+     */
+    lastPulledAt: string | null;
+    /** Staged changes the account had already superseded, keyed by record key. */
+    supersededChanges: Record<string, SupersededChange>;
     /** Staged Cadence changes, keyed by tracker id. Missing means none. */
     goalCadenceEdits?: Record<string, GoalCadenceEditMarker>;
     /** Cadence changes Sync sent back for review, keyed by tracker id. Missing means none. */
@@ -160,12 +215,10 @@ export interface StagedOwnerRecord {
     /** True only after at least one successful remote pull. Never pushes while false. */
     initialized: boolean;
     state: AppStateData;
-    pmState: SyncedPMState | null;
     /** `updated_at` stamps per locally-changed task, keyed by task id. */
     taskUpdatedAt: Record<string, string>;
     settingsUpdatedAt: string | null;
     timerUpdatedAt: string | null;
-    pmUpdatedAt: string | null;
     /** Local completion guard mirroring the server-side `timer_state.completed`. */
     timerCompleted: boolean;
     taskTombstones: Record<string, { id: string; deletedAt: string }>;
@@ -235,7 +288,7 @@ export interface StagedOwnerRecord {
     petNotableEventTombstones: Record<string, { id: string; deletedAt: string }>;
 }
 
-export const STAGING_SCHEMA_VERSION = 13 as const;
+export const STAGING_SCHEMA_VERSION = 15 as const;
 /** Maximum journal size before persistence fails closed instead of exhausting localStorage. */
 export const MAX_PENDING_COMPLETIONS = 1000;
 
@@ -602,7 +655,7 @@ export function isSyncSnapshot(value: unknown): value is SyncSnapshot {
         isVersionedValue(value.settings, isSettings) &&
         isVersionedValue(timerState, isTimerSlice) &&
         typeof timerState.completed === "boolean" &&
-        isVersionedValue(value.pmState, isObject) &&
+        PM_CHECKS.every(([field, check]) => check(value[field])) &&
         isVersionedEntityMap(value.petActivityRecords, isPetActivityRecord) &&
         isPetProfileSnapshot(value.petProfile) &&
         isVersionedEntityMap(value.petScheduleItems, isPetScheduleItem) &&
@@ -638,6 +691,26 @@ function isEnergyEntry(value: unknown): value is EnergyEntry {
         typeof value.created_at === "string" && typeof value.updated_at === "string";
 }
 
+function isSupersededSide(value: unknown): value is SupersededSide {
+    if (!isObject(value)) return false;
+    if (value.kind === "value") return "value" in value;
+    return value.kind === "deleted" && (value.deletedAt === null || typeof value.deletedAt === "string");
+}
+
+function isSupersededChange(value: unknown): value is SupersededChange {
+    return isObject(value) && typeof value.key === "string" && typeof value.entity === "string" &&
+        (value.id === null || typeof value.id === "string") && typeof value.supersededAt === "string" &&
+        isSupersededSide(value.localValue) && isSupersededSide(value.accountValue);
+}
+
+/** The journal is row tolerant: a malformed entry is dropped, never the record. */
+function normalizeSupersededChanges(rows: unknown): Record<string, SupersededChange> {
+    if (!isObject(rows)) return {};
+    return Object.fromEntries(Object.entries(rows).filter(
+        (entry): entry is [string, SupersededChange] => isSupersededChange(entry[1]) && entry[1].key === entry[0],
+    ));
+}
+
 function isGoalCadenceEditMarker(value: unknown): value is GoalCadenceEditMarker {
     return isObject(value) && typeof value.trackerId === "string" && value.trackerId.length > 0 && typeof value.editedAt === "string";
 }
@@ -661,6 +734,14 @@ function normalizeEnergyMap(rows: unknown, versioned: boolean): unknown {
     }));
 }
 
+const PM_CHECKS: Array<[string, (v: unknown) => boolean]> = [
+    ["pmProjects", isObject], ["pmTasks", isObject],
+    ["pmProjectUpdatedAt", isStringMap], ["pmTaskUpdatedAt", isStringMap],
+    ["pmProjectTombstones", isTombstoneMap], ["pmTaskTombstones", isTombstoneMap],
+    ["pmMeta", v => v === null || isObject(v)],
+    ["pmMetaUpdatedAt", v => v === null || typeof v === "string"],
+];
+
 const REQUIRED_FIELD_CHECKS: ReadonlyArray<readonly [string, (value: unknown) => boolean]> = [
     ["goalTrackers", (v): boolean => isObject(v) && Object.values(v).every(isGoalTracker)],
     ["goalTrackerUpdatedAt", isStringMap],
@@ -675,11 +756,10 @@ const REQUIRED_FIELD_CHECKS: ReadonlyArray<readonly [string, (value: unknown) =>
     ["revision", (v): boolean => typeof v === "number"],
     ["initialized", (v): boolean => typeof v === "boolean"],
     ["state", isObject],
-    ["pmState", (v): boolean => v === null || isObject(v)],
+    ...PM_CHECKS,
     ["taskUpdatedAt", isObject],
     ["settingsUpdatedAt", (v): boolean => v === null || typeof v === "string"],
     ["timerUpdatedAt", (v): boolean => v === null || typeof v === "string"],
-    ["pmUpdatedAt", (v): boolean => v === null || typeof v === "string"],
     ["timerCompleted", (v): boolean => typeof v === "boolean"],
     ["taskTombstones", isObject],
     ["logTombstones", isObject],
@@ -943,9 +1023,82 @@ function upgradeTimestamps(record: Record<string, unknown>): Record<string, unkn
     return next;
 }
 
+function readableTime(value: unknown): string | undefined {
+    if (typeof value !== "string") return undefined;
+    try {
+        return canonicalTimestamp(value);
+    } catch {
+        return undefined;
+    }
+}
+
+function laterTime(a: string | undefined, b: string | undefined): string | undefined {
+    const first = readableTime(a);
+    const second = readableTime(b);
+    if (!first || !second) return first ?? second;
+    return compareTimestamps(first, second) >= 0 ? first : second;
+}
+
+/** The first readable candidate strictly after `floor`, else just after `floor`. */
+function firstAfter(candidates: Array<string | undefined>, floor: string | undefined): string | undefined {
+    const after = readableTime(floor);
+    const found = candidates.find(time => time && (!after || compareTimestamps(time, after) > 0));
+    return found ?? (after ? strictlyAfter(after) : undefined);
+}
+
+/**
+ * Split the v13 board on both sides, including locally removed records. Every
+ * stored item time and deletion time is readable. A changed working item or a
+ * removal gets an Edit time strictly after its Last-synced one.
+ */
+function upgradePM(source: Record<string, unknown>, baseline?: PMRecords): PMRecords {
+    const result = emptyPMRecords();
+    const row = source.pmState;
+    const snapshot = baseline === undefined;
+    const board = snapshot && isObject(row) ? row.value : row;
+    if (board == null) return result;
+    if (!isObject(board) || !isObject(board.projects) || !isObject(board.tasks) || !isObject(board.meta)) {
+        throw new StagingStorageError("Invalid stored Project Manager document");
+    }
+    const stamp = snapshot && isObject(row) ? row.updatedAt : source.pmUpdatedAt;
+    const edited = readableTime(stamp) ?? null;
+    result.pmMeta = board.meta as SyncedPMState["meta"];
+    result.pmMetaUpdatedAt = baseline && deepValuesEqual(board.meta, baseline.pmMeta)
+        ? baseline.pmMetaUpdatedAt : edited;
+    result.pmProjects = board.projects as SyncedPMState["projects"];
+    result.pmTasks = board.tasks as SyncedPMState["tasks"];
+    for (const kind of ["pmProject", "pmTask"] as const) {
+        const items = result[`${kind}s`];
+        const stamps = result[`${kind}UpdatedAt`];
+        for (const [id, item] of Object.entries(items)) {
+            const own = readableTime(item.updatedAt);
+            let time: string | undefined;
+            if (!baseline) {
+                // Only the old account copy used the document time for missing item times.
+                time = own ?? edited ?? undefined;
+            } else if (deepValuesEqual(item, baseline[`${kind}s`][id])) {
+                time = baseline[`${kind}UpdatedAt`][id];
+            } else {
+                // A Staged change can keep its old item time (a checklist
+                // reorder, say). Its Edit time must still follow the Last-synced one.
+                const floor = laterTime(baseline[`${kind}UpdatedAt`][id], baseline[`${kind}Tombstones`][id]?.deletedAt);
+                time = firstAfter([own, edited ?? undefined], floor);
+            }
+            if (time) stamps[id] = time;
+        }
+        if (baseline) {
+            for (const id of Object.keys(baseline[`${kind}s`])) {
+                const deletedAt = items[id] ? undefined : firstAfter([edited ?? undefined], baseline[`${kind}UpdatedAt`][id]);
+                if (deletedAt) result[`${kind}Tombstones`][id] = { id, deletedAt };
+            }
+        }
+    }
+    return result;
+}
+
 /**
  * Validate and parse a stored record. Only numeric literal schema versions `1`
- * through `13` are accepted; records at the unchanged v1 key migrate in memory
+ * through `15` are accepted; records at the unchanged v1 key migrate in memory
  * by adding the five habit/completion fields and injecting empty snapshot maps
  * before any v2 validation runs. Unknown/newer `schemaVersion` values and
  * records whose embedded `ownerId` differs from the storage key are rejected so
@@ -959,6 +1112,9 @@ function upgradeTimestamps(record: Record<string, unknown>): Record<string, unkn
  * The v10 -> v11 migration updates project links in goal rows and their sync baseline.
  * The v12 -> v13 migration converts every stored timestamp to the canonical
  * UTC `Z` microsecond form (see `upgradeTimestamps`).
+ * The v14 -> v15 migration adds the Surface's last pull time (unknown, so the
+ * next sync initializes it rather than reporting Behind) and an empty
+ * superseded-changes journal.
  */
 export function parseStagedOwnerRecord(raw: string, ownerId: string): StagedOwnerRecord {
     let parsed: unknown;
@@ -983,6 +1139,8 @@ export function parseStagedOwnerRecord(raw: string, ownerId: string): StagedOwne
         parsed.schemaVersion !== 10 &&
         parsed.schemaVersion !== 11 &&
         parsed.schemaVersion !== 12 &&
+        parsed.schemaVersion !== 13 &&
+        parsed.schemaVersion !== 14 &&
         parsed.schemaVersion !== STAGING_SCHEMA_VERSION
     ) {
         throw new StagingStorageError(
@@ -1173,6 +1331,24 @@ export function parseStagedOwnerRecord(raw: string, ownerId: string): StagedOwne
     if (record.schemaVersion === 12) {
         record = upgradeTimestamps(record);
     }
+    if (record.schemaVersion === 13) {
+        const last = record.lastSynced;
+        const baseline = isObject(last) ? upgradePM(last) : emptyPMRecords();
+        if (isObject(last)) {
+            Object.assign(last, baseline);
+            delete last.pmState;
+        }
+        Object.assign(record, upgradePM(record, baseline));
+        delete record.pmState;
+        delete record.pmUpdatedAt;
+        record.schemaVersion = 14;
+    }
+    if (record.schemaVersion === 14) {
+        record = { ...record, schemaVersion: 15, lastPulledAt: null, supersededChanges: {} };
+    }
+    // The journal is Surface-local bookkeeping and row tolerant.
+    record.supersededChanges = normalizeSupersededChanges(record.supersededChanges);
+    if (record.lastPulledAt !== null && typeof record.lastPulledAt !== "string") record.lastPulledAt = null;
     // Cadence edit markers and reviews are additive and row tolerant.
     record.goalCadenceEdits = normalizeKeyedRows(record.goalCadenceEdits, isGoalCadenceEditMarker);
     record.goalCadenceReviews = normalizeKeyedRows(record.goalCadenceReviews, isGoalCadenceReview);
@@ -1193,13 +1369,6 @@ export function parseStagedOwnerRecord(raw: string, ownerId: string): StagedOwne
     }
     if (!isAppState(record.state)) {
         throw new StagingStorageError(`Staging record for owner "${ownerId}" has an invalid state shape`);
-    }
-    const pmState = record.pmState;
-    if (
-        pmState !== null &&
-        (!isObject(pmState) || !isObject(pmState.projects) || !isObject(pmState.tasks) || !isObject(pmState.meta))
-    ) {
-        throw new StagingStorageError(`Staging record for owner "${ownerId}" has an invalid pmState shape`);
     }
     const pendingCompletions = record.pendingCompletions;
     if (

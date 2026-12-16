@@ -85,6 +85,36 @@ function renderPage(data: InMemoryDataAccess, initialEntries: Parameters<typeof 
 
 const openDetailsEntry = { pathname: "/projects", state: { openTaskDetailsId: "pt1" } };
 
+describe("Project Manager duplicate review", () => {
+    it("shows no indicator or review for a single Task", async () => {
+        renderPage(await seededData(), ["/projects"]);
+        await screen.findByText("Tasks: 1");
+        expect(screen.queryByText(/Possible duplicates/)).not.toBeInTheDocument();
+    });
+
+    it("keeps the board controls beside the indicator and removes only the review after Keep", async () => {
+        const user = userEvent.setup();
+        const data = await seededData();
+        await data.savePMState({ projects: {}, tasks: { pt1: task(), pt2: task({ id: "pt2" }) },
+            meta: { initializedAt: "2026-01-01T00:00:00Z" } });
+        renderPage(data, ["/projects"]);
+        const indicator = await screen.findByRole("button", { name: "Possible duplicates (1)" });
+        const board = screen.getByRole("button", { name: "Board" });
+        await user.click(board);
+        const filter = screen.getByRole("button", { name: "Selected project" });
+        expect(indicator.parentElement).toBe(filter.parentElement);
+        expect(indicator.parentElement).toContainElement(board);
+        await user.click(indicator);
+        await user.click(screen.getAllByRole("radio", { name: /Keep this one/ })[0]);
+        await user.click(screen.getByRole("button", { name: "Keep" }));
+        await waitFor(() => expect(indicator).not.toBeInTheDocument());
+        expect(screen.queryByRole("dialog", { name: "Possible duplicates" })).not.toBeInTheDocument();
+        expect(filter).toBeInTheDocument();
+        expect(board).toBeInTheDocument();
+        expect(Object.values((await data.loadPMState())!.tasks).filter(t => !t.isArchived)).toHaveLength(1);
+    });
+});
+
 describe("ProjectManagerPage Week-calendar navigation", () => {
     beforeEach(() => localStorage.clear());
 

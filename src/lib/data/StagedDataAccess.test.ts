@@ -1,15 +1,16 @@
+import { emptyPMRecords } from "./staging/types";
 import { composeEnergyEntry } from "../energy";
 import { describe, expect, it, vi } from "vitest";
 import { LocalStagingStore, type StorageLike } from "./staging/LocalStagingStore";
 import { StagingStorageError } from "./staging/types";
 import type { SyncSnapshot } from "./staging/types";
 import { StagedDataAccess } from "./StagedDataAccess";
-import type { SyncExecutor, SyncOptions, SyncResult } from "./DataAccess";
+import { isSurfaceBehind, type SyncExecutor, type SyncOptions, type SyncResult } from "./DataAccess";
 import { makeActiveTimer, makeAppState, defaultSettings } from "../../test/mockTauri";
 import { applyCompletionWinner, completionRpcPayload } from "./sync/timerCompletions";
 import { buildPushPlan, pendingRecordKeys } from "./sync/merge";
 import { timerGenerationKey } from "./sync/timerCompletions";
-import { canonicalizeTimestampFields, nowTimestamp, VALUE_TIMESTAMP_FIELDS } from "./sync/timestamps";
+import { canonicalizeTimestampFields, nowTimestamp, strictlyAfter, VALUE_TIMESTAMP_FIELDS } from "./sync/timestamps";
 import type { StagedOwnerRecord } from "./staging/types";
 import type { RecordChanges } from "./recordChanges";
 import { createGoal, createGoalCheckIn, createGoalTracker } from "../goals/factories";
@@ -218,13 +219,81 @@ function makeBaseline(timer: ActiveTimer | null, overrides: Partial<SyncSnapshot
             updatedAt: "2026-01-01T00:00:00.000000Z",
             completed: false,
         },
-        pmState: { value: null, updatedAt: null },
+        ...emptyPMRecords(),
         petActivityRecords: {}, petProfile: { value: null, updatedAt: null }, petScheduleItems: {},
         goalTrackers: {}, goalTrackerUpdatedAt: {}, goalTrackerTombstones: {}, goals: {}, goalUpdatedAt: {}, goalTombstones: {}, goalCheckIns: {}, goalCheckInUpdatedAt: {}, goalCheckInTombstones: {},
         petNapRecords: {}, energyEntries: {}, petWeightEntries: {}, petTrainingSkills: {}, petFixations: {}, petNotableEvents: {},
         ...overrides,
     };
 }
+
+describe("account marker and Behind (#296)", () => {
+    it("reads the marker once through the sync transport and writes nothing", async () => {
+        const fetchAccountLastChangedAt = vi.fn<NonNullable<SyncExecutor["fetchAccountLastChangedAt"]>>(
+            async () => "2026-01-05T00:00:00.000000Z",
+        );
+        const sync = vi.fn<SyncExecutor["sync"]>();
+        const storage = window.localStorage;
+        const store = new LocalStagingStore(storage);
+        const listener = vi.fn();
+        const data = new StagedDataAccess(OWNER_A, store, { sync, fetchAccountLastChangedAt });
+        data.subscribe(listener);
+        const setItem = vi.spyOn(Storage.prototype, "setItem");
+        try {
+            expect(await data.fetchAccountLastChangedAt()).toBe("2026-01-05T00:00:00.000000Z");
+        } finally {
+            setItem.mockRestore();
+        }
+        expect(fetchAccountLastChangedAt).toHaveBeenCalledTimes(1);
+        expect(sync).not.toHaveBeenCalled();
+        expect(setItem).not.toHaveBeenCalled();
+        expect(listener).not.toHaveBeenCalled();
+    });
+
+    it("reports an unknown marker when the executor cannot read one", async () => {
+        const data = new StagedDataAccess(OWNER_A, new LocalStagingStore(window.localStorage), makeSyncExecutor().executor);
+        expect(await data.fetchAccountLastChangedAt()).toBeNull();
+    });
+
+    it("exposes the last pull time and the superseded journal newest first without counting them", async () => {
+        const store = new LocalStagingStore(window.localStorage);
+        const data = new StagedDataAccess(OWNER_A, store, makeSyncExecutor().executor);
+        const entry = (key: string, supersededAt: string) => ({
+            key, entity: key.split(":")[0], id: key.split(":")[1] ?? null,
+            localValue: { kind: "value" as const, value: 1 }, accountValue: { kind: "value" as const, value: 2 }, supersededAt,
+        });
+        expect(data.lastPulledAt()).toBeNull();
+        expect(data.supersededChanges()).toEqual([]);
+        await store.update(OWNER_A, (record) => ({
+            ...record,
+            initialized: true,
+            lastSynced: makeBaseline(null),
+            state: makeAppState({ tasks: { t1: { ...TASK_T1 } }, active_task: "t1", settings: { ...defaultSettings } }),
+            lastPulledAt: "2026-01-05T00:00:00.000000Z",
+            supersededChanges: {
+                "task:t1": entry("task:t1", "2026-01-04T00:00:00.000000Z"),
+                settings: entry("settings", "2026-01-05T00:00:00.000000Z"),
+            },
+        }), { origin: "sync" });
+        expect(data.lastPulledAt()).toBe("2026-01-05T00:00:00.000000Z");
+        expect(data.supersededChanges().map((change) => change.key)).toEqual(["settings", "task:t1"]);
+        expect(data.pendingCount()).toBe(0);
+    });
+
+    it("decides Behind by moment, not by text", () => {
+        // Same moment in two text forms: not behind.
+        expect(isSurfaceBehind("2026-01-05T01:00:00+01:00", "2026-01-05T00:00:00.000000Z")).toBe(false);
+        // Text order says behind ("2026-01-05T00:30:00+02:00" > "2026-01-05T00:00..."), the moment is earlier.
+        expect(isSurfaceBehind("2026-01-05T00:30:00+02:00", "2026-01-05T00:00:00.000000Z")).toBe(false);
+        // Text order says not behind, the moment is later.
+        expect(isSurfaceBehind("2026-01-04T23:30:00-02:00", "2026-01-05T00:00:00.000000Z")).toBe(true);
+        expect(isSurfaceBehind("2026-01-05T00:00:00.000001Z", "2026-01-05T00:00:00.000000Z")).toBe(true);
+        // A Surface that never synced is initializing; an unknown marker proves nothing.
+        expect(isSurfaceBehind("2026-01-05T00:00:00.000000Z", null)).toBe(false);
+        expect(isSurfaceBehind(null, "2026-01-05T00:00:00.000000Z")).toBe(false);
+        expect(isSurfaceBehind("not a time", "2026-01-05T00:00:00.000000Z")).toBe(false);
+    });
+});
 
 describe("StagedDataAccess", () => {
     it("describes unsynced records from the current staging record", async () => {
@@ -413,6 +482,93 @@ describe("StagedDataAccess", () => {
         expect(after.state).toEqual(before.state);
     });
 
+    it("reviews without writing and stages only the latest keeper and Archived Task in one local update", async () => {
+        const store = new LocalStagingStore(window.localStorage);
+        const data = new StagedDataAccess(OWNER_A, store, makeSyncExecutor().executor, {
+            now: () => new Date("2026-01-01T00:00:00Z"),
+        });
+        const stamp = "2026-02-01T00:00:00.000000Z";
+        const task = {
+            id: "a", title: "Plan", projectId: null, status: "Next" as const, priority: "Medium" as const,
+            timeSpentMinutes: 25, workedPomos: 1, tags: [], links: [], checklist: [], relatedTo: [],
+            sortOrder: 0, isArchived: false, createdAt: stamp, updatedAt: stamp,
+        };
+        const pm = { ...emptyPMRecords(), pmMeta: { initializedAt: stamp }, pmMetaUpdatedAt: stamp,
+            pmTasks: { a: task, b: { ...task, id: "b" }, c: { ...task, id: "c", title: "Other", appTaskId: "t1" } },
+            pmTaskUpdatedAt: { a: stamp, b: stamp, c: stamp } };
+        await store.update(OWNER_A, current => ({
+            ...current, ...pm, initialized: true, lastSynced: makeBaseline(null, pm),
+            state: { ...current.state, tasks: { t1: TASK_T1 }, active_task: "t1" }, taskUpdatedAt: { t1: stamp },
+            todos: { t: TD("t", { currentTaskId: "t1" }) }, todoUpdatedAt: { t: stamp },
+        }));
+        const update = vi.spyOn(store, "update");
+        const listener = vi.fn();
+        data.subscribe(listener);
+        const [group] = await data.loadDuplicateGroups();
+        expect(update).not.toHaveBeenCalled();
+        expect(listener).not.toHaveBeenCalled();
+        await store.update(OWNER_A, current => ({ ...current,
+            pmTasks: { ...current.pmTasks, b: { ...current.pmTasks.b, workedPomos: 3, timeSpentMinutes: 75 } },
+        }));
+        const before = store.read(OWNER_A);
+        update.mockClear();
+        listener.mockClear();
+        await data.resolveTaskDuplicate(group.key, "a");
+        expect(update).toHaveBeenCalledTimes(1);
+        expect(listener).toHaveBeenCalledTimes(1);
+        expect(listener).toHaveBeenCalledWith(expect.objectContaining({ origin: "local" }));
+        const after = store.read(OWNER_A);
+        expect(after.pmTasks.a).toMatchObject({ workedPomos: 4, timeSpentMinutes: 100 });
+        expect(after.pmTasks.b.isArchived).toBe(true);
+        expect(after.pmTasks.c).toEqual(before.pmTasks.c);
+        expect(after.pmTaskUpdatedAt).toEqual({ a: strictlyAfter(stamp), b: strictlyAfter(stamp), c: stamp });
+        expect(after).toMatchObject({
+            pmTaskTombstones: {}, pmMetaUpdatedAt: stamp, state: before.state, taskUpdatedAt: before.taskUpdatedAt,
+            todos: before.todos, todoUpdatedAt: before.todoUpdatedAt, lastSynced: before.lastSynced,
+        });
+        expect(await data.loadDuplicateGroups()).toEqual([]);
+        await expect(data.resolveTaskDuplicate(group.key, "b")).rejects.toThrow();
+        expect(store.read(OWNER_A)).toEqual(after);
+    });
+
+    it("reads a board containing only stored deletions without staging a write", async () => {
+        const store = new LocalStagingStore(window.localStorage);
+        const data = new StagedDataAccess(OWNER_A, store, makeSyncExecutor().executor);
+        expect(await data.loadPMState()).toBeNull();
+        await store.update(OWNER_A, current => ({ ...current, pmTaskTombstones: {
+            t: { id: "t", deletedAt: "2026-01-01T00:00:00.000000Z" },
+        } }));
+        const before = store.read(OWNER_A);
+        expect(await data.loadPMState()).toEqual({ projects: {}, tasks: {}, meta: {} });
+        expect(store.read(OWNER_A)).toEqual(before);
+    });
+
+    it("saves a Project Manager edit after its Last-synced Edit time when the working stamp is unreadable", async () => {
+        const store = new LocalStagingStore(window.localStorage);
+        const data = new StagedDataAccess(OWNER_A, store, makeSyncExecutor().executor, {
+            now: () => new Date("2026-01-01T00:00:00.000Z"),
+        });
+        const accepted = "2026-02-01T00:00:00.000000Z";
+        const pmTask = {
+            id: "t", title: "Plan", projectId: null, status: "Next" as const, priority: "Medium" as const,
+            timeSpentMinutes: 0, tags: [], links: [], checklist: [], relatedTo: [],
+            sortOrder: 0, isArchived: false, createdAt: accepted, updatedAt: "2026-01-01T00:00:00.000Z",
+        };
+        const pm = { ...emptyPMRecords(), pmTasks: { t: pmTask }, pmTaskUpdatedAt: { t: accepted },
+            pmMeta: { initializedAt: accepted }, pmMetaUpdatedAt: accepted };
+        await store.update(OWNER_A, current => ({ ...current, initialized: true, ...pm,
+            pmTaskUpdatedAt: { t: "garbage" }, lastSynced: makeBaseline(null, pm) }));
+
+        const loaded = await data.loadPMState();
+        await data.savePMState({ ...loaded!, tasks: { t: { ...loaded!.tasks.t, title: "Edited" } } });
+
+        const record = store.read(OWNER_A);
+        expect(record.pmTaskUpdatedAt.t).toBe("2026-02-01T00:00:00.000001Z");
+        expect(buildPushPlan(record, new Date("2026-01-01T00:00:00.000Z")).pmTaskUpserts)
+            .toEqual([{ value: { ...pmTask, title: "Edited" }, updatedAt: "2026-02-01T00:00:00.000001Z" }]);
+        expect([...pendingRecordKeys(record)].filter(key => key.startsWith("pm"))).toEqual(["pm_task:t"]);
+    });
+
     it("executes representative commands locally with zero sync calls", async () => {
         const { executor, sync } = makeSyncExecutor();
         const store = new LocalStagingStore(window.localStorage);
@@ -439,7 +595,7 @@ describe("StagedDataAccess", () => {
         const record = store.read(OWNER_A);
         expect(record.state.tasks[created.value.id]).toBeDefined();
         expect(record.taskUpdatedAt[created.value.id]).toBe("2026-01-01T00:00:00.000000Z");
-        expect(record.pmState).toEqual({ projects: {}, tasks: {}, meta: { initializedAt: "2026-01-01T00:00:00.000000Z" } });
+        expect(record.pmMeta).toEqual({ initializedAt: "2026-01-01T00:00:00.000000Z" });
         expect(await data.loadPMState()).toEqual({ projects: {}, tasks: {}, meta: { initializedAt: "2026-01-01T00:00:00.000000Z" } });
     });
 
@@ -801,9 +957,9 @@ describe("StagedDataAccess", () => {
         expect(record.logTombstones).toEqual({});
         expect(record.pendingCompletions).toEqual([]);
 
-        // PM state and its timestamp survive the wipe untouched.
+        // Project Manager metadata and its Edit time survive the wipe untouched.
         expect(await data.loadPMState()).toEqual({ projects: {}, tasks: {}, meta: { initializedAt: "pm-time" } });
-        expect(record.pmUpdatedAt).toBe("2026-01-03T00:00:00.000000Z");
+        expect(record.pmMetaUpdatedAt).toBe("2026-01-03T00:00:00.000000Z");
 
         // Habits and completions are outside the wipe scope and survive too.
         expect(record.habits.h1.name).toBe("Survivor habit");
@@ -2448,5 +2604,160 @@ describe("energy data access", () => {
         await data.resetAppState();
         expect(await data.loadEnergyEntries()).toEqual(final);
         expect(store.read("energy-data-owner").energyUpdatedAt[row.work_window_id]).toBe("2026-11-15T12:00:00.000000Z");
+    });
+});
+
+describe("superseded per-item resolution (#297)", () => {
+    const ACCOUNT_TIME = "2026-01-03T00:00:00.000000Z";
+    const AFTER_ACCOUNT = strictlyAfter(ACCOUNT_TIME);
+    const SUPERSEDED_AT = "2026-01-05T00:00:00.000000Z";
+    const ACCOUNT_TASK = { ...TASK_T1, name: "Account" };
+    const LOCAL_TASK = { ...TASK_T1, name: "Local" };
+    const SETTINGS_ENTRY = {
+        key: "settings", entity: "settings", id: null,
+        localValue: { kind: "value" as const, value: { ...defaultSettings, work_minutes: 50 } },
+        accountValue: { kind: "value" as const, value: { ...defaultSettings, work_minutes: 30 } },
+        supersededAt: SUPERSEDED_AT,
+    };
+    const TASK_ENTRY = {
+        key: "task:t1", entity: "task", id: "t1",
+        localValue: { kind: "value" as const, value: LOCAL_TASK },
+        accountValue: { kind: "value" as const, value: ACCOUNT_TASK },
+        supersededAt: SUPERSEDED_AT,
+    };
+
+    function accountBaseline(overrides: Partial<SyncSnapshot> = {}): SyncSnapshot {
+        return makeBaseline(null, {
+            tasks: { t1: { value: { ...ACCOUNT_TASK }, updatedAt: ACCOUNT_TIME } },
+            timerState: {
+                value: { active_task: null, current_cycle_pomodoros: 0, timer: null },
+                updatedAt: "2026-01-01T00:00:00.000000Z",
+                completed: false,
+            },
+            ...overrides,
+        });
+    }
+
+    it("Use the account's sets the working item from lastSynced, clears its stamp, removes only its entry, and writes sync origin", async () => {
+        const store = new LocalStagingStore(window.localStorage);
+        await store.update(OWNER_A, (record) => ({
+            ...record,
+            initialized: true,
+            lastSynced: accountBaseline(),
+            state: makeAppState({ tasks: { t1: { ...LOCAL_TASK } }, settings: { ...defaultSettings } }),
+            taskUpdatedAt: { t1: "2026-01-02T00:00:00.000000Z" },
+            supersededChanges: { "task:t1": TASK_ENTRY, settings: SETTINGS_ENTRY },
+        }), { origin: "sync" });
+        const listener = vi.fn();
+        const data = new StagedDataAccess(OWNER_A, store, makeSyncExecutor().executor);
+        data.subscribe(listener);
+        expect(data.pendingCount()).toBe(1);
+
+        await data.resolveSupersededChange("task:t1", "use-account");
+
+        const record = store.read(OWNER_A);
+        expect(record.state.tasks.t1).toEqual(ACCOUNT_TASK);
+        expect(record.taskUpdatedAt).toEqual({});
+        expect(record.taskTombstones).toEqual({});
+        expect(record.supersededChanges).toEqual({ settings: SETTINGS_ENTRY });
+        expect(data.pendingCount()).toBe(0);
+        expect(listener).toHaveBeenCalledWith({ origin: "sync" });
+    });
+
+    it("Keep mine re-stages the local value strictly after the account's Edit time, removes only its entry, and writes local origin", async () => {
+        const store = new LocalStagingStore(window.localStorage);
+        await store.update(OWNER_A, (record) => ({
+            ...record,
+            initialized: true,
+            lastSynced: accountBaseline(),
+            state: makeAppState({ tasks: { t1: { ...ACCOUNT_TASK } }, settings: { ...defaultSettings } }),
+            supersededChanges: { "task:t1": TASK_ENTRY, settings: SETTINGS_ENTRY },
+        }), { origin: "sync" });
+        const listener = vi.fn();
+        const data = new StagedDataAccess(OWNER_A, store, makeSyncExecutor().executor);
+        data.subscribe(listener);
+        expect(data.pendingCount()).toBe(0);
+
+        await data.resolveSupersededChange("task:t1", "keep-mine");
+
+        const record = store.read(OWNER_A);
+        expect(record.state.tasks.t1).toEqual(LOCAL_TASK);
+        expect(record.taskUpdatedAt.t1).toBe(AFTER_ACCOUNT);
+        expect(record.supersededChanges).toEqual({ settings: SETTINGS_ENTRY });
+        expect(data.pendingCount()).toBe(1);
+        expect(buildPushPlan(record, new Date(ACCOUNT_TIME)).taskUpserts)
+            .toEqual([{ value: LOCAL_TASK, updatedAt: AFTER_ACCOUNT }]);
+        expect(listener).toHaveBeenCalledWith({ origin: "local" });
+    });
+
+    it("Keep mine restores a local value over an account deletion using supersededAt when lastSynced has no stamp", async () => {
+        const store = new LocalStagingStore(window.localStorage);
+        const entry = {
+            key: "task:gone", entity: "task", id: "gone",
+            localValue: { kind: "value" as const, value: { ...LOCAL_TASK, id: "gone" } },
+            accountValue: { kind: "deleted" as const, deletedAt: null },
+            supersededAt: SUPERSEDED_AT,
+        };
+        await store.update(OWNER_A, (record) => ({
+            ...record,
+            initialized: true,
+            lastSynced: accountBaseline({ tasks: {} }),
+            state: makeAppState({ settings: { ...defaultSettings } }),
+            supersededChanges: { "task:gone": entry },
+        }), { origin: "sync" });
+        const data = new StagedDataAccess(OWNER_A, store, makeSyncExecutor().executor);
+
+        await data.resolveSupersededChange("task:gone", "keep-mine");
+
+        const record = store.read(OWNER_A);
+        const expected = strictlyAfter(SUPERSEDED_AT);
+        expect(record.state.tasks.gone).toEqual({ ...LOCAL_TASK, id: "gone" });
+        expect(record.taskUpdatedAt.gone).toBe(expected);
+        expect(record.supersededChanges).toEqual({});
+        expect(data.pendingCount()).toBe(1);
+        expect(buildPushPlan(record, new Date(ACCOUNT_TIME)).taskUpserts)
+            .toEqual([{ value: { ...LOCAL_TASK, id: "gone" }, updatedAt: expected }]);
+    });
+
+    it("Keep mine re-stages a local deletion after the account's revived row, and Use the account's clears a pending tombstone", async () => {
+        const store = new LocalStagingStore(window.localStorage);
+        const deletionEntry = {
+            key: "task:t1", entity: "task", id: "t1",
+            localValue: { kind: "deleted" as const, deletedAt: "2026-01-02T00:00:00.000000Z" },
+            accountValue: { kind: "value" as const, value: ACCOUNT_TASK },
+            supersededAt: SUPERSEDED_AT,
+        };
+        await store.update(OWNER_A, (record) => ({
+            ...record,
+            initialized: true,
+            lastSynced: accountBaseline(),
+            state: makeAppState({ tasks: { t1: { ...ACCOUNT_TASK } }, settings: { ...defaultSettings } }),
+            supersededChanges: { "task:t1": deletionEntry },
+        }), { origin: "sync" });
+        const data = new StagedDataAccess(OWNER_A, store, makeSyncExecutor().executor);
+
+        await data.resolveSupersededChange("task:t1", "keep-mine");
+        let record = store.read(OWNER_A);
+        expect(record.state.tasks.t1).toBeUndefined();
+        expect(record.taskTombstones.t1).toEqual({ id: "t1", deletedAt: AFTER_ACCOUNT });
+        expect(record.supersededChanges).toEqual({});
+        expect(data.pendingCount()).toBe(1);
+        expect(buildPushPlan(record, new Date(ACCOUNT_TIME)).taskTombstones)
+            .toEqual([{ id: "t1", deletedAt: AFTER_ACCOUNT }]);
+
+        await store.update(OWNER_A, (current) => ({
+            ...current,
+            state: makeAppState({ tasks: {}, settings: { ...defaultSettings } }),
+            taskUpdatedAt: {},
+            taskTombstones: { t1: { id: "t1", deletedAt: AFTER_ACCOUNT } },
+            supersededChanges: { "task:t1": deletionEntry },
+        }), { origin: "sync" });
+        await data.resolveSupersededChange("task:t1", "use-account");
+        record = store.read(OWNER_A);
+        expect(record.state.tasks.t1).toEqual(ACCOUNT_TASK);
+        expect(record.taskUpdatedAt).toEqual({});
+        expect(record.taskTombstones).toEqual({});
+        expect(record.supersededChanges).toEqual({});
+        expect(data.pendingCount()).toBe(0);
     });
 });

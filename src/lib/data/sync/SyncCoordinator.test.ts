@@ -1,3 +1,5 @@
+import { acknowledgedPM } from "./pmRecords";
+import { emptyPMRecords } from "../staging/types";
 import { describe, expect, it, vi, afterEach } from "vitest";
 import { composeEnergyEntry } from "../../energy";
 import { StagedDataAccess } from "../StagedDataAccess";
@@ -6,7 +8,7 @@ import { defaultAppState } from "../../engine";
 import { LocalStagingStore, stagingKey, type StorageLike } from "../staging/LocalStagingStore";
 import type { StoreChangeOrigin } from "../staging/LocalStagingStore";
 import type { PendingTimerCompletion, SyncSnapshot, TimerStateSlice } from "../staging/types";
-import { DataAccessAuthError, DataAccessJwtTimingError, DataAccessNetworkError } from "../DataAccess";
+import { DataAccessAuthError, DataAccessJwtTimingError, DataAccessNetworkError, isSurfaceBehind } from "../DataAccess";
 import type { PushOutcome, PushPlan, SyncRemote } from "./types";
 import { timerGenerationKey } from "./timerCompletions";
 import { withoutRejected } from "./merge";
@@ -106,7 +108,7 @@ function snapshot(overrides: Partial<SyncSnapshot> = {}): SyncSnapshot {
         todoCompletions: {},
         settings: { value: { ...defaultAppState().settings }, updatedAt: T0 },
         timerState: { value: { active_task: null, current_cycle_pomodoros: 0, timer: null }, updatedAt: T0, completed: false },
-        pmState: { value: null, updatedAt: null },
+        ...emptyPMRecords(),
         petActivityRecords: {}, petProfile: { value: null, updatedAt: null }, petScheduleItems: {},
         goalTrackers: {}, goalTrackerUpdatedAt: {}, goalTrackerTombstones: {}, goals: {}, goalUpdatedAt: {}, goalTombstones: {}, goalCheckIns: {}, goalCheckInUpdatedAt: {}, goalCheckInTombstones: {},
         petNapRecords: {}, energyEntries: {}, petWeightEntries: {}, petTrainingSkills: {}, petFixations: {}, petNotableEvents: {},
@@ -196,7 +198,7 @@ function applyPlanToServer(server: SyncSnapshot, plan: PushPlan): void {
             completed: !plan.timerState?.newGeneration,
         };
     }
-    if (ack.pmState) server.pmState = clone(ack.pmState);
+    Object.assign(server, acknowledgedPM(server, ack));
     if (ack.fullWipe) {
         server.tasks = {};
         server.logs = {};
@@ -221,7 +223,10 @@ function applyPlanToServer(server: SyncSnapshot, plan: PushPlan): void {
  */
 function makeRemote(initialServer: SyncSnapshot) {
     const server = clone(initialServer);
+    /** The account's last-change marker; tests set it to model another Surface's write. */
+    const account: { lastChangedAt: string | null } = { lastChangedAt: null };
     const remote = {
+        fetchAccountLastChangedAt: vi.fn<SyncRemote["fetchAccountLastChangedAt"]>(async () => account.lastChangedAt),
         pull: vi.fn<SyncRemote["pull"]>(async () => clone(server)),
         installTimerGeneration: vi.fn<SyncRemote["installTimerGeneration"]>(
             async (_expectedOwnerId, entry) => {
@@ -273,7 +278,7 @@ function makeRemote(initialServer: SyncSnapshot) {
             return { status: "applied", trackerUpdatedAt: updatedAt };
         }),
     };
-    return { remote, server };
+    return { remote, server, account };
 }
 
 describe("energy coordinator sync", () => {
@@ -570,22 +575,22 @@ describe("SyncCoordinator", () => {
         await seedCompletion(store, entry, baseline);
         await store.update(OWNER, (current) => ({
             ...current,
-            pmState: { projects: {}, tasks: {}, meta: { initializedAt: T2 } },
-            pmUpdatedAt: T2,
+            pmMeta: { initializedAt: T2 },
+            pmMetaUpdatedAt: T2,
         }));
 
         const coordinator = new SyncCoordinator(OWNER, store, remote, { now: () => NOW });
         const result = await coordinator.sync({ reason: "manual" });
         expect(result.completionPending).toBe(true);
         expect(remote.push).toHaveBeenCalledTimes(1);
-        expect(remote.push.mock.calls[0][1].pmState).toEqual({
-            value: { projects: {}, tasks: {}, meta: { initializedAt: T2 } },
+        expect(remote.push.mock.calls[0][1].pmMeta).toEqual({
+            value: { initializedAt: T2 },
             updatedAt: C2,
         });
         expect(store.read(OWNER).pendingCompletions).toHaveLength(1);
         // The finished, unconfirmed Work period counts once; its masked task,
         // log and timer rows travel through the timer RPC and are not counted
-        // again. The PM row was pushed and is no longer pending.
+        // again. Project Manager metadata was pushed and is no longer pending.
         expect(store.pendingCount(OWNER)).toBe(1);
         expect(result.pendingCount).toBe(1);
     });
@@ -619,8 +624,8 @@ describe("SyncCoordinator", () => {
         await seedCompletion(store, entry, baseline);
         await store.update(OWNER, (current) => ({
             ...current,
-            pmState: { projects: {}, tasks: {}, meta: { initializedAt: T2 } },
-            pmUpdatedAt: T2,
+            pmMeta: { initializedAt: T2 },
+            pmMetaUpdatedAt: T2,
         }));
 
         const coordinator = new SyncCoordinator(OWNER, store, remote, { now: () => NOW });
@@ -928,6 +933,123 @@ describe("SyncCoordinator", () => {
         expect(record.state.tasks.t1.completed_pomodoros).toBe(0);
     });
 
+    it("pulls before sending two Tasks and retries only the rejected item against the next pull", async () => {
+        const { remote, server } = makeRemote(snapshot());
+        const store = new LocalStagingStore(makeStorage());
+        const coordinator = new SyncCoordinator(OWNER, store, remote, { now: () => NOW });
+        const task = (id: string) => ({
+            id, title: id, projectId: null, priority: "Medium" as const, status: "Next" as const,
+            timeSpentMinutes: 0, tags: [], links: [], checklist: [], relatedTo: [],
+            isArchived: false, sortOrder: 0, createdAt: T0, updatedAt: T1,
+        });
+        await store.update(OWNER, record => ({ ...record, pmTasks: { a: task("a"), b: task("b") },
+            pmTaskUpdatedAt: { a: C1, b: C1 } }));
+        remote.push.mockImplementationOnce(async (_, plan) => {
+            const outcome: PushOutcome = { rejectedOlder: [{ entity: "pmTaskUpserts", id: "a" }], failed: [] };
+            applyPlanToServer(server, withoutRejected(plan, outcome));
+            return outcome;
+        });
+        expect((await coordinator.sync({ reason: "manual" })).pendingCount).toBe(1);
+        expect(remote.pull.mock.invocationCallOrder[0]).toBeLessThan(remote.push.mock.invocationCallOrder[0]);
+        expect(remote.push.mock.calls[0][1].pmTaskUpserts).toHaveLength(2);
+        expect(store.read(OWNER).lastSynced?.pmTasks).toEqual({ b: task("b") });
+        server.pmTasks.a = { ...task("a"), title: "Newer" };
+        server.pmTaskUpdatedAt.a = C2;
+        const result = await coordinator.sync({ reason: "manual" });
+        expect(result.pmState?.tasks.a.title).toBe("Newer");
+        expect(result.pendingCount).toBe(0);
+        expect(remote.push).toHaveBeenCalledTimes(1);
+    });
+
+    it.each(["2026-03-01T00:00:00Z", "2026-02-01T00:00:00Z"])(
+        "accepts a migrated v13 Task edit under document time %s and keeps it after the next pull",
+        async (pmUpdatedAt) => {
+            const time = "2026-02-01T00:00:00.000000Z";
+            const task = (checklist: Array<{ id: string; title: string; done: boolean }>) => ({
+                id: "t", title: "t", projectId: null, priority: "Medium" as const, status: "Next" as const,
+                timeSpentMinutes: 0, tags: [], links: [], checklist, relatedTo: [],
+                isArchived: false, sortOrder: 0, createdAt: T0, updatedAt: time,
+            });
+            const items = [{ id: "x", title: "x", done: false }, { id: "y", title: "y", done: false }];
+            const board = { projects: {}, tasks: { t: task(items) }, meta: { initializedAt: T0 } };
+            const { remote, server } = makeRemote(snapshot({
+                pmTasks: clone(board.tasks), pmTaskUpdatedAt: { t: time },
+                pmMeta: clone(board.meta), pmMetaUpdatedAt: time,
+            }));
+            // Mirror the RPC: an upsert wins only when strictly later than the stored Edit time.
+            remote.push.mockImplementation(async (_, plan) => {
+                const rejectedOlder = plan.pmTaskUpserts
+                    .filter(row => server.pmTaskUpdatedAt[row.value.id] !== undefined &&
+                        compareTimestamps(row.updatedAt, server.pmTaskUpdatedAt[row.value.id]) <= 0)
+                    .map(row => ({ entity: "pmTaskUpserts" as const, id: row.value.id }));
+                const outcome: PushOutcome = { rejectedOlder, failed: [] };
+                applyPlanToServer(server, withoutRejected(plan, outcome));
+                return outcome;
+            });
+            const storage = makeStorage();
+            const fresh = new LocalStagingStore(storage).read(OWNER);
+            // A checklist reorder that kept the old item updatedAt.
+            const working = { ...board, tasks: { t: task([items[1], items[0]]) } };
+            storage.setItem(stagingKey(OWNER), JSON.stringify({
+                ...fresh, initialized: true, schemaVersion: 13, pmState: working, pmUpdatedAt,
+                lastSynced: { ...snapshot(), pmState: { value: board, updatedAt: time } },
+            }));
+            const store = new LocalStagingStore(storage);
+            expect(compareTimestamps(store.read(OWNER).pmTaskUpdatedAt.t, time)).toBeGreaterThan(0);
+            const coordinator = new SyncCoordinator(OWNER, store, remote, { now: () => NOW });
+
+            const first = await coordinator.sync({ reason: "manual" });
+            expect(first.pendingCount).toBe(0);
+            expect(server.pmTasks.t.checklist).toEqual([items[1], items[0]]);
+            expect(compareTimestamps(server.pmTaskUpdatedAt.t, time)).toBeGreaterThan(0);
+
+            const second = await coordinator.sync({ reason: "manual" });
+            expect(second.pendingCount).toBe(0);
+            expect(second.pmState?.tasks.t.checklist).toEqual([items[1], items[0]]);
+            expect(store.pendingCount(OWNER)).toBe(0);
+        },
+    );
+
+    it("reports unreadable server Project Manager rows and still syncs a good row and a local edit", async () => {
+        const task = (id: string, title = id) => ({
+            id, title, projectId: null, priority: "Medium" as const, status: "Next" as const,
+            timeSpentMinutes: 0, tags: [], links: [], checklist: [], relatedTo: [],
+            isArchived: false, sortOrder: 0, createdAt: T0, updatedAt: T1,
+        });
+        const { remote, server } = makeRemote(snapshot({
+            pmTasks: { a: task("a"), b: task("b") }, pmTaskUpdatedAt: { a: C1, b: C1 },
+        }));
+        const store = new LocalStagingStore(makeStorage());
+        const coordinator = new SyncCoordinator(OWNER, store, remote, { now: () => NOW });
+        expect((await coordinator.sync({ reason: "manual" })).pendingCount).toBe(0);
+
+        await store.update(OWNER, record => ({ ...record, pmTasks: { ...record.pmTasks, a: task("a", "Mine") },
+            pmTaskUpdatedAt: { ...record.pmTaskUpdatedAt, a: C2 } }));
+        server.pmTaskUpdatedAt.a = "garbage";
+        server.pmTasks.b = task("b", "Good");
+        server.pmTaskUpdatedAt.b = C2;
+        server.pmProjects.p = { id: "p", name: "Bad", color: "#ffffff", workableDays: [], workableStart: "09:00",
+            workableEnd: "17:00", isArchived: false, sortOrder: 0, createdAt: T0, updatedAt: T0 };
+        server.pmProjectUpdatedAt.p = "garbage";
+        server.pmTaskTombstones.z = { id: "z", deletedAt: "nope" };
+
+        const result = await coordinator.sync({ reason: "manual" });
+        const reason = "unreadable_server_edit_time";
+        expect(result.unsynced).toEqual(expect.arrayContaining([
+            { entity: "pmProjectUpserts", id: "p", reason },
+            { entity: "pmTaskUpserts", id: "a", reason },
+            { entity: "pmTaskTombstones", id: "z", reason },
+        ]));
+        expect(result.pmState?.tasks.b.title).toBe("Good");
+        expect(result.pmState?.tasks.a.title).toBe("Mine");
+        expect(result.pmState?.projects).toEqual({});
+        const record = store.read(OWNER);
+        expect(record.lastSynced?.pmProjects).toEqual({});
+        expect(record.lastSynced?.pmTaskTombstones).toEqual({});
+        expect(Object.values(record.lastSynced!.pmTaskUpdatedAt)).not.toContain("garbage");
+        expect(server.pmTasks.a.title).toBe("Mine");
+    });
+
     it("pushes a full wipe in one atomic plan and preserves PM, habits, and completions", async () => {
         const pm = { projects: {}, tasks: {}, meta: { initializedAt: T1 } };
         const { remote, server } = makeRemote(
@@ -942,8 +1064,8 @@ describe("SyncCoordinator", () => {
         await store.update(OWNER, (current) => ({
             ...current,
             fullWipe: { createdAt: WIPE },
-            pmState: clone(pm),
-            pmUpdatedAt: T1,
+            pmMeta: clone(pm.meta),
+            pmMetaUpdatedAt: T1,
             state: defaultAppState(),
             taskUpdatedAt: {},
             settingsUpdatedAt: null,
@@ -960,13 +1082,13 @@ describe("SyncCoordinator", () => {
 
         const record = store.read(OWNER);
         expect(record.fullWipe).toBeNull();
-        expect(record.pmState).toEqual(pm);
+        expect(record.pmMeta).toEqual(pm.meta);
         expect(record.state).toEqual(defaultAppState());
         expect(result.pmState).toEqual(pm);
         // The fake server dropped the seeded tasks/logs and kept PM.
         expect(server.tasks).toEqual({});
         expect(server.logs).toEqual({});
-        expect(server.pmState.value).toEqual(pm);
+        expect(server.pmMeta).toEqual(pm.meta);
         // Habits and completions survive the wipe and are never cleared.
         expect(server.habits.h1).toEqual({ value: H("h1", { name: "Survivor" }), updatedAt: T1 });
         expect(server.habitCompletions.c1).toEqual(HC("c1", "h1"));
@@ -1984,5 +2106,260 @@ describe("goal Cadence change sync (F-006)", () => {
         expect(result.unsynced).toEqual([{ entity: "goalTrackerUpserts", id: TRACKER, reason: "cadence_change_failed" }]);
         expect(store.read(OWNER).goalTrackers[TRACKER].cadence).toEqual(tracker.cadence);
         expect((await data.loadGoalCadenceReviews())[0]).toMatchObject({ reason: "failed" });
+    });
+});
+
+describe("last pull time and superseded changes (#296)", () => {
+    const NOW_STAMP = canonicalTimestamp(NOW.toISOString());
+    const SERVER_AHEAD = canonicalTimestamp("2026-01-10T00:27:00.000Z");
+
+    async function bootstrapped(initial = snapshot({ tasks: { t1: { value: T("t1"), updatedAt: T0 } } })) {
+        const { remote, server, account } = makeRemote(initial);
+        const store = new LocalStagingStore(makeStorage());
+        const coordinator = new SyncCoordinator(OWNER, store, remote, { now: () => NOW });
+        return { remote, server, account, store, coordinator };
+    }
+
+    it("advances after a pull-only sync, to the account's clock when it is ahead, and is never a Pending item", async () => {
+        const { store, coordinator, account, remote } = await bootstrapped();
+        expect(store.read(OWNER).lastPulledAt).toBeNull();
+
+        await coordinator.sync({ reason: "bootstrap" });
+        expect(store.read(OWNER).lastPulledAt).toBe(NOW_STAMP);
+        expect(remote.push).not.toHaveBeenCalled();
+        expect(store.pendingCount(OWNER)).toBe(0);
+
+        // Another Surface wrote with the account's clock ahead of this device.
+        account.lastChangedAt = SERVER_AHEAD;
+        await coordinator.sync({ reason: "focus" });
+        expect(store.read(OWNER).lastPulledAt).toBe(SERVER_AHEAD);
+        expect(compareTimestamps(account.lastChangedAt, store.read(OWNER).lastPulledAt!)).toBe(0);
+        expect(store.pendingCount(OWNER)).toBe(0);
+    });
+
+    it("replaces a fast Surface clock with the account marker so a later write is visible", async () => {
+        const { store, coordinator, account } = await bootstrapped();
+        await coordinator.sync({ reason: "bootstrap" });
+        expect(store.read(OWNER).lastPulledAt).toBe(NOW_STAMP);
+
+        account.lastChangedAt = canonicalTimestamp(T1);
+        await coordinator.sync({ reason: "focus" });
+        expect(store.read(OWNER).lastPulledAt).toBe(account.lastChangedAt);
+
+        account.lastChangedAt = canonicalTimestamp(T2);
+        expect(isSurfaceBehind(await coordinator.fetchAccountLastChangedAt(), store.read(OWNER).lastPulledAt)).toBe(true);
+    });
+
+    it("stays behind when another Surface writes between pull and push", async () => {
+        const { store, coordinator, account, remote, server } = await bootstrapped();
+        account.lastChangedAt = SERVER_AHEAD;
+        await coordinator.sync({ reason: "bootstrap" });
+        await store.update(OWNER, (record) => ({
+            ...record,
+            state: { ...record.state, tasks: { t1: T("t1", { name: "Pushed" }) } },
+            taskUpdatedAt: { t1: T1 },
+        }));
+        remote.pull.mockImplementationOnce(async () => {
+            const pulled = clone(server);
+            account.lastChangedAt = canonicalTimestamp("2026-01-10T00:28:00.000Z");
+            server.tasks.t2 = { value: T("t2"), updatedAt: account.lastChangedAt };
+            return pulled;
+        });
+        remote.push.mockImplementationOnce(async () => {
+            account.lastChangedAt = canonicalTimestamp("2026-01-10T00:29:00.000Z");
+            return ACCEPTED_ALL();
+        });
+
+        await coordinator.sync({ reason: "manual" });
+
+        expect(remote.push).toHaveBeenCalledTimes(1);
+        expect(store.read(OWNER).state.tasks.t2).toBeUndefined();
+        expect(store.read(OWNER).lastPulledAt).toBe(SERVER_AHEAD);
+        expect(isSurfaceBehind(await coordinator.fetchAccountLastChangedAt(), store.read(OWNER).lastPulledAt)).toBe(true);
+    });
+
+    it("persists the fresh account Task after Take discards a staged edit and pulls manually", async () => {
+        const { store, coordinator, server, account, remote } = await bootstrapped();
+        await coordinator.sync({ reason: "bootstrap" });
+        expect(store.read(OWNER).lastPulledAt).toBe(NOW_STAMP);
+        await store.update(OWNER, (record) => ({
+            ...record,
+            state: { ...record.state, tasks: { t1: T("t1", { name: "Local" }) } },
+            taskUpdatedAt: { t1: T1 },
+        }));
+        expect(store.pendingKeys(OWNER).size).toBe(1);
+        server.tasks.t1 = { value: T("t1", { name: "Fresh account Task" }), updatedAt: SERVER_AHEAD };
+        account.lastChangedAt = SERVER_AHEAD;
+
+        await store.discardPendingChanges(OWNER);
+        expect(store.read(OWNER).state.tasks.t1.name).toBe("Task t1");
+        await coordinator.sync({ reason: "manual" });
+
+        const persisted = store.read(OWNER);
+        expect(persisted.state.tasks.t1).toEqual(persisted.lastSynced?.tasks.t1.value);
+        expect(persisted.state.tasks.t1.name).toBe("Fresh account Task");
+        expect(persisted.lastPulledAt).toBe(SERVER_AHEAD);
+        expect(store.pendingKeys(OWNER).size).toBe(0);
+        expect(remote.push).not.toHaveBeenCalled();
+    });
+
+    it("advances after a successful push so the Surface that just pushed is not behind", async () => {
+        const { store, coordinator, account, remote } = await bootstrapped();
+        await coordinator.sync({ reason: "bootstrap" });
+        remote.push.mockImplementationOnce(async () => {
+            account.lastChangedAt = SERVER_AHEAD;
+            return ACCEPTED_ALL();
+        });
+        await store.update(OWNER, (record) => ({
+            ...record,
+            state: { ...record.state, tasks: { t1: T("t1", { name: "Pushed" }) } },
+            taskUpdatedAt: { t1: T1 },
+        }));
+
+        await coordinator.sync({ reason: "manual" });
+
+        expect(remote.push).toHaveBeenCalledTimes(1);
+        const pulledAt = store.read(OWNER).lastPulledAt!;
+        expect(compareTimestamps(account.lastChangedAt!, pulledAt) > 0).toBe(false);
+        expect(store.pendingCount(OWNER)).toBe(0);
+        // The last pull time never rides the push.
+        expect(JSON.stringify(remote.push.mock.calls[0][1])).not.toContain("lastPulledAt");
+    });
+
+    it("leaves the last pull time unchanged when the sync fails", async () => {
+        const { store, coordinator, remote, account } = await bootstrapped();
+        await coordinator.sync({ reason: "bootstrap" });
+        const before = store.read(OWNER).lastPulledAt;
+        account.lastChangedAt = SERVER_AHEAD;
+        remote.pull.mockRejectedValueOnce(new DataAccessNetworkError("offline", "offline"));
+
+        await expect(coordinator.sync({ reason: "manual" })).rejects.toThrow();
+        expect(store.read(OWNER).lastPulledAt).toBe(before);
+    });
+
+    it("still syncs when the marker cannot be read, falling back to this device's clock", async () => {
+        const { store, coordinator, remote } = await bootstrapped();
+        remote.fetchAccountLastChangedAt.mockRejectedValue(new DataAccessNetworkError("offline", "offline"));
+
+        await coordinator.sync({ reason: "bootstrap" });
+
+        expect(store.read(OWNER).initialized).toBe(true);
+        expect(store.read(OWNER).lastPulledAt).toBe(NOW_STAMP);
+    });
+
+    it("uses the Surface clock after a push when no account marker is readable", async () => {
+        const { store, coordinator, account, remote } = await bootstrapped();
+        account.lastChangedAt = canonicalTimestamp(T0);
+        await coordinator.sync({ reason: "bootstrap" });
+        await store.update(OWNER, (record) => ({
+            ...record,
+            state: { ...record.state, tasks: { t1: T("t1", { name: "Pushed" }) } },
+            taskUpdatedAt: { t1: T1 },
+        }));
+        remote.fetchAccountLastChangedAt.mockRejectedValue(new DataAccessNetworkError("offline", "offline"));
+
+        await coordinator.sync({ reason: "manual" });
+
+        expect(remote.push).toHaveBeenCalledTimes(1);
+        expect(store.read(OWNER).lastPulledAt).toBe(NOW_STAMP);
+    });
+
+    it("reads the marker in one call with no pull and no write", async () => {
+        const { coordinator, remote, account, store } = await bootstrapped();
+        account.lastChangedAt = SERVER_AHEAD;
+        const before = store.read(OWNER).revision;
+
+        expect(await coordinator.fetchAccountLastChangedAt()).toBe(SERVER_AHEAD);
+        expect(remote.fetchAccountLastChangedAt).toHaveBeenCalledTimes(1);
+        expect(remote.pull).not.toHaveBeenCalled();
+        expect(remote.push).not.toHaveBeenCalled();
+        expect(store.read(OWNER).revision).toBe(before);
+    });
+
+    it("journals a task, a Project Manager Task and settings that lost to newer account values, and none that won", async () => {
+        const pmTask = (title: string) => ({
+            id: "a", title, projectId: null, status: "Next" as const, priority: "Medium" as const,
+            tags: [], links: [], checklist: [], relatedTo: [], sortOrder: 0, isArchived: false,
+            timeSpentMinutes: 0, createdAt: T0, updatedAt: T0,
+        });
+        const initial = snapshot({
+            tasks: { t1: { value: T("t1"), updatedAt: T0 }, t2: { value: T("t2"), updatedAt: T0 } },
+            pmTasks: { a: pmTask("Base") }, pmTaskUpdatedAt: { a: T0 },
+        });
+        const { store, coordinator, server, remote } = await bootstrapped(initial);
+        await coordinator.sync({ reason: "bootstrap" });
+        await store.update(OWNER, (record) => ({
+            ...record,
+            state: {
+                ...record.state,
+                tasks: { t1: T("t1", { name: "Lost" }), t2: T("t2", { name: "Won" }) },
+                settings: { ...record.state.settings, work_minutes: 50 },
+            },
+            taskUpdatedAt: { t1: T1, t2: T2 },
+            settingsUpdatedAt: T1,
+            pmTasks: { a: pmTask("Lost") }, pmTaskUpdatedAt: { a: T1 },
+        }));
+        server.tasks.t1 = { value: T("t1", { name: "Account" }), updatedAt: T2 };
+        server.tasks.t2 = { value: T("t2", { name: "Older account" }), updatedAt: T1 };
+        server.settings = { value: { ...defaultAppState().settings, work_minutes: 30 }, updatedAt: T2 };
+        server.pmTasks = { a: pmTask("Account") };
+        server.pmTaskUpdatedAt = { a: T2 };
+
+        const result = await coordinator.sync({ reason: "manual" });
+
+        const journal = store.read(OWNER).supersededChanges;
+        expect(Object.keys(journal).sort()).toEqual(["pm_task:a", "settings", "task:t1"]);
+        expect(journal["task:t1"]).toMatchObject({
+            entity: "task", id: "t1",
+            localValue: { kind: "value", value: T("t1", { name: "Lost" }) },
+            accountValue: { kind: "value", value: T("t1", { name: "Account" }) },
+            supersededAt: NOW_STAMP,
+        });
+        expect(journal["pm_task:a"].accountValue).toEqual({ kind: "value", value: pmTask("Account") });
+        expect(journal.settings.localValue).toMatchObject({ kind: "value", value: { work_minutes: 50 } });
+        // Only the winner was sent; the journal is neither sent nor counted.
+        expect(remote.push.mock.calls[0][1].taskUpserts.map((row) => row.value.name)).toEqual(["Won"]);
+        expect(JSON.stringify(remote.push.mock.calls[0][1])).not.toContain("supersededChanges");
+        expect(result.pendingCount).toBe(0);
+
+        // A later sync with nothing new keeps the journal; editing the record
+        // again clears its entry.
+        await coordinator.sync({ reason: "focus" });
+        expect(Object.keys(store.read(OWNER).supersededChanges)).toHaveLength(3);
+        await store.update(OWNER, (record) => ({
+            ...record,
+            state: { ...record.state, tasks: { ...record.state.tasks, t1: T("t1", { name: "Edited again" }) } },
+            taskUpdatedAt: { ...record.taskUpdatedAt, t1: canonicalTimestamp("2026-01-04T00:00:00.000Z") },
+        }));
+        expect(Object.keys(store.read(OWNER).supersededChanges).sort()).toEqual(["pm_task:a", "settings"]);
+    });
+
+    it("keeps a partial field-merge loss through the same sync's push and clears it when a later sync confirms the record", async () => {
+        const { store, coordinator, server } = await bootstrapped();
+        await coordinator.sync({ reason: "bootstrap" });
+        await store.update(OWNER, (record) => ({
+            ...record,
+            state: { ...record.state, tasks: { t1: T("t1", { name: "Local name", target_pomodoros: 6 }) } },
+            taskUpdatedAt: { t1: T1 },
+        }));
+        server.tasks.t1 = { value: T("t1", { name: "Account name" }), updatedAt: T2 };
+
+        await coordinator.sync({ reason: "manual" });
+
+        const record = store.read(OWNER);
+        expect(record.state.tasks.t1).toMatchObject({ name: "Account name", target_pomodoros: 6 });
+        expect(Object.keys(record.supersededChanges)).toEqual(["task:t1"]);
+        expect(store.pendingCount(OWNER)).toBe(0);
+
+        // A later sync that sends and confirms the record settles its entry.
+        // (Sync bookkeeping makes it pending here, so the re-edit rule does not
+        // clear the entry first.)
+        await store.update(OWNER, (current) => ({
+            ...current,
+            state: { ...current.state, tasks: { t1: { ...current.state.tasks.t1, break_skips: 1 } } },
+            taskUpdatedAt: { t1: canonicalTimestamp("2026-01-04T00:00:00.000Z") },
+        }), { origin: "sync" });
+        await coordinator.sync({ reason: "manual" });
+        expect(store.read(OWNER).supersededChanges).toEqual({});
     });
 });

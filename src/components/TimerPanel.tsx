@@ -328,6 +328,16 @@ export const TimerPanel: React.FC = () => {
         (cardMemo ? !cardMemo.dismissedAt : cardWeight === "full" &&
             state?.logs.some(log => log.task_id === cardTaskId && !log.was_break) &&
             !(emptyCardDismissal?.taskId === cardTask.id && emptyCardDismissal.at === lastEnter.at));
+    // The resume card is this Surface's resume note trigger, a Surface-local
+    // control: mark its root so it stays operable while synced-data editing is
+    // locked. ResumeCard renders that root itself, so it is marked in place.
+    const timerColumnRef = useRef<HTMLDivElement | null>(null);
+    useEffect(() => {
+        const card = timerColumnRef.current?.querySelector<HTMLElement>(":scope > section[data-task-id]");
+        if (!card) return;
+        card.setAttribute("data-surface-local", "");
+        card.style.pointerEvents = "auto";
+    });
     const waitingTask = timer?.kind === "Work" ? findPMTaskByAppTaskId(pmState.tasks, timer.task_id) : null;
     const waiting = waitingTask ? waitingOf(waitingTask) : null;
     const { openSwitchSheet } = useTaskCompletion();
@@ -741,7 +751,7 @@ export const TimerPanel: React.FC = () => {
     return (
         <div className="w-full min-h-full flex">
             <div className="min-w-0 flex-1 flex flex-col items-center p-4 sm:p-6 text-center select-none relative">
-                <div className="my-auto min-w-0 flex flex-col items-center gap-6 max-w-md w-full">
+                <div ref={timerColumnRef} className="my-auto min-w-0 flex flex-col items-center gap-6 max-w-md w-full">
                     <AgingTodosBanner
                         todos={todoContext?.state.todos}
                         completions={todoContext?.state.completions}
@@ -777,7 +787,8 @@ export const TimerPanel: React.FC = () => {
                             </span>
                         )}
                         {timerPageMode === "timer" && (
-                            <div className="flex shrink-0 items-center gap-0.5 rounded-lg bg-neutral-900/80 p-0.5 ring-1 ring-inset ring-neutral-500/10" role="group" aria-label="Timer page panels">
+                            // Panel visibility is Surface-local: it stays operable while synced-data editing is locked.
+                            <div data-surface-local className="pointer-events-auto flex shrink-0 items-center gap-0.5 rounded-lg bg-neutral-900/80 p-0.5 ring-1 ring-inset ring-neutral-500/10" role="group" aria-label="Timer page panels">
                                 <button
                                     type="button"
                                     className={panelVisibility.projections ? PANEL_TOGGLE_SHOWN : PANEL_TOGGLE_HIDDEN}

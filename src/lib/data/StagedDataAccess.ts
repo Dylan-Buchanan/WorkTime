@@ -1,3 +1,6 @@
+import { pmDocument, stagePM } from "./sync/pmRecords";
+import { findDuplicateGroups, resolveDuplicateGroup } from "../pm/duplicates";
+import { getResumeNotes, saveResumeNote, type ResumeNote } from "../resume";
 import type { EnergyEntry, EnergyRatingPatch } from "../../state/types";
 import { applyEnergyRating } from "../energy";
 import { isGoalTracker, isGoal, isGoalCheckIn } from "../goals/factories";
@@ -49,17 +52,18 @@ import type { RecordChanges } from "./recordChanges";
 import type { LocalStagingStore } from "./staging/LocalStagingStore";
 import type { StoreChangeEvent } from "./staging/LocalStagingStore";
 import { deepValuesEqual } from "./staging/serialization";
-import type { PendingTimerCompletion, StagedOwnerRecord } from "./staging/types";
+import type { PendingTimerCompletion, StagedOwnerRecord, SupersededChange } from "./staging/types";
 import { timerGenerationKey } from "./sync/timerCompletions";
 import {
     canonicalizeTimestampFields,
+    compareTimestamps,
     nowTimestamp,
     tryCanonicalTimestamp,
     VALUE_TIMESTAMP_FIELDS,
 } from "./sync/timestamps";
 import { describeUnsynced } from "./sync/unsyncedLabels";
 import type { UnsyncedItem } from "./sync/unsyncedLabels";
-import { pendingRecordKeys } from "./sync/merge";
+import { pendingRecordKeys, resolveSupersededChange } from "./sync/merge";
 import type { AcknowledgedEntity, UnsyncedRecord } from "./sync/types";
 import type {
     CompleteTimerResult,
@@ -74,6 +78,7 @@ import type {
     PetCollectionRecords,
     SyncExecutor,
     SyncOptions,
+    SupersededResolution,
     SyncResult,
     SyncedPMState,
     TodoChanges,
@@ -573,7 +578,9 @@ const PENDING_KEY_TYPES: Record<string, { entity: AcknowledgedEntity; type: stri
     completion: { entity: "logUpserts", type: "completion" },
     settings: { entity: "settings", type: "settings" },
     timer: { entity: "timerState", type: "timer" },
-    pm: { entity: "pmState", type: "pm" },
+    pm_project: { entity: "pmProjectUpserts", type: "pm_project" },
+    pm_task: { entity: "pmTaskUpserts", type: "pm_task" },
+    pmMeta: { entity: "pmMeta", type: "pmMeta" },
     habit: { entity: "habitUpserts", type: "habit" },
     habitTombstone: { entity: "habitTombstones", type: "habit" },
     habitCompletion: { entity: "habitCompletionUpserts", type: "habitCompletion" },
@@ -609,7 +616,7 @@ const PENDING_KEY_TYPES: Record<string, { entity: AcknowledgedEntity; type: stri
 };
 
 /**
- * The Delete Changes grouping order: one rank per record type, following the
+ * The Pending items grouping order: one rank per record type, following the
  * push plan's record order with the singleton rows last.
  */
 const PENDING_TYPE_ORDER: readonly string[] = [
@@ -618,10 +625,10 @@ const PENDING_TYPE_ORDER: readonly string[] = [
     "goalTracker", "goal", "goalCheckIn",
     "petActivity", "petProfile", "petSchedule", "petNap", "energy",
     "petWeight", "petTrainingSkill", "petFixation", "petNotableEvent",
-    "settings", "timer", "pm", "fullWipe",
+    "pm_project", "pm_task", "settings", "timer", "pmMeta", "fullWipe",
 ];
 
-/** One record type's place in the Delete Changes list. Unknown types sort last. */
+/** One record type's place in the Pending items list. Unknown types sort last. */
 function pendingTypeRank(type: string): number {
     const index = PENDING_TYPE_ORDER.indexOf(type);
     return index === -1 ? PENDING_TYPE_ORDER.length : index;
@@ -785,8 +792,14 @@ export class StagedDataAccess implements DataAccess {
         return { state: cloneAppState(record.state), value: cloneAppState(record.state), reconciledTimer: null };
     }
 
-    async createTask(name: string, targetPomodoros: number) {
-        return this.transition((state) => createTask(state, name, targetPomodoros, this.now(), this.createTaskId()));
+    async createTask(name: string, targetPomodoros: number, id?: string) {
+        return this.transition((state) => {
+            // A caller-supplied id makes creation idempotent: an existing
+            // timer Task with that id (Archived included) is returned unchanged.
+            const existing = id === undefined ? undefined : state.tasks[id];
+            if (existing) return { state, value: { ...existing } };
+            return createTask(state, name, targetPomodoros, this.now(), id ?? this.createTaskId());
+        });
     }
 
     async setActiveTask(taskId: string) {
@@ -968,17 +981,37 @@ export class StagedDataAccess implements DataAccess {
         );
     }
 
+    private duplicateState(record: StagedOwnerRecord) {
+        return {
+            tasks: record.state.tasks, pmTasks: record.pmTasks, projects: record.pmProjects,
+            logs: record.state.logs, todos: record.todos, resumeNotes: getResumeNotes().notes,
+        };
+    }
+
+    async loadDuplicateGroups() {
+        return findDuplicateGroups(this.duplicateState(this.store.read(this.ownerId)));
+    }
+
+    async resolveTaskDuplicate(groupKey: string, keeperId: string): Promise<void> {
+        let note: ResumeNote | undefined;
+        await this.store.update(this.ownerId, current => {
+            const state = this.duplicateState(current);
+            const next = resolveDuplicateGroup(state, groupKey, keeperId);
+            if (!state.resumeNotes[keeperId]) note = next.resumeNotes[keeperId];
+            return stagePM(current, { ...pmDocument(current)!, tasks: next.pmTasks }, this.now());
+        });
+        // Surface-local notes live outside staging. Only copy after the board write succeeds.
+        if (note && !saveResumeNote(keeperId, note).ok) {
+            throw new Error("The other Tasks were archived, but the Resume note could not be copied.");
+        }
+    }
+
     async savePMState(state: SyncedPMState): Promise<void> {
-        await this.store.update(this.ownerId, (current) => ({
-            ...current,
-            pmState: clone({ projects: state.projects, tasks: state.tasks, meta: state.meta }),
-            pmUpdatedAt: nowTimestamp(this.now()),
-        }));
+        await this.store.update(this.ownerId, current => stagePM(current, clone(state), this.now()));
     }
 
     async loadPMState(): Promise<SyncedPMState | null> {
-        const record = this.store.read(this.ownerId);
-        return record.pmState ? clone(record.pmState) : null;
+        return clone(pmDocument(this.store.read(this.ownerId)));
     }
 
     async loadHabits(): Promise<{ habits: Habit[]; completions: HabitCompletion[] }> {
@@ -1197,6 +1230,35 @@ export class StagedDataAccess implements DataAccess {
         await this.store.discardPendingChanges(this.ownerId);
     }
 
+    /** One read of the account's marker through the sync transport; no local write. */
+    async fetchAccountLastChangedAt(): Promise<string | null> {
+        return (await this.syncExecutor.fetchAccountLastChangedAt?.()) ?? null;
+    }
+
+    lastPulledAt(): string | null {
+        return this.store.read(this.ownerId).lastPulledAt;
+    }
+
+    supersededChanges(): SupersededChange[] {
+        return Object.values(this.store.read(this.ownerId).supersededChanges)
+            .sort((a, b) => compareTimestamps(b.supersededAt, a.supersededAt) || a.key.localeCompare(b.key))
+            .map((entry) => clone(entry));
+    }
+
+    /**
+     * Resolves one superseded journal entry. Taking the account's side is sync
+     * bookkeeping and must not arm auto-sync; keeping the local side is a local
+     * edit and uses the ordinary origin so its next sync sends it.
+     */
+    async resolveSupersededChange(key: string, resolution: SupersededResolution): Promise<void> {
+        const origin = resolution === "use-account" ? "sync" : "local";
+        await this.store.update(
+            this.ownerId,
+            (current) => resolveSupersededChange(current, key, resolution),
+            { origin },
+        );
+    }
+
     pendingCount(): number {
         return this.store.pendingCount(this.ownerId);
     }
@@ -1206,10 +1268,9 @@ export class StagedDataAccess implements DataAccess {
     }
 
     /**
-     * One #243 display label per key `pendingRecordKeys` reports, grouped by
-     * record type then sorted by label so the Delete Changes dialog's first ten
-     * are stable. Empty before the first sync, when the pending rule has no
-     * baseline.
+     * One display label per key `pendingRecordKeys` reports, grouped by record
+     * type then sorted by label. Empty before the first sync, when the pending
+     * rule has no baseline.
      */
     pendingItems(): string[] {
         const record = this.store.read(this.ownerId);
@@ -1237,7 +1298,8 @@ export class StagedDataAccess implements DataAccess {
                     // the staged log list has not caught up. Naming it from the
                     // journal entry keeps the task name off the unnamed fallback.
                     withJournalLog(record, completion),
-                    { entity: kind.entity, id: completion?.log.id ?? id, reason: "" },
+                    { entity: prefix === "pm_project" && record.pmProjectTombstones[id] ? "pmProjectTombstones"
+                        : prefix === "pm_task" && record.pmTaskTombstones[id] ? "pmTaskTombstones" : kind.entity, id: completion?.log.id ?? id, reason: "" },
                     { unconfirmedCompletion: completion !== undefined },
                 ).label,
             };

@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { PMTask, TaskStatus } from "../../state/types";
 import { makeActiveTimer } from "../../test/mockTauri";
 import { windowStartedAt } from "../engine";
-import { applyWorkStart, findPMTaskByAppTaskId, workOccupantKey } from "./workStart";
+import { applyWorkStart, findPMTasksWithMissingAppTask, findPMTaskByAppTaskId, workOccupantKey } from "./workStart";
 
 const before = "2026-01-01T00:00:00.000Z";
 const now = "2026-11-08T12:00:00.000Z";
@@ -49,6 +49,18 @@ describe("findPMTaskByAppTaskId", () => {
         expect(findPMTaskByAppTaskId({ other: task({ appTaskId: "other" }) }, "backend")).toBeNull();
     });
 
+    it.each([[1, 0], [0, 1]])("prefers the active Task (sortOrder %i) over its Archived duplicate (sortOrder %i)", (activeOrder, archivedOrder) => {
+        const active = task({ id: "active", appTaskId: "backend", sortOrder: activeOrder });
+        const archived = task({ id: "archived", appTaskId: "backend", sortOrder: archivedOrder, isArchived: true });
+        expect(findPMTaskByAppTaskId({ archived, active }, "backend")).toBe(active);
+        expect(findPMTaskByAppTaskId({ active, archived }, "backend")).toBe(active);
+    });
+
+    it("returns an Archived Task when it alone holds the link", () => {
+        const archived = task({ id: "archived", appTaskId: "backend", isArchived: true });
+        expect(findPMTaskByAppTaskId({ archived }, "backend")).toBe(archived);
+    });
+
     it("selects duplicates by sortOrder, then createdAt, then id regardless of insertion order", () => {
         const candidates = [
             task({ id: "low-order", appTaskId: "backend", sortOrder: 1, createdAt: now }),
@@ -64,6 +76,19 @@ describe("findPMTaskByAppTaskId", () => {
             delete records.early;
             expect(findPMTaskByAppTaskId(records, "backend")).toBe(candidates[0]);
         }
+    });
+});
+
+describe("findPMTasksWithMissingAppTask", () => {
+    it("returns only linked PM tasks whose timer Task is absent, sorted by id", () => {
+        const records = {
+            b: task({ id: "b", appTaskId: "missing-b" }),
+            a: task({ id: "a", appTaskId: "missing-a" }),
+            linked: task({ id: "linked", appTaskId: "present" }),
+            unlinked: task({ id: "unlinked" }),
+        };
+        expect(findPMTasksWithMissingAppTask(records, { present: { id: "present" } }).map((row) => row.id)).toEqual(["a", "b"]);
+        expect(findPMTasksWithMissingAppTask({}, {})).toEqual([]);
     });
 });
 

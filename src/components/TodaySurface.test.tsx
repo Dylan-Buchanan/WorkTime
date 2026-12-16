@@ -1,7 +1,7 @@
 import * as completionHooks from "../state/TaskCompletionContext";
 import { TaskCompletionProvider } from "../state/TaskCompletionContext";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { TodaySurface } from "./TodaySurface";
 import { AppStateProvider, useAppState } from "../state/AppStateContext";
@@ -616,6 +616,43 @@ describe("TodaySurface", () => {
 
         await user.click(await screen.findByRole("button", { name: "Start focus on Linked task" }));
         await waitFor(() => expect(screen.getByTestId("timer-task")).toHaveTextContent("app-linked"));
+    });
+
+    it("links and starts a unique matching timer Task without creating another", async () => {
+        const user = userEvent.setup();
+        const match = appTask("app-match", "Unlinked task", { created_at: "2026-01-01T10:00:00.000Z" });
+        const data = await renderSurface({
+            tasks: { unlinked: pmTask({ id: "unlinked", title: "Unlinked task", estimatePomos: 2, dueDate: todayKey() }) },
+            appState: { tasks: { [match.id]: match } },
+        });
+        expandSurface();
+        const create = vi.spyOn(data, "createTask");
+
+        await user.click(await screen.findByRole("button", { name: "Start focus on Unlinked task" }));
+        await waitFor(() => expect(screen.getByTestId("timer-task")).toHaveTextContent("app-match"));
+        expect(create).not.toHaveBeenCalled();
+        expect(Object.keys(data.store.state.tasks)).toEqual(["app-match"]);
+        await waitFor(async () => expect((await data.loadPMState())?.tasks.unlinked.appTaskId).toBe("app-match"));
+    });
+
+    it("creates one timer Task when Start focus is pressed twice", async () => {
+        const data = await renderSurface({
+            tasks: { unlinked: pmTask({ id: "unlinked", title: "Unlinked task", estimatePomos: 2, dueDate: todayKey() }) },
+        });
+        expandSurface();
+        const original = data.createTask.bind(data);
+        let release!: () => void;
+        const gate = new Promise<void>((resolve) => { release = resolve; });
+        const create = vi.spyOn(data, "createTask").mockImplementation(async (...args) => {
+            await gate;
+            return original(...args);
+        });
+        const button = await screen.findByRole("button", { name: "Start focus on Unlinked task" });
+        act(() => { button.click(); button.click(); });
+        await waitFor(() => expect(create).toHaveBeenCalledOnce());
+        await act(async () => { release(); });
+        await waitFor(() => expect(data.store.state.timer?.kind).toBe("Work"));
+        expect(Object.keys(data.store.state.tasks)).toHaveLength(1);
     });
 
     it("creates and links a timer task when starting focus on an unlinked task", async () => {

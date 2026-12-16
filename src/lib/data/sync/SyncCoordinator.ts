@@ -1,10 +1,11 @@
+import { acknowledgedPM, pmDocument } from "./pmRecords";
 import { DataAccessAuthError, DataAccessJwtTimingError, DataAccessNetworkError } from "../DataAccess";
 import type { SyncExecutor, SyncOptions, SyncResult } from "../DataAccess";
 import type { LocalStagingStore } from "../staging/LocalStagingStore";
 import type { PendingTimerCompletion, StagedOwnerRecord, SyncSnapshot } from "../staging/types";
 import type { PushPlan, SyncRemote, UnsyncedRecord } from "./types";
 import { buildPushPlan, commitAcknowledgedPush, mergePulledSnapshot, withoutRejected } from "./merge";
-import { compareTimestamps } from "./timestamps";
+import { compareTimestamps, nowTimestamp } from "./timestamps";
 import { applyCompletionLoser, applyCompletionWinner } from "./timerCompletions";
 import { cadenceEditRequest, commitCadenceEdit, dropCadenceEdit, returnCadenceEditForReview } from "./cadenceEdits";
 import type { GoalCadenceEditOutcome } from "./types";
@@ -67,7 +68,9 @@ export function isPlanNonEmpty(plan: PushPlan): boolean {
         (plan.goalCheckInUpserts?.length ?? 0) > 0 || (plan.goalCheckInTombstones?.length ?? 0) > 0 ||
         plan.settings !== null ||
         plan.timerState !== null ||
-        plan.pmState !== null ||
+        plan.pmProjectUpserts.length > 0 || plan.pmTaskUpserts.length > 0 ||
+        plan.pmProjectTombstones.length > 0 || plan.pmTaskTombstones.length > 0 ||
+        plan.pmMeta !== null ||
         plan.fullWipe === true
     );
 }
@@ -100,7 +103,7 @@ export function pushedSnapshotFromPlan(record: StagedOwnerRecord, plan: PushPlan
         todoCompletions: { ...base.todoCompletions },
         settings: { ...base.settings },
         timerState: { ...base.timerState },
-        pmState: { ...base.pmState },
+        ...acknowledgedPM(base, plan.acknowledged),
         petActivityRecords: { ...base.petActivityRecords },
         petProfile: { ...base.petProfile },
         petScheduleItems: { ...base.petScheduleItems },
@@ -178,7 +181,6 @@ export function pushedSnapshotFromPlan(record: StagedOwnerRecord, plan: PushPlan
             completed: !plan.timerState?.newGeneration,
         };
     }
-    if (ack.pmState) pushed.pmState = clone(ack.pmState);
     if (ack.fullWipe) {
         // A successful wipe leaves only the default settings/timer rows and no
         // tasks or logs; PM, habits, and habit completions survive the wipe and
@@ -229,6 +231,11 @@ export class SyncCoordinator implements SyncExecutor {
         this.remote = remote;
         this.now = options?.now ?? (() => new Date());
         this.delay = options?.delay ?? wait;
+    }
+
+    /** One read of the account's last-change marker; nothing is pulled or written. */
+    fetchAccountLastChangedAt(): Promise<string | null> {
+        return this.remote.fetchAccountLastChangedAt(this.ownerId);
     }
 
     sync(options: SyncOptions): Promise<SyncResult> {
@@ -344,9 +351,14 @@ export class SyncCoordinator implements SyncExecutor {
         //    Check-ins the user reviewed. A change the server refuses comes back
         //    for review and the rest of the sync continues (F-006).
         await this.applyCadenceEdits(skipped);
+        // Superseded entries recorded by this sync's merges stay until a later
+        // sync confirms their records.
+        const journalAtStart = this.store.read(this.ownerId).supersededChanges;
 
         // 1. Pull first. A failed initial pull leaves `initialized` untouched and
-        //    no remote write method is ever reached.
+        //    no remote write method is ever reached. The account's marker is
+        //    read just before, so the pull holds every change up to it.
+        const markerBeforePull = await this.readAccountMarker();
         const pulled = await this.remote.pull(this.ownerId);
 
         // 2. Merge the pull into the latest stored revision and persist the real
@@ -388,7 +400,10 @@ export class SyncCoordinator implements SyncExecutor {
         const latest = this.store.read(this.ownerId);
         const plan = buildPushPlan(latest, this.now());
         let pushFailed: UnsyncedRecord[] = [];
+        let markerBeforePush: string | null = null;
+        let markerAfterPush: string | null = null;
         if (isPlanNonEmpty(plan)) {
+            markerBeforePush = await this.readAccountMarker();
             const outcome = await this.remote.push(this.ownerId, plan);
             const accepted = withoutRejected(plan, outcome);
             pushFailed = outcome.failed.map(({ entity, id, reason }) => ({ entity, id, reason }));
@@ -397,16 +412,31 @@ export class SyncCoordinator implements SyncExecutor {
                 // fresh record has no baseline and must never be treated as
                 // the acknowledged owner of this push.
                 if (current.lastSynced === null) return current;
-                return commitAcknowledgedPush(current, accepted, pushedSnapshotFromPlan(current, accepted));
+                const journaledNow = new Set(Object.entries(current.supersededChanges)
+                    .filter(([key, entry]) => journalAtStart[key]?.supersededAt !== entry.supersededAt)
+                    .map(([key]) => key));
+                return commitAcknowledgedPush(current, accepted, pushedSnapshotFromPlan(current, accepted), journaledNow);
             }, { origin: "sync" });
+            // A change between pull and push may be missing from this Surface.
+            // Only credit the push when the account marker was unchanged.
+            if (markerBeforePush === markerBeforePull) {
+                markerAfterPush = await this.readAccountMarker();
+            }
         }
 
-        // 5. Return the final local state, PM slice, pending count, and
+        // 5. A readable account marker supersedes even a later Surface clock.
+        const pulledAt = markerAfterPush ?? markerBeforePull ?? (markerBeforePush === null ? nowTimestamp(this.now()) : null);
+        await this.store.update(this.ownerId, (current) => {
+            if (current.lastSynced === null || pulledAt === null || current.lastPulledAt === pulledAt) return current;
+            return { ...current, lastPulledAt: pulledAt };
+        }, { origin: "sync" });
+
+        // 6. Return the final local state, PM slice, pending count, and
         //    initialized flag plus every record the sync could not send.
         const final = this.store.read(this.ownerId);
         const result = {
             state: clone(final.state),
-            pmState: clone(final.pmState),
+            pmState: clone(pmDocument(final)),
             pendingCount: this.store.pendingCount(this.ownerId),
             initialized: final.initialized,
             unsynced: dedupeUnsynced([...skipped, ...pushFailed]),
@@ -416,6 +446,18 @@ export class SyncCoordinator implements SyncExecutor {
             completionPending: completionError !== null,
         };
         return result;
+    }
+
+    /**
+     * A failed marker read never fails the sync. Use the Surface clock only
+     * when no account marker is readable.
+     */
+    private async readAccountMarker(): Promise<string | null> {
+        try {
+            return await this.remote.fetchAccountLastChangedAt(this.ownerId);
+        } catch {
+            return null;
+        }
     }
 
     private async applyCadenceEdits(skipped: UnsyncedRecord[]): Promise<void> {
@@ -519,7 +561,7 @@ export class SyncCoordinator implements SyncExecutor {
         const record = this.store.read(this.ownerId);
         return {
             state: clone(record.state),
-            pmState: clone(record.pmState),
+            pmState: clone(pmDocument(record)),
             pendingCount: this.store.pendingCount(this.ownerId),
             initialized: record.initialized,
             // A failed attempt reports no per-record outcome.

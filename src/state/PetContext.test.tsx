@@ -1,3 +1,4 @@
+import { emptyPMRecords } from "../lib/data/staging/types";
 import React from "react";
 import { act, render, screen, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -119,7 +120,7 @@ function baselineFor(record: StagedOwnerRecord): SyncSnapshot {
             updatedAt: T0,
             completed: false,
         },
-        pmState: { value: null, updatedAt: null },
+        ...emptyPMRecords(),
         petActivityRecords: versioned(record.petActivityRecords),
         petProfile: { value: record.petProfile, updatedAt: record.petProfile ? T0 : null },
         petScheduleItems: versioned(record.petScheduleItems),
@@ -357,7 +358,7 @@ describe("PetContext", () => {
 
         // A later revision bump does not resend the failed edit.
         const revision = store.read(OWNER).revision;
-        await act(async () => { await store.update(OWNER, (current) => ({ ...current, pmUpdatedAt: STAGED_NOW })); });
+        await act(async () => { await store.update(OWNER, (current) => ({ ...current, pmMetaUpdatedAt: STAGED_NOW })); });
         await act(async () => undefined);
         expect(store.read(OWNER).revision).toBe(revision + 1);
         expect(apply).toHaveBeenCalledTimes(1);

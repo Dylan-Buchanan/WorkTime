@@ -11,7 +11,35 @@ export function findPMTaskByAppTaskId(tasks: Readonly<Record<string, PMTask>>, a
     const compareText = (a: string, b: string) => a < b ? -1 : a > b ? 1 : 0;
     return Object.values(tasks)
         .filter((task) => task.appTaskId === appTaskId)
-        .sort((a, b) => a.sortOrder - b.sortOrder || compareText(a.createdAt, b.createdAt) || compareText(a.id, b.id))[0] ?? null;
+        .sort((a, b) =>
+            Number(a.isArchived) - Number(b.isArchived) ||
+            a.sortOrder - b.sortOrder ||
+            compareText(a.createdAt, b.createdAt) ||
+            compareText(a.id, b.id)
+        )[0] ?? null;
+}
+
+/** Project Manager Tasks whose appTaskId points at no existing timer Task. */
+export function findPMTasksWithMissingAppTask(
+    pmTasks: Readonly<Record<string, PMTask>>,
+    timerTasks: Readonly<Record<string, { id: string }>>,
+): PMTask[] {
+    const compareText = (a: string, b: string) => a < b ? -1 : a > b ? 1 : 0;
+    return Object.values(pmTasks)
+        .filter((task) => !!task.appTaskId && !timerTasks[task.appTaskId] && !Object.values(timerTasks).some((candidate) => candidate.id === task.appTaskId))
+        .sort((a, b) => compareText(a.id, b.id));
+}
+
+let syncBridgeMounts = 0;
+
+/** Tracks mounted StateSyncBridge instances so the handoff sheet can tell whether load repair is active. */
+export function registerSyncBridgeMount(): () => void {
+    syncBridgeMounts += 1;
+    return () => { syncBridgeMounts = Math.max(0, syncBridgeMounts - 1); };
+}
+
+export function isSyncBridgeMounted(): boolean {
+    return syncBridgeMounts > 0;
 }
 
 export function workOccupantKey(timer: ActiveTimer | null): string | null {

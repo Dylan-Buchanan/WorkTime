@@ -18,6 +18,7 @@ import {
     type TodayTodoEntry,
 } from "../lib/today";
 import { workStartOccupation } from "../lib/engine";
+import { ensureLinkedTimerTask } from "../lib/pm/taskLink";
 import { useSounds } from "../hooks/useSounds";
 import { useTaskCompletion } from "../state/TaskCompletionContext";
 import { WaitingDot } from "./WaitingIndicator";
@@ -191,12 +192,15 @@ export const TodaySurface: React.FC<TodaySurfaceProps> = ({ onSelectTask }) => {
         setNotice(null);
         setStartingTaskId(task.id);
         try {
-            let appTaskId = task.appTaskId;
-            if (!appTaskId) {
-                const created = await createTask(task.title, Math.max(1, Math.floor(task.estimatePomos)));
-                appTaskId = created.id;
-                updateTask(task.id, { appTaskId: created.id });
-            }
+            const latestTask = pmState.tasks[task.id];
+            if (!latestTask) throw new Error("This task is no longer available.");
+            const { appTaskId } = await ensureLinkedTimerTask({
+                pmTask: latestTask,
+                pmTasks: pmState.tasks,
+                tasks: state?.tasks ?? {},
+                createTimerTask: (title, target, id) => createTask(title, target, id),
+                writeLink: (id) => updateTask(latestTask.id, { appTaskId: id }),
+            });
             await startTaskWork(appTaskId);
             play("startPomodoro");
         } catch (error) {

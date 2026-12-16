@@ -1,12 +1,35 @@
 import React, { useEffect, useRef, useState } from "react";
-import { createPortal } from "react-dom";
-import { OFFLINE_STATUS_TEXT, useSync } from "../state/SyncContext";
+import { Loader2 } from "lucide-react";
+import { MAY_BE_BEHIND_TEXT, OFFLINE_STATUS_TEXT, UPDATING_TO_ACCOUNT_TEXT, useSync } from "../state/SyncContext";
+import { SupersededChangesDialog, SUPERSEDED_REVIEW_ID } from "./SupersededChangesDialog";
+
+export { SUPERSEDED_REVIEW_ID };
 
 /** Stable id for the Details list, referenced by the button's `aria-controls`. */
 export const UNSYNCED_DETAILS_ID = "sync-unsynced-details";
 
-/** How many Pending items the Delete Changes confirmation names by default. */
-export const DELETE_CHANGES_ITEM_LIMIT = 10;
+const MINUTE_MS = 60_000;
+const HOUR_MS = 60 * MINUTE_MS;
+const DAY_MS = 24 * HOUR_MS;
+
+/**
+ * "This Surface is N days behind": how long ago this Surface last pulled, in
+ * whole days, or hours or minutes when it is less than a day.
+ */
+export function behindText(lastPulledAt: string, now: Date): string {
+    const elapsed = Math.max(0, now.getTime() - Date.parse(lastPulledAt));
+    const [count, unit] = elapsed >= DAY_MS
+        ? [Math.floor(elapsed / DAY_MS), "day"]
+        : elapsed >= HOUR_MS
+            ? [Math.floor(elapsed / HOUR_MS), "hour"]
+            : [Math.max(1, Math.floor(elapsed / MINUTE_MS)), "minute"];
+    return `This Surface is ${count} ${unit}${count === 1 ? "" : "s"} behind`;
+}
+
+/** The amber notice sentence for a non-empty superseded-changes journal. */
+export function supersededNoticeText(count: number): string {
+    return `${count} of your changes were replaced by newer account changes`;
+}
 
 /**
  * Global authenticated sync controls: an accessible "Sync data" button with a
@@ -25,17 +48,13 @@ export const DELETE_CHANGES_ITEM_LIMIT = 10;
  */
 export const SyncControls: React.FC = () => {
     const {
-        status, error, errorKind, notice, pendingCount, initialized, hasUnsyncedWork, unsynced, pendingItems, sync,
-        discardPendingChanges,
+        status, error, errorKind, notice, pendingCount, initialized, unsynced, sync,
+        isBehind, behindSince, lockActive, mayBeBehind, supersededChanges,
+        showSupersededNotice, dismissSupersededNotice, takeAccountSourceOfTruth,
     } = useSync();
-    const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
-    const [deleteItems, setDeleteItems] = useState<string[]>([]);
-    const [confirmation, setConfirmation] = useState("");
-    const [deleteError, setDeleteError] = useState<string | null>(null);
-    const [deleting, setDeleting] = useState(false);
+    const [showSupersededReview, setShowSupersededReview] = useState(false);
     const [showUnsyncedDetails, setShowUnsyncedDetails] = useState(false);
     const detailsButtonRef = useRef<HTMLButtonElement | null>(null);
-    const confirmationMatches = confirmation.trim().toLowerCase() === "confirm";
     const handleSync = () => {
         void sync({ reason: "manual" }).catch(() => undefined);
     };
@@ -91,50 +110,57 @@ export const SyncControls: React.FC = () => {
     // would claim 0; show no number at all instead.
     const badgeCount = initialized ? pendingCount : 0;
 
+    // A failed Behind pull says "may be behind"; while the check knows the
+    // Surface is Behind the line says by how much.
+    const behindLine = mayBeBehind
+        ? MAY_BE_BEHIND_TEXT
+        : isBehind && behindSince !== null ? behindText(behindSince, new Date()) : null;
+
+    useEffect(() => {
+        if (!showSupersededNotice) setShowSupersededReview(false);
+    }, [showSupersededNotice]);
+
     return (
         <div className="flex flex-wrap items-center gap-2">
-            <button
-                type="button"
-                onClick={handleSync}
-                disabled={status === "syncing"}
-                aria-label={`Sync data${badgeCount > 0 ? ` (${badgeCount} pending changes)` : ""}`}
-                className="relative rounded px-2.5 py-1.5 sm:px-2 sm:py-1 text-neutral-400 hover:bg-neutral-800 hover:text-neutral-100 disabled:opacity-50"
-            >
-                Sync data
-                {badgeCount > 0 && (
-                    <span
-                        data-testid="pending-badge"
-                        className="ml-1 rounded-full bg-amber-500/90 px-1.5 py-0.5 text-[10px] font-semibold text-black"
-                    >
-                        {badgeCount}
-                    </span>
-                )}
-            </button>
-            <button
-                type="button"
-                onClick={() => {
-                    setDeleteError(null);
-                    // Read the named records only when the dialog opens. Before
-                    // bootstrap there is no baseline to name, so the dialog keeps
-                    // its count-free wording and shows no list.
-                    let items: string[] = [];
-                    if (initialized) {
-                        try {
-                            items = pendingItems();
-                        } catch {
-                            items = [];
-                        }
-                    }
-                    setDeleteItems(items);
-                    setShowDeleteConfirm(true);
-                }}
-                disabled={!hasUnsyncedWork || status === "syncing"}
-                className="rounded px-2.5 py-1.5 sm:px-2 sm:py-1 text-red-400 hover:bg-red-950/50 hover:text-red-300 disabled:cursor-not-allowed disabled:opacity-40"
-            >
-                Delete Changes
-            </button>
+            {lockActive ? (
+                <span
+                    role="status"
+                    aria-live="polite"
+                    data-testid="sync-lock-spinner"
+                    className="inline-flex items-center gap-1 rounded px-2.5 py-1.5 sm:px-2 sm:py-1 text-sky-300"
+                >
+                    <Loader2 size={12} aria-hidden className="animate-spin" />
+                    {UPDATING_TO_ACCOUNT_TEXT}
+                </span>
+            ) : (
+                <button
+                    type="button"
+                    onClick={handleSync}
+                    disabled={status === "syncing"}
+                    aria-label={`Sync data${badgeCount > 0 ? ` (${badgeCount} pending changes)` : ""}`}
+                    className="relative rounded px-2.5 py-1.5 sm:px-2 sm:py-1 text-neutral-400 hover:bg-neutral-800 hover:text-neutral-100 disabled:opacity-50"
+                >
+                    Sync data
+                    {badgeCount > 0 && (
+                        <span
+                            data-testid="pending-badge"
+                            className="ml-1 rounded-full bg-amber-500/90 px-1.5 py-0.5 text-[10px] font-semibold text-black"
+                        >
+                            {badgeCount}
+                        </span>
+                    )}
+                </button>
+            )}
+            {behindLine !== null && (
+                <span data-testid="sync-behind" className="text-amber-300">{behindLine}</span>
+            )}
             <span className="inline-flex flex-wrap items-center">
-                <span role="status" aria-live="polite" data-testid="sync-status" className="text-neutral-500">
+                <span
+                    role={status === "error" ? "alert" : "status"}
+                    aria-live={status === "error" ? "assertive" : "polite"}
+                    data-testid="sync-status"
+                    className="text-neutral-500"
+                >
                     {offline ? (
                         <span data-testid="sync-offline-status" className="text-neutral-500">{statusText}</span>
                     ) : statusText}
@@ -164,6 +190,45 @@ export const SyncControls: React.FC = () => {
                     </button>
                 )}
             </span>
+            {showSupersededNotice && (
+                <div
+                    role="region"
+                    aria-label="Superseded changes"
+                    data-testid="superseded-notice"
+                    className="flex w-full flex-wrap items-center gap-x-2 gap-y-1 rounded border border-amber-900/60 bg-amber-950/40 px-2 py-1 text-amber-200"
+                >
+                    <span data-testid="superseded-notice-text">{supersededNoticeText(supersededChanges.length)}</span>
+                    <button
+                        type="button"
+                        onClick={() => {
+                            void takeAccountSourceOfTruth().catch(() => {
+                                // The manual pull reports failures through the sync status above.
+                            });
+                        }}
+                        disabled={status === "syncing"}
+                        className="rounded bg-amber-600 px-2 py-0.5 font-medium text-black hover:bg-amber-500 disabled:cursor-not-allowed disabled:opacity-50"
+                    >
+                        Take the account source of truth
+                    </button>
+                    <button
+                        type="button"
+                        onClick={() => setShowSupersededReview(true)}
+                        aria-haspopup="dialog"
+                        aria-expanded={showSupersededReview}
+                        aria-controls={SUPERSEDED_REVIEW_ID}
+                        className="rounded px-2 py-0.5 text-amber-300 underline hover:bg-amber-900/60"
+                    >
+                        Review
+                    </button>
+                    <button
+                        type="button"
+                        onClick={dismissSupersededNotice}
+                        className="rounded px-2 py-0.5 text-amber-300 hover:bg-amber-900/60"
+                    >
+                        Dismiss
+                    </button>
+                </div>
+            )}
             {showUnsyncedWarning && showUnsyncedDetails && (
                 <div
                     id={UNSYNCED_DETAILS_ID}
@@ -182,90 +247,11 @@ export const SyncControls: React.FC = () => {
                     </ul>
                 </div>
             )}
-            {showDeleteConfirm && createPortal(
-                <div
-                    className="fixed inset-0 z-50 bg-black/70 px-4 backdrop-blur-sm"
-                    role="dialog"
-                    aria-modal="true"
-                    aria-labelledby="delete-changes-title"
-                >
-                    <div className="absolute left-1/2 top-1/3 w-80 max-w-[calc(100vw-2rem)] -translate-x-1/2 -translate-y-1/2 rounded-lg border border-neutral-700 bg-neutral-900 p-4 text-neutral-200 shadow-xl">
-                        <h2 id="delete-changes-title" className="text-sm font-semibold">Delete staged changes?</h2>
-                        <p className="mt-2 text-xs leading-relaxed text-neutral-400">
-                            {initialized && pendingCount > 0
-                                ? `This permanently removes all ${pendingCount} staged change${pendingCount === 1 ? "" : "s"} from this device and restores the last synced data.`
-                                : "This permanently removes your staged changes from this device and restores the last synced data."}
-                            {" "}Type <strong className="text-red-400">confirm</strong> to continue.
-                        </p>
-                        {initialized && deleteItems.length > 0 && (
-                            <>
-                                <ul
-                                    data-testid="delete-changes-items"
-                                    className="mt-2 max-h-40 space-y-0.5 overflow-y-auto text-xs text-neutral-300"
-                                >
-                                    {deleteItems.slice(0, DELETE_CHANGES_ITEM_LIMIT).map((label, index) => (
-                                        <li key={`${index}-${label}`}>{label}</li>
-                                    ))}
-                                </ul>
-                                {deleteItems.length > DELETE_CHANGES_ITEM_LIMIT && (
-                                    <p data-testid="delete-changes-more" className="mt-1 text-xs text-neutral-400">
-                                        and {deleteItems.length - DELETE_CHANGES_ITEM_LIMIT} more
-                                    </p>
-                                )}
-                            </>
-                        )}
-                        <label className="mt-3 block text-xs text-neutral-300" htmlFor="delete-changes-confirmation">
-                            Confirmation
-                        </label>
-                        <input
-                            id="delete-changes-confirmation"
-                            autoFocus
-                            value={confirmation}
-                            onChange={(event) => setConfirmation(event.target.value)}
-                            placeholder="Type confirm"
-                            className="mt-1 w-full rounded border border-neutral-700 bg-neutral-800/60 px-2 py-1 text-xs focus:outline-none focus:ring-1 focus:ring-red-500"
-                        />
-                        {deleteError && <p role="alert" className="mt-2 text-xs text-red-300">{deleteError}</p>}
-                        <div className="mt-4 flex gap-2">
-                            <button
-                                type="button"
-                                disabled={deleting}
-                                onClick={() => {
-                                    setShowDeleteConfirm(false);
-                                    setConfirmation("");
-                                    setDeleteError(null);
-                                    setDeleteItems([]);
-                                }}
-                                className="flex-1 rounded border border-neutral-700 px-3 py-1.5 text-xs hover:bg-neutral-800 disabled:opacity-50"
-                            >
-                                Cancel
-                            </button>
-                            <button
-                                type="button"
-                                disabled={!confirmationMatches || deleting || status === "syncing"}
-                                onClick={async () => {
-                                    if (!confirmationMatches) return;
-                                    setDeleting(true);
-                                    setDeleteError(null);
-                                    try {
-                                        await discardPendingChanges();
-                                        setShowDeleteConfirm(false);
-                                        setConfirmation("");
-                                        setDeleteItems([]);
-                                    } catch (discardError) {
-                                        setDeleteError(discardError instanceof Error ? discardError.message : String(discardError));
-                                    } finally {
-                                        setDeleting(false);
-                                    }
-                                }}
-                                className="flex-1 rounded border border-red-500 bg-red-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-red-500 disabled:cursor-not-allowed disabled:opacity-40"
-                            >
-                                {deleting ? "Deleting…" : "Delete Changes"}
-                            </button>
-                        </div>
-                    </div>
-                </div>,
-                document.body,
+            {showSupersededNotice && showSupersededReview && (
+                <SupersededChangesDialog
+                    changes={supersededChanges}
+                    onClose={() => setShowSupersededReview(false)}
+                />
             )}
         </div>
     );

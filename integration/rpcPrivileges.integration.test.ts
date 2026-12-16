@@ -1,6 +1,6 @@
 import { createClient, type SupabaseClient } from "@supabase/supabase-js";
 import { describe, expect, it } from "vitest";
-import { localSupabaseConfig } from "../tests/supabase/localSupabase";
+import { createLocalUser, localSupabaseConfig } from "../tests/supabase/localSupabase";
 
 function anonymousClient(): SupabaseClient {
     const config = localSupabaseConfig();
@@ -14,6 +14,30 @@ async function expectPermissionDenied(request: PromiseLike<{ error: { code?: str
     expect(error).toMatchObject({ code: "42501" });
     expect(error?.message).toMatch(/permission denied for function/i);
 }
+
+describe("Project Manager record privileges", () => {
+    it.each(["pm_projects", "pm_tasks"])("limits %s to its owner", async (table) => {
+        const owner = await createLocalUser();
+        const other = await createLocalUser();
+        try {
+            const row = { owner_id: owner.userId, id: "shared", data: {}, updated_at: "2026-01-01T00:00:00Z" };
+            const anon = anonymousClient();
+            expect((await anon.from(table).select("*")).error?.code).toBe("42501");
+            expect((await anon.from(table).insert(row)).error?.code).toBe("42501");
+            await owner.client.from(table).insert(row).throwOnError();
+            expect((await other.client.from(table).insert({ ...row, id: "other" })).error?.code).toBe("42501");
+            const foreign = other.client.from(table);
+            expect((await foreign.select("*").throwOnError()).data).toEqual([]);
+            expect((await other.client.from(table).update({ deleted_at: row.updated_at }).eq("id", row.id).select().throwOnError()).data).toEqual([]);
+            expect((await other.client.from(table).delete().eq("id", row.id).select().throwOnError()).data).toEqual([]);
+            expect((await owner.client.from(table).select("id,deleted_at").single().throwOnError()).data).toEqual({ id: row.id, deleted_at: null });
+            await owner.client.from(table).update({ deleted_at: row.updated_at }).eq("id", row.id).select().single().throwOnError();
+            await owner.client.from(table).delete().eq("id", row.id).select().single().throwOnError();
+        } finally {
+            await Promise.all([owner.cleanup(), other.cleanup()]);
+        }
+    });
+});
 
 describe("security-definer RPC privileges", () => {
     it("denies anonymous staged sync calls", async () => {
@@ -52,8 +76,12 @@ describe("security-definer RPC privileges", () => {
             p_timer_data: null,
             p_timer_updated_at: null,
             p_timer_new_generation: false,
-            p_pm_data: null,
-            p_pm_updated_at: null,
+            p_pm_project_upserts: null,
+            p_pm_task_upserts: null,
+            p_pm_project_tombstones: null,
+            p_pm_task_tombstones: null,
+            p_pm_meta: null,
+            p_pm_meta_updated_at: null,
             p_goal_tracker_upserts: null,
             p_goal_tracker_tombstones: null,
             p_goal_upserts: null,

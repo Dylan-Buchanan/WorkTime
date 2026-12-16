@@ -8,6 +8,7 @@ import { ownsWorkWindow } from "../lib/engine/pendingFinalize";
 import { useOptionalAppState } from "./AppStateContext";
 import type { TodoChanges } from "../lib/data/DataAccess";
 import { diffRecords } from "../lib/data/recordChanges";
+import { resolveTodoTaskLink } from "../lib/pm/taskLink";
 
 export interface TodoState {
     todos: Record<string, Todo>;
@@ -117,6 +118,16 @@ export const TodoProvider: React.FC<{ children: React.ReactNode }> = ({ children
     const [hydrated, setHydrated] = useState(false);
     const [deferredTodoTasks, setDeferredTodoTasks] = useState<Readonly<Record<string, string>>>({});
     const stateRef = useRef(state);
+    // One in-flight start per To-do id: a concurrent start returns the same
+    // promise instead of queueing a second run.
+    const startLocksRef = useRef(new Map<string, Promise<void>>());
+    // The latest AppState context value, so a start never resolves against a
+    // stale render closure.
+    const appRef = useRef(app);
+    appRef.current = app;
+    // Timer Task ids a start stored on a To-do, trusted until the AppState
+    // snapshot includes them.
+    const startedTaskIdsRef = useRef(new Set<string>());
     // The last snapshot the data layer acknowledged (or the last reloaded data).
     const lastSavedRef = useRef<TodoSnapshot>({ todos: {}, completions: {} });
     // Batches apply one at a time so each diff is computed against the data the
@@ -333,26 +344,53 @@ export const TodoProvider: React.FC<{ children: React.ReactNode }> = ({ children
         const completed = completedOccurrenceState(todo, new Date());
         await commitTodos(completed.todos, completed.completions);
     }, [commitTodos, completedOccurrenceState]);
-    const startPomodoro = useCallback(async (id: string) => {
-        let todo = stateRef.current.todos[id];
-        if (!todo || todo.isArchived) throw new Error("To-do is no longer active");
-        if (workStartOccupation(app?.state?.timer ?? null) === "blocked") throw new Error("A break is running");
+    const startPomodoro = useCallback((id: string): Promise<void> => {
+        const existing = startLocksRef.current.get(id);
+        if (existing) return existing;
+        const run = (async () => {
+            let todo = stateRef.current.todos[id];
+            if (!todo || todo.isArchived) throw new Error("To-do is no longer active");
+            if (workStartOccupation(appRef.current?.state?.timer ?? null) === "blocked") throw new Error("A break is running");
 
-        let task = todo.currentTaskId ? app?.state?.tasks[todo.currentTaskId] : null;
-        if (task && (task.archived || task.completed_at !== null)) {
-            await completeTodoForTask(task.id);
-            todo = stateRef.current.todos[id];
-            if (!todo || todo.isArchived) throw new Error("This to-do occurrence is already complete");
-            task = null;
-        }
-        if (!task) {
-            if (!app) throw new Error("Pomodoro state is unavailable");
-            task = await app.createTask(todo.title, todo.estimate);
-            const linked = { ...todo, currentTaskId: task.id, updatedAt: isoNow() };
-            await commitTodos({ ...stateRef.current.todos, [id]: linked });
-        }
-        await app!.startTaskWork(task.id);
-    }, [app, commitTodos, completeTodoForTask]);
+            let task = todo.currentTaskId ? appRef.current?.state?.tasks[todo.currentTaskId] : null;
+            if (task && (task.archived || task.completed_at !== null)) {
+                await completeTodoForTask(task.id);
+                todo = stateRef.current.todos[id];
+                if (!todo || todo.isArchived) throw new Error("This to-do occurrence is already complete");
+                task = null;
+            }
+            let taskId = task?.id;
+            if (!taskId && todo.currentTaskId && startedTaskIdsRef.current.has(todo.currentTaskId)
+                && !appRef.current?.state?.tasks[todo.currentTaskId]) {
+                // A previous start just stored this id; the AppState snapshot
+                // has not caught up yet, so do not re-resolve and create again.
+                taskId = todo.currentTaskId;
+            }
+            if (!taskId) {
+                const latestApp = appRef.current;
+                if (!latestApp) throw new Error("Pomodoro state is unavailable");
+                const tasks = latestApp.state?.tasks ?? {};
+                const match = resolveTodoTaskLink({ title: todo.title, now: new Date(), tasks });
+                if (match.kind === "unique") {
+                    taskId = match.appTaskId;
+                } else {
+                    const created = await latestApp.createTask(todo.title, todo.estimate);
+                    taskId = created.id;
+                }
+                startedTaskIdsRef.current.add(taskId);
+                const linked = { ...todo, currentTaskId: taskId, updatedAt: isoNow() };
+                await commitTodos({ ...stateRef.current.todos, [id]: linked });
+            }
+            const latestApp = appRef.current;
+            if (!latestApp) throw new Error("Pomodoro state is unavailable");
+            await latestApp.startTaskWork(taskId);
+        })();
+        const tracked = run.finally(() => {
+            if (startLocksRef.current.get(id) === tracked) startLocksRef.current.delete(id);
+        });
+        startLocksRef.current.set(id, tracked);
+        return tracked;
+    }, [commitTodos, completeTodoForTask]);
     const deleteTodo = useCallback(async (id: string) => {
         const todo = stateRef.current.todos[id];
         if (!todo) return;

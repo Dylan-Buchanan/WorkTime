@@ -1,3 +1,4 @@
+import { emptyPMRecords } from "../lib/data/staging/types";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { act, render, screen, waitFor } from "@testing-library/react";
 import { HabitProvider, useHabits } from "./HabitContext";
@@ -56,7 +57,7 @@ function emptySnapshot(): SyncSnapshot {
             updatedAt: T0,
             completed: false,
         },
-        pmState: { value: null, updatedAt: null },
+        ...emptyPMRecords(),
         petActivityRecords: {}, petProfile: { value: null, updatedAt: null }, petScheduleItems: {},
         petNapRecords: {}, petWeightEntries: {}, petTrainingSkills: {}, petFixations: {},
         petNotableEvents: {},
@@ -86,6 +87,7 @@ function makeRemote(initialServer: SyncSnapshot) {
         }),
         refreshSession: vi.fn<SyncRemote["refreshSession"]>(async () => {}),
         applyGoalCadenceEdit: vi.fn<SyncRemote["applyGoalCadenceEdit"]>(async () => ({ status: "stale" })),
+        fetchAccountLastChangedAt: vi.fn<SyncRemote["fetchAccountLastChangedAt"]>(async () => null),
     };
     return { remote, server };
 }

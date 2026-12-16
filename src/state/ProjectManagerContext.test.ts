@@ -111,12 +111,12 @@ describe("normalizeState", () => {
         expect(s.tasks.t1.dueDate).toBe("2026-08-20");
     });
 
-    it("fixes missing timestamps", () => {
+    it("preserves empty timestamps", () => {
         const s = normalizeState({
             projects: { p1: { id: "p1", name: "P", color: "#fff", isArchived: false, sortOrder: 0, createdAt: "", updatedAt: "" } },
         } as any);
         const p = s.projects.p1;
-        expect(p.createdAt.length).toBeGreaterThan(0);
+        expect(p.createdAt).toBe("");
         expect(p.updatedAt).toBe(p.createdAt);
     });
 
@@ -165,7 +165,17 @@ describe("normalizeState", () => {
             projects: {},
             ui: { selectedProjectIds: [] } as any,
         } as any);
-        expect(empty.ui.selectedProjectIds).toHaveLength(1);
+        expect(empty.ui.selectedProjectIds).toEqual([]);
+        expect(empty.projects).toEqual({});
+        expect(empty.meta).toEqual({});
+    });
+
+    it("does not mint checklist ids or Edit times and resolves a missing Project", () => {
+        const state = normalizeState({ tasks: { t: { projectId: "gone", checklist: [{ title: "Review" }] } } });
+        expect(state.tasks.t.projectId).toBeNull();
+        expect(state.tasks.t.checklist[0]).not.toHaveProperty("id");
+        expect(state.tasks.t).not.toHaveProperty("updatedAt");
+        expect(state.tasks.t).not.toHaveProperty("createdAt");
     });
 
     it("clamps estimatePomos to at least 1", () => {

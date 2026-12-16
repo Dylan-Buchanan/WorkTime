@@ -14,25 +14,30 @@ import { stagingKey } from "../lib/data/staging/LocalStagingStore";
 import { makeActiveTimer, makeAppState } from "../test/mockTauri";
 import type { PMTask, Task, TaskPriority, TaskStatus } from "./types";
 import { TaskInspector } from "../components/ProjectManager/TaskInspector";
+import { timerTaskIdForPMTask } from "../lib/pm/taskLink";
 
 const OWNER = "owner-1";
 
-function PMProbe() {
+function PMProbe({ onCreated }: { onCreated?: (task: PMTask) => void }) {
     const { state, createProject, createTask, quickAddParse } = usePM();
     return <div>
         <div data-testid="project-count">{Object.keys(state.projects).length}</div>
         <div data-testid="task-count">{Object.keys(state.tasks).length}</div>
         <div data-testid="hydrated">{state.meta.initializedAt.length > 0 ? "yes" : "no"}</div>
         <button onClick={() => { const project = createProject("Alpha"); void createTask("First task", { projectId: project.id }); }}>add</button>
-        <button onClick={() => void createTask("Quick task", { ...quickAddParse("Quick task #dev 2p").task })}>quick</button>
+        <button onClick={async () => {
+            const task = await createTask("Quick task", { ...quickAddParse("Quick task #dev 2p").task });
+            onCreated?.(task);
+        }}>quick</button>
     </div>;
 }
 
 function BridgeProbe() {
-    const { state, updateTask } = usePM();
+    const { state, updateTask, deleteProject } = usePM();
     return <div>
         <div data-testid="pm-task-count">{Object.keys(state.tasks).length}</div>
         <div data-testid="pm-task-estimate">{state.tasks.pt1?.estimatePomos}</div>
+        <button onClick={() => deleteProject("p1")}>delete-project</button>
         <button onClick={() => updateTask("pt1", { estimatePomos: 8 })}>estimate-8</button>
     </div>;
 }
@@ -329,6 +334,33 @@ describe("ProjectManagerContext", () => {
         expect(screen.getByTestId("task-count")).toHaveTextContent("1");
     });
 
+    it("mounts without saving and deletes only the Project", async () => {
+        const data = new InMemoryDataAccess(makeAppState());
+        const task = makePMTask({ id: "pt1", projectId: "p1", estimatePomos: 4 });
+        await data.savePMState({ ...serverState(["p1"]), tasks: { pt1: task } });
+        const save = vi.spyOn(data, "savePMState");
+        render(wrapWithoutBridge(data, <BridgeProbe />));
+        await waitFor(() => expect(screen.getByTestId("pm-task-estimate")).toHaveTextContent("4"));
+        expect(save).not.toHaveBeenCalled();
+        await act(async () => screen.getByText("delete-project").click());
+        expect((await data.loadPMState())?.tasks.pt1).toEqual(JSON.parse(JSON.stringify(task)));
+        expect(Object.keys((await data.loadPMState())!.projects)).toHaveLength(0);
+    });
+
+    it("does not resurrect an unrelated Task deleted during an unsaved edit", async () => {
+        const data = new InMemoryDataAccess(makeAppState());
+        const task = makePMTask({ id: "pt1", projectId: "p1", estimatePomos: 4 });
+        const board = { ...serverState(["p1"]), tasks: { pt1: task } };
+        await data.savePMState({ ...board, tasks: { ...board.tasks, gone: makePMTask({ id: "gone" }) } });
+        render(wrapWithoutBridge(data, <BridgeProbe />));
+        await waitFor(() => expect(screen.getByTestId("pm-task-estimate")).toHaveTextContent("4"));
+        vi.spyOn(data, "savePMState").mockRejectedValueOnce(new Error("quota"));
+        await act(async () => screen.getByText("estimate-8").click());
+        await act(async () => { await data.savePMState(board); });
+        await waitFor(async () => expect((await data.loadPMState())?.tasks.pt1.estimatePomos).toBe(8));
+        expect((await data.loadPMState())?.tasks.gone).toBeUndefined();
+    });
+
     it("keeps a local PM edit when a stale staged reload finishes", async () => {
         const data = new DelayedReloadDataAccess(makeAppState());
         await data.savePMState({
@@ -373,11 +405,17 @@ describe("ProjectManagerContext", () => {
 
     it("creates a task through the General project fallback", async () => {
         const data = new InMemoryDataAccess(makeAppState(), { createTaskId: () => "app-task" });
+        await data.savePMState(serverState([]));
         const loadSpy = vi.spyOn(data, "loadPMState");
-        render(wrap(data, <PMProbe />));
+        const onCreated = vi.fn();
+        render(wrap(data, <PMProbe onCreated={onCreated} />));
         await waitFor(() => expect(screen.getByTestId("hydrated")).toHaveTextContent("yes"));
         await waitForPMSettled(loadSpy);
+        expect(screen.getByTestId("project-count")).toHaveTextContent("0");
         await act(async () => screen.getByText("quick").click());
+        expect(onCreated).toHaveBeenCalledWith(expect.objectContaining({ id: expect.any(String) }));
+        await waitFor(() => expect(screen.getByTestId("project-count")).toHaveTextContent("1"));
+        expect(Object.values((await data.loadPMState())!.projects)[0].name).toBe("General");
         await waitFor(() => expect(Number(screen.getByTestId("task-count").textContent)).toBeGreaterThan(0));
     });
 });
@@ -775,88 +813,339 @@ describe("ProjectManagerContext waiting flag", () => {
 });
 
 describe("StateSyncBridge", () => {
-    it("reports reserved/in-flight links, then clears them without creating a second backend task", async () => {
+    it("keeps the link and Edit time when the timer archives a Task after Project Manager reloads", async () => {
         const data = new InMemoryDataAccess(makeAppState());
-        await data.savePMState({ ...serverState([]), tasks: { pt1: makePMTask({ id: "pt1", title: "Delayed link", estimatePomos: 2 }) } });
-        const original = data.createTask.bind(data);
+        await data.savePMState(serverState([]));
+        const create = vi.spyOn(data, "createTask");
+        const view = await renderWorkStart(data);
+        const completedAt = "2026-01-01T11:00:00Z";
+        const linked = makePMTask({
+            id: "pt1", title: "Work task", status: "Done", completedAt, estimatePomos: 4, appTaskId: "bt1",
+        });
         let release!: () => void;
         const gate = new Promise<void>((resolve) => { release = resolve; });
-        const create = vi.spyOn(data, "createTask").mockImplementation(async (...args) => { await gate; return original(...args); });
-        const view = await renderWorkStart(data);
-        await waitFor(() => expect(view.current.pm.linkingTaskIds.has("pt1")).toBe(true));
-        // A metadata render while reserved cannot claim the task again.
-        act(() => view.current.pm.updateTask("pt1", { priority: "High" }));
-        expect(create).toHaveBeenCalledOnce();
-        await act(async () => { release(); await gate; });
-        await waitFor(() => expect(view.current.pm.state.tasks.pt1.appTaskId).toBeTruthy());
-        await waitFor(() => expect(view.current.pm.linkingTaskIds.size).toBe(0));
-        expect(create).toHaveBeenCalledOnce();
-        expect(Object.keys(data.store.state.tasks)).toHaveLength(1);
-        expect(Object.keys(view.current.pm.state.tasks)).toHaveLength(1);
+        const fetchState = data.fetchState.bind(data);
+        vi.spyOn(data, "fetchState").mockImplementationOnce(async () => {
+            const snapshot = await fetchState();
+            await gate;
+            return snapshot;
+        });
+        await act(async () => {
+            data.store.state.tasks.bt1 = workStartBackend({ completed_at: completedAt, archived: false });
+            await data.savePMState({ ...serverState([]), tasks: { pt1: linked } });
+        });
+        expect(view.current.app.state?.tasks.bt1).toBeUndefined();
+        expect(view.current.pm.state.tasks.pt1).toMatchObject({ appTaskId: "bt1", updatedAt: linked.updatedAt });
+        await act(async () => { release(); });
+        expect(view.current.app.state?.tasks.bt1.archived).toBe(true);
+        expect(view.current.pm.state.tasks.pt1).toMatchObject({ appTaskId: "bt1", updatedAt: linked.updatedAt });
+        expect(create).not.toHaveBeenCalled();
     });
 
-    it("records create failures, waits for retryLink, then retries successfully", async () => {
-        const data = new InMemoryDataAccess(makeAppState());
-        await data.savePMState({ ...serverState([]), tasks: { pt1: makePMTask({ id: "pt1", title: "Retry link" }) } });
-        const create = vi.spyOn(data, "createTask").mockRejectedValueOnce(new Error("Create unavailable"));
+    it("links an unlinked PM Task to exactly one matching timer Task on load without creating duplicates", async () => {
+        const data = new InMemoryDataAccess(makeAppState({
+            tasks: { bt1: workStartBackend({ name: "Matching task", created_at: "2026-01-01T10:00:00Z" }) },
+        }));
+        await data.savePMState({ ...serverState([]), tasks: { pt1: makePMTask({ id: "pt1", title: "Matching task", estimatePomos: 4 }) } });
+        const create = vi.spyOn(data, "createTask");
         const view = await renderWorkStart(data);
-        await waitFor(() => expect(view.current.pm.linkFailures.pt1).toBe("Create unavailable"));
-        expect(view.current.pm.linkingTaskIds.has("pt1")).toBe(false);
-        await act(async () => { view.current.pm.updateTask("pt1", { priority: "High" }); await view.current.app.refresh(); });
-        expect(create).toHaveBeenCalledOnce();
-        act(() => view.current.pm.retryLink("pt1"));
-        await waitFor(() => expect(view.current.pm.state.tasks.pt1.appTaskId).toBeTruthy());
-        await waitFor(() => expect(view.current.pm.linkingTaskIds.size).toBe(0));
-        expect(view.current.pm.linkFailures.pt1).toBeUndefined();
-        expect(create).toHaveBeenCalledTimes(2);
-        expect(Object.keys(data.store.state.tasks)).toHaveLength(1);
+        await waitFor(() => expect(view.current.pm.state.tasks.pt1.appTaskId).toBe("bt1"));
+        expect(create).not.toHaveBeenCalled();
+        expect(Object.keys(data.store.state.tasks)).toEqual(["bt1"]);
+        expect(Object.keys(view.current.pm.state.tasks)).toEqual(["pt1"]);
+        expect(view.current.pm.linkingTaskIds.size).toBe(0);
+        expect(view.current.pm.linkFailures).toEqual({});
     });
 
-    it("evicts a cached backend id removed by discard before retrying a failed PM save", async () => {
+    it("leaves an ambiguous unlinked PM Task alone and creates nothing", async () => {
+        const data = new InMemoryDataAccess(makeAppState({
+            tasks: {
+                t1: workStartBackend({ id: "t1", name: "Twin task", created_at: "2026-01-01T09:00:00Z" }),
+                t2: workStartBackend({ id: "t2", name: "Twin task", created_at: "2026-01-01T11:00:00Z" }),
+            },
+        }));
+        await data.savePMState({ ...serverState([]), tasks: { pt1: makePMTask({ id: "pt1", title: "Twin task", estimatePomos: 4 }) } });
+        const create = vi.spyOn(data, "createTask");
+        const view = await renderWorkStart(data);
+        await waitFor(() => expect(view.current.app.state?.tasks.t1).toBeTruthy());
+        await act(async () => { await view.current.app.refresh(); });
+        expect(view.current.pm.state.tasks.pt1.appTaskId).toBeUndefined();
+        expect(create).not.toHaveBeenCalled();
+        expect(Object.keys(view.current.pm.state.tasks)).toEqual(["pt1"]);
+        expect(Object.keys(data.store.state.tasks).sort()).toEqual(["t1", "t2"]);
+    });
+
+    it("clears and re-resolves a stale appTaskId on load", async () => {
+        const data = new InMemoryDataAccess(makeAppState({
+            tasks: { bt1: workStartBackend({ name: "Repaired task", created_at: "2026-01-01T10:00:00Z" }) },
+        }));
+        await data.savePMState({ ...serverState([]), tasks: { pt1: makePMTask({ id: "pt1", title: "Repaired task", appTaskId: "gone", estimatePomos: 4 }) } });
+        const view = await renderWorkStart(data);
+        await waitFor(() => expect(view.current.pm.state.tasks.pt1.appTaskId).toBe("bt1"));
+        expect(Object.keys(data.store.state.tasks)).toEqual(["bt1"]);
+        expect(Object.keys(view.current.pm.state.tasks)).toEqual(["pt1"]);
+    });
+
+    it("clears a stale appTaskId with no match without creating a timer Task", async () => {
         const data = new InMemoryDataAccess(makeAppState());
-        await data.savePMState({ ...serverState([]), tasks: { pt1: makePMTask({ id: "pt1", title: "Discard retry" }) } });
-        await data.sync({ reason: "manual" });
-        const originalSave = data.savePMState.bind(data);
-        let rejectLink = true;
-        vi.spyOn(data, "savePMState").mockImplementation(async state => {
-            if (rejectLink && state.tasks.pt1?.appTaskId) throw new Error("Link save unavailable");
-            return originalSave(state);
+        await data.savePMState({ ...serverState([]), tasks: { pt1: makePMTask({ id: "pt1", title: "Orphan task", appTaskId: "gone", estimatePomos: 4 }) } });
+        const create = vi.spyOn(data, "createTask");
+        const view = await renderWorkStart(data);
+        await waitFor(() => expect(view.current.pm.state.tasks.pt1.appTaskId).toBeUndefined());
+        expect(create).not.toHaveBeenCalled();
+        expect(Object.keys(data.store.state.tasks)).toHaveLength(0);
+        expect(Object.keys(view.current.pm.state.tasks)).toEqual(["pt1"]);
+    });
+
+    it("repairs a stale Task link after overlapping AppState fetches finish newest first", async () => {
+        const data = new InMemoryDataAccess(makeAppState());
+        await data.savePMState(serverState([]));
+        const view = await renderWorkStart(data);
+        const initialRevision = view.current.app.snapshotRevision;
+        const snapshot = await data.fetchState();
+        let releaseOlder!: () => void;
+        vi.spyOn(data, "fetchState").mockImplementationOnce(() => new Promise(resolve => {
+            releaseOlder = () => resolve(snapshot);
+        }));
+        const older = view.current.app.refresh();
+
+        // Hold the incoming Task until both app reads finish so repair cannot run early.
+        const incoming = { ...serverState([]), tasks: { pt1: makePMTask({ id: "pt1", appTaskId: "gone" }) } };
+        let releaseTask!: () => void;
+        vi.spyOn(data, "loadPMState").mockImplementationOnce(() => new Promise(resolve => {
+            releaseTask = () => resolve(incoming);
+        }));
+        await act(async () => data.savePMState(incoming));
+        expect(view.current.app.snapshotRevision).toBeGreaterThan(initialRevision);
+        await act(async () => { releaseOlder(); await older; });
+        await act(async () => releaseTask());
+
+        expect(view.current.pm.state.tasks.pt1.appTaskId).toBeUndefined();
+        expect(Object.keys(data.store.state.tasks)).toHaveLength(0);
+    });
+
+    it("keeps a PM Task linked to an Archived timer Task on load", async () => {
+        const data = new InMemoryDataAccess(makeAppState({
+            tasks: { bt1: workStartBackend({ name: "Archived task", archived: true, created_at: "2026-01-01T10:00:00Z" }) },
+        }));
+        await data.savePMState({
+            ...serverState([]),
+            tasks: { pt1: makePMTask({ id: "pt1", title: "Archived task", appTaskId: "bt1", estimatePomos: 4 }) },
         });
         const create = vi.spyOn(data, "createTask");
         const view = await renderWorkStart(data);
-        await waitFor(() => expect(view.current.pm.linkFailures.pt1).toBe("Link save unavailable"));
-        const removedId = Object.keys(data.store.state.tasks)[0];
-        await act(async () => { await data.discardPendingChanges(); await view.current.app.refresh(); });
-        expect(data.store.state.tasks[removedId]).toBeUndefined();
-        rejectLink = false;
-        act(() => view.current.pm.retryLink("pt1"));
-        await waitFor(() => expect(view.current.pm.state.tasks.pt1.appTaskId).toBeTruthy());
-        const linkedId = view.current.pm.state.tasks.pt1.appTaskId!;
-        expect(linkedId).not.toBe(removedId);
-        expect(data.store.state.tasks[linkedId]).toBeDefined();
-        expect(create).toHaveBeenCalledTimes(2);
+        await waitFor(() => expect(view.current.pm.state.tasks.pt1).toBeTruthy());
+        await act(async () => { await view.current.app.refresh(); });
+        expect(view.current.pm.state.tasks.pt1.appTaskId).toBe("bt1");
+        expect(create).not.toHaveBeenCalled();
+        expect(Object.keys(view.current.pm.state.tasks)).toEqual(["pt1"]);
     });
 
-    it("reuses the created backend id when retrying a failed PM-link save", async () => {
-        const data = new InMemoryDataAccess(makeAppState());
-        await data.savePMState({ ...serverState([]), tasks: { pt1: makePMTask({ id: "pt1", title: "Save retry" }) } });
-        const originalSave = data.savePMState.bind(data);
-        let rejectLink = true;
-        vi.spyOn(data, "savePMState").mockImplementation(async (state) => {
-            if (rejectLink && state.tasks.pt1?.appTaskId) throw new Error("Link save unavailable");
-            return originalSave(state);
+    it("does not link an unlinked PM Task by title alone from the active task", async () => {
+        const data = new InMemoryDataAccess(makeAppState({
+            tasks: { bt1: workStartBackend({ name: "Shared title", created_at: "2026-01-02T10:00:00Z" }) },
+            active_task: "bt1",
+        }));
+        await data.savePMState({
+            ...serverState([]),
+            tasks: {
+                linked: makePMTask({ id: "linked", title: "Old title", appTaskId: "bt1", createdAt: "2026-01-01T00:00:00.000Z" }),
+                unlinked: makePMTask({ id: "unlinked", title: "Shared title", createdAt: "2026-01-01T00:00:00.000Z" }),
+            },
+        });
+        const view = await renderWorkStart(data);
+        await waitFor(() => expect(view.current.pm.state.tasks.linked.title).toBe("Shared title"));
+        await act(async () => { await view.current.app.refresh(); });
+        expect(view.current.pm.state.tasks.unlinked.appTaskId).toBeUndefined();
+        expect(Object.values(view.current.pm.state.tasks).filter((task) => task.appTaskId === "bt1")).toHaveLength(1);
+    });
+
+    it("links at most one of two same-title same-day PM Tasks in different Projects to a timer Task", async () => {
+        const data = new InMemoryDataAccess(makeAppState({
+            tasks: { bt1: workStartBackend({ name: "Shared title", created_at: "2026-01-01T10:00:00Z" }) },
+        }));
+        await data.savePMState({
+            ...serverState(["p1", "p2"]),
+            tasks: {
+                a: makePMTask({ id: "a", title: "Shared title", projectId: "p1" }),
+                b: makePMTask({ id: "b", title: "Shared title", projectId: "p2" }),
+            },
         });
         const create = vi.spyOn(data, "createTask");
         const view = await renderWorkStart(data);
-        await waitFor(() => expect(view.current.pm.linkFailures.pt1).toBe("Link save unavailable"));
-        expect(create).toHaveBeenCalledOnce();
-        rejectLink = false;
-        act(() => view.current.pm.retryLink("pt1"));
-        await waitFor(() => expect(view.current.pm.state.tasks.pt1.appTaskId).toBeTruthy());
-        expect(create).toHaveBeenCalledOnce();
-        expect(Object.keys(data.store.state.tasks)).toHaveLength(1);
+        await waitFor(() => expect(Object.keys(view.current.pm.state.tasks)).toEqual(expect.arrayContaining(["a", "b"])));
+        await act(async () => { await view.current.app.refresh(); });
+        const tasks = view.current.pm.state.tasks;
+        expect(Object.values(tasks).filter((task) => task.appTaskId === "bt1").length).toBeLessThanOrEqual(1);
+        expect(tasks.a.appTaskId).toBeUndefined();
+        expect(tasks.b.appTaskId).toBeUndefined();
+        expect(tasks.a.isArchived).toBe(false);
+        expect(tasks.b.isArchived).toBe(false);
+        expect(create).not.toHaveBeenCalled();
+        expect(Object.keys(data.store.state.tasks)).toEqual(["bt1"]);
+    });
+
+    it("copies derived progress from the linked timer Task when load repairs a link", async () => {
+        const finishedAt = "2026-01-01T11:00:00.000Z";
+        const data = new InMemoryDataAccess(makeAppState({
+            tasks: { bt1: workStartBackend({ name: "Repaired", created_at: "2026-01-01T10:00:00Z", completed_pomodoros: 2 }) },
+            logs: [{ id: "l1", task_id: "bt1", duration_minutes: 25, finished_at: finishedAt, was_break: false, break_skipped: false }],
+        }));
+        await data.savePMState({
+            ...serverState(["p1"]),
+            tasks: { pt1: makePMTask({ id: "pt1", title: "Repaired", projectId: "p1", workedPomos: 0, timeSpentMinutes: 0 }) },
+        });
+        const view = await renderWorkStart(data);
+        const workMinutes = data.store.state.settings.work_minutes;
+        await waitFor(() => expect(view.current.pm.state.tasks.pt1).toMatchObject({
+            appTaskId: "bt1", workedPomos: 2, timeSpentMinutes: 2 * workMinutes, lastWorkedAt: finishedAt,
+        }));
+    });
+
+    it("writes derived progress fields only to linked Tasks whose values differ", async () => {
+        const data = new InMemoryDataAccess(makeAppState({
+            tasks: { bt1: workStartBackend({ name: "Synced", created_at: "2026-01-01T10:00:00Z" }) },
+        }));
+        await data.savePMState({
+            ...serverState([]),
+            tasks: {
+                pt1: makePMTask({
+                    id: "pt1", title: "Synced", appTaskId: "bt1", estimatePomos: 4,
+                    workedPomos: 0, timeSpentMinutes: 0, updatedAt: "2026-01-01T00:00:00.000Z",
+                }),
+                pt2: makePMTask({
+                    id: "pt2", title: "Unrelated", createdAt: "2025-01-01T00:00:00.000Z",
+                    updatedAt: "2026-01-01T00:00:00.000Z",
+                }),
+            },
+        });
+        const loadSpy = vi.spyOn(data, "loadPMState");
+        const view = await renderWorkStart(data);
+        await waitForPMSettled(loadSpy);
+        const saveSpy = vi.spyOn(data, "savePMState");
+        await act(async () => { await view.current.app.refresh(); });
+        expect(view.current.pm.state.tasks.pt1.updatedAt).toBe("2026-01-01T00:00:00.000Z");
+        expect(view.current.pm.state.tasks.pt2.updatedAt).toBe("2026-01-01T00:00:00.000Z");
+        expect(saveSpy).not.toHaveBeenCalled();
+    });
+
+    it("creates one PM Task when ensureMetadataForAppTask runs twice for the same app task", async () => {
+        const createdAt = "2026-01-01T10:00:00Z";
+        const data = new InMemoryDataAccess(makeAppState({
+            tasks: { bt1: workStartBackend({ name: "Dup guard", created_at: createdAt }) },
+        }));
+        await data.savePMState({ projects: {}, tasks: {}, meta: { initializedAt: "2026-01-01T00:00:00Z" } });
+        const view = await renderWorkStart(data, { withoutBridge: true });
+        await act(async () => {
+            view.current.pm.ensureMetadataForAppTask("bt1", { title: "Dup guard", estimatePomos: 4, createdAt });
+            view.current.pm.ensureMetadataForAppTask("bt1", { title: "Dup guard", estimatePomos: 4, createdAt });
+        });
+        expect(Object.values(view.current.pm.state.tasks).filter((task) => task.appTaskId === "bt1")).toHaveLength(1);
         expect(Object.keys(view.current.pm.state.tasks)).toHaveLength(1);
     });
+
+    it("links an existing PM Task from ensureMetadataForAppTask instead of creating another", async () => {
+        const createdAt = "2026-01-01T10:00:00Z";
+        const data = new InMemoryDataAccess(makeAppState({
+            tasks: { bt1: workStartBackend({ name: "Synced task", created_at: createdAt }) },
+        }));
+        await data.savePMState({
+            ...serverState(["p1"]),
+            tasks: { pt1: makePMTask({ id: "pt1", title: "Synced task", projectId: "p1", estimatePomos: 4 }) },
+        });
+        const view = await renderWorkStart(data, { withoutBridge: true });
+        await act(async () => {
+            view.current.pm.ensureMetadataForAppTask("bt1", { title: "Synced task", estimatePomos: 2, createdAt });
+        });
+        expect(Object.keys(view.current.pm.state.tasks)).toEqual(["pt1"]);
+        expect(view.current.pm.state.tasks.pt1).toMatchObject({ appTaskId: "bt1", estimatePomos: 2 });
+    });
+
+    describe("legacy unlinked duplicates", () => {
+        const day = "2026-01-01";
+        const legacyTimer = (id: string, hour: string) => workStartBackend({ id, name: "Legacy work", created_at: `${day}T${hour}:00:00Z` });
+
+        async function renderLegacy(timerIds: string[], pmTasks: Record<string, PMTask>) {
+            const hours = ["09", "11"];
+            const data = new InMemoryDataAccess(makeAppState({
+                tasks: Object.fromEntries(timerIds.map((id, index) => [id, legacyTimer(id, hours[index])])),
+            }));
+            await data.savePMState({ ...serverState(["p1"]), tasks: pmTasks });
+            const create = vi.spyOn(data, "createTask");
+            const view = await renderWorkStart(data);
+            await waitFor(() => expect(Object.keys(view.current.app.state?.tasks ?? {})).toHaveLength(timerIds.length));
+            await waitFor(() => expect(Object.keys(view.current.pm.state.tasks).sort()).toEqual(Object.keys(pmTasks).sort()));
+            await act(async () => { await view.current.app.refresh(); });
+            return { data, create, view };
+        }
+
+        const unlinked = (id: string, patch: Partial<PMTask> = {}) =>
+            makePMTask({ id, title: "Legacy work", projectId: "p1", createdAt: `${day}T08:00:00.000Z`, ...patch });
+
+        it("mints no PM Task for two timer Tasks matching the kept Task after resolution", async () => {
+            const { data, create, view } = await renderLegacy(["t1", "t2"], {
+                u1: unlinked("u1"), u2: unlinked("u2", { isArchived: true, sortOrder: 1 }),
+            });
+            expect(Object.keys(view.current.pm.state.tasks).sort()).toEqual(["u1", "u2"]);
+            expect(view.current.pm.state.tasks.u1.isArchived).toBe(false);
+            expect(view.current.pm.state.tasks.u1.appTaskId).toBeUndefined();
+            expect(view.current.pm.state.tasks.u2.isArchived).toBe(true);
+            expect(view.current.pm.state.tasks.u2.appTaskId).toBeUndefined();
+            expect(create).not.toHaveBeenCalled();
+            expect(Object.values(data.store.state.tasks).map((task) => [task.id, task.archived])).toEqual([["t1", false], ["t2", false]]);
+            expect(Object.keys((await data.loadPMState())?.tasks ?? {}).sort()).toEqual(["u1", "u2"]);
+        });
+
+        it("links the kept Task to a single matching timer Task without minting", async () => {
+            const { view } = await renderLegacy(["t1"], {
+                u1: unlinked("u1"), u2: unlinked("u2", { isArchived: true, sortOrder: 1 }),
+            });
+            await waitFor(() => expect(view.current.pm.state.tasks.u1.appTaskId).toBe("t1"));
+            expect(Object.keys(view.current.pm.state.tasks).sort()).toEqual(["u1", "u2"]);
+            expect(view.current.pm.state.tasks.u2.appTaskId).toBeUndefined();
+        });
+
+        it("leaves an active Task unlinked when an Archived Task holds the link during bridge repair", async () => {
+            const { view } = await renderLegacy(["t1"], {
+                a: unlinked("a", { appTaskId: "t1", isArchived: true }),
+                b: unlinked("b", { sortOrder: 1 }),
+            });
+            expect(view.current.pm.state.tasks.a.appTaskId).toBe("t1");
+            expect(view.current.pm.state.tasks.b.appTaskId).toBeUndefined();
+        });
+
+        it("accepts the trade-off that a second timer Task with the same normalised title and UTC day gets no new Project Manager Task", async () => {
+            const { data, view } = await renderLegacy(["t1"], {
+                p: unlinked("p", { appTaskId: "t1" }),
+            });
+            data.store.state.tasks.t2 = { ...legacyTimer("t2", "11"), name: "  LEGACY   work " };
+            await act(async () => { await view.current.app.refresh(); });
+            expect(view.current.app.state?.tasks.t2.id).toBe("t2");
+            expect(Object.keys(view.current.pm.state.tasks)).toEqual(["p"]);
+            expect(view.current.pm.state.tasks.p.appTaskId).toBe("t1");
+        });
+
+        it("mints no PM Task while two unlinked duplicates await review", async () => {
+            const { create, view } = await renderLegacy(["t1", "t2"], {
+                u1: unlinked("u1"), u2: unlinked("u2", { sortOrder: 1 }),
+            });
+            expect(Object.keys(view.current.pm.state.tasks).sort()).toEqual(["u1", "u2"]);
+            expect(view.current.pm.state.tasks.u1.appTaskId).toBeUndefined();
+            expect(view.current.pm.state.tasks.u2.appTaskId).toBeUndefined();
+            expect(create).not.toHaveBeenCalled();
+        });
+
+        it("mints no PM Task for a later same-day timer Task and never relinks the Archived Task", async () => {
+            const { view } = await renderLegacy(["t1", "t2"], {
+                u1: unlinked("u1", { appTaskId: "t1" }), u2: unlinked("u2", { isArchived: true, sortOrder: 1 }),
+            });
+            expect(Object.keys(view.current.pm.state.tasks).sort()).toEqual(["u1", "u2"]);
+            expect(view.current.pm.state.tasks.u1.appTaskId).toBe("t1");
+            expect(view.current.pm.state.tasks.u2.isArchived).toBe(true);
+            expect(view.current.pm.state.tasks.u2.appTaskId).toBeUndefined();
+        });
+    });
+
     it.each([false, true])("baselines a persisted running Work timer without advancing Backlog (bridge mounts after load=%s)", async (mountAfterLoad) => {
         const data = await workStartData();
         data.store.state.timer = makeActiveTimer({ task_id: "bt1" });
@@ -1111,11 +1400,9 @@ describe("StateSyncBridge", () => {
         expect(createSpy).not.toHaveBeenCalled();
     });
 
-    it("advances an initially unlinked inspector task after the bridge baselines and clears waiting", async () => {
-        // The bridge mounts and records its empty-occupant baseline before the
-        // user can start work. Legacy auto-linking then links the PM row, so
-        // the Start itself is a NEW occupancy and must advance the status.
+    it("advances an initially unlinked inspector task when Start creates its timer task and clears waiting", async () => {
         const data = new InMemoryDataAccess(makeAppState(), { createTaskId: () => "created-backend" });
+        const createdId = await timerTaskIdForPMTask("pt1");
         const since = "2026-11-08T09:00:00.000Z";
         await data.savePMState({ projects: {}, tasks: { pt1: makePMTask({
             id: "pt1", title: "Inspector task", estimatePomos: 3, waiting: { type: "agent", since },
@@ -1124,29 +1411,34 @@ describe("StateSyncBridge", () => {
         await waitFor(() => expect(view.current.pm.state.tasks.pt1).toMatchObject({
             status: "Backlog", waiting: { type: "agent", since },
         }));
-        await waitFor(() => expect(view.current.pm.state.tasks.pt1.appTaskId).toBe("created-backend"));
+        await act(async () => { await view.current.app.refresh(); });
+        expect(view.current.pm.state.tasks.pt1.appTaskId).toBeUndefined();
         await act(async () => { view.current.pm.setSelectedTask("pt1"); });
         const startSpy = vi.spyOn(view.current.app, "startTaskWork");
         await act(async () => { screen.getByRole("button", { name: "Start", exact: true }).click(); });
-        expect(startSpy).toHaveBeenCalledExactlyOnceWith("created-backend");
+        expect(startSpy).toHaveBeenCalledExactlyOnceWith(createdId);
         await waitFor(() => expect(screen.getByTestId("work-start-status")).toHaveTextContent("In Progress"));
-        await waitFor(() => expect(view.current.pm.state.tasks.pt1).toMatchObject({ status: "In Progress", waiting: null }));
-        expect(view.current.app.state?.timer?.task_id).toBe("created-backend");
+        await waitFor(() => expect(view.current.pm.state.tasks.pt1).toMatchObject({
+            status: "In Progress", waiting: null, appTaskId: createdId,
+        }));
+        expect(view.current.app.state?.timer?.task_id).toBe(createdId);
+        expect(Object.keys(view.current.pm.state.tasks)).toEqual(["pt1"]);
         expect(screen.getByTestId("inspector-location")).toHaveTextContent("/");
     });
 
     it("creates and links an unlinked inspector task before starting work without an observer", async () => {
         const data = new InMemoryDataAccess(makeAppState(), { createTaskId: () => "created-backend" });
+        const createdId = await timerTaskIdForPMTask("pt1");
         await data.savePMState({ projects: {}, tasks: { pt1: makePMTask({ id: "pt1", title: "Inspector task", estimatePomos: 3 }) }, meta: { initializedAt: "2026-01-01T00:00:00Z" } });
         const view = await renderWorkStart(data, { inspector: true, withoutBridge: true });
         await act(async () => { view.current.pm.setSelectedTask("pt1"); });
         const startSpy = vi.spyOn(view.current.app, "startTaskWork");
         const createSpy = vi.spyOn(data, "createTask");
         await act(async () => { screen.getByRole("button", { name: "Start", exact: true }).click(); });
-        expect(startSpy).toHaveBeenCalledExactlyOnceWith("created-backend");
-        expect(createSpy).toHaveBeenCalledExactlyOnceWith("Inspector task", 3);
-        expect(view.current.app.state?.timer?.task_id).toBe("created-backend");
-        expect(view.current.pm.state.tasks.pt1.appTaskId).toBe("created-backend");
+        expect(startSpy).toHaveBeenCalledExactlyOnceWith(createdId);
+        expect(createSpy).toHaveBeenCalledExactlyOnceWith("Inspector task", 3, createdId);
+        expect(view.current.app.state?.timer?.task_id).toBe(createdId);
+        expect(view.current.pm.state.tasks.pt1.appTaskId).toBe(createdId);
         expect(screen.getByTestId("inspector-location")).toHaveTextContent("/");
     });
 
@@ -1156,9 +1448,15 @@ describe("StateSyncBridge", () => {
         await waitFor(() => expect(screen.getByTestId("task-count")).toHaveTextContent("1"));
     });
 
-    it("links a batch of unlinked PM tasks without creating backend or PM duplicates", async () => {
-        const ids = ["generated-task-1", "generated-task-2", "generated-task-3"];
-        const data = new InMemoryDataAccess(makeAppState(), { createTaskId: () => ids.shift()! });
+    it("links a batch of unlinked PM tasks to unique timer matches without creating duplicates", async () => {
+        const createdAt = "2026-01-01T10:00:00Z";
+        const data = new InMemoryDataAccess(makeAppState({
+            tasks: {
+                "match-1": workStartBackend({ id: "match-1", name: "Schedule stakeholder demo", created_at: createdAt }),
+                "match-2": workStartBackend({ id: "match-2", name: "Read one technical chapter", created_at: createdAt }),
+                "match-3": workStartBackend({ id: "match-3", name: "Replace air filter", created_at: createdAt }),
+            },
+        }));
         await data.savePMState({
             projects: {},
             tasks: {
@@ -1175,17 +1473,13 @@ describe("StateSyncBridge", () => {
         await waitFor(async () => {
             const tasks = (await data.loadPMState())?.tasks;
             expect(Object.values(tasks ?? {}).map((task) => task.appTaskId).sort()).toEqual([
-                "generated-task-1",
-                "generated-task-2",
-                "generated-task-3",
+                "match-1",
+                "match-2",
+                "match-3",
             ]);
         });
-        expect(createTaskSpy).toHaveBeenCalledTimes(3);
-        expect(Object.keys(data.store.state.tasks).sort()).toEqual([
-            "generated-task-1",
-            "generated-task-2",
-            "generated-task-3",
-        ]);
+        expect(createTaskSpy).not.toHaveBeenCalled();
+        expect(Object.keys(data.store.state.tasks).sort()).toEqual(["match-1", "match-2", "match-3"]);
         expect(Object.keys((await data.loadPMState())?.tasks ?? {})).toEqual(["pt1", "pt2", "pt3"]);
     });
 

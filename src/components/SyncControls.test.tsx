@@ -1,10 +1,11 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import { SyncControls, UnsyncedBanner, UNSYNCED_DETAILS_ID } from "./SyncControls";
-import { SyncProvider, OFFLINE_STATUS_TEXT } from "../state/SyncContext";
+import { behindText, supersededNoticeText, SyncControls, UnsyncedBanner, UNSYNCED_DETAILS_ID } from "./SyncControls";
+import { SyncProvider, MAY_BE_BEHIND_TEXT, OFFLINE_STATUS_TEXT, UPDATING_TO_ACCOUNT_TEXT } from "../state/SyncContext";
 import { DataProvider } from "../state/DataContext";
 import { TauriCloseProvider } from "../state/TauriCloseContext";
 import { InMemoryDataAccess } from "../lib/data/InMemoryDataAccess";
+import { StagingStorageError } from "../lib/data/staging/types";
 import { DataAccessAuthError, DataAccessNetworkError, type SyncOptions, type SyncResult } from "../lib/data/DataAccess";
 import { makeAppState } from "../test/mockTauri";
 import { isTauri } from "@tauri-apps/api/core";
@@ -21,15 +22,6 @@ class UninitializedDataAccess extends InMemoryDataAccess {
 
     override async sync(options: SyncOptions): Promise<SyncResult> {
         return { ...(await super.sync(options)), initialized: false };
-    }
-}
-
-/** A fake whose Delete Changes list is fixed by the test. */
-class ListedDataAccess extends InMemoryDataAccess {
-    labels: string[] = [];
-
-    override pendingItems(): string[] {
-        return [...this.labels];
     }
 }
 
@@ -107,16 +99,14 @@ describe("SyncControls", () => {
         render(wrap(data, <SyncControls />));
         await waitFor(() => expect(screen.getByTestId("sync-status")).toHaveTextContent("Not synced yet"));
         expect(screen.queryByTestId("pending-badge")).not.toBeInTheDocument();
-        expect(screen.getByRole("button", { name: "Delete Changes" })).toBeDisabled();
+        expect(screen.queryByRole("button", { name: "Delete Changes" })).not.toBeInTheDocument();
 
-        // Staged local edits are unsynced work even though there is no baseline
-        // to count, so Delete Changes stays usable while the badge stays hidden.
         await act(async () => {
             await data.createTask("Pending", 1);
         });
         expect(screen.queryByTestId("pending-badge")).not.toBeInTheDocument();
         expect(screen.getByTestId("sync-status")).toHaveTextContent("Not synced yet");
-        expect(screen.getByRole("button", { name: "Delete Changes" })).toBeEnabled();
+        expect(screen.queryByRole("button", { name: "Delete Changes" })).not.toBeInTheDocument();
     });
 
     it("shows an ordinary sync error without implying data loss", async () => {
@@ -156,7 +146,7 @@ describe("SyncControls", () => {
         await waitFor(() => expect(screen.getByTestId("sync-status")).toHaveTextContent("Synced"));
     });
 
-    it("requires typed confirmation before deleting staged changes", async () => {
+    it("has no Delete Changes control or typed confirmation", async () => {
         const data = new InMemoryDataAccess(makeAppState());
         render(wrap(data, <SyncControls />));
         await waitFor(() => expect(screen.getByTestId("sync-status")).toHaveTextContent("Synced"));
@@ -164,136 +154,10 @@ describe("SyncControls", () => {
             await data.createTask("Pending", 1);
         });
 
-        const openButton = screen.getByRole("button", { name: "Delete Changes" });
-        expect(openButton).toBeEnabled();
-        act(() => openButton.click());
-
-        const dialog = screen.getByRole("dialog", { name: "Delete staged changes?" });
-        const deleteButton = screen.getAllByRole("button", { name: "Delete Changes" })[1];
-        expect(dialog).toBeInTheDocument();
-        expect(deleteButton).toBeDisabled();
-
-        fireEvent.change(screen.getByLabelText("Confirmation"), { target: { value: "confirm" } });
-        expect(deleteButton).toBeEnabled();
-        await act(async () => deleteButton.click());
-
+        expect(screen.queryByRole("button", { name: "Delete Changes" })).not.toBeInTheDocument();
         expect(screen.queryByRole("dialog", { name: "Delete staged changes?" })).not.toBeInTheDocument();
-        expect(data.pendingCount()).toBe(0);
-        expect(data.store.state.tasks).toEqual(makeAppState().tasks);
-        expect(openButton).toBeDisabled();
-    });
-
-    it("cancels deletion without removing staged changes", async () => {
-        const data = new InMemoryDataAccess(makeAppState());
-        render(wrap(data, <SyncControls />));
-        await waitFor(() => expect(screen.getByTestId("sync-status")).toHaveTextContent("Synced"));
-        await act(async () => {
-            await data.createTask("Pending", 1);
-        });
-
-        act(() => screen.getByRole("button", { name: "Delete Changes" }).click());
-        expect(screen.getByRole("dialog").parentElement).toBe(document.body);
-        act(() => screen.getByRole("button", { name: "Cancel" }).click());
-
-        expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+        expect(screen.queryByLabelText("Confirmation")).not.toBeInTheDocument();
         expect(data.pendingCount()).toBe(1);
-    });
-});
-
-describe("SyncControls Delete Changes list", () => {
-    const THREE = ["Task 'Alpha'", "Habit 'Stretch' on 2026-11-30", "Settings"];
-
-    /** Mounts the controls, stages one local edit, and opens Delete Changes. */
-    async function openDeleteChanges(data: InMemoryDataAccess) {
-        render(wrap(data, <SyncControls />));
-        await waitFor(() => expect(screen.getByTestId("sync-status")).toHaveTextContent("Synced"));
-        await act(async () => {
-            await data.createTask("Pending", 1);
-        });
-        act(() => screen.getByRole("button", { name: "Delete Changes" }).click());
-        return screen.getByRole("dialog", { name: "Delete staged changes?" });
-    }
-
-    function renderedLabels(): string[] {
-        return within(screen.getByTestId("delete-changes-items"))
-            .getAllByRole("listitem")
-            .map((item) => item.textContent ?? "");
-    }
-
-    it("lists three pending items by name with no more line", async () => {
-        const data = new ListedDataAccess(makeAppState());
-        data.labels = THREE;
-
-        await openDeleteChanges(data);
-
-        expect(renderedLabels()).toEqual(THREE);
-        expect(screen.queryByTestId("delete-changes-more")).not.toBeInTheDocument();
-    });
-
-    it("lists ten of fourteen pending items and says and 4 more", async () => {
-        const data = new ListedDataAccess(makeAppState());
-        data.labels = Array.from({ length: 14 }, (_, index) => `Task 'Number ${index + 1}'`);
-
-        await openDeleteChanges(data);
-
-        expect(renderedLabels()).toEqual(data.labels.slice(0, 10));
-        expect(screen.getByTestId("delete-changes-more")).toHaveTextContent("and 4 more");
-    });
-
-    it("keeps the data layer's record-type-then-label order", async () => {
-        const data = new ListedDataAccess(makeAppState());
-        // The data layer groups by record type (tasks, then the finished Work
-        // period, then habits) and sorts labels within each type.
-        data.labels = [
-            "Task 'Alpha'",
-            "Task 'Zebra'",
-            "Finished Work period on 'Write report'",
-            "Habit 'Stretch' on 2026-11-30",
-        ];
-
-        await openDeleteChanges(data);
-
-        expect(renderedLabels()).toEqual(data.labels);
-    });
-
-    it("reads the list when the dialog opens, not before", async () => {
-        const data = new ListedDataAccess(makeAppState());
-        data.labels = THREE;
-        render(wrap(data, <SyncControls />));
-        await waitFor(() => expect(screen.getByTestId("sync-status")).toHaveTextContent("Synced"));
-        await act(async () => {
-            await data.createTask("Pending", 1);
-        });
-
-        data.labels = ["Task 'Newer'"];
-        act(() => screen.getByRole("button", { name: "Delete Changes" }).click());
-
-        expect(renderedLabels()).toEqual(["Task 'Newer'"]);
-    });
-
-    it("shows no list before bootstrap and keeps the count-free wording", async () => {
-        // The fake reports items before the first sync, so only the guard can
-        // keep the count and the list out of the dialog.
-        const data = new UninitializedDataAccess(makeAppState(), { pendingAfterSync: 3 });
-        render(wrap(data, <SyncControls />));
-        await waitFor(() => expect(screen.getByTestId("sync-status")).toHaveTextContent("Not synced yet"));
-        await act(async () => {
-            await data.createTask("Pending", 1);
-        });
-        expect(data.isInitialized()).toBe(false);
-        expect(data.pendingCount()).toBeGreaterThan(0);
-        expect(screen.queryByTestId("pending-badge")).not.toBeInTheDocument();
-
-        act(() => screen.getByRole("button", { name: "Delete Changes" }).click());
-
-        const dialog = screen.getByRole("dialog", { name: "Delete staged changes?" });
-        expect(dialog).toHaveTextContent(
-            "This permanently removes your staged changes from this device and restores the last synced data.",
-        );
-        expect(dialog).not.toHaveTextContent("1 staged change");
-        expect(dialog).not.toHaveTextContent(/all \d+ staged change/);
-        expect(screen.queryByTestId("delete-changes-items")).not.toBeInTheDocument();
-        expect(screen.queryByTestId("delete-changes-more")).not.toBeInTheDocument();
     });
 });
 
@@ -587,5 +451,137 @@ describe("UnsyncedBanner", () => {
         expect(data.syncCalls.some((c) => c.reason === "manual")).toBe(true);
         act(() => screen.getByText("Dismiss").click());
         expect(screen.queryByTestId("unsynced-banner")).not.toBeInTheDocument();
+    });
+});
+
+describe("SyncControls Behind line, lock spinner and superseded notice (#296)", () => {
+    const DAY = 24 * 60 * 60 * 1000;
+    const SUPERSEDED = {
+        key: "task:t1", entity: "task", id: "t1",
+        localValue: { kind: "value" as const, value: { name: "Write report" } },
+        accountValue: { kind: "value" as const, value: { name: "Write the report" } },
+        supersededAt: "2026-01-08T00:00:01.000000Z",
+    };
+    const FORBIDDEN = /stale|out of date|conflict/i;
+
+    it("formats the Behind line as relative time", () => {
+        const now = new Date("2026-01-10T12:00:00.000Z");
+        expect(behindText(new Date(now.getTime() - 3 * DAY).toISOString(), now)).toBe("This Surface is 3 days behind");
+        expect(behindText(new Date(now.getTime() - DAY).toISOString(), now)).toBe("This Surface is 1 day behind");
+        expect(behindText(new Date(now.getTime() - 5 * 60 * 60 * 1000).toISOString(), now)).toBe("This Surface is 5 hours behind");
+        expect(behindText(new Date(now.getTime() - 10_000).toISOString(), now)).toBe("This Surface is 1 minute behind");
+    });
+
+    it("replaces Sync data with the spinner and shows the Behind line while the lock is on", async () => {
+        const gate = deferred();
+        const data = new InMemoryDataAccess(makeAppState(), { onSync: () => gate.promise });
+        const lastPulledAt = new Date(Date.now() - 4 * DAY).toISOString();
+        data.setAccountSyncState({ lastPulledAt, accountLastChangedAt: new Date().toISOString() });
+        render(wrap(data, <SyncControls />));
+
+        const spinner = await screen.findByTestId("sync-lock-spinner");
+        expect(spinner).toHaveTextContent(UPDATING_TO_ACCOUNT_TEXT);
+        expect(screen.queryByRole("button", { name: /sync data/i })).toBeNull();
+        expect(screen.getByTestId("sync-behind")).toHaveTextContent("This Surface is 4 days behind");
+
+        await act(async () => gate.resolve());
+        await waitFor(() => expect(screen.queryByTestId("sync-lock-spinner")).toBeNull());
+        expect(screen.getByRole("button", { name: /sync data/i })).toBeInTheDocument();
+        expect(screen.queryByTestId("sync-behind")).toBeNull();
+        expect(screen.queryByRole("button", { name: "Delete Changes" })).not.toBeInTheDocument();
+    });
+
+    it("says the Surface may be behind after a failed Behind pull, separately from Sync failed", async () => {
+        const data = new InMemoryDataAccess(makeAppState(), { onSync: async () => { throw new Error("refused"); } });
+        data.setAccountSyncState({ lastPulledAt: "2026-01-01T00:00:00.000Z", accountLastChangedAt: "2026-01-05T00:00:00.000Z" });
+        render(wrap(data, <SyncControls />));
+
+        await waitFor(() => expect(screen.getByTestId("sync-behind")).toHaveTextContent(MAY_BE_BEHIND_TEXT));
+        expect(screen.getByTestId("sync-status")).toHaveTextContent("Sync failed");
+        expect(screen.getByTestId("sync-status")).not.toHaveTextContent(MAY_BE_BEHIND_TEXT);
+        expect(screen.queryByTestId("sync-lock-spinner")).toBeNull();
+    });
+
+    it("shows the amber notice with its count and actions only for a non-empty journal; Dismiss discards nothing", async () => {
+        const data = new InMemoryDataAccess(makeAppState());
+        await data.createTask("Pending", 1);
+        render(wrap(data, <SyncControls />));
+        await waitFor(() => expect(screen.getByTestId("sync-status")).toHaveTextContent("Synced"));
+        expect(screen.queryByTestId("superseded-notice")).toBeNull();
+
+        act(() => data.setAccountSyncState({
+            supersededChanges: [SUPERSEDED, { ...SUPERSEDED, key: "settings", entity: "settings", id: null, localValue: { kind: "value", value: { work_minutes: 50 } } }],
+        }));
+        const notice = await screen.findByTestId("superseded-notice");
+        expect(within(notice).getByTestId("superseded-notice-text")).toHaveTextContent(
+            "2 of your changes were replaced by newer account changes",
+        );
+        expect(within(notice).getByRole("button", { name: "Take the account source of truth" })).toBeEnabled();
+        fireEvent.click(within(notice).getByRole("button", { name: "Review" }));
+        const dialog = screen.getByRole("dialog", { name: "Superseded changes" });
+        expect(within(dialog).getAllByTestId("superseded-review-item")).toHaveLength(2);
+        expect(dialog).toHaveTextContent("Task 'Write report'");
+        expect(dialog).toHaveTextContent("Write report");
+        expect(dialog).toHaveTextContent("Write the report");
+        expect(dialog).toHaveTextContent("Settings");
+        expect(dialog).not.toHaveTextContent(FORBIDDEN);
+        expect(notice.textContent).not.toMatch(FORBIDDEN);
+
+        fireEvent.click(within(dialog).getByRole("button", { name: "Close" }));
+        expect(screen.queryByRole("dialog", { name: "Superseded changes" })).toBeNull();
+        expect(data.supersededChanges()).toHaveLength(2);
+
+        const before = data.store.state;
+        fireEvent.click(within(notice).getByRole("button", { name: "Dismiss" }));
+        expect(screen.queryByTestId("superseded-notice")).toBeNull();
+        expect(data.supersededChanges()).toHaveLength(2);
+        expect(data.store.state).toEqual(before);
+    });
+
+    it("reports a failed discard and keeps the notice and journal for another Take", async () => {
+        const data = new InMemoryDataAccess(makeAppState());
+        vi.spyOn(data, "discardPendingChanges").mockRejectedValueOnce(new StagingStorageError("Storage full"));
+        render(wrap(data, <SyncControls />));
+        await waitFor(() => expect(screen.getByTestId("sync-status")).toHaveTextContent("Synced"));
+        act(() => data.setAccountSyncState({ supersededChanges: [SUPERSEDED] }));
+        const notice = await screen.findByTestId("superseded-notice");
+        const take = within(notice).getByRole("button", { name: "Take the account source of truth" });
+        fireEvent.click(take);
+
+        expect(await screen.findByRole("alert")).toHaveTextContent("Sync failed: Storage full");
+        expect(notice).toBeVisible();
+        expect(data.supersededChanges()).toEqual([SUPERSEDED]);
+        fireEvent.click(take);
+        await waitFor(() => expect(screen.getByTestId("sync-status")).toHaveTextContent("Synced"));
+        expect(screen.queryByRole("alert")).toBeNull();
+        expect(screen.queryByTestId("superseded-notice")).toBeNull();
+        expect(data.supersededChanges()).toEqual([]);
+    });
+
+    it("takes the account source of truth in one press with no typed confirmation", async () => {
+        const data = new InMemoryDataAccess(makeAppState());
+        render(wrap(data, <SyncControls />));
+        await waitFor(() => expect(screen.getByTestId("sync-status")).toHaveTextContent("Synced"));
+        await act(async () => {
+            await data.createTask("Pending", 1);
+        });
+        act(() => data.setAccountSyncState({ supersededChanges: [SUPERSEDED] }));
+        const notice = await screen.findByTestId("superseded-notice");
+        const beforeManual = data.syncCalls.filter((call) => call.reason === "manual").length;
+
+        fireEvent.click(within(notice).getByRole("button", { name: "Take the account source of truth" }));
+
+        await waitFor(() => expect(screen.queryByTestId("superseded-notice")).toBeNull());
+        await waitFor(() => expect(data.syncCalls.filter((call) => call.reason === "manual")).toHaveLength(beforeManual + 1));
+        expect(data.supersededChanges()).toEqual([]);
+        expect(data.pendingCount()).toBe(0);
+        expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+        expect(screen.queryByLabelText("Confirmation")).not.toBeInTheDocument();
+    });
+
+    it("uses no forbidden words in any Behind copy", () => {
+        for (const text of [UPDATING_TO_ACCOUNT_TEXT, MAY_BE_BEHIND_TEXT, supersededNoticeText(3), behindText("2026-01-01T00:00:00.000Z", new Date())]) {
+            expect(text).not.toMatch(FORBIDDEN);
+        }
     });
 });

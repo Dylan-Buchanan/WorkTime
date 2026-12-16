@@ -3,6 +3,7 @@ import { usePM } from "../../state/ProjectManagerContext";
 import { PMTask, TaskPriority, TaskStatus } from "../../state/types";
 import { useAppState } from "../../state/AppStateContext";
 import { workStartOccupation } from "../../lib/engine";
+import { ensureLinkedTimerTask } from "../../lib/pm/taskLink";
 import { waitingOf } from "../../lib/pm/waiting";
 import { getChecklistZones, insertChecklistItem, type ChecklistZone } from "../../lib/pm/checklistOrder";
 import { useNavigate } from "react-router-dom";
@@ -261,16 +262,15 @@ export const TaskInspector: React.FC<TaskInspectorProps> = ({
                                         await app.startTaskWork(task.appTaskId ?? "");
                                         return;
                                     }
-                                    let appId = task.appTaskId;
-                                    if (!appId) {
-                                        const est = task.estimatePomos || 1;
-                                        const created = await app.createTask(task.title || "Untitled", est);
-                                        appId = created.id;
-                                        updateTask(task.id, {
-                                            appTaskId: created.id,
-                                        });
-                                    }
-                                    await app.startTaskWork(appId);
+                                    const latestTask = state.tasks[task.id] ?? task;
+                                    const { appTaskId } = await ensureLinkedTimerTask({
+                                        pmTask: latestTask,
+                                        pmTasks: state.tasks,
+                                        tasks: app.state?.tasks ?? {},
+                                        createTimerTask: (title, target, id) => app.createTask(title, target, id),
+                                        writeLink: (id) => updateTask(latestTask.id, { appTaskId: id }),
+                                    });
+                                    await app.startTaskWork(appTaskId);
                                 } catch (err) {
                                     console.error("Failed to create timer task", err);
                                     return;

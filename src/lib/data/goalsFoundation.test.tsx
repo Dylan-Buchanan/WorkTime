@@ -1,3 +1,4 @@
+import { emptyPMRecords } from "./staging/types";
 import { useEffect } from "react";
 import { render, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -30,7 +31,7 @@ const legacySnapshot = {
     pmState: { value: { projects: {}, tasks: {}, meta: { initializedAt: T0 } }, updatedAt: T0 },
     petActivityRecords: {}, petProfile: { value: null, updatedAt: null }, petScheduleItems: {}, petNapRecords: {}, energyEntries: {}, petWeightEntries: {}, petTrainingSkills: {}, petFixations: {}, petNotableEvents: {},
 };
-function baseline(): SyncSnapshot { return structuredClone({ ...legacySnapshot, ...emptyGoals }); }
+function baseline(): SyncSnapshot { return structuredClone({ ...legacySnapshot, ...emptyGoals, ...emptyPMRecords(), pmMeta: legacySnapshot.pmState.value.meta, pmMetaUpdatedAt: T0 }); }
 function setup() {
     const store = new LocalStagingStore(window.localStorage);
     const executor = { sync: vi.fn() } as unknown as SyncExecutor;
@@ -71,7 +72,11 @@ describe("goals staged sync foundation", () => {
         }
         render(<DataProvider dataAccess={data}><Consumer /></DataProvider>);
         await waitFor(() => expect(loaded).toHaveBeenCalledWith({ trackers: [], goals: [], checkIns: [] }));
-        const expected = { ...v8, ...emptyGoals, goalCadenceEdits: {}, goalCadenceReviews: {}, schemaVersion: 13, lastSynced: { ...snapshot, ...emptyGoals } };
+        const { pmState, pmUpdatedAt: _documentTime, ...working } = v8;
+        const { pmState: last, ...base } = snapshot;
+        const expected = { ...working, ...emptyGoals, ...emptyPMRecords(), pmMeta: pmState.meta, pmMetaUpdatedAt: last.updatedAt,
+            goalCadenceEdits: {}, goalCadenceReviews: {}, schemaVersion: 15, lastPulledAt: null, supersededChanges: {},
+            lastSynced: { ...base, ...emptyGoals, ...emptyPMRecords(), pmMeta: last.value.meta, pmMetaUpdatedAt: last.updatedAt } };
         expect(store.read(OWNER)).toEqual(expected);
         // Persist one goal row through the ordinary batch writer, then load from
         // a new store instance to prove the upgraded record is on disk.
@@ -84,7 +89,7 @@ describe("goals staged sync foundation", () => {
         expect(reloaded.revision).toBe(18);
         expect(reloaded.goalTrackers).toEqual({ created: { ...created, updatedAt: T1 } });
         expect(reloaded.goalTrackerUpdatedAt).toEqual({ created: T1 });
-        expect(JSON.parse(window.localStorage.getItem(stagingKey(OWNER))!).schemaVersion).toBe(13);
+        expect(JSON.parse(window.localStorage.getItem(stagingKey(OWNER))!).schemaVersion).toBe(15);
     });
 
     it("stamps changed rows only, clones inputs, isolates owners and rejects backwards built keys atomically", async () => {

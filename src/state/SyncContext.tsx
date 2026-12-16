@@ -4,13 +4,16 @@ import { useData } from "./DataContext";
 import {
     DataAccessAuthError,
     DataAccessNetworkError,
+    isSurfaceBehind,
     type DataAccess,
     type DataAccessNetworkErrorKind,
+    type SupersededResolution,
     type SyncOptions,
     type SyncReason,
     type SyncResult,
 } from "../lib/data/DataAccess";
 import type { UnsyncedItem } from "../lib/data/sync/unsyncedLabels";
+import type { SupersededChange } from "../lib/data/staging/types";
 import { stagingOwnerId } from "../lib/data/staging/LocalStagingStore";
 import type { StoreChangeOrigin } from "../lib/data/staging/LocalStagingStore";
 import { useTauriClose, type CloseSyncHandler } from "./TauriCloseContext";
@@ -31,11 +34,11 @@ export interface SyncContextValue {
     notice: string | null;
     pendingCount: number;
     initialized: boolean;
-    /** Pre-bootstrap-safe unsynced check; drives Delete Changes availability. */
+    /** Pre-bootstrap-safe unsynced check. */
     hasUnsyncedWork: boolean;
     revision: number;
     /**
-     * The Delete Changes list, read on demand (never cached or recomputed on
+     * The Pending items list, read on demand (never cached or recomputed on
      * every revision). Empty before the first sync.
      */
     pendingItems(): string[];
@@ -43,8 +46,37 @@ export interface SyncContextValue {
     unsynced: UnsyncedItem[];
     showUnsyncedBanner: boolean;
     sync(options?: Partial<SyncOptions>): Promise<SyncResult>;
-    discardPendingChanges(): Promise<void>;
     dismissUnsyncedBanner(): void;
+    /**
+     * True while the mount, focus or visibility check knows this **Surface** is
+     * **Behind**: the account changed after its last pull. Cleared by the next
+     * successful sync.
+     */
+    isBehind: boolean;
+    /** The last pull time the Behind check compared, for the relative-time line. */
+    behindSince: string | null;
+    /** True while the single-row marker read runs, before the full sync starts. */
+    preflightPending: boolean;
+    /**
+     * True only while a Behind Surface pulls: synced-data editing is
+     * unavailable until the pull lands. Ordinary Auto-sync never sets it.
+     */
+    lockActive: boolean;
+    /** The Behind pull failed: the lock lifted and the Surface may be behind. */
+    mayBeBehind: boolean;
+    /** Staged changes the account had already superseded, newest first. */
+    supersededChanges: SupersededChange[];
+    /** True when the journal is non-empty and its notice was not dismissed. */
+    showSupersededNotice: boolean;
+    /** Hides the notice for the current entries; restores and discards nothing. */
+    dismissSupersededNotice(): void;
+    /**
+     * Takes the account source of truth: discards every Staged change and its
+     * superseded journal, then runs one ordinary manual sync to pull fresh.
+     */
+    takeAccountSourceOfTruth(): Promise<void>;
+    /** Resolves one superseded record from the Review dialog. */
+    resolveSupersededChange(key: string, resolution: SupersededResolution): Promise<void>;
 }
 
 const SyncContext = createContext<SyncContextValue | undefined>(undefined);
@@ -69,6 +101,17 @@ const MAX_CONSECUTIVE_FOLLOWUPS = 3;
 
 /** Muted status while the browser reports no connection; never an error. */
 export const OFFLINE_STATUS_TEXT = "Offline — will sync when reconnected";
+
+/** Spinner text while a Behind Surface pulls with editing locked. */
+export const UPDATING_TO_ACCOUNT_TEXT = "Updating to the account source of truth…";
+
+/** Shown when the pull a Behind Surface needed did not land. */
+export const MAY_BE_BEHIND_TEXT = "This Surface may be behind.";
+
+/** Identifies the current journal so a dismissed notice returns only for new entries. */
+function journalSignature(changes: SupersededChange[]): string {
+    return changes.map((change) => `${change.key}@${change.supersededAt}`).sort().join("|");
+}
 
 /** Shown when the upload succeeded but the timer-completion step still failed. */
 export const PARTIAL_SUCCESS_NOTICE =
@@ -137,6 +180,13 @@ export const SyncProvider: React.FC<{ ownerId: string; children: React.ReactNode
     const [hasUnsyncedWork, setHasUnsyncedWork] = useState(() => data.hasUnsyncedWork());
     const [revision, setRevision] = useState(0);
     const [unsynced, setUnsynced] = useState<UnsyncedItem[]>([]);
+    const [isBehind, setIsBehind] = useState(false);
+    const [behindSince, setBehindSince] = useState<string | null>(null);
+    const [preflightPending, setPreflightPending] = useState(false);
+    const [lockActive, setLockActive] = useState(false);
+    const [mayBeBehind, setMayBeBehind] = useState(false);
+    const [supersededChanges, setSupersededChanges] = useState<SupersededChange[]>(() => data.supersededChanges());
+    const [dismissedJournal, setDismissedJournal] = useState<string | null>(null);
     const watchdogRef = useRef<ReturnType<typeof setTimeout> | null>(null);
     const syncRunRef = useRef<SyncRun | null>(null);
     // Auto-sync scheduling. The edit timers are restarted only by a local
@@ -397,6 +447,12 @@ export const SyncProvider: React.FC<{ ownerId: string; children: React.ReactNode
             setError(null);
             setErrorKind(null);
             setNotice(dataRef.current === data && result.completionPending ? PARTIAL_SUCCESS_NOTICE : null);
+            // The pull landed: this Surface holds the account source of truth.
+            if (dataRef.current === data) {
+                setIsBehind(false);
+                setMayBeBehind(false);
+                setSupersededChanges(data.supersededChanges());
+            }
             setStatus("success");
             return result;
         } catch (err) {
@@ -517,6 +573,12 @@ export const SyncProvider: React.FC<{ ownerId: string; children: React.ReactNode
         clearEditTimers();
         clearRetryChain();
         setNotice(null);
+        setIsBehind(false);
+        setBehindSince(null);
+        setPreflightPending(false);
+        setLockActive(false);
+        setMayBeBehind(false);
+        setSupersededChanges(data.supersededChanges());
         recountPending(data);
     }, [clearEditTimers, clearRetryChain, data, recountPending]);
 
@@ -543,21 +605,64 @@ export const SyncProvider: React.FC<{ ownerId: string; children: React.ReactNode
         if (dataRef.current.hasUnsyncedWork()) scheduleEditSync();
     }, [clearEditTimers, clearRetryChain, scheduleEditSync, tauriClose.closeDialogOpen]);
 
-    // Bootstrap once on authenticated mount. StrictMode effect replay shares the
-    // coordinator's in-flight promise, so this never produces overlapping pushes.
+    /**
+     * The Behind check for mount, focus and visibility return only: one read
+     * of the account's marker, compared by moment with this Surface's last
+     * pull time, before the full sync. A Behind Surface locks synced-data
+     * editing while it pulls; the lock lifts when the pull lands, or at once
+     * when it fails, leaving "may be behind". A Surface that never synced is
+     * initializing, and a marker that cannot be read proves nothing: both run
+     * the ordinary sync unlocked. Retries follow the ordinary Auto-sync rules.
+     */
+    const checkThenSync = useCallback(async (reason: SyncReason): Promise<void> => {
+        const lastPulledAt = data.lastPulledAt();
+        let behind = false;
+        if (lastPulledAt !== null) {
+            setPreflightPending(true);
+            try {
+                behind = isSurfaceBehind(await data.fetchAccountLastChangedAt(), lastPulledAt);
+            } catch {
+                behind = false;
+            } finally {
+                if (dataRef.current === data) setPreflightPending(false);
+            }
+        }
+        if (!mountedRef.current || dataRef.current !== data) return;
+        if (behind) {
+            setIsBehind(true);
+            setBehindSince(lastPulledAt);
+            setMayBeBehind(false);
+            setLockActive(true);
+        }
+        let landed = false;
+        try {
+            const result = await sync({ reason });
+            landed = result.skipped !== true;
+        } catch {
+            landed = false;
+        }
+        if (!behind || !mountedRef.current || dataRef.current !== data) return;
+        setLockActive(false);
+        if (!landed) setMayBeBehind(true);
+    }, [data, sync]);
+
+    // Bootstrap once on authenticated mount, after the Behind check. StrictMode
+    // effect replay shares the coordinator's in-flight promise, so this never
+    // produces overlapping pushes.
     useEffect(() => {
-        void sync({ reason: "bootstrap" }).catch(() => undefined);
-    }, [sync]);
+        void checkThenSync("bootstrap");
+    }, [checkThenSync]);
 
     // Centralized focus/visibility triggers. A visible tab always syncs, even
     // with no local changes, because the attempt also pulls remote changes.
+    // Each first checks whether this Surface is Behind.
     useEffect(() => {
         const onFocus = () => {
-            void sync({ reason: "focus" }).catch(() => undefined);
+            void checkThenSync("focus");
         };
         const onVisibility = () => {
             if (document.visibilityState === "visible") {
-                void sync({ reason: "visibility" }).catch(() => undefined);
+                void checkThenSync("visibility");
             }
         };
         window.addEventListener("focus", onFocus);
@@ -566,7 +671,7 @@ export const SyncProvider: React.FC<{ ownerId: string; children: React.ReactNode
             window.removeEventListener("focus", onFocus);
             document.removeEventListener("visibilitychange", onVisibility);
         };
-    }, [sync]);
+    }, [checkThenSync]);
 
     // Periodic sync every 10 min while the page is visible. Hiding stops the
     // interval; becoming visible restarts it, while the visibility trigger
@@ -686,6 +791,8 @@ export const SyncProvider: React.FC<{ ownerId: string; children: React.ReactNode
                 if (syncingCountRef.current > 0) followupPendingRef.current = true;
                 scheduleEditSync();
             }
+            // The journal changes with merges (sync writes) and re-edits (local).
+            setSupersededChanges(data.supersededChanges());
             const run = syncRunRef.current;
             if (run) {
                 if (origin === "sync") {
@@ -723,22 +830,42 @@ export const SyncProvider: React.FC<{ ownerId: string; children: React.ReactNode
 
     const dismissUnsyncedBanner = useCallback(() => setShowUnsyncedBanner(false), []);
 
+    const currentJournal = journalSignature(supersededChanges);
+    const showSupersededNotice = supersededChanges.length > 0 && dismissedJournal !== currentJournal;
+    const dismissSupersededNotice = useCallback(() => {
+        setDismissedJournal(journalSignature(dataRef.current.supersededChanges()));
+    }, []);
+
     /** Reads the current Pending items only when a caller asks (dialog open). */
     const pendingItems = useCallback((): string[] => data.pendingItems(), [data]);
 
-    const discardPendingChanges = useCallback(async (): Promise<void> => {
-        await data.discardPendingChanges();
+    const takeAccountSourceOfTruth = useCallback(async (): Promise<void> => {
+        try {
+            await data.discardPendingChanges();
+        } catch (err) {
+            if (!mountedRef.current || dataRef.current !== data) return;
+            setErrorKind("sync");
+            setError(err instanceof Error ? err.message : String(err));
+            setStatus("error");
+            return;
+        }
         // Discarding writes a local change notification; drop the after-edit
         // timers it armed so a discarded state never syncs 30 s later.
         clearEditTimers();
         setShowUnsyncedBanner(false);
-        // Discarded records are no longer pending, so their warning is stale.
         setUnsynced([]);
-        setError(null);
-        setErrorKind(null);
-        setNotice(null);
-        setStatus("idle");
-    }, [clearEditTimers, data]);
+        if (dataRef.current === data) setSupersededChanges(data.supersededChanges());
+        // One ordinary manual sync pulls fresh and never sets the Behind lock.
+        await sync({ reason: "manual" });
+    }, [clearEditTimers, data, sync]);
+
+    const resolveSupersededChange = useCallback(async (
+        key: string,
+        resolution: SupersededResolution,
+    ): Promise<void> => {
+        await data.resolveSupersededChange(key, resolution);
+        if (dataRef.current === data) setSupersededChanges(data.supersededChanges());
+    }, [data]);
 
     const value: SyncContextValue = {
         status,
@@ -753,8 +880,17 @@ export const SyncProvider: React.FC<{ ownerId: string; children: React.ReactNode
         showUnsyncedBanner,
         pendingItems,
         sync,
-        discardPendingChanges,
         dismissUnsyncedBanner,
+        isBehind,
+        behindSince,
+        preflightPending,
+        lockActive,
+        mayBeBehind,
+        supersededChanges,
+        showSupersededNotice,
+        dismissSupersededNotice,
+        takeAccountSourceOfTruth,
+        resolveSupersededChange,
     };
 
     return <SyncContext.Provider value={value}>{children}</SyncContext.Provider>;
@@ -764,4 +900,9 @@ export function useSync(): SyncContextValue {
     const ctx = useContext(SyncContext);
     if (!ctx) throw new Error("useSync must be inside SyncProvider");
     return ctx;
+}
+
+/** Reads sync context when a provider is present, for optional-prop dialogs. */
+export function useOptionalSync(): SyncContextValue | undefined {
+    return useContext(SyncContext);
 }

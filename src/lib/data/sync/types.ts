@@ -33,6 +33,11 @@ export interface SyncRemote {
     /** Refreshes the GoTrue session and verifies it still belongs to the owner. */
     refreshSession(expectedOwnerId: string): Promise<void>;
     /**
+     * Reads the account's last-change marker in one single-row read with no
+     * writes; null when the account has never changed through sync.
+     */
+    fetchAccountLastChangedAt(expectedOwnerId: string): Promise<string | null>;
+    /**
      * Applies one Cadence change and its Check-in changes atomically, only when
      * the server's Check-ins for the tracker's Goals still match
      * `expectedCheckIns`. Clears the tracker's Built period.
@@ -109,7 +114,11 @@ export interface AcknowledgedChanges {
     petNotableEventTombstones?: Record<string, { deletedAt: string }>;
     settings: VersionedValue<Settings> | null;
     timerState: VersionedValue<TimerStateSlice> | null;
-    pmState: VersionedValue<SyncedPMState> | null;
+    pmProjectUpserts: Record<string, { value: SyncedPMState["projects"][string]; updatedAt: string }>;
+    pmProjectTombstones: Record<string, { deletedAt: string }>;
+    pmTaskUpserts: Record<string, { value: SyncedPMState["tasks"][string]; updatedAt: string }>;
+    pmTaskTombstones: Record<string, { deletedAt: string }>;
+    pmMeta: VersionedValue<SyncedPMState["meta"]> | null;
     fullWipe: { createdAt: string } | null;
 }
 
@@ -175,7 +184,11 @@ export interface PushPlan {
     petNotableEventTombstones?: Array<{ id: string; deletedAt: string }>;
     settings: VersionedValue<Settings> | null;
     timerState: (VersionedValue<TimerStateSlice> & { newGeneration: boolean }) | null;
-    pmState: VersionedValue<SyncedPMState> | null;
+    pmProjectUpserts: Array<{ value: SyncedPMState["projects"][string]; updatedAt: string }>;
+    pmProjectTombstones: Array<{ id: string; deletedAt: string }>;
+    pmTaskUpserts: Array<{ value: SyncedPMState["tasks"][string]; updatedAt: string }>;
+    pmTaskTombstones: Array<{ id: string; deletedAt: string }>;
+    pmMeta: VersionedValue<SyncedPMState["meta"]> | null;
     fullWipe: boolean;
     acknowledged: AcknowledgedChanges;
 }

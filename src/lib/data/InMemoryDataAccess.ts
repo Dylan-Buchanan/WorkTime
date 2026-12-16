@@ -44,6 +44,8 @@ import type {
     Task,
 } from "../../state/types";
 import type { Todo, TodoCompletion } from "../todos";
+import { findDuplicateGroups, resolveDuplicateGroup } from "../pm/duplicates";
+import { getResumeNotes, saveResumeNote } from "../resume";
 import type {
     CompleteTimerResult,
     DataAccess,
@@ -54,6 +56,7 @@ import type {
     HabitChanges,
     PetCollectionKind,
     PetCollectionRecords,
+    SupersededResolution,
     SyncOptions,
     SyncResult,
     SyncedPMState,
@@ -67,6 +70,7 @@ import type { UnsyncedRecord } from "./sync/types";
 import { fallbackUnsyncedLabel, unsyncedReasonText } from "./sync/unsyncedLabels";
 import type { UnsyncedItem } from "./sync/unsyncedLabels";
 import type { StoreChangeEvent, StoreChangeOrigin } from "./staging/LocalStagingStore";
+import type { SupersededChange, SupersededSide } from "./staging/types";
 
 function clone<T>(value: T): T {
     return value === undefined ? value : (JSON.parse(JSON.stringify(value)) as T);
@@ -147,6 +151,13 @@ export class InMemoryDataAccess implements DataAccess {
     private readonly listeners = new Set<(event: StoreChangeEvent) => void>();
     protected pending = 0;
     private baseline: InMemoryDataStore;
+    /** The Surface's last pull time; null until a sync succeeds (or a test sets it). */
+    private pulledAt: string | null = null;
+    /** The account's last-change marker; null (never changed) by default. */
+    private accountLastChangedAt: string | null = null;
+    private superseded: SupersededChange[] = [];
+    /** How many marker reads were made; each is one read and no write. */
+    accountMarkerReads = 0;
 
     constructor(initial?: Partial<AppStateData> | InMemoryDataStore, options: InMemoryDataAccessOptions = {}) {
         if (initial && "state" in initial && "completed" in initial && "pmState" in initial) {
@@ -267,8 +278,12 @@ export class InMemoryDataAccess implements DataAccess {
         return { state: cloneAppState(this.store.state), value: cloneAppState(this.store.state), reconciledTimer: null };
     }
 
-    async createTask(name: string, targetPomodoros: number) {
-        return this.result(createTask(this.store.state, name, targetPomodoros, this.now(), this.createTaskId()));
+    async createTask(name: string, targetPomodoros: number, id?: string) {
+        // A caller-supplied id makes creation idempotent: an existing timer
+        // Task with that id (Archived included) is returned unchanged.
+        const existing = id === undefined ? undefined : this.store.state.tasks[id];
+        if (existing) return this.current(existing);
+        return this.result(createTask(this.store.state, name, targetPomodoros, this.now(), id ?? this.createTaskId()));
     }
 
     async setActiveTask(taskId: string) {
@@ -345,6 +360,29 @@ export class InMemoryDataAccess implements DataAccess {
         return this.result({ state: next, value: undefined });
     }
 
+    private duplicateState() {
+        return {
+            tasks: this.store.state.tasks, pmTasks: this.store.pmState?.tasks ?? {},
+            projects: this.store.pmState?.projects ?? {}, logs: this.store.state.logs,
+            todos: Object.fromEntries(this.store.todos.map(todo => [todo.id, todo])),
+            resumeNotes: getResumeNotes().notes,
+        };
+    }
+
+    async loadDuplicateGroups() {
+        return findDuplicateGroups(this.duplicateState());
+    }
+
+    async resolveTaskDuplicate(groupKey: string, keeperId: string): Promise<void> {
+        const state = this.duplicateState();
+        const next = resolveDuplicateGroup(state, groupKey, keeperId);
+        await this.savePMState({ ...this.store.pmState!, tasks: next.pmTasks });
+        const note = next.resumeNotes[keeperId];
+        if (!state.resumeNotes[keeperId] && note && !saveResumeNote(keeperId, note).ok) {
+            throw new Error("The other Tasks were archived, but the Resume note could not be copied.");
+        }
+    }
+
     async savePMState(state: SyncedPMState): Promise<void> {
         this.store.pmState = clone({ projects: state.projects, tasks: state.tasks, meta: state.meta });
         this.pending += 1;
@@ -394,9 +432,43 @@ export class InMemoryDataAccess implements DataAccess {
         this.notify();
     }
 
+    /**
+     * Test setter for the Behind comparison: the Surface's last pull time, the
+     * account's marker and the superseded-changes journal. Omitted fields keep
+     * their value.
+     */
+    setAccountSyncState(state: {
+        lastPulledAt?: string | null;
+        accountLastChangedAt?: string | null;
+        supersededChanges?: SupersededChange[];
+    }): void {
+        if (state.lastPulledAt !== undefined) this.pulledAt = state.lastPulledAt;
+        if (state.accountLastChangedAt !== undefined) this.accountLastChangedAt = state.accountLastChangedAt;
+        if (state.supersededChanges !== undefined) this.superseded = clone(state.supersededChanges);
+        if (state.supersededChanges !== undefined) this.notify();
+    }
+
+    async fetchAccountLastChangedAt(): Promise<string | null> {
+        this.accountMarkerReads += 1;
+        return this.accountLastChangedAt;
+    }
+
+    lastPulledAt(): string | null {
+        return this.pulledAt;
+    }
+
+    supersededChanges(): SupersededChange[] {
+        return clone(this.superseded);
+    }
+
     async sync(options: SyncOptions): Promise<SyncResult> {
         this.syncCalls.push(options);
         if (this.onSync) await this.onSync(options);
+        // A successful sync has caught up to the account's last change.
+        const now = this.now().toISOString();
+        this.pulledAt = this.accountLastChangedAt !== null && Date.parse(this.accountLastChangedAt) > Date.parse(now)
+            ? this.accountLastChangedAt
+            : now;
         if (this.pendingAfterSync !== undefined) {
             this.pending = this.pendingAfterSync;
         } else {
@@ -681,6 +753,120 @@ export class InMemoryDataAccess implements DataAccess {
         this.notify();
     }
 
+    /**
+     * Resolves one superseded entry in the fake store. Taking the account's
+     * side writes like sync bookkeeping and adds no Pending item; keeping the
+     * local side re-stages one Pending item with a local notification.
+     */
+    async resolveSupersededChange(key: string, resolution: SupersededResolution): Promise<void> {
+        const index = this.superseded.findIndex((entry) => entry.key === key);
+        if (index === -1) return;
+        const entry = this.superseded[index];
+        const side = resolution === "use-account" ? entry.accountValue : entry.localValue;
+        this.applyMemorySide(entry.entity, entry.id, side);
+        this.superseded = this.superseded.filter((item) => item.key !== key);
+        if (resolution === "keep-mine") this.pending += 1;
+        this.notify(resolution === "use-account" ? "sync" : "local");
+    }
+
+    private applyMemorySide(entity: string, id: string | null, side: SupersededSide): void {
+        const value = side.kind === "value" ? clone(side.value) : undefined;
+        const replaceById = <T>(rows: T[], keyOf: (row: T) => string): T[] => {
+            if (id === null) return rows;
+            const next = rows.filter((row) => keyOf(row) !== id);
+            if (value !== undefined) next.push(value as T);
+            return next;
+        };
+        switch (entity) {
+            case "task":
+                if (id === null) return;
+                if (value === undefined) delete this.store.state.tasks[id];
+                else this.store.state.tasks[id] = value as AppStateData["tasks"][string];
+                return;
+            case "log": {
+                if (id === null) return;
+                this.store.state.logs = replaceById(this.store.state.logs, (log) => log.id);
+                return;
+            }
+            case "settings":
+                if (side.kind === "value") this.store.state.settings = value as Settings;
+                return;
+            case "timer": {
+                if (side.kind === "value") {
+                    const slice = value as { active_task: string | null; current_cycle_pomodoros: number; timer: ActiveTimer | null };
+                    this.store.state.active_task = slice.active_task;
+                    this.store.state.current_cycle_pomodoros = slice.current_cycle_pomodoros;
+                    this.store.state.timer = slice.timer;
+                }
+                return;
+            }
+            case "pm_project":
+            case "pm_task":
+            case "pmMeta": {
+                if (this.store.pmState === null) {
+                    this.store.pmState = { projects: {}, tasks: {}, meta: { initializedAt: new Date(0).toISOString() } };
+                }
+                if (entity === "pmMeta") {
+                    this.store.pmState.meta = value as SyncedPMState["meta"];
+                    return;
+                }
+                if (id === null) return;
+                const map = entity === "pm_project" ? this.store.pmState.projects : this.store.pmState.tasks;
+                if (value === undefined) delete map[id];
+                else (map as Record<string, unknown>)[id] = value;
+                return;
+            }
+            case "habit":
+                this.store.habits = replaceById(this.store.habits, (row) => row.id);
+                return;
+            case "habitCompletion":
+                this.store.habitCompletions = replaceById(this.store.habitCompletions, (row) => row.id);
+                return;
+            case "todo":
+                this.store.todos = replaceById(this.store.todos, (row) => row.id);
+                return;
+            case "todoCompletion":
+                this.store.todoCompletions = replaceById(this.store.todoCompletions, (row) => row.id);
+                return;
+            case "goalTracker":
+                this.store.goalTrackers = replaceById(this.store.goalTrackers, (row) => row.id);
+                return;
+            case "goal":
+                this.store.goals = replaceById(this.store.goals, (row) => row.id);
+                return;
+            case "goalCheckIn":
+                this.store.goalCheckIns = replaceById(this.store.goalCheckIns, (row) => row.id);
+                return;
+            case "petActivity":
+                this.store.petActivityRecords = replaceById(this.store.petActivityRecords, (row) => row.id);
+                return;
+            case "petProfile":
+                this.store.petProfile = side.kind === "value" ? value as PetProfile : null;
+                return;
+            case "petSchedule":
+                this.store.petScheduleItems = replaceById(this.store.petScheduleItems, (row) => row.id);
+                return;
+            case "petNap":
+                this.store.petNapRecords = replaceById(this.store.petNapRecords, (row) => row.id);
+                return;
+            case "energy":
+                this.store.energyEntries = replaceById(this.store.energyEntries, (row) => row.work_window_id);
+                return;
+            case "petWeight":
+                this.store.petWeightEntries = replaceById(this.store.petWeightEntries, (row) => row.id);
+                return;
+            case "petTrainingSkill":
+                this.store.petTrainingSkills = replaceById(this.store.petTrainingSkills, (row) => row.id);
+                return;
+            case "petFixation":
+                this.store.petFixations = replaceById(this.store.petFixations, (row) => row.id);
+                return;
+            case "petNotableEvent":
+                this.store.petNotableEvents = replaceById(this.store.petNotableEvents, (row) => row.id);
+                return;
+        }
+    }
+
     async discardPendingChanges(): Promise<void> {
         this.store.state = cloneAppState(this.baseline.state);
         this.store.pmState = this.baseline.pmState ? clone(this.baseline.pmState) : null;
@@ -703,6 +889,7 @@ export class InMemoryDataAccess implements DataAccess {
         this.store.goalCheckIns = clone(this.baseline.goalCheckIns);
         this.store.completed = this.baseline.completed;
         this.pending = 0;
+        this.superseded = [];
         this.notify();
     }
 

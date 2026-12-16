@@ -1,3 +1,4 @@
+import { emptyPMRecords } from "../staging/types";
 import { describe, expect, it } from "vitest";
 import type { Project } from "../../../state/types";
 import { defaultAppState } from "../../engine";
@@ -40,7 +41,7 @@ function snapshot(overrides: Partial<SyncSnapshot> = {}): SyncSnapshot {
             updatedAt: T1,
             completed: false,
         },
-        pmState: { value: null, updatedAt: null },
+        ...emptyPMRecords(),
         petActivityRecords: {},
         petProfile: { value: null, updatedAt: null },
         petScheduleItems: {},
@@ -87,7 +88,7 @@ function project(overrides: Partial<Project> = {}): Project {
 async function storeProject(
     storage: StorageLike,
     value: Project,
-    pmUpdatedAt: string,
+    editTime: string,
     lastSynced?: { value: Project; updatedAt: string },
 ): Promise<ReturnType<LocalStagingStore["read"]>> {
     const store = new LocalStagingStore(storage);
@@ -101,17 +102,11 @@ async function storeProject(
             lastSynced === undefined
                 ? snapshot()
                 : snapshot({
-                      pmState: {
-                          value: {
-                              projects: { [lastSynced.value.id]: lastSynced.value },
-                              tasks: {},
-                              meta: { initializedAt: T1 },
-                          },
-                          updatedAt: lastSynced.updatedAt,
-                      },
+                      pmProjects: { [lastSynced.value.id]: lastSynced.value },
+                      pmProjectUpdatedAt: { [lastSynced.value.id]: lastSynced.updatedAt },
                   }),
-        pmState: { projects: { [value.id]: value }, tasks: {}, meta: { initializedAt: T1 } },
-        pmUpdatedAt,
+        pmProjects: { [value.id]: value },
+        pmProjectUpdatedAt: { [value.id]: editTime },
     }));
     // A fresh instance forces the JSON round-trip through staging serialization.
     return new LocalStagingStore(storage).read(OWNER);
@@ -122,15 +117,15 @@ describe("Project priority sync serialization", () => {
         const storage = memoryStorage();
         const record = await storeProject(storage, project({ priority: 7 }), T2);
 
-        expect(record.pmState?.projects.p1.priority).toBe(7);
+        expect(record.pmProjects.p1.priority).toBe(7);
 
-        const pushed = buildPushPlan(record, NOW).pmState;
+        const pushed = buildPushPlan(record, NOW).pmProjectUpserts[0];
         if (!pushed?.value) throw new Error("expected a pending PM push");
-        expect(pushed.value.projects.p1.priority).toBe(7);
+        expect(pushed.value.priority).toBe(7);
 
         // The transport is JSON, so verify the priority survives that boundary too.
         const transported = JSON.parse(JSON.stringify(pushed.value));
-        expect(transported.projects.p1.priority).toBe(7);
+        expect(transported.priority).toBe(7);
     });
 
     it("round-trips a cleared priority as an absent field", async () => {
@@ -145,13 +140,13 @@ describe("Project priority sync serialization", () => {
         });
 
         // The seeded baseline really carries the priority the server holds.
-        expect(record.lastSynced?.pmState.value?.projects.p1.priority).toBe(7);
-        expect(record.pmState?.projects.p1).not.toHaveProperty("priority");
-        expect(deepValuesEqual(record.pmState?.projects.p1, project())).toBe(true);
+        expect(record.lastSynced?.pmProjects.p1.priority).toBe(7);
+        expect(record.pmProjects.p1).not.toHaveProperty("priority");
+        expect(deepValuesEqual(record.pmProjects.p1, project())).toBe(true);
 
-        const pushed = buildPushPlan(record, NOW).pmState;
+        const pushed = buildPushPlan(record, NOW).pmProjectUpserts[0];
         if (!pushed?.value) throw new Error("expected a pending PM push");
-        expect(pushed.value.projects.p1).not.toHaveProperty("priority");
+        expect(pushed.value).not.toHaveProperty("priority");
         expect(JSON.stringify(pushed.value)).not.toContain("priority");
     });
 
