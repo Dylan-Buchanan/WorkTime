@@ -840,7 +840,15 @@ export const SyncProvider: React.FC<{ ownerId: string; children: React.ReactNode
     const pendingItems = useCallback((): string[] => data.pendingItems(), [data]);
 
     const takeAccountSourceOfTruth = useCallback(async (): Promise<void> => {
-        await data.discardPendingChanges();
+        try {
+            await data.discardPendingChanges();
+        } catch (err) {
+            if (!mountedRef.current || dataRef.current !== data) return;
+            setErrorKind("sync");
+            setError(err instanceof Error ? err.message : String(err));
+            setStatus("error");
+            return;
+        }
         // Discarding writes a local change notification; drop the after-edit
         // timers it armed so a discarded state never syncs 30 s later.
         clearEditTimers();

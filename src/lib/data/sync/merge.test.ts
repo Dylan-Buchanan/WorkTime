@@ -3330,6 +3330,47 @@ describe("superseded changes journal (R-6)", () => {
         expect(record.supersededChanges["task:t1"]).toBeUndefined();
     });
 
+    function journalTaskLoss() {
+        const local = recordFromBaseline(base, {
+            state: { ...recordFromBaseline(base).state, tasks: { t1: T("t1", { name: "Local" }) } },
+            taskUpdatedAt: { t1: T2 },
+        });
+        const remote = snapshot({ ...base, tasks: { t1: { value: T("t1", { name: "Account" }), updatedAt: T3 } } });
+        const { record } = mergePulledSnapshot(local, remote, NOW);
+        expect(record.supersededChanges["task:t1"].accountValue).toEqual({ kind: "value", value: remote.tasks.t1.value });
+        return record;
+    }
+
+    it("shows and applies a newer account value while retaining the original loss", () => {
+        const lost = journalTaskLoss();
+        const value = T("t1", { name: "Newer" });
+        const remote = snapshot({ ...base, tasks: { t1: { value, updatedAt: T3_LATER } } });
+        const { record } = mergePulledSnapshot(lost, remote, new Date(NOW.getTime() + 1000));
+
+        expect(record.supersededChanges).toEqual({
+            "task:t1": { ...lost.supersededChanges["task:t1"], accountValue: { kind: "value", value } },
+        });
+        expect(useAccountSupersededChange(record, "task:t1").state.tasks.t1).toEqual(value);
+    });
+
+    it("shows and applies a later account deletion and refreshes the same entry on revival", () => {
+        const lost = journalTaskLoss();
+        const entry = lost.supersededChanges["task:t1"];
+        const { record } = mergePulledSnapshot(lost, snapshot({ ...base, tasks: {} }), new Date(NOW.getTime() + 1000));
+        expect(record.supersededChanges).toEqual({
+            "task:t1": { ...entry, accountValue: { kind: "deleted", deletedAt: null } },
+        });
+        expect(useAccountSupersededChange(record, "task:t1").state.tasks.t1).toBeUndefined();
+
+        const value = T("t1", { name: "Revived" });
+        const remote = snapshot({ ...base, tasks: { t1: { value, updatedAt: T3_LATER } } });
+        const revived = mergePulledSnapshot(record, remote, new Date(NOW.getTime() + 2000)).record;
+        expect(revived.supersededChanges).toEqual({
+            "task:t1": { ...entry, accountValue: { kind: "value", value } },
+        });
+        expect(useAccountSupersededChange(revived, "task:t1").state.tasks.t1).toEqual(value);
+    });
+
     it("keeps one entry per record, the latest loss winning, and keeps other entries", () => {
         const earlier = {
             key: "habit:h1", entity: "habit", id: "h1",
@@ -3376,6 +3417,10 @@ describe("superseded changes journal (R-6)", () => {
         const committed = commitAcknowledgedPush(local, plan, pushedSnapshotFromPlan(local, plan), new Set(["pm_task:a"]));
 
         expect(Object.keys(committed.supersededChanges).sort()).toEqual(["habit:h9", "pm_task:a"]);
+        expect(committed.supersededChanges["pm_task:a"]).toEqual({
+            ...local.supersededChanges["pm_task:a"],
+            accountValue: { kind: "value", value: committed.lastSynced?.pmTasks.a },
+        });
     });
 });
 

@@ -155,7 +155,12 @@ export const SyncControls: React.FC = () => {
                 <span data-testid="sync-behind" className="text-amber-300">{behindLine}</span>
             )}
             <span className="inline-flex flex-wrap items-center">
-                <span role="status" aria-live="polite" data-testid="sync-status" className="text-neutral-500">
+                <span
+                    role={status === "error" ? "alert" : "status"}
+                    aria-live={status === "error" ? "assertive" : "polite"}
+                    data-testid="sync-status"
+                    className="text-neutral-500"
+                >
                     {offline ? (
                         <span data-testid="sync-offline-status" className="text-neutral-500">{statusText}</span>
                     ) : statusText}
@@ -196,7 +201,9 @@ export const SyncControls: React.FC = () => {
                     <button
                         type="button"
                         onClick={() => {
-                            void takeAccountSourceOfTruth().catch(() => undefined);
+                            void takeAccountSourceOfTruth().catch(() => {
+                                // The manual pull reports failures through the sync status above.
+                            });
                         }}
                         disabled={status === "syncing"}
                         className="rounded bg-amber-600 px-2 py-0.5 font-medium text-black hover:bg-amber-500 disabled:cursor-not-allowed disabled:opacity-50"

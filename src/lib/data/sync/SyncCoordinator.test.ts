@@ -2137,6 +2137,31 @@ describe("last pull time and superseded changes (#296)", () => {
         expect(store.pendingCount(OWNER)).toBe(0);
     });
 
+    it("persists the fresh account Task after Take discards a staged edit and pulls manually", async () => {
+        const { store, coordinator, server, account, remote } = await bootstrapped();
+        await coordinator.sync({ reason: "bootstrap" });
+        expect(store.read(OWNER).lastPulledAt).toBe(NOW_STAMP);
+        await store.update(OWNER, (record) => ({
+            ...record,
+            state: { ...record.state, tasks: { t1: T("t1", { name: "Local" }) } },
+            taskUpdatedAt: { t1: T1 },
+        }));
+        expect(store.pendingKeys(OWNER).size).toBe(1);
+        server.tasks.t1 = { value: T("t1", { name: "Fresh account Task" }), updatedAt: SERVER_AHEAD };
+        account.lastChangedAt = SERVER_AHEAD;
+
+        await store.discardPendingChanges(OWNER);
+        expect(store.read(OWNER).state.tasks.t1.name).toBe("Task t1");
+        await coordinator.sync({ reason: "manual" });
+
+        const persisted = store.read(OWNER);
+        expect(persisted.state.tasks.t1).toEqual(persisted.lastSynced?.tasks.t1.value);
+        expect(persisted.state.tasks.t1.name).toBe("Fresh account Task");
+        expect(persisted.lastPulledAt).toBe(SERVER_AHEAD);
+        expect(store.pendingKeys(OWNER).size).toBe(0);
+        expect(remote.push).not.toHaveBeenCalled();
+    });
+
     it("advances after a successful push so the Surface that just pushed is not behind", async () => {
         const { store, coordinator, account, remote } = await bootstrapped();
         await coordinator.sync({ reason: "bootstrap" });

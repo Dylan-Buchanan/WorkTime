@@ -6,6 +6,7 @@ import { SyncProvider } from "../state/SyncContext";
 import { DataProvider } from "../state/DataContext";
 import { TauriCloseProvider } from "../state/TauriCloseContext";
 import { InMemoryDataAccess } from "../lib/data/InMemoryDataAccess";
+import { StagingStorageError } from "../lib/data/staging/types";
 import { makeAppState } from "../test/mockTauri";
 
 vi.mock("@tauri-apps/api/core", () => ({ isTauri: vi.fn(() => false) }));
@@ -73,6 +74,27 @@ describe("SupersededChangesDialog (#297)", () => {
         expect(data.store.state).toEqual(stateBefore);
         expect(data.pendingCount()).toBe(0);
         expect(dialog.textContent).not.toMatch(/stale|out of date|conflict|discard all changes/i);
+    });
+
+    it.each(["Use the account's", "Keep mine"])("shows a write failure on the row for %s and allows retry", async (choice) => {
+        const data = new InMemoryDataAccess(makeAppState());
+        data.setAccountSyncState({ supersededChanges: [TASK_ENTRY, SETTINGS_ENTRY] });
+        vi.spyOn(data, "resolveSupersededChange").mockRejectedValueOnce(new StagingStorageError("Storage full"));
+        render(wrap(data, <SyncControls />));
+        await waitFor(() => expect(screen.getByTestId("sync-status")).toHaveTextContent("Synced"));
+        fireEvent.click(screen.getByRole("button", { name: "Review" }));
+        const dialog = screen.getByRole("dialog");
+        const row = within(dialog).getAllByTestId("superseded-review-item")[0];
+        const button = within(row).getByRole("button", { name: choice });
+        fireEvent.click(button);
+
+        expect(await within(row).findByRole("alert")).toHaveTextContent("Storage full");
+        expect(row).toBeVisible();
+        expect(data.supersededChanges()).toEqual([TASK_ENTRY, SETTINGS_ENTRY]);
+        fireEvent.click(button);
+        await waitFor(() => expect(row).not.toBeInTheDocument());
+        expect(within(dialog).queryByRole("alert")).toBeNull();
+        expect(data.supersededChanges()).toEqual([SETTINGS_ENTRY]);
     });
 
     it("Use the account's removes only its row and updates the notice count", async () => {

@@ -2052,6 +2052,26 @@ describe("SyncContext Take the account source of truth and Review (#297)", () =>
         };
     }
 
+    it("reports a discard error without starting a pull or losing staged changes", async () => {
+        const data = new InMemoryDataAccess(makeAppState());
+        render(wrap(data, <Probe />));
+        await waitFor(() => expect(screen.getByTestId("status")).toHaveTextContent("success"));
+        await act(async () => {
+            await data.createTask("Pending", 1);
+            data.setAccountSyncState({ lastPulledAt: LOCAL_PULL, supersededChanges: [SUPERSEDED] });
+        });
+        vi.spyOn(data, "discardPendingChanges").mockRejectedValueOnce(new Error("Storage full"));
+        act(() => screen.getByText("take-account").click());
+
+        await waitFor(() => expect(screen.getByTestId("status")).toHaveTextContent("error"));
+        expect(screen.getByTestId("error-kind")).toHaveTextContent("sync");
+        expect(screen.getByTestId("error")).toHaveTextContent("Storage full");
+        expect(screen.getByTestId("pending")).toHaveTextContent("1");
+        expect(screen.getByTestId("superseded")).toHaveTextContent("1");
+        expect(data.supersededChanges()).toEqual([SUPERSEDED]);
+        expect(data.syncCalls.some((call) => call.reason === "manual")).toBe(false);
+    });
+
     it("clears staged changes and journal, pulls manual with zero pending, advances lastPulledAt, and pushes no local value", async () => {
         let taking = false;
         const observed = {
