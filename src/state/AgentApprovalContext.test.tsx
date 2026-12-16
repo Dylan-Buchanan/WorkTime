@@ -1,6 +1,6 @@
 import React from "react";
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { TauriCloseProvider } from "./TauriCloseContext";
 import { DataProvider } from "./DataContext";
 import { SyncProvider } from "./SyncContext";
@@ -99,7 +99,17 @@ const Probe: React.FC<{ replan: (input: AgentReplanInput) => Promise<TaskChange[
     </div>;
 };
 
-beforeEach(() => localStorage.clear());
+beforeEach(() => {
+    localStorage.clear();
+    // Pin the clock so "work until" defaults and calendar refresh windows do
+    // not depend on the wall-clock time the suite runs at.
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-08-07T12:00:00"));
+});
+
+afterEach(() => {
+    vi.useRealTimers();
+});
 
 describe("AgentApprovalProvider", () => {
     it("applies one-click approval and completes with a revert snapshot", async () => {

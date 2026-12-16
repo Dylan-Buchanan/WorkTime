@@ -2234,6 +2234,299 @@ function journalSuperseded(
     return next ?? journal;
 }
 
+interface WorkingCollectionStorage {
+    values: string;
+    stamps?: string;
+    tombstones?: string;
+}
+
+const WORKING_COLLECTION_STORAGE: Readonly<Record<string, WorkingCollectionStorage>> = {
+    task: { values: "state.tasks", stamps: "taskUpdatedAt", tombstones: "taskTombstones" },
+    habit: { values: "habits", stamps: "habitUpdatedAt", tombstones: "habitTombstones" },
+    habitCompletion: { values: "habitCompletions", tombstones: "habitCompletionTombstones" },
+    todo: { values: "todos", stamps: "todoUpdatedAt", tombstones: "todoTombstones" },
+    todoCompletion: { values: "todoCompletions", tombstones: "todoCompletionTombstones" },
+    goalTracker: { values: "goalTrackers", stamps: "goalTrackerUpdatedAt", tombstones: "goalTrackerTombstones" },
+    goal: { values: "goals", stamps: "goalUpdatedAt", tombstones: "goalTombstones" },
+    goalCheckIn: { values: "goalCheckIns", stamps: "goalCheckInUpdatedAt", tombstones: "goalCheckInTombstones" },
+    petActivity: { values: "petActivityRecords", stamps: "petActivityUpdatedAt", tombstones: "petActivityTombstones" },
+    petSchedule: { values: "petScheduleItems", stamps: "petScheduleUpdatedAt", tombstones: "petScheduleTombstones" },
+    petNap: { values: "petNapRecords", stamps: "petNapUpdatedAt", tombstones: "petNapTombstones" },
+    energy: { values: "energyEntries", stamps: "energyUpdatedAt" },
+    petWeight: { values: "petWeightEntries", stamps: "petWeightUpdatedAt", tombstones: "petWeightTombstones" },
+    petTrainingSkill: { values: "petTrainingSkills", stamps: "petTrainingSkillUpdatedAt", tombstones: "petTrainingSkillTombstones" },
+    petFixation: { values: "petFixations", stamps: "petFixationUpdatedAt", tombstones: "petFixationTombstones" },
+    petNotableEvent: { values: "petNotableEvents", stamps: "petNotableEventUpdatedAt", tombstones: "petNotableEventTombstones" },
+    pm_project: { values: "pmProjects", stamps: "pmProjectUpdatedAt", tombstones: "pmProjectTombstones" },
+    pm_task: { values: "pmTasks", stamps: "pmTaskUpdatedAt", tombstones: "pmTaskTombstones" },
+};
+
+function readWorkingMap(record: StagedOwnerRecord, field: string): Record<string, unknown> {
+    if (field === "state.tasks") return record.state.tasks as unknown as Record<string, unknown>;
+    return ((record as unknown as Record<string, unknown>)[field] ?? {}) as Record<string, unknown>;
+}
+
+function writeWorkingMap(
+    record: StagedOwnerRecord,
+    field: string,
+    map: Record<string, unknown>,
+): StagedOwnerRecord {
+    if (field === "state.tasks") {
+        return { ...record, state: { ...record.state, tasks: map as unknown as StagedOwnerRecord["state"]["tasks"] } };
+    }
+    return { ...record, [field]: map } as StagedOwnerRecord;
+}
+
+function omitMapKey<T>(map: Record<string, T>, id: string): Record<string, T> {
+    const copy = { ...map };
+    delete copy[id];
+    return copy;
+}
+
+function setWorkingCollectionSide(
+    record: StagedOwnerRecord,
+    entity: string,
+    id: string,
+    side: SupersededSide,
+    stamp: string | null,
+    deletedAt: string | null,
+): StagedOwnerRecord {
+    if (entity === "log") {
+        let next = record;
+        if (side.kind === "value") {
+            const logs = [...record.state.logs];
+            const index = logs.findIndex((log) => log.id === id);
+            const value = side.value as PomodoroLogEntry;
+            if (index === -1) logs.push(value);
+            else logs[index] = value;
+            next = { ...next, state: { ...next.state, logs } };
+            next = { ...next, logTombstones: omitMapKey(next.logTombstones, id) };
+        } else {
+            next = {
+                ...next,
+                state: { ...next.state, logs: next.state.logs.filter((log) => log.id !== id) },
+            };
+            const tombstones = { ...next.logTombstones };
+            if (deletedAt === null) delete tombstones[id];
+            else tombstones[id] = { id, deletedAt };
+            next = { ...next, logTombstones: tombstones };
+        }
+        return next;
+    }
+
+    const storage = WORKING_COLLECTION_STORAGE[entity];
+    if (!storage) return record;
+    let next = record;
+    const values = { ...readWorkingMap(next, storage.values) };
+    if (side.kind === "value") {
+        values[id] = side.value;
+        next = writeWorkingMap(next, storage.values, values);
+        if (storage.tombstones) {
+            next = writeWorkingMap(next, storage.tombstones, omitMapKey(readWorkingMap(next, storage.tombstones), id));
+        }
+        if (storage.stamps) {
+            const stamps = { ...readWorkingMap(next, storage.stamps) };
+            if (stamp === null) delete stamps[id];
+            else stamps[id] = stamp;
+            next = writeWorkingMap(next, storage.stamps, stamps);
+        }
+        return next;
+    }
+
+    delete values[id];
+    next = writeWorkingMap(next, storage.values, values);
+    if (storage.stamps) {
+        next = writeWorkingMap(next, storage.stamps, omitMapKey(readWorkingMap(next, storage.stamps), id));
+    }
+    if (storage.tombstones) {
+        const tombstones = { ...readWorkingMap(next, storage.tombstones) };
+        if (deletedAt === null) delete tombstones[id];
+        else tombstones[id] = { id, deletedAt };
+        next = writeWorkingMap(next, storage.tombstones, tombstones);
+    }
+    return next;
+}
+
+function setWorkingSingletonSide(
+    record: StagedOwnerRecord,
+    entity: string,
+    side: SupersededSide,
+    stamp: string | null,
+    deletedAt: string | null,
+): StagedOwnerRecord {
+    if (entity === "settings") {
+        if (side.kind === "value") {
+            return {
+                ...record,
+                state: { ...record.state, settings: side.value as Settings },
+                settingsUpdatedAt: stamp,
+            };
+        }
+        return {
+            ...record,
+            state: { ...record.state, settings: defaultAppState().settings },
+            settingsUpdatedAt: null,
+        };
+    }
+    if (entity === "timer") {
+        if (side.kind === "value") {
+            const slice = side.value as TimerStateSlice;
+            return {
+                ...record,
+                state: {
+                    ...record.state,
+                    active_task: slice.active_task,
+                    current_cycle_pomodoros: slice.current_cycle_pomodoros,
+                    timer: slice.timer,
+                },
+                timerUpdatedAt: stamp,
+            };
+        }
+        const defaults = defaultAppState();
+        return {
+            ...record,
+            state: {
+                ...record.state,
+                active_task: defaults.active_task,
+                current_cycle_pomodoros: defaults.current_cycle_pomodoros,
+                timer: defaults.timer,
+            },
+            timerUpdatedAt: null,
+        };
+    }
+    if (entity === "pmMeta") {
+        if (side.kind === "value") {
+            return {
+                ...record,
+                pmMeta: side.value as StagedOwnerRecord["pmMeta"],
+                pmMetaUpdatedAt: stamp,
+            };
+        }
+        return { ...record, pmMeta: null, pmMetaUpdatedAt: deletedAt };
+    }
+    if (entity === "petProfile") {
+        if (side.kind === "value") {
+            return {
+                ...record,
+                petProfile: side.value as StagedOwnerRecord["petProfile"],
+                petProfileUpdatedAt: stamp,
+                petProfileTombstone: null,
+            };
+        }
+        if (deletedAt === null) {
+            return { ...record, petProfile: null, petProfileUpdatedAt: null, petProfileTombstone: null };
+        }
+        const id = record.petProfileTombstone?.id
+            ?? record.petProfile?.id
+            ?? record.lastSynced?.petProfile.value?.id
+            ?? "petProfile";
+        return {
+            ...record,
+            petProfile: null,
+            petProfileUpdatedAt: null,
+            petProfileTombstone: { id, deletedAt },
+        };
+    }
+    return record;
+}
+
+function applyWorkingSide(
+    record: StagedOwnerRecord,
+    key: string,
+    side: SupersededSide,
+    stamp: string | null,
+    deletedAt: string | null,
+): StagedOwnerRecord {
+    const { entity, id } = splitJournalKey(key);
+    if (id === null) return setWorkingSingletonSide(record, entity, side, stamp, deletedAt);
+    return setWorkingCollectionSide(record, entity, id, side, stamp, deletedAt);
+}
+
+function withoutSupersededKey(record: StagedOwnerRecord, key: string): StagedOwnerRecord {
+    if (!record.supersededChanges || !(key in record.supersededChanges)) return record;
+    const next = { ...record.supersededChanges };
+    delete next[key];
+    return { ...record, supersededChanges: next };
+}
+
+/** The account side's current Edit time for `entry`'s record, from lastSynced. */
+function accountEditTimeForJournal(record: StagedOwnerRecord, entry: SupersededChange): string {
+    const snapshot = record.lastSynced;
+    if (snapshot === null) return entry.supersededAt;
+    const { entity, id } = splitJournalKey(entry.key);
+    if (id === null) {
+        if (entity === "settings") return snapshot.settings.updatedAt ?? entry.supersededAt;
+        if (entity === "timer") return snapshot.timerState.updatedAt ?? entry.supersededAt;
+        if (entity === "pmMeta") return snapshot.pmMetaUpdatedAt ?? entry.supersededAt;
+        if (entity === "petProfile") return snapshot.petProfile.updatedAt ?? entry.supersededAt;
+        return entry.supersededAt;
+    }
+    if (entity === "pm_project" || entity === "pm_task") {
+        const collection = entity === "pm_project" ? projects(snapshot) : tasks(snapshot);
+        if (collection.values[id] !== undefined) return collection.stamps[id] ?? entry.supersededAt;
+        return collection.tombstones[id]?.deletedAt ?? entry.supersededAt;
+    }
+    const collection = JOURNAL_COLLECTIONS[entity];
+    if (!collection) return entry.supersededAt;
+    const row = collection.account(snapshot)[id];
+    if (row === undefined) return entry.supersededAt;
+    if (collection.versioned) {
+        const stamp = (row as { updatedAt?: string }).updatedAt;
+        if (typeof stamp === "string") return stamp;
+    }
+    return entry.supersededAt;
+}
+
+function keptEditTime(record: StagedOwnerRecord, entry: SupersededChange): string {
+    const accountTime = accountEditTimeForJournal(record, entry);
+    const floor = readableStamp(accountTime) ?? readableStamp(entry.supersededAt);
+    if (floor === undefined) return accountTime;
+    return strictlyAfter(floor);
+}
+
+/**
+ * "Use the account's" for one superseded journal entry: replaces that record's
+ * working value with the account side from the current Last-synced copy,
+ * clears that record's pending stamp/tombstone, and removes only its journal
+ * entry. No new Staged change is created.
+ */
+export function useAccountSupersededChange(record: StagedOwnerRecord, key: string): StagedOwnerRecord {
+    const entry = record.supersededChanges?.[key];
+    if (!entry) return record;
+    const side = record.lastSynced === null ? entry.accountValue : accountSide(record.lastSynced, key);
+    const next = applyWorkingSide(record, key, side, null, null);
+    return withoutSupersededKey(next, key);
+}
+
+/**
+ * "Keep mine" for one superseded journal entry: writes its local value (or
+ * deletion) back as a Staged change with an Edit time strictly after the
+ * account's, derived from the current Last-synced stamp, and removes only its
+ * journal entry.
+ */
+export function keepSupersededChange(record: StagedOwnerRecord, key: string): StagedOwnerRecord {
+    const entry = record.supersededChanges?.[key];
+    if (!entry) return record;
+    const stamp = keptEditTime(record, entry);
+    const next = applyWorkingSide(
+        record,
+        key,
+        entry.localValue,
+        entry.localValue.kind === "value" ? stamp : null,
+        entry.localValue.kind === "deleted" ? stamp : null,
+    );
+    return withoutSupersededKey(next, key);
+}
+
+/** Resolves one superseded journal entry by either keeping it or taking the account's. */
+export function resolveSupersededChange(
+    record: StagedOwnerRecord,
+    key: string,
+    resolution: "use-account" | "keep-mine",
+): StagedOwnerRecord {
+    return resolution === "use-account" ? useAccountSupersededChange(record, key) : keepSupersededChange(record, key);
+}
+
 /**
  * Drops the superseded entry of every record a local write changed: editing a
  * record again replaces the change that lost. Returns `next` unchanged when no

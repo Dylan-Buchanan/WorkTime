@@ -17,8 +17,8 @@ export interface UnsyncedItem {
 export interface DescribeUnsyncedOptions {
     /**
      * The record is an unconfirmed finished Work period (a journaled timer
-     * completion). The Delete Changes dialog names it as finished; the sync
-     * bar's warning keeps the plain Work period label.
+     * completion). The Pending items list names it as finished; the sync bar's
+     * warning keeps the plain Work period label.
      */
     unconfirmedCompletion?: boolean;
 }

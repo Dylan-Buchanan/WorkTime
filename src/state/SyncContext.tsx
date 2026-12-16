@@ -7,6 +7,7 @@ import {
     isSurfaceBehind,
     type DataAccess,
     type DataAccessNetworkErrorKind,
+    type SupersededResolution,
     type SyncOptions,
     type SyncReason,
     type SyncResult,
@@ -33,11 +34,11 @@ export interface SyncContextValue {
     notice: string | null;
     pendingCount: number;
     initialized: boolean;
-    /** Pre-bootstrap-safe unsynced check; drives Delete Changes availability. */
+    /** Pre-bootstrap-safe unsynced check. */
     hasUnsyncedWork: boolean;
     revision: number;
     /**
-     * The Delete Changes list, read on demand (never cached or recomputed on
+     * The Pending items list, read on demand (never cached or recomputed on
      * every revision). Empty before the first sync.
      */
     pendingItems(): string[];
@@ -45,7 +46,6 @@ export interface SyncContextValue {
     unsynced: UnsyncedItem[];
     showUnsyncedBanner: boolean;
     sync(options?: Partial<SyncOptions>): Promise<SyncResult>;
-    discardPendingChanges(): Promise<void>;
     dismissUnsyncedBanner(): void;
     /**
      * True while the mount, focus or visibility check knows this **Surface** is
@@ -71,10 +71,12 @@ export interface SyncContextValue {
     /** Hides the notice for the current entries; restores and discards nothing. */
     dismissSupersededNotice(): void;
     /**
-     * Takes the account source of truth for the superseded records. Null until
-     * that action exists (#297); the notice shows it unavailable meanwhile.
+     * Takes the account source of truth: discards every Staged change and its
+     * superseded journal, then runs one ordinary manual sync to pull fresh.
      */
-    takeAccountSourceOfTruth: (() => Promise<void>) | null;
+    takeAccountSourceOfTruth(): Promise<void>;
+    /** Resolves one superseded record from the Review dialog. */
+    resolveSupersededChange(key: string, resolution: SupersededResolution): Promise<void>;
 }
 
 const SyncContext = createContext<SyncContextValue | undefined>(undefined);
@@ -837,19 +839,25 @@ export const SyncProvider: React.FC<{ ownerId: string; children: React.ReactNode
     /** Reads the current Pending items only when a caller asks (dialog open). */
     const pendingItems = useCallback((): string[] => data.pendingItems(), [data]);
 
-    const discardPendingChanges = useCallback(async (): Promise<void> => {
+    const takeAccountSourceOfTruth = useCallback(async (): Promise<void> => {
         await data.discardPendingChanges();
         // Discarding writes a local change notification; drop the after-edit
         // timers it armed so a discarded state never syncs 30 s later.
         clearEditTimers();
         setShowUnsyncedBanner(false);
-        // Discarded records are no longer pending, so their warning is stale.
         setUnsynced([]);
-        setError(null);
-        setErrorKind(null);
-        setNotice(null);
-        setStatus("idle");
-    }, [clearEditTimers, data]);
+        if (dataRef.current === data) setSupersededChanges(data.supersededChanges());
+        // One ordinary manual sync pulls fresh and never sets the Behind lock.
+        await sync({ reason: "manual" });
+    }, [clearEditTimers, data, sync]);
+
+    const resolveSupersededChange = useCallback(async (
+        key: string,
+        resolution: SupersededResolution,
+    ): Promise<void> => {
+        await data.resolveSupersededChange(key, resolution);
+        if (dataRef.current === data) setSupersededChanges(data.supersededChanges());
+    }, [data]);
 
     const value: SyncContextValue = {
         status,
@@ -864,7 +872,6 @@ export const SyncProvider: React.FC<{ ownerId: string; children: React.ReactNode
         showUnsyncedBanner,
         pendingItems,
         sync,
-        discardPendingChanges,
         dismissUnsyncedBanner,
         isBehind,
         behindSince,
@@ -874,8 +881,8 @@ export const SyncProvider: React.FC<{ ownerId: string; children: React.ReactNode
         supersededChanges,
         showSupersededNotice,
         dismissSupersededNotice,
-        // Taking the account source of truth arrives with #297.
-        takeAccountSourceOfTruth: null,
+        takeAccountSourceOfTruth,
+        resolveSupersededChange,
     };
 
     return <SyncContext.Provider value={value}>{children}</SyncContext.Provider>;
@@ -885,4 +892,9 @@ export function useSync(): SyncContextValue {
     const ctx = useContext(SyncContext);
     if (!ctx) throw new Error("useSync must be inside SyncProvider");
     return ctx;
+}
+
+/** Reads sync context when a provider is present, for optional-prop dialogs. */
+export function useOptionalSync(): SyncContextValue | undefined {
+    return useContext(SyncContext);
 }

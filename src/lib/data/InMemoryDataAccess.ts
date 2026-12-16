@@ -54,6 +54,7 @@ import type {
     HabitChanges,
     PetCollectionKind,
     PetCollectionRecords,
+    SupersededResolution,
     SyncOptions,
     SyncResult,
     SyncedPMState,
@@ -67,7 +68,7 @@ import type { UnsyncedRecord } from "./sync/types";
 import { fallbackUnsyncedLabel, unsyncedReasonText } from "./sync/unsyncedLabels";
 import type { UnsyncedItem } from "./sync/unsyncedLabels";
 import type { StoreChangeEvent, StoreChangeOrigin } from "./staging/LocalStagingStore";
-import type { SupersededChange } from "./staging/types";
+import type { SupersededChange, SupersededSide } from "./staging/types";
 
 function clone<T>(value: T): T {
     return value === undefined ? value : (JSON.parse(JSON.stringify(value)) as T);
@@ -725,6 +726,120 @@ export class InMemoryDataAccess implements DataAccess {
         this.store.goalCheckIns = Object.values(checkIns.values);
         this.pending += 1;
         this.notify();
+    }
+
+    /**
+     * Resolves one superseded entry in the fake store. Taking the account's
+     * side writes like sync bookkeeping and adds no Pending item; keeping the
+     * local side re-stages one Pending item with a local notification.
+     */
+    async resolveSupersededChange(key: string, resolution: SupersededResolution): Promise<void> {
+        const index = this.superseded.findIndex((entry) => entry.key === key);
+        if (index === -1) return;
+        const entry = this.superseded[index];
+        const side = resolution === "use-account" ? entry.accountValue : entry.localValue;
+        this.applyMemorySide(entry.entity, entry.id, side);
+        this.superseded = this.superseded.filter((item) => item.key !== key);
+        if (resolution === "keep-mine") this.pending += 1;
+        this.notify(resolution === "use-account" ? "sync" : "local");
+    }
+
+    private applyMemorySide(entity: string, id: string | null, side: SupersededSide): void {
+        const value = side.kind === "value" ? clone(side.value) : undefined;
+        const replaceById = <T>(rows: T[], keyOf: (row: T) => string): T[] => {
+            if (id === null) return rows;
+            const next = rows.filter((row) => keyOf(row) !== id);
+            if (value !== undefined) next.push(value as T);
+            return next;
+        };
+        switch (entity) {
+            case "task":
+                if (id === null) return;
+                if (value === undefined) delete this.store.state.tasks[id];
+                else this.store.state.tasks[id] = value as AppStateData["tasks"][string];
+                return;
+            case "log": {
+                if (id === null) return;
+                this.store.state.logs = replaceById(this.store.state.logs, (log) => log.id);
+                return;
+            }
+            case "settings":
+                if (side.kind === "value") this.store.state.settings = value as Settings;
+                return;
+            case "timer": {
+                if (side.kind === "value") {
+                    const slice = value as { active_task: string | null; current_cycle_pomodoros: number; timer: ActiveTimer | null };
+                    this.store.state.active_task = slice.active_task;
+                    this.store.state.current_cycle_pomodoros = slice.current_cycle_pomodoros;
+                    this.store.state.timer = slice.timer;
+                }
+                return;
+            }
+            case "pm_project":
+            case "pm_task":
+            case "pmMeta": {
+                if (this.store.pmState === null) {
+                    this.store.pmState = { projects: {}, tasks: {}, meta: { initializedAt: new Date(0).toISOString() } };
+                }
+                if (entity === "pmMeta") {
+                    this.store.pmState.meta = value as SyncedPMState["meta"];
+                    return;
+                }
+                if (id === null) return;
+                const map = entity === "pm_project" ? this.store.pmState.projects : this.store.pmState.tasks;
+                if (value === undefined) delete map[id];
+                else (map as Record<string, unknown>)[id] = value;
+                return;
+            }
+            case "habit":
+                this.store.habits = replaceById(this.store.habits, (row) => row.id);
+                return;
+            case "habitCompletion":
+                this.store.habitCompletions = replaceById(this.store.habitCompletions, (row) => row.id);
+                return;
+            case "todo":
+                this.store.todos = replaceById(this.store.todos, (row) => row.id);
+                return;
+            case "todoCompletion":
+                this.store.todoCompletions = replaceById(this.store.todoCompletions, (row) => row.id);
+                return;
+            case "goalTracker":
+                this.store.goalTrackers = replaceById(this.store.goalTrackers, (row) => row.id);
+                return;
+            case "goal":
+                this.store.goals = replaceById(this.store.goals, (row) => row.id);
+                return;
+            case "goalCheckIn":
+                this.store.goalCheckIns = replaceById(this.store.goalCheckIns, (row) => row.id);
+                return;
+            case "petActivity":
+                this.store.petActivityRecords = replaceById(this.store.petActivityRecords, (row) => row.id);
+                return;
+            case "petProfile":
+                this.store.petProfile = side.kind === "value" ? value as PetProfile : null;
+                return;
+            case "petSchedule":
+                this.store.petScheduleItems = replaceById(this.store.petScheduleItems, (row) => row.id);
+                return;
+            case "petNap":
+                this.store.petNapRecords = replaceById(this.store.petNapRecords, (row) => row.id);
+                return;
+            case "energy":
+                this.store.energyEntries = replaceById(this.store.energyEntries, (row) => row.work_window_id);
+                return;
+            case "petWeight":
+                this.store.petWeightEntries = replaceById(this.store.petWeightEntries, (row) => row.id);
+                return;
+            case "petTrainingSkill":
+                this.store.petTrainingSkills = replaceById(this.store.petTrainingSkills, (row) => row.id);
+                return;
+            case "petFixation":
+                this.store.petFixations = replaceById(this.store.petFixations, (row) => row.id);
+                return;
+            case "petNotableEvent":
+                this.store.petNotableEvents = replaceById(this.store.petNotableEvents, (row) => row.id);
+                return;
+        }
     }
 
     async discardPendingChanges(): Promise<void> {

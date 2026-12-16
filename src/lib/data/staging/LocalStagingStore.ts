@@ -245,11 +245,13 @@ export class LocalStagingStore {
     }
 
     /**
-     * Replaces the local view with the last synced snapshot and removes every
-     * pending marker and superseded entry. Before the first successful pull
-     * there is no baseline to restore, so discarding returns the owner to a
-     * fresh uninitialized record. The last pull time survives a discard: the
-     * Surface still holds what it last pulled.
+     * Internal discard step of Take the account source of truth: replaces the
+     * local view with the Last-synced copy and removes every pending marker
+     * and superseded entry. Before the first successful pull there is no
+     * baseline to restore, so discarding returns the owner to a fresh
+     * uninitialized record. The last pull time survives a discard: the Surface
+     * still records what it last pulled, and the following sync pulls the
+     * account source of truth fresh.
      */
     async discardPendingChanges(ownerId: string): Promise<StagedOwnerRecord> {
         const persisted = await this.withOwnerLock(ownerId, () => {
