@@ -456,6 +456,40 @@ test("starting the same Project Manager Task on two Surfaces leaves one timer Ta
     }
 });
 
+test("Start resumes the linked Task archived during the initial pull", async ({ browser }) => {
+    const { seed, pm } = sharedTaskFixture();
+    const completedAt = "2026-01-01T11:00:00Z";
+    seed.active_task = null;
+    seed.tasks[TASK_ID] = taskFixture(TASK_ID, "Shared task", {
+        completed_at: completedAt, archived: false, completed_pomodoros: 4,
+    });
+    const linked = pm.tasks["pm-task-244"];
+    Object.assign(linked, { status: "Done", completedAt, workedPomos: 4, timeSpentMinutes: 4 * seed.settings.work_minutes });
+    const app = await openApp(browser, seed, pm);
+    try {
+        const { page } = app;
+        const staged = () => page.evaluate(key => JSON.parse(localStorage.getItem(key)!), stagingKey(app.userId));
+        await page.goto("/");
+        await expect.poll(async () => (await staged())?.state.tasks[TASK_ID]?.archived).toBe(true);
+        // Only the timer's archive is a Pending item.
+        await expect(page.getByTestId("pending-badge")).toHaveText("1");
+        const loaded = await staged();
+        expect(loaded.pmTasks[linked.id].appTaskId).toBe(TASK_ID);
+        expect(loaded.pmTaskUpdatedAt[linked.id]).toEqual(loaded.lastSynced.pmTaskUpdatedAt[linked.id]);
+
+        await page.goto("/projects");
+        await page.getByText(linked.title, { exact: true }).first().click();
+        await page.getByRole("button", { name: "Start", exact: true }).click();
+        await expect(page.getByRole("button", { name: "End focus" })).toBeVisible();
+        const started = await staged();
+        expect(started.state.timer.task_id).toBe(TASK_ID);
+        expect(Object.keys(started.state.tasks)).toEqual([TASK_ID]);
+        expect(started.pmTasks[linked.id].appTaskId).toBe(TASK_ID);
+    } finally {
+        await app.cleanup();
+    }
+});
+
 test("Start Focus waits for the initial Task pull on a fresh Surface", async ({ browser }) => {
     const { seed, pm } = sharedTaskFixture();
     const app = await openApp(browser, seed, pm);

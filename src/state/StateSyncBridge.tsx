@@ -54,8 +54,8 @@ function collectPropagationTargets(
 }
 
 export const StateSyncBridge: React.FC = () => {
-    const { state: appState, refresh } = useAppState();
-    const { state: pmState, updateTask, recordWorkStart, ensureMetadataForAppTask } = usePM();
+    const { state: appState, snapshotRevision: appRevision, refresh } = useAppState();
+    const { state: pmState, snapshotRevision: pmRevision, updateTask, recordWorkStart, ensureMetadataForAppTask } = usePM();
     const { sync } = useSync();
     const data = useData();
 
@@ -230,7 +230,8 @@ export const StateSyncBridge: React.FC = () => {
     // Claims are computed before any write: a timer Task that more than one
     // PM Task resolves to is left alone (never archived, deleted or relinked).
     useEffect(() => {
-        if (!pmState || !appState) return;
+        // Project Manager can finish a pull while the timer is still archiving completed Tasks.
+        if (!pmState || !appState || appRevision < pmRevision) return;
         const timerTasks = appState.tasks;
         const staleIds = new Set(findPMTasksWithMissingAppTask(pmState.tasks, timerTasks).map((task) => task.id));
         const toCheck = Object.values(pmState.tasks).filter(
@@ -260,7 +261,7 @@ export const StateSyncBridge: React.FC = () => {
                 updateTaskRef.current(pmTask.id, { appTaskId: undefined });
             }
         }
-    }, [pmState?.tasks, appState?.tasks]);
+    }, [pmState?.tasks, appState?.tasks, appRevision, pmRevision]);
 
     // Sync time spent & worked pomodoros to PM metadata. Re-runs when PM Tasks
     // change so a link written by the repair pass picks up its progress; each

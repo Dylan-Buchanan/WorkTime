@@ -3,7 +3,9 @@ import type { DragEndEvent } from "@dnd-kit/core";
 import { MemoryRouter } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { AppStateData, PMTask } from "../../state/types";
-import { AppStateProvider } from "../../state/AppStateContext";
+import { AppStateProvider, useAppState } from "../../state/AppStateContext";
+import StateSyncBridge from "../../state/StateSyncBridge";
+import { timerTaskIdForPMTask } from "../../lib/pm/taskLink";
 import { DataProvider } from "../../state/DataContext";
 import { ProjectManagerProvider, usePM } from "../../state/ProjectManagerContext";
 import { SyncProvider } from "../../state/SyncContext";
@@ -276,6 +278,41 @@ it("resumes an Archived linked timer Task on Start without minting a replacement
     expect(create).not.toHaveBeenCalled();
     expect((await data.loadPMState())?.tasks.pt1.appTaskId).toBe("bt-archived");
     expect(Object.keys(data.store.state.tasks)).toEqual(["bt-archived"]);
+});
+
+it("resumes the linked timer Task the engine archives on load without minting a replacement", async () => {
+    const data = await seededData();
+    const create = vi.spyOn(data, "createTask");
+    let app!: ReturnType<typeof useAppState>;
+    function Probe() {
+        app = useAppState();
+        return null;
+    }
+    await renderInspector(data, <><StateSyncBridge /><Probe /></>);
+    const completedAt = "2026-01-01T11:00:00Z";
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const fetchState = data.fetchState.bind(data);
+    vi.spyOn(data, "fetchState").mockImplementationOnce(async () => {
+        const snapshot = await fetchState();
+        await gate;
+        return snapshot;
+    });
+    await act(async () => {
+        data.store.state.tasks.original = backendTask("original", "Task", { completed_at: completedAt });
+        await data.savePMState({
+            projects: {}, meta: { initializedAt: "2026-01-01T00:00:00Z" },
+            tasks: { pt1: task({ appTaskId: "original", estimatePomos: 2, status: "Done", completedAt }) },
+        });
+    });
+    await act(async () => { release(); });
+    expect(app.state?.tasks.original.archived).toBe(true);
+    const start = vi.spyOn(app, "startTaskWork");
+    await act(async () => screen.getByRole("button", { name: "Start" }).click());
+    expect(start).toHaveBeenCalledWith("original");
+    expect(create).not.toHaveBeenCalled();
+    expect(data.store.state.timer?.task_id).toBe("original");
+    expect(data.store.state.tasks[await timerTaskIdForPMTask("pt1")]).toBeUndefined();
 });
 
 it("disables Inspector Start while pending and creates only once on a double click", async () => {
