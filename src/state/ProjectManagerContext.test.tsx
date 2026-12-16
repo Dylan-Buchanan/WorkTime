@@ -1049,6 +1049,26 @@ describe("StateSyncBridge", () => {
             expect(view.current.pm.state.tasks.u2.appTaskId).toBeUndefined();
         });
 
+        it("leaves an active Task unlinked when an Archived Task holds the link during bridge repair", async () => {
+            const { view } = await renderLegacy(["t1"], {
+                a: unlinked("a", { appTaskId: "t1", isArchived: true }),
+                b: unlinked("b", { sortOrder: 1 }),
+            });
+            expect(view.current.pm.state.tasks.a.appTaskId).toBe("t1");
+            expect(view.current.pm.state.tasks.b.appTaskId).toBeUndefined();
+        });
+
+        it("accepts the trade-off that a second timer Task with the same normalised title and UTC day gets no new Project Manager Task", async () => {
+            const { data, view } = await renderLegacy(["t1"], {
+                p: unlinked("p", { appTaskId: "t1" }),
+            });
+            data.store.state.tasks.t2 = { ...legacyTimer("t2", "11"), name: "  LEGACY   work " };
+            await act(async () => { await view.current.app.refresh(); });
+            expect(view.current.app.state?.tasks.t2.id).toBe("t2");
+            expect(Object.keys(view.current.pm.state.tasks)).toEqual(["p"]);
+            expect(view.current.pm.state.tasks.p.appTaskId).toBe("t1");
+        });
+
         it("mints no PM Task while two unlinked duplicates await review", async () => {
             const { create, view } = await renderLegacy(["t1", "t2"], {
                 u1: unlinked("u1"), u2: unlinked("u2", { sortOrder: 1 }),

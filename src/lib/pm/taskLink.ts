@@ -65,9 +65,9 @@ export function matchesTaskLink(pmTask: TaskLinkPMTask, task: TaskLinkTimerTask)
 }
 
 /**
- * Whether a timer Task can be the counterpart of `pmTask` by Project. Archived
- * Project Manager Tasks are ignored throughout. A timer Task already linked to
- * a different active Project Manager Task never matches. A timer Task with a
+ * Whether a timer Task can be the counterpart of `pmTask` by Project. A timer
+ * Task already linked to another Project Manager Task never matches, even
+ * when that Project Manager Task is Archived. A timer Task with a
  * Project hint matches only that Project. An unknown Project is not a
  * wildcard: the timer Task matches only when `pmTask` is the one active,
  * unlinked Project Manager Task (in any Project, or Project-less) with the
@@ -80,13 +80,14 @@ function sameProject(
     tasks: Readonly<Record<string, TaskLinkTimerTask>>,
     pmTasks?: Readonly<Record<string, TaskLinkPMTask>>,
 ): boolean {
-    const others = Object.values(pmTasks ?? {}).filter((other) => other.id !== pmTask.id && !other.isArchived);
-    if (others.some((other) => other.appTaskId === task.id)) return false;
+    const allTasks = Object.values(pmTasks ?? {});
+    if (allTasks.some((other) => other.id !== pmTask.id && other.appTaskId === task.id)) return false;
     if (Object.prototype.hasOwnProperty.call(task, "projectId")) {
         return (task.projectId ?? null) === (pmTask.projectId ?? null);
     }
-    const otherClaimant = others.some((other) =>
-        !(other.appTaskId && findTimerTask(tasks, other.appTaskId))
+    const otherClaimant = allTasks.some((other) =>
+        other.id !== pmTask.id
+        && !(other.appTaskId && findTimerTask(tasks, other.appTaskId))
         && matchesTaskLink(other, task));
     return !otherClaimant;
 }
@@ -98,7 +99,8 @@ function sameProject(
  * day. An Archived Project Manager Task is never a candidate or a claimant. A
  * timer Task with no known Project matches only when this is the one active,
  * unlinked Project Manager Task claiming it, and a timer Task linked to
- * another active Project Manager Task never matches. It never mutates input.
+ * another Project Manager Task never matches, even if that Task is Archived.
+ * It never mutates input.
  */
 export function resolveTaskLink(input: {
     pmTask: TaskLinkPMTask;
