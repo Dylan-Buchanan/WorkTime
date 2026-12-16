@@ -1029,6 +1029,62 @@ function wrap(data: InMemoryDataAccess, children: React.ReactNode) {
 
 beforeEach(() => localStorage.clear());
 
+describe("Start during bootstrap", () => {
+    function setup() {
+        let release!: () => void;
+        let fail!: (error: Error) => void;
+        const pull = new Promise<void>((resolve, reject) => { release = resolve; fail = reject; });
+        const data = new InMemoryDataAccess(makeAppState(), { onSync: () => pull });
+        vi.spyOn(data, "isInitialized").mockImplementation(() => data.store.state.active_task !== null);
+        const sync = data.sync.bind(data);
+        let bootstrap: ReturnType<typeof sync> | undefined;
+        vi.spyOn(data, "sync").mockImplementation(options => bootstrap ??= sync(options));
+        const start = vi.spyOn(data, "startWorkTimer");
+        render(wrap(data, <Probe />));
+        fireEvent.click(screen.getByText("start"));
+        return { data, start, release, fail };
+    }
+
+    it("starts exactly once on the Active task loaded by the shared pull", async () => {
+        const { data, start, release } = setup();
+        expect(start).not.toHaveBeenCalled();
+        data.store.state = makeAppState({
+            active_task: "t1",
+            tasks: { t1: { id: "t1", name: "Loaded task", target_pomodoros: 2, completed_pomodoros: 0, created_at: "2026-01-01T00:00:00Z", completed_at: null, break_skips: 0, archived: false } },
+        });
+        release();
+        await waitFor(() => expect(screen.getByTestId("timer-kind")).toHaveTextContent("Work"));
+        expect(data.syncCalls).toEqual([{ reason: "bootstrap" }]);
+        expect(start).toHaveBeenCalledTimes(1);
+        expect(data.store.state.timer?.task_id).toBe("t1");
+        expect(screen.getByTestId("error")).toBeEmptyDOMElement();
+    });
+
+    it("reads the initialized local view when the revision has not reached React", async () => {
+        const data = new InMemoryDataAccess(makeAppState());
+        render(wrap(data, <Probe />));
+        await screen.findByText("loaded");
+        expect(screen.getByTestId("task-count")).toHaveTextContent("0");
+        data.store.state = makeAppState({
+            active_task: "t1",
+            tasks: { t1: { id: "t1", name: "Loaded task", target_pomodoros: 2, completed_pomodoros: 0, created_at: "2026-01-01T00:00:00Z", completed_at: null, break_skips: 0, archived: false } },
+        });
+        fireEvent.click(screen.getByText("start"));
+        await waitFor(() => expect(screen.getByTestId("timer-kind")).toHaveTextContent("Work"));
+        expect(data.syncCalls).toHaveLength(1);
+        expect(screen.getByTestId("error")).toBeEmptyDOMElement();
+    });
+
+    it("reports the empty local Task list when bootstrap fails", async () => {
+        const { start, fail } = setup();
+        await screen.findByText("loaded");
+        expect(screen.getByTestId("error")).toBeEmptyDOMElement();
+        fail(new Error("Offline"));
+        await waitFor(() => expect(screen.getByTestId("error")).toHaveTextContent("Create a task first"));
+        expect(start).not.toHaveBeenCalled();
+    });
+});
+
 afterEach(() => {
     resetNotifyForTesting();
     vi.unstubAllGlobals();

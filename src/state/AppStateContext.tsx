@@ -107,9 +107,9 @@ const AppStateContext = createContext<AppContextShape | undefined>(undefined);
 export const AppStateProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
     const data = useData();
     // SyncProvider owns the bootstrap/focus/visibility lifecycle triggers. This
-    // provider only consumes the revision so it can re-read its staged local
-    // view after any same-tab or cross-tab write.
-    const { revision } = useSync();
+    // provider reads the staged view on revision changes and joins bootstrap
+    // if Start needs the Active task before initialization.
+    const { revision, sync } = useSync();
     const [state, setState] = useState<AppStateData | null>(null);
     const [tick, setTick] = useState(0);
     const [error, setError] = useState<string | null>(null);
@@ -490,8 +490,15 @@ export const AppStateProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         await flushPendingFinalizes();
     };
     const ensureActiveTask = async () => {
-        if (!state?.active_task) {
-            const tasks = Object.values(state?.tasks || {}).filter((task) => !task.archived);
+        const initializing = !data.isInitialized();
+        if (initializing) await sync({ reason: "bootstrap" }).catch(() => undefined);
+        // Storage can finish bootstrap before the revision refresh reaches React.
+        if (initializing || !stateRef.current?.active_task) {
+            await refresh();
+        }
+        const current = stateRef.current;
+        if (!current?.active_task) {
+            const tasks = Object.values(current?.tasks || {}).filter((task) => !task.archived);
             if (tasks.length === 1) await data.setActiveTask(tasks[0].id);
             else if (tasks.length === 0) throw new Error("Create a task first");
             else throw new Error("Select a task first");
