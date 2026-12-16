@@ -1280,6 +1280,68 @@ describe("per-record staged sync outcome", () => {
         expect(legacy.error?.message).toMatch(/GOAL_PROJECT_LINK_MODE_REQUIRED/);
         expect((await owner.client.from("tasks").select("id")).data).toEqual([]);
     });
+
+    it("advances the account last-change marker once per call that accepted a change, never for a rejected-only call, and per owner", async () => {
+        const owner = track(await createLocalUser());
+        const other = track(await createLocalUser());
+        const data = remote(owner);
+        const accepted = { rejected_older: [], failed: [] };
+        const rpc = async (args: Record<string, unknown>) =>
+            (await owner.client.rpc("apply_staged_sync", { ...nullArgs(), ...args }).throwOnError()).data;
+        const marker = async () => data.fetchAccountLastChangedAt(owner.userId);
+        const expectAdvanced = async (before: string | null): Promise<string> => {
+            const after = await marker();
+            expect(after).not.toBeNull();
+            if (before !== null) expect(compareTimestamps(after!, before)).toBeGreaterThan(0);
+            return after!;
+        };
+        const taskId = uuid();
+
+        expect(await marker()).toBeNull();
+
+        // An accepted upsert.
+        expect(await rpc({ p_task_upserts: [{ ...task(taskId, "Accepted"), updated_at: LATER }] })).toEqual(accepted);
+        const afterUpsert = await expectAdvanced(null);
+
+        // A call whose rows are all rejected_older leaves the marker untouched.
+        expect(await rpc({
+            p_task_upserts: [{ ...task(taskId, "Older"), updated_at: T0 }],
+            p_task_tombstones: [{ id: taskId, deleted_at: T0 }],
+        })).toEqual({
+            rejected_older: [{ entity: "tasks", id: taskId }, { entity: "tasks", id: taskId }],
+            failed: [],
+        });
+        expect(compareTimestamps((await marker())!, afterUpsert)).toBe(0);
+
+        // An accepted tombstone.
+        expect(await rpc({ p_task_tombstones: [{ id: taskId, deleted_at: "2026-03-01T00:00:00.000Z" }] })).toEqual(accepted);
+        const afterTombstone = await expectAdvanced(afterUpsert);
+
+        // An accepted pm_meta write.
+        expect(await rpc({ p_pm_meta: { initializedAt: T0 }, p_pm_meta_updated_at: LATER })).toEqual(accepted);
+        const afterMeta = await expectAdvanced(afterTombstone);
+
+        // A full wipe.
+        const defaults = defaultAppState();
+        await data.push(owner.userId, {
+            ...emptyPlan(),
+            fullWipe: true,
+            settings: { value: { ...defaults.settings }, updatedAt: LATER },
+            timerState: { value: { active_task: null, current_cycle_pomodoros: 0, timer: null }, updatedAt: LATER, newGeneration: true },
+        });
+        const afterWipe = await expectAdvanced(afterMeta);
+
+        // Owners have separate rows; the marker is readable only by its owner
+        // and never writable by a client.
+        expect(await remote(other).fetchAccountLastChangedAt(other.userId)).toBeNull();
+        expect((await other.client.from("sync_account_state").select("owner_id").throwOnError()).data).toEqual([]);
+        await remote(other).push(other.userId, { ...emptyPlan(), taskUpserts: [{ value: task(uuid(), "Other owner"), updatedAt: LATER }] });
+        expect(await remote(other).fetchAccountLastChangedAt(other.userId)).not.toBeNull();
+        expect(compareTimestamps((await marker())!, afterWipe)).toBe(0);
+        const write = await owner.client.from("sync_account_state").update({ last_changed_at: T0 }).eq("owner_id", owner.userId).select();
+        expect(write.error?.code).toBe("42501");
+        expect(compareTimestamps((await marker())!, afterWipe)).toBe(0);
+    });
 });
 
 

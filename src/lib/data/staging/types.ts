@@ -159,8 +159,41 @@ export interface GoalCadenceEditMarker {
     editedAt: string;
 }
 
+/**
+ * One side of a superseded record: its live value, or its deletion. A deletion
+ * the account holds without a time (the row is simply gone) has `deletedAt: null`.
+ */
+export type SupersededSide =
+    | { kind: "value"; value: unknown }
+    | { kind: "deleted"; deletedAt: string | null };
+
+/**
+ * A **Staged change** that lost to a newer account value during a merge. One
+ * entry per record key (`"task:<id>"`, `"pm_task:<id>"`, `"settings"`, ...);
+ * the latest loss wins. Kept only on this **Surface**: never synced, never part
+ * of the push and never counted as a Pending item.
+ */
+export interface SupersededChange {
+    key: string;
+    entity: string;
+    /** The record id, or null for a singleton such as settings. */
+    id: string | null;
+    localValue: SupersededSide;
+    accountValue: SupersededSide;
+    supersededAt: string;
+}
+
 /** The per-owner localStorage record for the staging store. */
 export interface StagedOwnerRecord extends PMRecords {
+    /**
+     * When this **Surface** last finished a successful sync (after its push),
+     * or null before the first one. Compared with the account's last change to
+     * decide whether the Surface is **Behind**. Never synced and never a
+     * Staged change.
+     */
+    lastPulledAt: string | null;
+    /** Staged changes the account had already superseded, keyed by record key. */
+    supersededChanges: Record<string, SupersededChange>;
     /** Staged Cadence changes, keyed by tracker id. Missing means none. */
     goalCadenceEdits?: Record<string, GoalCadenceEditMarker>;
     /** Cadence changes Sync sent back for review, keyed by tracker id. Missing means none. */
@@ -255,7 +288,7 @@ export interface StagedOwnerRecord extends PMRecords {
     petNotableEventTombstones: Record<string, { id: string; deletedAt: string }>;
 }
 
-export const STAGING_SCHEMA_VERSION = 14 as const;
+export const STAGING_SCHEMA_VERSION = 15 as const;
 /** Maximum journal size before persistence fails closed instead of exhausting localStorage. */
 export const MAX_PENDING_COMPLETIONS = 1000;
 
@@ -658,6 +691,26 @@ function isEnergyEntry(value: unknown): value is EnergyEntry {
         typeof value.created_at === "string" && typeof value.updated_at === "string";
 }
 
+function isSupersededSide(value: unknown): value is SupersededSide {
+    if (!isObject(value)) return false;
+    if (value.kind === "value") return "value" in value;
+    return value.kind === "deleted" && (value.deletedAt === null || typeof value.deletedAt === "string");
+}
+
+function isSupersededChange(value: unknown): value is SupersededChange {
+    return isObject(value) && typeof value.key === "string" && typeof value.entity === "string" &&
+        (value.id === null || typeof value.id === "string") && typeof value.supersededAt === "string" &&
+        isSupersededSide(value.localValue) && isSupersededSide(value.accountValue);
+}
+
+/** The journal is row tolerant: a malformed entry is dropped, never the record. */
+function normalizeSupersededChanges(rows: unknown): Record<string, SupersededChange> {
+    if (!isObject(rows)) return {};
+    return Object.fromEntries(Object.entries(rows).filter(
+        (entry): entry is [string, SupersededChange] => isSupersededChange(entry[1]) && entry[1].key === entry[0],
+    ));
+}
+
 function isGoalCadenceEditMarker(value: unknown): value is GoalCadenceEditMarker {
     return isObject(value) && typeof value.trackerId === "string" && value.trackerId.length > 0 && typeof value.editedAt === "string";
 }
@@ -1045,7 +1098,7 @@ function upgradePM(source: Record<string, unknown>, baseline?: PMRecords): PMRec
 
 /**
  * Validate and parse a stored record. Only numeric literal schema versions `1`
- * through `14` are accepted; records at the unchanged v1 key migrate in memory
+ * through `15` are accepted; records at the unchanged v1 key migrate in memory
  * by adding the five habit/completion fields and injecting empty snapshot maps
  * before any v2 validation runs. Unknown/newer `schemaVersion` values and
  * records whose embedded `ownerId` differs from the storage key are rejected so
@@ -1059,6 +1112,9 @@ function upgradePM(source: Record<string, unknown>, baseline?: PMRecords): PMRec
  * The v10 -> v11 migration updates project links in goal rows and their sync baseline.
  * The v12 -> v13 migration converts every stored timestamp to the canonical
  * UTC `Z` microsecond form (see `upgradeTimestamps`).
+ * The v14 -> v15 migration adds the Surface's last pull time (unknown, so the
+ * next sync initializes it rather than reporting Behind) and an empty
+ * superseded-changes journal.
  */
 export function parseStagedOwnerRecord(raw: string, ownerId: string): StagedOwnerRecord {
     let parsed: unknown;
@@ -1084,6 +1140,7 @@ export function parseStagedOwnerRecord(raw: string, ownerId: string): StagedOwne
         parsed.schemaVersion !== 11 &&
         parsed.schemaVersion !== 12 &&
         parsed.schemaVersion !== 13 &&
+        parsed.schemaVersion !== 14 &&
         parsed.schemaVersion !== STAGING_SCHEMA_VERSION
     ) {
         throw new StagingStorageError(
@@ -1286,6 +1343,12 @@ export function parseStagedOwnerRecord(raw: string, ownerId: string): StagedOwne
         delete record.pmUpdatedAt;
         record.schemaVersion = 14;
     }
+    if (record.schemaVersion === 14) {
+        record = { ...record, schemaVersion: 15, lastPulledAt: null, supersededChanges: {} };
+    }
+    // The journal is Surface-local bookkeeping and row tolerant.
+    record.supersededChanges = normalizeSupersededChanges(record.supersededChanges);
+    if (record.lastPulledAt !== null && typeof record.lastPulledAt !== "string") record.lastPulledAt = null;
     // Cadence edit markers and reviews are additive and row tolerant.
     record.goalCadenceEdits = normalizeKeyedRows(record.goalCadenceEdits, isGoalCadenceEditMarker);
     record.goalCadenceReviews = normalizeKeyedRows(record.goalCadenceReviews, isGoalCadenceReview);

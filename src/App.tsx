@@ -1,7 +1,7 @@
 import { EnergyProvider } from "./state/EnergyContext";
 import { TaskCompletionProvider } from "./state/TaskCompletionContext";
 import { SWITCH_SHEET_FOCUS_FALLBACK_ID } from "./components/SwitchSheet";
-import React, { lazy, Suspense, useEffect, useMemo, useState } from "react";
+import React, { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
 import "./App.css";
 import { Link, Navigate, Outlet, Route, Routes, useLocation } from "react-router-dom";
 import { BrowserRouter } from "react-router-dom";
@@ -16,7 +16,7 @@ import { HabitProvider } from "./state/HabitContext";
 import { GoalProvider } from "./state/GoalContext";
 import { AppStateProvider } from "./state/AppStateContext";
 import StateSyncBridge from "./state/StateSyncBridge";
-import { SyncProvider } from "./state/SyncContext";
+import { SyncProvider, useSync } from "./state/SyncContext";
 import { SyncControls, UnsyncedBanner } from "./components/SyncControls";
 import ErrorBoundary from "./components/ErrorBoundary";
 import { DataProvider } from "./state/DataContext";
@@ -190,7 +190,7 @@ const AuthenticatedShell: React.FC = () => {
                                                 <div className="flex flex-col h-screen overflow-hidden bg-neutral-950 text-neutral-200 text-xs">
                                                     <TopNav />
                                                     <UnsyncedBanner />
-                                                    <div id={SWITCH_SHEET_FOCUS_FALLBACK_ID} tabIndex={-1} className="flex-1 min-h-0 outline-none"><Outlet /></div>
+                                                    <SyncLockedContent><Outlet /></SyncLockedContent>
                                                 </div>
                                                 </TaskCompletionProvider>
                                                 </ResumeMemoProvider>
@@ -208,6 +208,77 @@ const AuthenticatedShell: React.FC = () => {
                 </AppStateProvider>
             </SyncProvider>
         </DataProvider>
+    );
+};
+
+/**
+ * Marks a Surface-local control inside the authenticated content (appearance,
+ * sound, panel visibility, resume note) that stays operable while synced-data
+ * editing is locked. Such controls never touch synced data.
+ */
+const SURFACE_LOCAL_ATTRIBUTE = "data-surface-local";
+
+/** Input a lock must stop before it reaches a synced-data control. */
+const LOCKED_INPUT_EVENTS = [
+    "keydown", "keypress", "keyup", "beforeinput", "input", "change", "submit", "paste", "cut", "drop", "dragstart",
+    "pointerdown", "pointerup", "mousedown", "mouseup", "click", "dblclick", "auxclick", "contextmenu",
+    "touchstart", "touchend",
+] as const;
+
+function isSurfaceLocal(target: EventTarget | null): boolean {
+    return target instanceof Element && target.closest(`[${SURFACE_LOCAL_ATTRIBUTE}]`) !== null;
+}
+
+/**
+ * The authenticated page content. While a Behind Surface pulls (`lockActive`)
+ * it is unavailable for synced-data editing: marked disabled and busy, pointer
+ * input blocked by `pointer-events: none`, and keyboard and focus input
+ * stopped by capture-phase handlers. `inert` is not used because a child could
+ * not opt out of it; Surface-local controls opt out with
+ * `SURFACE_LOCAL_ATTRIBUTE` and their own `pointer-events-auto`. The top bar
+ * and the sync bar sit outside this container and stay usable.
+ */
+const SyncLockedContent: React.FC<{ children: React.ReactNode }> = ({ children }) => {
+    const { lockActive } = useSync();
+    const ref = useRef<HTMLDivElement | null>(null);
+    useEffect(() => {
+        const container = ref.current;
+        if (!lockActive || !container) return;
+        const block = (event: Event) => {
+            if (isSurfaceLocal(event.target)) return;
+            // Tab still moves focus; the focus guard below keeps it out of the content.
+            if (event instanceof KeyboardEvent && event.key === "Tab") return;
+            event.preventDefault();
+            event.stopPropagation();
+        };
+        const guardFocus = (event: FocusEvent) => {
+            const target = event.target;
+            if (target === container || isSurfaceLocal(target)) return;
+            if (target instanceof HTMLElement) target.blur();
+        };
+        const active = document.activeElement;
+        if (active instanceof HTMLElement && active !== container && container.contains(active) && !isSurfaceLocal(active)) {
+            active.blur();
+        }
+        for (const type of LOCKED_INPUT_EVENTS) container.addEventListener(type, block, true);
+        container.addEventListener("focusin", guardFocus, true);
+        return () => {
+            for (const type of LOCKED_INPUT_EVENTS) container.removeEventListener(type, block, true);
+            container.removeEventListener("focusin", guardFocus, true);
+        };
+    }, [lockActive]);
+    return (
+        <div
+            ref={ref}
+            id={SWITCH_SHEET_FOCUS_FALLBACK_ID}
+            tabIndex={-1}
+            data-testid="synced-content"
+            aria-disabled={lockActive ? true : undefined}
+            aria-busy={lockActive ? true : undefined}
+            className={`flex-1 min-h-0 outline-none${lockActive ? " pointer-events-none select-none" : ""}`}
+        >
+            {children}
+        </div>
     );
 };
 
@@ -272,12 +343,14 @@ const MainLayout: React.FC = () => {
     return (
         <div className="flex h-full flex-col">
             <div className="flex items-center gap-2 border-b border-neutral-800 px-3 py-2">
+                {/* The drawer is Surface-local panel state: it opens while synced-data editing is locked. */}
                 <button
                     type="button"
                     onClick={() => setPanelOpen(true)}
                     aria-expanded={panelOpen}
                     aria-controls="timer-side-panel-drawer"
-                    className="rounded bg-neutral-800 px-3 py-2 text-[11px] font-medium text-neutral-200 hover:bg-neutral-700"
+                    data-surface-local
+                    className="pointer-events-auto rounded bg-neutral-800 px-3 py-2 text-[11px] font-medium text-neutral-200 hover:bg-neutral-700"
                 >
                     Tasks & Settings
                 </button>
@@ -292,7 +365,8 @@ const MainLayout: React.FC = () => {
                             <button
                                 type="button"
                                 onClick={() => setPanelOpen(false)}
-                                className="rounded bg-neutral-800 px-3 py-2 text-[11px] text-neutral-200 hover:bg-neutral-700"
+                                data-surface-local
+                                className="pointer-events-auto rounded bg-neutral-800 px-3 py-2 text-[11px] text-neutral-200 hover:bg-neutral-700"
                             >
                                 Close
                             </button>

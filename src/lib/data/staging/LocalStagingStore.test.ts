@@ -161,7 +161,7 @@ describe("LocalStagingStore", () => {
         }));
 
         const migrated = store.read(OWNER_A);
-        expect(migrated.schemaVersion).toBe(14);
+        expect(migrated.schemaVersion).toBe(15);
         expect(migrated.goalTrackers).toEqual({ [tracker.id]: tracker });
         expect(migrated.goals).toEqual({ linked, unlinked });
         expect(migrated.goalCheckIns).toEqual({ [checkIn.id]: checkIn });
@@ -226,7 +226,7 @@ describe("LocalStagingStore", () => {
             pmUpdatedAt: "2026-03-01T00:00:00Z", lastSynced: { ...makeBaseline(), pmState: { value: board, updatedAt: time } } };
         window.localStorage.setItem(stagingKey(OWNER_A), JSON.stringify(raw));
         const record = store.read(OWNER_A);
-        expect(record.schemaVersion).toBe(14);
+        expect(record.schemaVersion).toBe(15);
         // The edited Task kept its old item time; its Edit time must still
         // follow the Last-synced one, so the document time is used.
         expect(record.pmTaskUpdatedAt.t).toBe("2026-03-01T00:00:00.000000Z");
@@ -337,6 +337,95 @@ describe("LocalStagingStore", () => {
         expect(store.pendingCount(OWNER_A)).toBe(0);
     });
 
+    describe("last pull time and superseded changes (schema 15)", () => {
+        const LOST = {
+            key: "task:t1", entity: "task", id: "t1",
+            localValue: { kind: "value" as const, value: { ...BASE_TASK, name: "Local" } },
+            accountValue: { kind: "value" as const, value: { ...BASE_TASK, name: "Account" } },
+            supersededAt: "2026-01-03T00:00:00.000000Z",
+        };
+        const SETTINGS_LOST = { ...LOST, key: "settings", entity: "settings", id: null };
+
+        it("upgrades a v14 record with no last pull time and an empty journal", async () => {
+            const storage = corruptStorage({});
+            const store = new LocalStagingStore(storage);
+            await seedInitialized(store, OWNER_A, makeBaseline());
+            const { lastPulledAt: _pulled, supersededChanges: _journal, ...v14 } = store.read(OWNER_A);
+            storage.setItem(stagingKey(OWNER_A), JSON.stringify({ ...v14, schemaVersion: 14 }));
+
+            const migrated = store.read(OWNER_A);
+            expect(migrated.schemaVersion).toBe(15);
+            expect(migrated.lastPulledAt).toBeNull();
+            expect(migrated.supersededChanges).toEqual({});
+            expect(store.pendingCount(OWNER_A)).toBe(0);
+        });
+
+        it("drops malformed journal entries without rejecting the record", async () => {
+            const storage = corruptStorage({});
+            const store = new LocalStagingStore(storage);
+            await seedInitialized(store, OWNER_A, makeBaseline());
+            storage.setItem(stagingKey(OWNER_A), JSON.stringify({
+                ...store.read(OWNER_A),
+                lastPulledAt: 42,
+                supersededChanges: { "task:t1": LOST, "task:bad": { key: "task:bad" }, mismatched: LOST },
+            }));
+            const loaded = store.read(OWNER_A);
+            expect(loaded.supersededChanges).toEqual({ "task:t1": LOST });
+            expect(loaded.lastPulledAt).toBeNull();
+        });
+
+        it("never counts the last pull time or the journal as Pending items", async () => {
+            const store = new LocalStagingStore(window.localStorage);
+            await seedInitialized(store, OWNER_A, makeBaseline());
+            await store.update(OWNER_A, (record) => ({
+                ...record,
+                lastPulledAt: "2026-01-05T00:00:00.000000Z",
+                supersededChanges: { "task:t1": LOST },
+            }), { origin: "sync" });
+            expect(store.pendingCount(OWNER_A)).toBe(0);
+            expect(store.hasUnsyncedWork(OWNER_A)).toBe(false);
+        });
+
+        it("clears an entry when its record is edited again, keeping the rest", async () => {
+            const store = new LocalStagingStore(window.localStorage);
+            await seedInitialized(store, OWNER_A, makeBaseline());
+            await store.update(OWNER_A, (record) => ({
+                ...record,
+                supersededChanges: { "task:t1": LOST, settings: SETTINGS_LOST },
+            }), { origin: "sync" });
+
+            // A write that leaves both records alone keeps both entries.
+            await store.update(OWNER_A, (record) => ({ ...record, petReminderMarks: {} }));
+            expect(Object.keys(store.read(OWNER_A).supersededChanges)).toEqual(["task:t1", "settings"]);
+
+            await store.update(OWNER_A, (record) => ({
+                ...record,
+                state: { ...record.state, tasks: { t1: { ...BASE_TASK, name: "Edited again" } } },
+            }));
+            expect(store.read(OWNER_A).supersededChanges).toEqual({ settings: SETTINGS_LOST });
+
+            // Sync bookkeeping that changes the record never clears an entry.
+            await store.update(OWNER_A, (record) => ({
+                ...record,
+                state: { ...record.state, settings: { ...record.state.settings, work_minutes: 50 } },
+            }), { origin: "sync" });
+            expect(store.read(OWNER_A).supersededChanges).toEqual({ settings: SETTINGS_LOST });
+        });
+
+        it("clears the journal on discard and keeps the last pull time", async () => {
+            const store = new LocalStagingStore(window.localStorage);
+            await seedInitialized(store, OWNER_A, makeBaseline());
+            await store.update(OWNER_A, (record) => ({
+                ...record,
+                lastPulledAt: "2026-01-05T00:00:00.000000Z",
+                supersededChanges: { "task:t1": LOST },
+            }), { origin: "sync" });
+            const restored = await store.discardPendingChanges(OWNER_A);
+            expect(restored.supersededChanges).toEqual({});
+            expect(restored.lastPulledAt).toBe("2026-01-05T00:00:00.000000Z");
+        });
+    });
+
     it("returns pre-bootstrap edits to a fresh uninitialized record", async () => {
         const store = new LocalStagingStore(window.localStorage);
         await store.update(OWNER_A, (record) => ({
@@ -408,7 +497,7 @@ describe("LocalStagingStore", () => {
         window.localStorage.setItem(key, JSON.stringify(legacy));
 
         const migrated = store.read(OWNER_A);
-        expect(migrated.schemaVersion).toBe(14);
+        expect(migrated.schemaVersion).toBe(15);
         expect(migrated.petActivityRecords).toEqual({});
         expect(migrated.petActivityUpdatedAt).toEqual({});
         expect(migrated.petActivityTombstones).toEqual({});
@@ -450,7 +539,7 @@ describe("LocalStagingStore", () => {
         window.localStorage.setItem(key, JSON.stringify(legacy));
 
         const migrated = store.read(OWNER_A);
-        expect(migrated.schemaVersion).toBe(14);
+        expect(migrated.schemaVersion).toBe(15);
         expect(migrated.petProfile).toBeNull();
         expect(migrated.petProfileUpdatedAt).toBeNull();
         expect(migrated.petProfileTombstone).toBeNull();
@@ -518,7 +607,7 @@ describe("LocalStagingStore", () => {
         window.localStorage.setItem(key, JSON.stringify(legacy));
 
         const migrated = store.read(OWNER_A);
-        expect(migrated.schemaVersion).toBe(14);
+        expect(migrated.schemaVersion).toBe(15);
         expect(migrated.petProfile).toBeNull();
         expect(migrated.petProfileUpdatedAt).toBeNull();
         expect(migrated.petScheduleItems).toEqual({});
@@ -618,7 +707,7 @@ describe("LocalStagingStore", () => {
         window.localStorage.setItem(key, JSON.stringify(legacy));
 
         const migrated = store.read(OWNER_A);
-        expect(migrated.schemaVersion).toBe(14);
+        expect(migrated.schemaVersion).toBe(15);
         expect(migrated.petTrainingSkills).toEqual({});
         expect(migrated.petFixations).toEqual({});
 
@@ -674,7 +763,7 @@ describe("LocalStagingStore", () => {
         window.localStorage.setItem(key, JSON.stringify(legacy));
 
         const migrated = store.read(OWNER_A);
-        expect(migrated.schemaVersion).toBe(14);
+        expect(migrated.schemaVersion).toBe(15);
         expect(migrated.petNotableEvents).toEqual({});
         expect(migrated.petNotableEventUpdatedAt).toEqual({});
         expect(migrated.petNotableEventTombstones).toEqual({});
@@ -900,8 +989,8 @@ describe("LocalStagingStore", () => {
         window.localStorage.setItem(key, "{not json");
         expect(() => store.read(OWNER_A)).toThrow(/not valid JSON/);
 
-        // Only numeric literal versions 1 through 14 are accepted.
-        for (const version of [0, 15, 999]) {
+        // Only numeric literal versions 1 through 15 are accepted.
+        for (const version of [0, 16, 999]) {
             window.localStorage.setItem(key, JSON.stringify({ schemaVersion: version, ownerId: OWNER_A }));
             expect(() => store.read(OWNER_A)).toThrow(/Unsupported staging schema version/);
         }
@@ -1181,7 +1270,7 @@ describe("LocalStagingStore", () => {
         }));
 
         const record = store.read(OWNER_A);
-        expect(record.schemaVersion).toBe(14);
+        expect(record.schemaVersion).toBe(15);
         expect(record.habits.h1.name).toBe("Saved");
         expect(record.habitUpdatedAt.h1).toBe("2026-01-02T00:00:00.000000Z");
         expect(record.habitCompletions.c1.bucket).toBe("2026-01-02");
@@ -1237,7 +1326,7 @@ describe("LocalStagingStore", () => {
         window.localStorage.setItem(key, JSON.stringify(legacy));
 
         const migrated = store.read(OWNER_A);
-        expect(migrated.schemaVersion).toBe(14);
+        expect(migrated.schemaVersion).toBe(15);
         expect(migrated.state.tasks.t1).toEqual(BASE_TASK);
         expect(stagingKey(OWNER_A)).toBe(key);
     });
@@ -1257,7 +1346,7 @@ describe("LocalStagingStore", () => {
         const migrated = parseStagedOwnerRecord(JSON.stringify(legacy), OWNER_A);
         const expected = { ...legacy };
         delete (expected as Record<string, unknown>)["inProgress" + "Pomodoros"];
-        expect(migrated).toEqual({ ...expected, schemaVersion: 14, state: { ...legacy.state,
+        expect(migrated).toEqual({ ...expected, schemaVersion: 15, lastPulledAt: null, supersededChanges: {}, state: { ...legacy.state,
             timer: kind === "Work" ? { ...oldTimer, window_started_at: "2026-01-01T00:00:00.000Z" } : oldTimer } });
         expect(migrated.pendingCompletions).toEqual(legacy.pendingCompletions);
         expect(migrated.lastSynced).toEqual(legacy.lastSynced);
@@ -1343,7 +1432,7 @@ describe("LocalStagingStore", () => {
 
         expect(before).toBe(3);
         expect(after).toBe(before);
-        expect(migrated.schemaVersion).toBe(14);
+        expect(migrated.schemaVersion).toBe(15);
 
         // Stamp maps, tombstones, the journal and the sync baseline are canonical.
         expect(migrated.habitUpdatedAt.h1).toBe("2026-01-02T03:04:05.120000Z");
@@ -1388,7 +1477,7 @@ describe("LocalStagingStore", () => {
 
         const migrated = store.read(OWNER_A);
 
-        expect(migrated.schemaVersion).toBe(14);
+        expect(migrated.schemaVersion).toBe(15);
         // JSONB contents are not timestamp fields; the upgrade leaves them byte-identical.
         expect(migrated.pmMeta).toEqual({ initializedAt: pmInitializedAt });
         expect(migrated.state.timer?.ends_at).toBe(timerEndsAt);
@@ -1405,7 +1494,7 @@ describe("LocalStagingStore", () => {
         window.localStorage.setItem(key, JSON.stringify(legacy));
 
         const migrated = store.read(OWNER_A);
-        expect(migrated.schemaVersion).toBe(14);
+        expect(migrated.schemaVersion).toBe(15);
         expect(migrated.state.settings.end_of_day).toBe("22:00");
         expect(migrated.lastSynced?.settings.value?.end_of_day).toBe("22:00");
         expect(store.pendingCount(OWNER_A)).toBe(0);
@@ -1422,7 +1511,7 @@ describe("LocalStagingStore", () => {
         window.localStorage.setItem(key, JSON.stringify(legacy));
 
         const migrated = store.read(OWNER_A);
-        expect(migrated.schemaVersion).toBe(14);
+        expect(migrated.schemaVersion).toBe(15);
         expect(migrated.state.settings.start_of_day).toBe("00:00");
         expect(migrated.lastSynced?.settings.value?.start_of_day).toBe("00:00");
         expect(store.pendingCount(OWNER_A)).toBe(0);
@@ -1447,7 +1536,7 @@ describe("LocalStagingStore", () => {
         window.localStorage.setItem(key, JSON.stringify(v2));
 
         const migrated = store.read(OWNER_A);
-        expect(migrated.schemaVersion).toBe(14);
+        expect(migrated.schemaVersion).toBe(15);
         expect(migrated.todos).toEqual({});
         expect(migrated.todoUpdatedAt).toEqual({});
         expect(migrated.todoTombstones).toEqual({});
@@ -1495,7 +1584,7 @@ describe("LocalStagingStore", () => {
         window.localStorage.setItem(key, JSON.stringify(degraded));
 
         const migrated = store.read(OWNER_A);
-        expect(migrated.schemaVersion).toBe(14);
+        expect(migrated.schemaVersion).toBe(15);
         // Every legacy value survives the in-memory migration.
         expect(migrated.state.tasks.t1.name).toBe("Legacy task");
         expect(migrated.state.logs).toEqual([{ ...BASE_LOG }]);
@@ -1522,7 +1611,7 @@ describe("LocalStagingStore", () => {
         // One safe staged update stays on schema 8 at the same v1-prefixed key and
         // never creates a worktime:staging:v2:* key.
         await store.update(OWNER_A, (r) => ({ ...r, state: { ...r.state, active_task: "t1" } }));
-        expect(store.read(OWNER_A).schemaVersion).toBe(14);
+        expect(store.read(OWNER_A).schemaVersion).toBe(15);
         const keys: string[] = [];
         for (let i = 0; i < window.localStorage.length; i += 1) keys.push(window.localStorage.key(i) as string);
         expect(keys.filter((candidate) => candidate.startsWith("worktime:staging:"))).toEqual([key]);
@@ -1637,7 +1726,7 @@ describe("log work-window staging compatibility", () => {
             lastSynced: makeBaseline({ logs: Object.fromEntries(logs.map((log) => [log.id, log])) }),
         }));
         const loaded = new LocalStagingStore(storage).read(OWNER_A);
-        expect(loaded.schemaVersion).toBe(14);
+        expect(loaded.schemaVersion).toBe(15);
         expect(loaded.state.logs).toEqual(logs);
         expect(loaded.lastSynced?.logs).toEqual(Object.fromEntries(logs.map((log) => [log.id, log])));
         expect(loaded.state.logs[2]).not.toHaveProperty("work_window_id");
@@ -1675,18 +1764,18 @@ describe("energy staging format", () => {
         expect(loaded.energyEntries).toEqual({ window: good });
         expect(loaded.lastSynced?.energyEntries).toEqual({ window: { value: good, updatedAt: "now" } });
     });
-    it("migrates v11 and v1 through v14 and rejects v15/unknown", () => {
+    it("migrates v11 and v1 through v15 and rejects v16/unknown", () => {
         for (const version of [11, 1]) {
             const legacy = { ...fresh(), schemaVersion: version, lastSynced: makeBaseline() } as Record<string, unknown>;
             delete legacy.energyEntries; delete legacy.energyUpdatedAt;
             delete (legacy.lastSynced as Record<string, unknown>).energyEntries;
             const loaded = parseStagedOwnerRecord(JSON.stringify(legacy), owner);
-            expect(loaded.schemaVersion).toBe(14);
+            expect(loaded.schemaVersion).toBe(15);
             expect(loaded.energyEntries).toEqual({});
             expect(loaded.energyUpdatedAt).toEqual({});
             expect(loaded.lastSynced?.energyEntries).toEqual({});
         }
-        for (const version of [15, "unknown"]) expect(() =>
+        for (const version of [16, "unknown"]) expect(() =>
             parseStagedOwnerRecord(JSON.stringify({ ...fresh(), schemaVersion: version }), owner)).toThrow(StagingStorageError);
     });
     it("rejects a non-current update and counts an energy row as pending", async () => {

@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import { SyncControls, UnsyncedBanner, UNSYNCED_DETAILS_ID } from "./SyncControls";
-import { SyncProvider, OFFLINE_STATUS_TEXT } from "../state/SyncContext";
+import { behindText, supersededNoticeText, SyncControls, UnsyncedBanner, UNSYNCED_DETAILS_ID } from "./SyncControls";
+import { SyncProvider, MAY_BE_BEHIND_TEXT, OFFLINE_STATUS_TEXT, UPDATING_TO_ACCOUNT_TEXT } from "../state/SyncContext";
 import { DataProvider } from "../state/DataContext";
 import { TauriCloseProvider } from "../state/TauriCloseContext";
 import { InMemoryDataAccess } from "../lib/data/InMemoryDataAccess";
@@ -587,5 +587,89 @@ describe("UnsyncedBanner", () => {
         expect(data.syncCalls.some((c) => c.reason === "manual")).toBe(true);
         act(() => screen.getByText("Dismiss").click());
         expect(screen.queryByTestId("unsynced-banner")).not.toBeInTheDocument();
+    });
+});
+
+describe("SyncControls Behind line, lock spinner and superseded notice (#296)", () => {
+    const DAY = 24 * 60 * 60 * 1000;
+    const SUPERSEDED = {
+        key: "task:t1", entity: "task", id: "t1",
+        localValue: { kind: "value" as const, value: { name: "Write report" } },
+        accountValue: { kind: "value" as const, value: { name: "Write the report" } },
+        supersededAt: "2026-01-08T00:00:01.000000Z",
+    };
+    const FORBIDDEN = /stale|out of date|conflict/i;
+
+    it("formats the Behind line as relative time", () => {
+        const now = new Date("2026-01-10T12:00:00.000Z");
+        expect(behindText(new Date(now.getTime() - 3 * DAY).toISOString(), now)).toBe("This Surface is 3 days behind");
+        expect(behindText(new Date(now.getTime() - DAY).toISOString(), now)).toBe("This Surface is 1 day behind");
+        expect(behindText(new Date(now.getTime() - 5 * 60 * 60 * 1000).toISOString(), now)).toBe("This Surface is 5 hours behind");
+        expect(behindText(new Date(now.getTime() - 10_000).toISOString(), now)).toBe("This Surface is 1 minute behind");
+    });
+
+    it("replaces Sync data with the spinner and shows the Behind line while the lock is on", async () => {
+        const gate = deferred();
+        const data = new InMemoryDataAccess(makeAppState(), { onSync: () => gate.promise });
+        const lastPulledAt = new Date(Date.now() - 4 * DAY).toISOString();
+        data.setAccountSyncState({ lastPulledAt, accountLastChangedAt: new Date().toISOString() });
+        render(wrap(data, <SyncControls />));
+
+        const spinner = await screen.findByTestId("sync-lock-spinner");
+        expect(spinner).toHaveTextContent(UPDATING_TO_ACCOUNT_TEXT);
+        expect(screen.queryByRole("button", { name: /sync data/i })).toBeNull();
+        expect(screen.getByTestId("sync-behind")).toHaveTextContent("This Surface is 4 days behind");
+
+        await act(async () => gate.resolve());
+        await waitFor(() => expect(screen.queryByTestId("sync-lock-spinner")).toBeNull());
+        expect(screen.getByRole("button", { name: /sync data/i })).toBeInTheDocument();
+        expect(screen.queryByTestId("sync-behind")).toBeNull();
+        // Delete Changes stays until #297 removes it.
+        expect(screen.getByRole("button", { name: "Delete Changes" })).toBeInTheDocument();
+    });
+
+    it("says the Surface may be behind after a failed Behind pull, separately from Sync failed", async () => {
+        const data = new InMemoryDataAccess(makeAppState(), { onSync: async () => { throw new Error("refused"); } });
+        data.setAccountSyncState({ lastPulledAt: "2026-01-01T00:00:00.000Z", accountLastChangedAt: "2026-01-05T00:00:00.000Z" });
+        render(wrap(data, <SyncControls />));
+
+        await waitFor(() => expect(screen.getByTestId("sync-behind")).toHaveTextContent(MAY_BE_BEHIND_TEXT));
+        expect(screen.getByTestId("sync-status")).toHaveTextContent("Sync failed");
+        expect(screen.getByTestId("sync-status")).not.toHaveTextContent(MAY_BE_BEHIND_TEXT);
+        expect(screen.queryByTestId("sync-lock-spinner")).toBeNull();
+    });
+
+    it("shows the amber notice with its count and actions only for a non-empty journal; Dismiss discards nothing", async () => {
+        const data = new InMemoryDataAccess(makeAppState());
+        await data.createTask("Pending", 1);
+        render(wrap(data, <SyncControls />));
+        await waitFor(() => expect(screen.getByTestId("sync-status")).toHaveTextContent("Synced"));
+        expect(screen.queryByTestId("superseded-notice")).toBeNull();
+
+        act(() => data.setAccountSyncState({
+            supersededChanges: [SUPERSEDED, { ...SUPERSEDED, key: "settings", entity: "settings", id: null, localValue: { kind: "value", value: { work_minutes: 50 } } }],
+        }));
+        const notice = await screen.findByTestId("superseded-notice");
+        expect(within(notice).getByTestId("superseded-notice-text")).toHaveTextContent(
+            "2 of your changes were replaced by newer account changes",
+        );
+        // Primary action placeholder until #297 provides it.
+        expect(within(notice).getByRole("button", { name: "Take the account source of truth" })).toBeDisabled();
+        fireEvent.click(within(notice).getByRole("button", { name: "Review" }));
+        expect(within(notice).getAllByTestId("superseded-review-item").map((item) => item.textContent))
+            .toEqual(["Task 'Write report'", "Settings"]);
+        expect(notice.textContent).not.toMatch(FORBIDDEN);
+
+        const before = data.store.state;
+        fireEvent.click(within(notice).getByRole("button", { name: "Dismiss" }));
+        expect(screen.queryByTestId("superseded-notice")).toBeNull();
+        expect(data.supersededChanges()).toHaveLength(2);
+        expect(data.store.state).toEqual(before);
+    });
+
+    it("uses no forbidden words in any Behind copy", () => {
+        for (const text of [UPDATING_TO_ACCOUNT_TEXT, MAY_BE_BEHIND_TEXT, supersededNoticeText(3), behindText("2026-01-01T00:00:00.000Z", new Date())]) {
+            expect(text).not.toMatch(FORBIDDEN);
+        }
     });
 });

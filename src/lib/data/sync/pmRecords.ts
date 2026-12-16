@@ -1,5 +1,5 @@
 import type { SyncedPMState } from "../DataAccess";
-import { emptyPMRecords, type PMRecords, type StagedOwnerRecord } from "../staging/types";
+import { emptyPMRecords, type PMRecords, type StagedOwnerRecord, type SupersededSide } from "../staging/types";
 import { deepValuesEqual } from "../staging/serialization";
 import { canonicalTimestamp, compareTimestamps, nowTimestamp, sameTimestamp, strictlyAfter } from "./timestamps";
 import type { AcknowledgedChanges } from "./types";
@@ -17,6 +17,18 @@ export function projects(pm: PMRecords) {
 
 export function tasks(pm: PMRecords) {
     return { values: pm.pmTasks, stamps: pm.pmTaskUpdatedAt, tombstones: pm.pmTaskTombstones };
+}
+
+/**
+ * A Project or Task as `pm` holds it, for the superseded-changes journal: its
+ * value, its stored deletion, or `null` when `pm` has never held it. Stored
+ * deletions are what lets the merge tell a lost local deletion from a lost edit.
+ */
+export function pmItemSide(pm: PMRecords, entity: "pm_project" | "pm_task", id: string): SupersededSide | null {
+    const collection = entity === "pm_project" ? projects(pm) : tasks(pm);
+    if (collection.values[id] !== undefined) return { kind: "value", value: collection.values[id] };
+    const tombstone = collection.tombstones[id];
+    return tombstone ? { kind: "deleted", deletedAt: tombstone.deletedAt } : null;
 }
 
 export function pmDocument(pm: PMRecords): SyncedPMState | null {
