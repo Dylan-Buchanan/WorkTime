@@ -16,6 +16,7 @@ import { TauriCloseProvider } from "./TauriCloseContext";
 import { TodoProvider, useTodos } from "./TodoContext";
 import { AppStateProvider, useAppState } from "./AppStateContext";
 import { seedCollections } from "../test/seedCollections";
+import type { AppStateData } from "./types";
 
 const OWNER = "owner-1";
 function todo(id: string, title = id, overrides: Partial<Todo> = {}): Todo {
@@ -558,6 +559,85 @@ describe("TodoContext staged batches", () => {
         expect(later.todos?.patch?.[0]?.fields).not.toHaveProperty("title");
         expect(data.store.todos.find((row) => row.id === "td1")?.title).toBe("Original");
         warn.mockRestore();
+    });
+});
+
+describe("TodoContext start link resolution", () => {
+    function backendTask(id: string, name: string, overrides: Partial<AppStateData["tasks"][string]> = {}) {
+        return {
+            id, name, target_pomodoros: 2, completed_pomodoros: 0,
+            created_at: "2026-08-12T01:00:00.000Z", completed_at: null, break_skips: 0, archived: false,
+            ...overrides,
+        };
+    }
+
+    it("resolves a stale currentTaskId to an existing matching timer Task", async () => {
+        vi.useFakeTimers({ toFake: ["Date"] });
+        vi.setSystemTime(new Date("2026-08-12T09:00:00.000Z"));
+        try {
+            const data = new InMemoryDataAccess(makeAppState({
+                tasks: { existing: backendTask("existing", "  Call   bank ") },
+            }));
+            await seedCollections(data, { todos: [{ ...todo("td1", "Call bank"), currentTaskId: "stale" }] });
+            const context = await agendaContext(data);
+            const create = vi.spyOn(data, "createTask");
+            await act(async () => { await context.todos().startPomodoro("td1"); });
+            expect(create).not.toHaveBeenCalled();
+            expect((await data.loadTodos()).todos[0].currentTaskId).toBe("existing");
+            expect(data.store.state.timer?.task_id).toBe("existing");
+            expect(Object.keys(data.store.state.tasks)).toEqual(["existing"]);
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
+    it("clears an unresolvable stale pointer and creates at most one timer Task across starts", async () => {
+        vi.useFakeTimers({ toFake: ["Date"] });
+        vi.setSystemTime(new Date("2026-08-12T09:00:00.000Z"));
+        try {
+            let next = 0;
+            const data = new InMemoryDataAccess(makeAppState(), { createTaskId: () => `created-${++next}` });
+            await seedCollections(data, { todos: [{ ...todo("td1", "Fresh job"), currentTaskId: "stale" }] });
+            const context = await agendaContext(data);
+            const create = vi.spyOn(data, "createTask");
+            await act(async () => { await context.todos().startPomodoro("td1"); });
+            expect(create).toHaveBeenCalledOnce();
+            const createdId = (await data.loadTodos()).todos[0].currentTaskId;
+            expect(createdId).toBe("created-1");
+            await act(async () => { await context.todos().startPomodoro("td1"); });
+            expect(create).toHaveBeenCalledOnce();
+            expect((await data.loadTodos()).todos[0].currentTaskId).toBe("created-1");
+            expect(Object.keys(data.store.state.tasks)).toEqual(["created-1"]);
+            expect(data.store.state.timer?.task_id).toBe("created-1");
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
+    it("creates exactly one new timer Task when several timer Tasks match the To-do", async () => {
+        vi.useFakeTimers({ toFake: ["Date"] });
+        vi.setSystemTime(new Date("2026-08-12T09:00:00.000Z"));
+        try {
+            let next = 0;
+            const data = new InMemoryDataAccess(makeAppState({
+                tasks: {
+                    t1: backendTask("t1", "Ambiguous"),
+                    t2: backendTask("t2", "Ambiguous"),
+                },
+            }), { createTaskId: () => `created-${++next}` });
+            await seedCollections(data, { todos: [{ ...todo("td1", "Ambiguous"), currentTaskId: "stale" }] });
+            const context = await agendaContext(data);
+            const create = vi.spyOn(data, "createTask");
+            await act(async () => { await context.todos().startPomodoro("td1"); });
+            await act(async () => { await context.todos().startPomodoro("td1"); });
+            expect(create).toHaveBeenCalledOnce();
+            const stored = (await data.loadTodos()).todos[0];
+            expect(stored.currentTaskId).toBe("created-1");
+            expect(["t1", "t2"]).not.toContain(stored.currentTaskId);
+            expect(Object.keys(data.store.state.tasks).sort()).toEqual(["created-1", "t1", "t2"]);
+        } finally {
+            vi.useRealTimers();
+        }
     });
 });
 

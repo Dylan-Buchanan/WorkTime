@@ -8,7 +8,8 @@ import { clearAgentProjectSnapshot, getAgentProjectSnapshot, planAgentSnapshotRe
 import type { AgentProjectSnapshot, AgentSnapshotConflict } from "../lib/agent/snapshotStore";
 import { normalizeProjectSchedule } from "../lib/projectSchedule";
 import { normalizeTaskDueDate } from "../lib/taskDueDate";
-import { applyWorkStart } from "../lib/pm/workStart";
+import { applyWorkStart, findPMTaskByAppTaskId } from "../lib/pm/workStart";
+import { resolveTaskLink, type TaskLinkTimerTask } from "../lib/pm/taskLink";
 import { normalizeWaiting, withWaitingInvariant } from "../lib/pm/waiting";
 import { withCompletionStamp } from "../lib/pm/completion";
 import { reorderChecklistItems, type ChecklistZone } from "../lib/pm/checklistOrder";
@@ -106,7 +107,7 @@ interface PMContextShape {
     archiveProject: (id: string, archive?: boolean) => void;
     deleteProject: (id: string) => void;
     createTask: (title: string, opts?: Partial<PMTask>) => Promise<PMTask>;
-    ensureMetadataForAppTask: (appTaskId: string, meta: { title: string; estimatePomos?: number }) => PMTask;
+    ensureMetadataForAppTask: (appTaskId: string, meta: { title: string; estimatePomos?: number; createdAt?: string }) => PMTask;
     updateTask: (id: string, patch: Partial<PMTask>) => void;
     reorderChecklist: (taskId: string, zone: ChecklistZone, activeId: string, overId: string) => void;
     recordWorkStart: (taskId: string, at?: string) => void;
@@ -723,27 +724,97 @@ export const ProjectManagerProvider: React.FC<{
             return next === task ? prev : { ...prev, tasks: { ...prev.tasks, [taskId]: next } };
         });
     }, [persist]);
-    const ensureMetadataForAppTask = (appTaskId: string, meta: { title: string; estimatePomos?: number }): PMTask => {
-        let existing = Object.values(state.tasks).find((t) => t.appTaskId === appTaskId);
-        if (!existing) {
-            return createTaskLocal(meta.title || "Untitled", {
-                estimatePomos: meta.estimatePomos,
-                appTaskId,
+    const ensureMetadataForAppTask = (appTaskId: string, meta: { title: string; estimatePomos?: number; createdAt?: string }): PMTask => {
+        const timerTasks = (app.state?.tasks ?? {}) as Record<string, TaskLinkTimerTask>;
+        const timerTask = timerTasks[appTaskId];
+        const stamp = now();
+        const createdAt = timerTask?.created_at ?? meta.createdAt ?? stamp;
+        const newId = uuid();
+
+        const applyMetadata = (prev: ProjectManagerState): { next: ProjectManagerState; task: PMTask; changed: boolean } => {
+            const linked = findPMTaskByAppTaskId(prev.tasks, appTaskId);
+            if (linked) {
+                const patch: Partial<PMTask> = {};
+                if (meta.title && linked.title !== meta.title) patch.title = meta.title;
+                if (meta.estimatePomos !== undefined && meta.estimatePomos !== linked.estimatePomos) {
+                    patch.estimatePomos = meta.estimatePomos;
+                }
+                if (Object.keys(patch).length === 0) return { next: prev, task: linked, changed: false };
+                const merged = { ...linked, ...patch, updatedAt: stamp };
+                const task = withWaitingInvariant(withCompletionStamp(linked, merged, merged.updatedAt));
+                return { next: { ...prev, tasks: { ...prev.tasks, [linked.id]: task } }, task, changed: true };
+            }
+
+            const allTimerTasks: Record<string, TaskLinkTimerTask> = timerTask
+                ? timerTasks
+                : {
+                    ...timerTasks,
+                    [appTaskId]: { id: appTaskId, name: meta.title || "Untitled", created_at: createdAt },
+                };
+            const candidate: PMTask[] = [];
+            let ambiguousTask: PMTask | undefined;
+            for (const pmTask of Object.values(prev.tasks)) {
+                if (pmTask.appTaskId && allTimerTasks[pmTask.appTaskId]) continue;
+                const match = resolveTaskLink({ pmTask, tasks: allTimerTasks, pmTasks: prev.tasks });
+                if (match.kind === "unique" && match.appTaskId === appTaskId) {
+                    candidate.push(pmTask);
+                } else if (match.kind === "ambiguous" && match.candidates.includes(appTaskId)) {
+                    ambiguousTask ??= pmTask;
+                }
+            }
+            if (candidate.length > 1 || ambiguousTask) {
+                const ordered = [...candidate].sort((a, b) => a.sortOrder - b.sortOrder || a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id));
+                return { next: prev, task: ordered[0] ?? ambiguousTask!, changed: false };
+            }
+            if (candidate.length === 1) {
+                const matched = candidate[0];
+                const patch: Partial<PMTask> = { appTaskId };
+                if (meta.title && matched.title !== meta.title) patch.title = meta.title;
+                if (meta.estimatePomos !== undefined && matched.estimatePomos !== meta.estimatePomos) {
+                    patch.estimatePomos = meta.estimatePomos;
+                }
+                const merged = { ...matched, ...patch, updatedAt: stamp };
+                const task = withWaitingInvariant(withCompletionStamp(matched, merged, merged.updatedAt));
+                return { next: { ...prev, tasks: { ...prev.tasks, [matched.id]: task } }, task, changed: true };
+            }
+
+            const sortOrder = Object.values(prev.tasks).filter((task) => task.status === "Backlog").length;
+            const created: PMTask = {
+                id: newId,
+                title: meta.title || "Untitled",
                 projectId: null,
+                status: "Backlog",
+                priority: "Medium",
+                dueDate: normalizeTaskDueDate(undefined),
+                estimatePomos: meta.estimatePomos,
+                timeSpentMinutes: 0,
+                workedPomos: 0,
+                lastWorkedAt: undefined,
+                completedAt: undefined,
+                description: "",
+                tags: [],
+                links: [],
+                checklist: [],
+                sortOrder,
+                isArchived: false,
+                createdAt: stamp,
+                updatedAt: stamp,
+                appTaskId,
+                relatedTo: [],
+                waiting: normalizeWaiting(undefined),
+            };
+            const task = withWaitingInvariant(withCompletionStamp(undefined, created, created.updatedAt));
+            return { next: { ...prev, tasks: { ...prev.tasks, [task.id]: task } }, task, changed: true };
+        };
+
+        const immediate = applyMetadata(stateRef.current);
+        if (immediate.changed) {
+            persist((prev) => {
+                const next = applyMetadata(prev);
+                return next.changed ? next.next : prev;
             });
         }
-        const patch: Partial<PMTask> = {};
-        if (meta.title && existing.title !== meta.title) {
-            patch.title = meta.title;
-        }
-        if (meta.estimatePomos !== undefined && meta.estimatePomos !== existing.estimatePomos) {
-            patch.estimatePomos = meta.estimatePomos;
-        }
-        if (Object.keys(patch).length > 0) {
-            updateTask(existing.id, patch);
-            existing = { ...existing, ...patch };
-        }
-        return existing;
+        return immediate.task;
     };
     const archiveTask = (id: string, archive: boolean = true) => updateTask(id, { isArchived: archive });
     const setSelectedTask = (id: string | null) =>

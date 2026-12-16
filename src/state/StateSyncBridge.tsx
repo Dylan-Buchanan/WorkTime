@@ -4,7 +4,8 @@ import { usePM } from "./ProjectManagerContext";
 import { TaskStatus, PMTask } from "./types";
 import { useData } from "./DataContext";
 import { useSync } from "./SyncContext";
-import { findPMTaskByAppTaskId, workOccupantKey } from "../lib/pm/workStart";
+import { findPMTasksWithMissingAppTask, findPMTaskByAppTaskId, registerSyncBridgeMount, workOccupantKey } from "../lib/pm/workStart";
+import { resolveTaskLink } from "../lib/pm/taskLink";
 
 /** One backend task whose estimate diverges from its PM metadata estimate. */
 interface PropagationTarget {
@@ -54,11 +55,9 @@ function collectPropagationTargets(
 
 export const StateSyncBridge: React.FC = () => {
     const { state: appState, refresh } = useAppState();
-    const { state: pmState, updateTask, recordWorkStart, ensureMetadataForAppTask, linkFailures, reportLink } = usePM();
+    const { state: pmState, updateTask, recordWorkStart, ensureMetadataForAppTask } = usePM();
     const { sync } = useSync();
     const data = useData();
-    const appStateRef = useRef(appState);
-    appStateRef.current = appState;
 
     // Keep a stable reference to updateTask for effects that should only react to app state changes.
     const updateTaskRef = useRef(updateTask);
@@ -67,12 +66,6 @@ export const StateSyncBridge: React.FC = () => {
     }, [updateTask]);
 
     const pendingTargetsRef = useRef<Record<string, number>>({});
-    // Linking a legacy PM task creates a backend task, which changes
-    // appState.tasks and reruns this effect before the PM appTaskId patch has
-    // necessarily landed. Keep the PM id in flight across effect reruns so
-    // that state transition cannot create a second backend task.
-    const linkingTaskIdsRef = useRef(new Set<string>());
-    const pendingAppTaskLinksRef = useRef(new Map<string, string>());
     // Non-null while an estimate propagation batch is running. New effect runs
     // return early so staged writes can never start a second overlapping batch.
     const batchInFlightRef = useRef<Promise<void> | null>(null);
@@ -86,8 +79,10 @@ export const StateSyncBridge: React.FC = () => {
 
     useEffect(() => {
         mountedRef.current = true;
+        const releaseBridge = registerSyncBridgeMount();
         return () => {
             mountedRef.current = false;
+            releaseBridge();
         };
     }, []);
 
@@ -213,104 +208,42 @@ export const StateSyncBridge: React.FC = () => {
         return cleanup;
     }, [pmState?.tasks, appState?.tasks, refresh, sync, data, updateTask, rerunTick]);
 
-    // Ensure every backend task has corresponding PM metadata entry.
+    // Ensure every backend task has corresponding PM metadata entry. Metadata
+    // resolution links an existing unlinked PM Task before considering creation.
     useEffect(() => {
         if (!appState) return;
         Object.values(appState.tasks).forEach((task) => {
-            // The legacy-linking effect has created this backend UUID and will
-            // attach it to its original PM row. It is not missing metadata.
-            if (pendingAppTaskLinksRef.current.has(task.id)) return;
             const pending = pendingTargetsRef.current[task.id];
             const includeEstimate = pending === undefined || pending === task.target_pomodoros;
             ensureMetadataForAppTask(task.id, {
                 title: task.name,
+                createdAt: task.created_at,
                 ...(includeEstimate ? { estimatePomos: task.target_pomodoros } : {}),
             });
         });
     }, [appState?.tasks, ensureMetadataForAppTask]);
 
-    // Auto-create backend tasks for PM entries missing linkage (legacy data).
+    // Repair missing or stale PM links by resolution only. Loading never
+    // creates a timer Task or PM Task; ambiguous matches are left for review.
     useEffect(() => {
         if (!pmState || !appState) return;
-        // A reservation lives until React observes the completed PM link. Store
-        // revision notifications can otherwise expose the old unlinked snapshot
-        // between the backend write and the PM provider's state update.
-        for (const pmTaskId of linkingTaskIdsRef.current) {
-            const appTaskId = pmState.tasks[pmTaskId]?.appTaskId;
-            if (!pmState.tasks[pmTaskId] || appTaskId) {
-                linkingTaskIdsRef.current.delete(pmTaskId);
-                reportLink(pmTaskId, false);
-                if (appTaskId) pendingAppTaskLinksRef.current.delete(appTaskId);
+        const timerTasks = appState.tasks;
+        const staleIds = new Set(findPMTasksWithMissingAppTask(pmState.tasks, timerTasks).map((task) => task.id));
+        const toCheck = Object.values(pmState.tasks).filter(
+            (task) => !task.isArchived && (!task.appTaskId || staleIds.has(task.id)),
+        );
+        for (const pmTask of toCheck) {
+            const match = resolveTaskLink({ pmTask, tasks: timerTasks, pmTasks: pmState.tasks });
+            if (match.kind === "linked") continue;
+            if (match.kind === "unique") {
+                if (pmTask.appTaskId !== match.appTaskId) updateTaskRef.current(pmTask.id, { appTaskId: match.appTaskId });
+            } else if (match.kind === "none") {
+                if (pmTask.appTaskId) updateTaskRef.current(pmTask.id, { appTaskId: undefined });
+            } else if (pmTask.appTaskId && staleIds.has(pmTask.id)) {
+                updateTaskRef.current(pmTask.id, { appTaskId: undefined });
             }
         }
-        const unlinked = Object.values(pmState.tasks).filter(
-            (t) => !t.isArchived && !t.appTaskId && !linkingTaskIdsRef.current.has(t.id) && !Object.prototype.hasOwnProperty.call(linkFailures, t.id),
-        );
-        if (unlinked.length === 0) return;
-        // Reserve the entire snapshot before the first await. Creating one task
-        // can rerender the bridge while the rest of this batch is still queued;
-        // per-item reservation lets those later entries be claimed again.
-        unlinked.forEach((task) => {
-            linkingTaskIdsRef.current.add(task.id);
-            reportLink(task.id, true);
-        });
-        (async () => {
-            for (const pmTask of unlinked) {
-                try {
-                    // Stage directly through the data layer. Updating AppState
-                    // here would run the metadata effect before this PM row is
-                    // linked and create a second PM entry for the same task.
-                    // Retry a failed PM save with the already-created backend
-                    // id rather than creating another task.
-                    let appTaskId = [...pendingAppTaskLinksRef.current].find(([, id]) => id === pmTask.id)?.[0];
-                    if (appTaskId && !appStateRef.current?.tasks[appTaskId]) {
-                        pendingAppTaskLinksRef.current.delete(appTaskId);
-                        appTaskId = undefined;
-                    }
-                    if (!appTaskId) {
-                        const result = await data.createTask(pmTask.title || "Untitled", Math.max(1, pmTask.estimatePomos || 1));
-                        appTaskId = result.value.id;
-                        pendingAppTaskLinksRef.current.set(appTaskId, pmTask.id);
-                    }
-                    if (!mountedRef.current) return;
-                    // Persist the relationship before creating the next backend
-                    // task. Task staging emits a store revision; relying only on
-                    // a React state patch lets that revision reload the previous
-                    // unlinked PM snapshot and discard the relationship.
-                    const latestPM = await data.loadPMState();
-                    const latestTask = latestPM?.tasks[pmTask.id];
-                    if (!latestPM || !latestTask) throw new Error(`PM task ${pmTask.id} disappeared while linking`);
-                    await data.savePMState({
-                        ...latestPM,
-                        tasks: {
-                            ...latestPM.tasks,
-                            [pmTask.id]: {
-                                ...latestTask,
-                                appTaskId,
-                                updatedAt: new Date().toISOString(),
-                            },
-                        },
-                    });
-                } catch (err) {
-                    console.warn("Failed to create or link backend task for PM entry", pmTask.id, err);
-                    linkingTaskIdsRef.current.delete(pmTask.id);
-                    reportLink(pmTask.id, false, err instanceof Error ? err.message : String(err));
-                }
-            }
-            // Commands are local and adopt their staged results, so collapse the
-            // repeated per-item refreshes into one post-loop view refresh. No
-            // per-item sync; the explicit sync action remains the only write path.
-            if (mountedRef.current) {
-                try {
-                    await refresh();
-                } catch (err) {
-                    console.warn("Failed to refresh after linking PM entries", err);
-                }
-            }
-        })().catch((err) => {
-            console.warn("[bridge] unexpected metadata propagation failure", err);
-        });
-    }, [pmState?.tasks, appState, data, refresh, updateTask, linkFailures, reportLink]);
+    }, [pmState?.tasks, appState?.tasks]);
 
     // Sync time spent & worked pomodoros to PM metadata.
     useEffect(() => {
@@ -357,13 +290,21 @@ export const StateSyncBridge: React.FC = () => {
                 patch.estimatePomos = backendTask.target_pomodoros;
             }
             if (touchedProgress) {
-                patch.lastWorkedAt = new Date().toISOString();
+                let latest: string | undefined;
+                for (const log of appState.logs ?? []) {
+                    if (log.task_id !== pmTask.appTaskId || log.was_break) continue;
+                    if (!latest || Date.parse(log.finished_at) >= Date.parse(latest)) latest = log.finished_at;
+                }
+                if (active && active.kind === "Work" && active.task_id === pmTask.appTaskId) {
+                    if (!latest || Date.parse(active.started_at) > Date.parse(latest)) latest = active.started_at;
+                }
+                if (latest && latest !== pmTask.lastWorkedAt) patch.lastWorkedAt = latest;
             }
             if (Object.keys(patch).length > 0) {
                 updateTaskRef.current(pmTask.id, patch);
             }
         });
-    }, [appState?.tasks, appState?.timer, appState?.settings.work_minutes]);
+    }, [appState?.tasks, appState?.timer, appState?.settings.work_minutes, appState?.logs]);
 
     // Mark PM tasks done when backend tasks complete.
     useEffect(() => {
@@ -377,20 +318,6 @@ export const StateSyncBridge: React.FC = () => {
             }
         });
     }, [pmState?.tasks, appState?.tasks, updateTask]);
-
-    // Auto-link PM entries without linkage when names match active backend task.
-    useEffect(() => {
-        if (!pmState || !appState) return;
-        const activeId = appState.active_task;
-        if (!activeId) return;
-        const appTask = appState.tasks[activeId];
-        if (!appTask) return;
-        const titleNorm = appTask.name.trim().toLowerCase();
-        const candidates = Object.values(pmState.tasks).filter((pmTask) => !pmTask.appTaskId && !linkingTaskIdsRef.current.has(pmTask.id) && !Object.prototype.hasOwnProperty.call(linkFailures, pmTask.id) && pmTask.title.trim().toLowerCase() === titleNorm);
-        if (candidates.length === 1) {
-            updateTaskRef.current(candidates[0].id, { appTaskId: activeId });
-        }
-    }, [appState?.active_task, appState?.tasks, pmState?.tasks, updateTask, linkFailures]);
 
     return null;
 };
