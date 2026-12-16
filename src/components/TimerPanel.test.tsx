@@ -1417,6 +1417,18 @@ describe("TimerPanel resume card integration", () => {
     beforeEach(() => { vi.useFakeTimers({ toFake: ["Date"] }); vi.setSystemTime(new Date(CARD_NOW)); });
     afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks(); });
 
+    it("keeps the timer running and shows the Resume note after retiring the earlier duplicate", async () => {
+        resumeStore.saveResumeNote("a", CARD_MEMO);
+        const view = await setupResumeCard({ pmTasks: {
+            retired: makePMTask({ id: "retired", appTaskId: "a", sortOrder: 0, isArchived: true }),
+            keeper: makePMTask({ id: "keeper", appTaskId: "a", sortOrder: 1 }),
+        } });
+        await view.enter();
+        expect(screen.queryByText("Completed")).toBeNull();
+        expect(screen.getByRole("button", { name: "Pause" })).toBeVisible();
+        expect(resumeCard()).toHaveTextContent(CARD_MEMO.whereIAm);
+    });
+
     it.each([
         { reason: "resume", ageMs: 30 * 60_000, weight: "full" },
         { reason: "switch", ageMs: 2 * 60 * 60_000, weight: "full" },
