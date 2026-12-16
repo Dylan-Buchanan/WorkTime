@@ -2163,6 +2163,21 @@ function accountSide(snapshot: SyncSnapshot, key: string): SupersededSide {
     return { kind: "value", value: collection.versioned ? (row as { value: unknown }).value : row };
 }
 
+/** Review shows the same Last-synced copy that Use the account's applies. */
+function refreshAccountValues(
+    journal: Record<string, SupersededChange>,
+    snapshot: SyncSnapshot,
+): Record<string, SupersededChange> {
+    let next = journal;
+    for (const [key, entry] of Object.entries(journal)) {
+        const accountValue = accountSide(snapshot, key);
+        if (deepValuesEqual(entry.accountValue, accountValue)) continue;
+        if (next === journal) next = { ...journal };
+        next[key] = { ...entry, accountValue };
+    }
+    return next;
+}
+
 function baseValueOf(snapshot: SyncSnapshot, key: string): unknown {
     const side = accountSide(snapshot, key);
     return side.kind === "value" ? side.value : undefined;
@@ -2217,7 +2232,7 @@ function journalSuperseded(
     remote: SyncSnapshot,
     now: Date,
 ): Record<string, SupersededChange> {
-    const journal = before.supersededChanges ?? {};
+    const journal = refreshAccountValues(before.supersededChanges ?? {}, remote);
     if (!before.initialized || before.lastSynced === null) return journal;
     const base = before.lastSynced;
     const supersededAt = nowTimestamp(now);
@@ -2602,7 +2617,10 @@ export function commitAcknowledgedPush(
         ...record,
         lastSynced: pushed,
         initialized: true,
-        supersededChanges: withoutAcknowledgedSuperseded(record.supersededChanges ?? {}, ack, retainSuperseded),
+        supersededChanges: refreshAccountValues(
+            withoutAcknowledgedSuperseded(record.supersededChanges ?? {}, ack, retainSuperseded),
+            pushed,
+        ),
     };
 
     let taskUpdatedAt = next.taskUpdatedAt;

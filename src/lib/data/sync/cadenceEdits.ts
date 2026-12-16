@@ -30,7 +30,7 @@ function syncedGoalIds(record: StagedOwnerRecord, trackerId: string): Set<string
  * The operation for one marked tracker, or `null` when there is nothing to send
  * as one operation: the tracker is not on the server yet, is gone locally, or
  * neither its Cadence and anchor nor its synced Goals' Check-ins differ from
- * the Last-synced copies (for example after Delete changes).
+ * the Last-synced copies (for example after Take the account source of truth).
  */
 export function cadenceEditRequest(record: StagedOwnerRecord, trackerId: string): GoalCadenceEditRequest | null {
     const base = record.lastSynced;

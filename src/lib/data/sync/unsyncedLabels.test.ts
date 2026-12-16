@@ -281,7 +281,7 @@ describe("describeUnsynced labels", () => {
         });
         expect(describeUnsynced(record, { entity: "fullWipe", id: "fullWipe", reason: "" }).label)
             .toBe("Reset all timer data");
-        // The Delete Changes dialog names the journaled completion as finished.
+        // The Pending items list names the journaled completion as finished.
         expect(
             describeUnsynced(
                 record,

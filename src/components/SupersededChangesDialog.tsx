@@ -1,4 +1,4 @@
-import React, { useEffect } from "react";
+import React, { useEffect, useState } from "react";
 import { createPortal } from "react-dom";
 import { useOptionalSync } from "../state/SyncContext";
 import type { SupersededResolution } from "../lib/data/DataAccess";
@@ -80,6 +80,7 @@ export const SupersededChangesDialog: React.FC<SupersededChangesDialogProps> = (
     const sync = useOptionalSync();
     const changes = changesProp ?? sync?.supersededChanges ?? [];
     const resolve = onResolve ?? sync?.resolveSupersededChange;
+    const [failure, setFailure] = useState<{ key: string; message: string } | null>(null);
 
     useEffect(() => {
         const onKeyDown = (event: KeyboardEvent) => {
@@ -91,9 +92,14 @@ export const SupersededChangesDialog: React.FC<SupersededChangesDialogProps> = (
 
     if (changes.length === 0) return null;
 
-    const choose = (key: string, resolution: SupersededResolution) => {
+    const choose = async (key: string, resolution: SupersededResolution) => {
         if (!resolve) return;
-        void resolve(key, resolution).catch(() => undefined);
+        setFailure(null);
+        try {
+            await resolve(key, resolution);
+        } catch (err) {
+            setFailure({ key, message: err instanceof Error ? err.message : String(err) });
+        }
     };
 
     return createPortal(
@@ -133,6 +139,11 @@ export const SupersededChangesDialog: React.FC<SupersededChangesDialogProps> = (
                                     <dd><SideValue side={change.accountValue} /></dd>
                                 </div>
                             </dl>
+                            {failure?.key === change.key && (
+                                <p role="alert" className="mt-2 text-red-300">
+                                    Couldn't save your choice. {failure.message}
+                                </p>
+                            )}
                             <div className="mt-3 flex flex-wrap gap-2">
                                 <button
                                     type="button"

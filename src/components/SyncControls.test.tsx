@@ -5,6 +5,7 @@ import { SyncProvider, MAY_BE_BEHIND_TEXT, OFFLINE_STATUS_TEXT, UPDATING_TO_ACCO
 import { DataProvider } from "../state/DataContext";
 import { TauriCloseProvider } from "../state/TauriCloseContext";
 import { InMemoryDataAccess } from "../lib/data/InMemoryDataAccess";
+import { StagingStorageError } from "../lib/data/staging/types";
 import { DataAccessAuthError, DataAccessNetworkError, type SyncOptions, type SyncResult } from "../lib/data/DataAccess";
 import { makeAppState } from "../test/mockTauri";
 import { isTauri } from "@tauri-apps/api/core";
@@ -535,6 +536,26 @@ describe("SyncControls Behind line, lock spinner and superseded notice (#296)", 
         expect(screen.queryByTestId("superseded-notice")).toBeNull();
         expect(data.supersededChanges()).toHaveLength(2);
         expect(data.store.state).toEqual(before);
+    });
+
+    it("reports a failed discard and keeps the notice and journal for another Take", async () => {
+        const data = new InMemoryDataAccess(makeAppState());
+        vi.spyOn(data, "discardPendingChanges").mockRejectedValueOnce(new StagingStorageError("Storage full"));
+        render(wrap(data, <SyncControls />));
+        await waitFor(() => expect(screen.getByTestId("sync-status")).toHaveTextContent("Synced"));
+        act(() => data.setAccountSyncState({ supersededChanges: [SUPERSEDED] }));
+        const notice = await screen.findByTestId("superseded-notice");
+        const take = within(notice).getByRole("button", { name: "Take the account source of truth" });
+        fireEvent.click(take);
+
+        expect(await screen.findByRole("alert")).toHaveTextContent("Sync failed: Storage full");
+        expect(notice).toBeVisible();
+        expect(data.supersededChanges()).toEqual([SUPERSEDED]);
+        fireEvent.click(take);
+        await waitFor(() => expect(screen.getByTestId("sync-status")).toHaveTextContent("Synced"));
+        expect(screen.queryByRole("alert")).toBeNull();
+        expect(screen.queryByTestId("superseded-notice")).toBeNull();
+        expect(data.supersededChanges()).toEqual([]);
     });
 
     it("takes the account source of truth in one press with no typed confirmation", async () => {
