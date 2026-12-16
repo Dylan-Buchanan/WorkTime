@@ -316,7 +316,7 @@ export const ProjectManagerProvider: React.FC<{
             if (cancelled) return;
             const finalState = applyServerState(remote, localUI);
             setState(finalState);
-            setSnapshotRevision(readRevision);
+            setSnapshotRevision(r => Math.max(r, readRevision));
             setHydrated(true);
             const synced = serverSlice(finalState);
             lastServerSerializedRef.current = JSON.stringify(synced);
@@ -411,7 +411,7 @@ export const ProjectManagerProvider: React.FC<{
         lastServerSerializedRef.current = JSON.stringify(serverSlice(next));
         suppressServerSaveRef.current = true;
         setState(next);
-        setSnapshotRevision(readRevision);
+        setSnapshotRevision(r => Math.max(r, readRevision));
     }, [applyServerState, data, serverSlice]);
 
     // Every store revision (same-tab sync commit, cross-tab storage write, or a

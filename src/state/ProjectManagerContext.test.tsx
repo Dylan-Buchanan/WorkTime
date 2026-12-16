@@ -897,6 +897,33 @@ describe("StateSyncBridge", () => {
         expect(Object.keys(view.current.pm.state.tasks)).toEqual(["pt1"]);
     });
 
+    it("repairs a stale Task link after overlapping AppState fetches finish newest first", async () => {
+        const data = new InMemoryDataAccess(makeAppState());
+        await data.savePMState(serverState([]));
+        const view = await renderWorkStart(data);
+        const initialRevision = view.current.app.snapshotRevision;
+        const snapshot = await data.fetchState();
+        let releaseOlder!: () => void;
+        vi.spyOn(data, "fetchState").mockImplementationOnce(() => new Promise(resolve => {
+            releaseOlder = () => resolve(snapshot);
+        }));
+        const older = view.current.app.refresh();
+
+        // Hold the incoming Task until both app reads finish so repair cannot run early.
+        const incoming = { ...serverState([]), tasks: { pt1: makePMTask({ id: "pt1", appTaskId: "gone" }) } };
+        let releaseTask!: () => void;
+        vi.spyOn(data, "loadPMState").mockImplementationOnce(() => new Promise(resolve => {
+            releaseTask = () => resolve(incoming);
+        }));
+        await act(async () => data.savePMState(incoming));
+        expect(view.current.app.snapshotRevision).toBeGreaterThan(initialRevision);
+        await act(async () => { releaseOlder(); await older; });
+        await act(async () => releaseTask());
+
+        expect(view.current.pm.state.tasks.pt1.appTaskId).toBeUndefined();
+        expect(Object.keys(data.store.state.tasks)).toHaveLength(0);
+    });
+
     it("keeps a PM Task linked to an Archived timer Task on load", async () => {
         const data = new InMemoryDataAccess(makeAppState({
             tasks: { bt1: workStartBackend({ name: "Archived task", archived: true, created_at: "2026-01-01T10:00:00Z" }) },
