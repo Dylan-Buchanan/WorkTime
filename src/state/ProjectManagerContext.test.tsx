@@ -813,6 +813,35 @@ describe("ProjectManagerContext waiting flag", () => {
 });
 
 describe("StateSyncBridge", () => {
+    it("keeps the link and Edit time when the timer archives a Task after Project Manager reloads", async () => {
+        const data = new InMemoryDataAccess(makeAppState());
+        await data.savePMState(serverState([]));
+        const create = vi.spyOn(data, "createTask");
+        const view = await renderWorkStart(data);
+        const completedAt = "2026-01-01T11:00:00Z";
+        const linked = makePMTask({
+            id: "pt1", title: "Work task", status: "Done", completedAt, estimatePomos: 4, appTaskId: "bt1",
+        });
+        let release!: () => void;
+        const gate = new Promise<void>((resolve) => { release = resolve; });
+        const fetchState = data.fetchState.bind(data);
+        vi.spyOn(data, "fetchState").mockImplementationOnce(async () => {
+            const snapshot = await fetchState();
+            await gate;
+            return snapshot;
+        });
+        await act(async () => {
+            data.store.state.tasks.bt1 = workStartBackend({ completed_at: completedAt, archived: false });
+            await data.savePMState({ ...serverState([]), tasks: { pt1: linked } });
+        });
+        expect(view.current.app.state?.tasks.bt1).toBeUndefined();
+        expect(view.current.pm.state.tasks.pt1).toMatchObject({ appTaskId: "bt1", updatedAt: linked.updatedAt });
+        await act(async () => { release(); });
+        expect(view.current.app.state?.tasks.bt1.archived).toBe(true);
+        expect(view.current.pm.state.tasks.pt1).toMatchObject({ appTaskId: "bt1", updatedAt: linked.updatedAt });
+        expect(create).not.toHaveBeenCalled();
+    });
+
     it("links an unlinked PM Task to exactly one matching timer Task on load without creating duplicates", async () => {
         const data = new InMemoryDataAccess(makeAppState({
             tasks: { bt1: workStartBackend({ name: "Matching task", created_at: "2026-01-01T10:00:00Z" }) },

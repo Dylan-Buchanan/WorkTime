@@ -97,6 +97,7 @@ export type AgentSnapshotRevertResult =
 
 interface PMContextShape {
     state: ProjectManagerState;
+    snapshotRevision: number;
     linkingTaskIds: ReadonlySet<string>;
     linkFailures: Readonly<Record<string, string>>;
     retryLink: (pmTaskId: string) => void;
@@ -223,6 +224,9 @@ export const ProjectManagerProvider: React.FC<{
         }
     })();
     const [state, setState] = useState<ProjectManagerState>(() => buildDefaultState());
+    const [snapshotRevision, setSnapshotRevision] = useState(-1);
+    const revisionRef = useRef(revision);
+    useLayoutEffect(() => { revisionRef.current = revision; }, [revision]);
     const [linkingTaskIds, setLinkingTaskIds] = useState<ReadonlySet<string>>(() => new Set());
     const [linkFailures, setLinkFailures] = useState<Readonly<Record<string, string>>>({});
     const reportLink = useCallback((id: string, linking: boolean, error?: string) => {
@@ -302,6 +306,7 @@ export const ProjectManagerProvider: React.FC<{
         let cancelled = false;
         (async () => {
             const localUI = readLocalUI();
+            const readRevision = revisionRef.current;
             let remote: SyncedPMState | null = null;
             try {
                 remote = await data.loadPMState();
@@ -311,6 +316,7 @@ export const ProjectManagerProvider: React.FC<{
             if (cancelled) return;
             const finalState = applyServerState(remote, localUI);
             setState(finalState);
+            setSnapshotRevision(readRevision);
             setHydrated(true);
             const synced = serverSlice(finalState);
             lastServerSerializedRef.current = JSON.stringify(synced);
@@ -378,6 +384,7 @@ export const ProjectManagerProvider: React.FC<{
     // local edit that is still being persisted, so applying it would revert the
     // view (dropping a quick-add task's fields or the task itself).
     const reloadStagedPM = useCallback(async () => {
+        const readRevision = revisionRef.current;
         const stateBeforeLoad = JSON.stringify(serverSlice(stateRef.current));
         let remote: SyncedPMState | null = null;
         try {
@@ -404,6 +411,7 @@ export const ProjectManagerProvider: React.FC<{
         lastServerSerializedRef.current = JSON.stringify(serverSlice(next));
         suppressServerSaveRef.current = true;
         setState(next);
+        setSnapshotRevision(readRevision);
     }, [applyServerState, data, serverSlice]);
 
     // Every store revision (same-tab sync commit, cross-tab storage write, or a
@@ -911,6 +919,7 @@ export const ProjectManagerProvider: React.FC<{
         <PMContext.Provider
             value={{
                 state,
+                snapshotRevision,
                 linkingTaskIds,
                 linkFailures,
                 retryLink,
