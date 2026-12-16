@@ -8,7 +8,7 @@ import { buildGoalCheckInFixture, buildGoalFixture, buildGoalTrackerFixture } fr
 import { LocalStagingStore } from "../staging/LocalStagingStore";
 import type { StagedOwnerRecord, SyncSnapshot, TimerStateSlice, PendingTimerCompletion } from "../staging/types";
 import type { PushPlan } from "./types";
-import { buildPushPlan, commitAcknowledgedPush, isLiveTimer, mergePulledSnapshot, MergeError, pendingRecordKeys, withoutRejected } from "./merge";
+import { buildPushPlan, commitAcknowledgedPush, isLiveTimer, keepSupersededChange, mergePulledSnapshot, MergeError, pendingRecordKeys, useAccountSupersededChange, withoutRejected } from "./merge";
 import { canonicalTimestamp, canonicalizeTimestampFields, compareTimestamps, nowTimestamp, strictlyAfter, VALUE_TIMESTAMP_FIELDS } from "./timestamps";
 import { isPlanNonEmpty, pushedSnapshotFromPlan } from "./SyncCoordinator";
 import { pmDocument, stagePM } from "./pmRecords";
@@ -3376,5 +3376,151 @@ describe("superseded changes journal (R-6)", () => {
         const committed = commitAcknowledgedPush(local, plan, pushedSnapshotFromPlan(local, plan), new Set(["pm_task:a"]));
 
         expect(Object.keys(committed.supersededChanges).sort()).toEqual(["habit:h9", "pm_task:a"]);
+    });
+});
+
+describe("superseded per-item resolution (#297)", () => {
+    const settings = { ...defaultAppState().settings };
+    const pmTask = (id: string, title: string) => ({
+        id, title, projectId: "p", status: "Next" as const, priority: "Medium" as const,
+        tags: [], links: [], checklist: [], relatedTo: [], sortOrder: 0, isArchived: false,
+        timeSpentMinutes: 0, createdAt: T1, updatedAt: T1,
+    });
+    const account = snapshot({
+        tasks: { t1: { value: T("t1", { name: "Account" }), updatedAt: T3 } },
+        settings: { value: { ...settings, work_minutes: 30 }, updatedAt: T3 },
+        pmTasks: { a: pmTask("a", "Account") },
+        pmTaskUpdatedAt: { a: T3 },
+    });
+    const entry = (key: string, entity: string, id: string | null, localValue: unknown, accountValue: unknown) => ({
+        key, entity, id,
+        localValue: { kind: "value" as const, value: localValue },
+        accountValue: { kind: "value" as const, value: accountValue },
+        supersededAt: C2,
+    });
+
+    it("a kept task value is pushed with an Edit time after the account and wins the next merge", () => {
+        const localValue = T("t1", { name: "Local" });
+        const lost = recordFromBaseline(account, {
+            state: { ...recordFromBaseline(account).state, tasks: { t1: T("t1", { name: "Account" }) } },
+            supersededChanges: {
+                "task:t1": entry("task:t1", "task", "t1", localValue, T("t1", { name: "Account" })),
+            },
+        });
+
+        const kept = keepSupersededChange(lost, "task:t1");
+
+        expect(kept.state.tasks.t1).toEqual(localValue);
+        expect(kept.taskUpdatedAt.t1).toBe(T3_LATER);
+        expect(kept.supersededChanges).toEqual({});
+        expect(buildPushPlan(kept, NOW).taskUpserts)
+            .toEqual([{ value: localValue, updatedAt: T3_LATER }]);
+
+        const pulled = mergePulledSnapshot(kept, account, NOW);
+        expect(pulled.record.state.tasks.t1).toEqual(localValue);
+        expect(pulled.record.supersededChanges).toEqual({});
+        expect(buildPushPlan(pulled.record, NOW).taskUpserts)
+            .toEqual([{ value: localValue, updatedAt: T3_LATER }]);
+    });
+
+    it("a kept Project Manager Task wins the next merge and is pushed", () => {
+        const localValue = pmTask("a", "Local");
+        const lost = recordFromBaseline(account, {
+            pmTasks: { a: pmTask("a", "Account") },
+            supersededChanges: {
+                "pm_task:a": entry("pm_task:a", "pm_task", "a", localValue, pmTask("a", "Account")),
+            },
+        });
+
+        const kept = keepSupersededChange(lost, "pm_task:a");
+
+        expect(kept.pmTasks.a).toEqual(localValue);
+        expect(kept.pmTaskUpdatedAt.a).toBe(T3_LATER);
+        expect(buildPushPlan(kept, NOW).pmTaskUpserts)
+            .toEqual([{ value: localValue, updatedAt: T3_LATER }]);
+
+        const pulled = mergePulledSnapshot(kept, account, NOW);
+        expect(pulled.record.pmTasks.a).toEqual(localValue);
+        expect(buildPushPlan(pulled.record, NOW).pmTaskUpserts)
+            .toEqual([{ value: localValue, updatedAt: T3_LATER }]);
+    });
+
+    it("a taken task or settings value is not pushed and adds no Staged change", () => {
+        const lostTask = recordFromBaseline(account, {
+            state: { ...recordFromBaseline(account).state, tasks: { t1: T("t1", { name: "Local" }) } },
+            taskUpdatedAt: { t1: T2 },
+            supersededChanges: {
+                "task:t1": entry("task:t1", "task", "t1", T("t1", { name: "Local" }), T("t1", { name: "Account" })),
+            },
+        });
+
+        const takenTask = useAccountSupersededChange(lostTask, "task:t1");
+
+        expect(takenTask.state.tasks.t1).toEqual(T("t1", { name: "Account" }));
+        expect(takenTask.taskUpdatedAt).toEqual({});
+        expect(takenTask.supersededChanges).toEqual({});
+        expect(pendingRecordKeys(takenTask)).toEqual(new Set());
+        expect(isPlanNonEmpty(buildPushPlan(takenTask, NOW))).toBe(false);
+
+        const lostSettings = recordFromBaseline(account, {
+            state: {
+                ...recordFromBaseline(account).state,
+                settings: { ...settings, work_minutes: 50 },
+            },
+            settingsUpdatedAt: T2,
+            supersededChanges: {
+                settings: entry("settings", "settings", null, { ...settings, work_minutes: 50 }, { ...settings, work_minutes: 30 }),
+            },
+        });
+        const takenSettings = useAccountSupersededChange(lostSettings, "settings");
+
+        expect(takenSettings.state.settings.work_minutes).toBe(30);
+        expect(takenSettings.settingsUpdatedAt).toBeNull();
+        expect(takenSettings.supersededChanges).toEqual({});
+        expect(isPlanNonEmpty(buildPushPlan(takenSettings, NOW))).toBe(false);
+    });
+
+    it("a kept value over an account deletion uses the journal's supersededAt when lastSynced has no stamp", () => {
+        const gone = T("gone", { name: "Gone" });
+        const base = snapshot({ tasks: {}, settings: account.settings });
+        const lost = recordFromBaseline(base, {
+            supersededChanges: {
+                "task:gone": {
+                    key: "task:gone", entity: "task", id: "gone",
+                    localValue: { kind: "value", value: gone },
+                    accountValue: { kind: "deleted", deletedAt: null },
+                    supersededAt: C2,
+                },
+            },
+        });
+
+        const kept = keepSupersededChange(lost, "task:gone");
+        const expected = strictlyAfter(C2);
+
+        expect(kept.state.tasks.gone).toEqual(gone);
+        expect(kept.taskUpdatedAt.gone).toBe(expected);
+        expect(kept.supersededChanges).toEqual({});
+        expect(buildPushPlan(kept, NOW).taskUpserts).toEqual([{ value: gone, updatedAt: expected }]);
+    });
+
+    it("a kept deletion after an account revival is pushed with a tombstone after the account's Edit time", () => {
+        const lost = recordFromBaseline(account, {
+            supersededChanges: {
+                "task:t1": {
+                    key: "task:t1", entity: "task", id: "t1",
+                    localValue: { kind: "deleted", deletedAt: T2 },
+                    accountValue: { kind: "value", value: T("t1", { name: "Account" }) },
+                    supersededAt: C2,
+                },
+            },
+        });
+
+        const kept = keepSupersededChange(lost, "task:t1");
+
+        expect(kept.state.tasks.t1).toBeUndefined();
+        expect(kept.taskTombstones.t1).toEqual({ id: "t1", deletedAt: T3_LATER });
+        expect(kept.supersededChanges).toEqual({});
+        expect(buildPushPlan(kept, NOW).taskTombstones)
+            .toEqual([{ id: "t1", deletedAt: T3_LATER }]);
     });
 });

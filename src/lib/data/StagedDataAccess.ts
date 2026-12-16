@@ -61,7 +61,7 @@ import {
 } from "./sync/timestamps";
 import { describeUnsynced } from "./sync/unsyncedLabels";
 import type { UnsyncedItem } from "./sync/unsyncedLabels";
-import { pendingRecordKeys } from "./sync/merge";
+import { pendingRecordKeys, resolveSupersededChange } from "./sync/merge";
 import type { AcknowledgedEntity, UnsyncedRecord } from "./sync/types";
 import type {
     CompleteTimerResult,
@@ -76,6 +76,7 @@ import type {
     PetCollectionRecords,
     SyncExecutor,
     SyncOptions,
+    SupersededResolution,
     SyncResult,
     SyncedPMState,
     TodoChanges,
@@ -613,7 +614,7 @@ const PENDING_KEY_TYPES: Record<string, { entity: AcknowledgedEntity; type: stri
 };
 
 /**
- * The Delete Changes grouping order: one rank per record type, following the
+ * The Pending items grouping order: one rank per record type, following the
  * push plan's record order with the singleton rows last.
  */
 const PENDING_TYPE_ORDER: readonly string[] = [
@@ -625,7 +626,7 @@ const PENDING_TYPE_ORDER: readonly string[] = [
     "pm_project", "pm_task", "settings", "timer", "pmMeta", "fullWipe",
 ];
 
-/** One record type's place in the Delete Changes list. Unknown types sort last. */
+/** One record type's place in the Pending items list. Unknown types sort last. */
 function pendingTypeRank(type: string): number {
     const index = PENDING_TYPE_ORDER.indexOf(type);
     return index === -1 ? PENDING_TYPE_ORDER.length : index;
@@ -1217,6 +1218,20 @@ export class StagedDataAccess implements DataAccess {
             .map((entry) => clone(entry));
     }
 
+    /**
+     * Resolves one superseded journal entry. Taking the account's side is sync
+     * bookkeeping and must not arm auto-sync; keeping the local side is a local
+     * edit and uses the ordinary origin so its next sync sends it.
+     */
+    async resolveSupersededChange(key: string, resolution: SupersededResolution): Promise<void> {
+        const origin = resolution === "use-account" ? "sync" : "local";
+        await this.store.update(
+            this.ownerId,
+            (current) => resolveSupersededChange(current, key, resolution),
+            { origin },
+        );
+    }
+
     pendingCount(): number {
         return this.store.pendingCount(this.ownerId);
     }
@@ -1226,10 +1241,9 @@ export class StagedDataAccess implements DataAccess {
     }
 
     /**
-     * One #243 display label per key `pendingRecordKeys` reports, grouped by
-     * record type then sorted by label so the Delete Changes dialog's first ten
-     * are stable. Empty before the first sync, when the pending rule has no
-     * baseline.
+     * One display label per key `pendingRecordKeys` reports, grouped by record
+     * type then sorted by label. Empty before the first sync, when the pending
+     * rule has no baseline.
      */
     pendingItems(): string[] {
         const record = this.store.read(this.ownerId);

@@ -10,7 +10,7 @@ import { makeActiveTimer, makeAppState, defaultSettings } from "../../test/mockT
 import { applyCompletionWinner, completionRpcPayload } from "./sync/timerCompletions";
 import { buildPushPlan, pendingRecordKeys } from "./sync/merge";
 import { timerGenerationKey } from "./sync/timerCompletions";
-import { canonicalizeTimestampFields, nowTimestamp, VALUE_TIMESTAMP_FIELDS } from "./sync/timestamps";
+import { canonicalizeTimestampFields, nowTimestamp, strictlyAfter, VALUE_TIMESTAMP_FIELDS } from "./sync/timestamps";
 import type { StagedOwnerRecord } from "./staging/types";
 import type { RecordChanges } from "./recordChanges";
 import { createGoal, createGoalCheckIn, createGoalTracker } from "../goals/factories";
@@ -2555,5 +2555,160 @@ describe("energy data access", () => {
         await data.resetAppState();
         expect(await data.loadEnergyEntries()).toEqual(final);
         expect(store.read("energy-data-owner").energyUpdatedAt[row.work_window_id]).toBe("2026-11-15T12:00:00.000000Z");
+    });
+});
+
+describe("superseded per-item resolution (#297)", () => {
+    const ACCOUNT_TIME = "2026-01-03T00:00:00.000000Z";
+    const AFTER_ACCOUNT = strictlyAfter(ACCOUNT_TIME);
+    const SUPERSEDED_AT = "2026-01-05T00:00:00.000000Z";
+    const ACCOUNT_TASK = { ...TASK_T1, name: "Account" };
+    const LOCAL_TASK = { ...TASK_T1, name: "Local" };
+    const SETTINGS_ENTRY = {
+        key: "settings", entity: "settings", id: null,
+        localValue: { kind: "value" as const, value: { ...defaultSettings, work_minutes: 50 } },
+        accountValue: { kind: "value" as const, value: { ...defaultSettings, work_minutes: 30 } },
+        supersededAt: SUPERSEDED_AT,
+    };
+    const TASK_ENTRY = {
+        key: "task:t1", entity: "task", id: "t1",
+        localValue: { kind: "value" as const, value: LOCAL_TASK },
+        accountValue: { kind: "value" as const, value: ACCOUNT_TASK },
+        supersededAt: SUPERSEDED_AT,
+    };
+
+    function accountBaseline(overrides: Partial<SyncSnapshot> = {}): SyncSnapshot {
+        return makeBaseline(null, {
+            tasks: { t1: { value: { ...ACCOUNT_TASK }, updatedAt: ACCOUNT_TIME } },
+            timerState: {
+                value: { active_task: null, current_cycle_pomodoros: 0, timer: null },
+                updatedAt: "2026-01-01T00:00:00.000000Z",
+                completed: false,
+            },
+            ...overrides,
+        });
+    }
+
+    it("Use the account's sets the working item from lastSynced, clears its stamp, removes only its entry, and writes sync origin", async () => {
+        const store = new LocalStagingStore(window.localStorage);
+        await store.update(OWNER_A, (record) => ({
+            ...record,
+            initialized: true,
+            lastSynced: accountBaseline(),
+            state: makeAppState({ tasks: { t1: { ...LOCAL_TASK } }, settings: { ...defaultSettings } }),
+            taskUpdatedAt: { t1: "2026-01-02T00:00:00.000000Z" },
+            supersededChanges: { "task:t1": TASK_ENTRY, settings: SETTINGS_ENTRY },
+        }), { origin: "sync" });
+        const listener = vi.fn();
+        const data = new StagedDataAccess(OWNER_A, store, makeSyncExecutor().executor);
+        data.subscribe(listener);
+        expect(data.pendingCount()).toBe(1);
+
+        await data.resolveSupersededChange("task:t1", "use-account");
+
+        const record = store.read(OWNER_A);
+        expect(record.state.tasks.t1).toEqual(ACCOUNT_TASK);
+        expect(record.taskUpdatedAt).toEqual({});
+        expect(record.taskTombstones).toEqual({});
+        expect(record.supersededChanges).toEqual({ settings: SETTINGS_ENTRY });
+        expect(data.pendingCount()).toBe(0);
+        expect(listener).toHaveBeenCalledWith({ origin: "sync" });
+    });
+
+    it("Keep mine re-stages the local value strictly after the account's Edit time, removes only its entry, and writes local origin", async () => {
+        const store = new LocalStagingStore(window.localStorage);
+        await store.update(OWNER_A, (record) => ({
+            ...record,
+            initialized: true,
+            lastSynced: accountBaseline(),
+            state: makeAppState({ tasks: { t1: { ...ACCOUNT_TASK } }, settings: { ...defaultSettings } }),
+            supersededChanges: { "task:t1": TASK_ENTRY, settings: SETTINGS_ENTRY },
+        }), { origin: "sync" });
+        const listener = vi.fn();
+        const data = new StagedDataAccess(OWNER_A, store, makeSyncExecutor().executor);
+        data.subscribe(listener);
+        expect(data.pendingCount()).toBe(0);
+
+        await data.resolveSupersededChange("task:t1", "keep-mine");
+
+        const record = store.read(OWNER_A);
+        expect(record.state.tasks.t1).toEqual(LOCAL_TASK);
+        expect(record.taskUpdatedAt.t1).toBe(AFTER_ACCOUNT);
+        expect(record.supersededChanges).toEqual({ settings: SETTINGS_ENTRY });
+        expect(data.pendingCount()).toBe(1);
+        expect(buildPushPlan(record, new Date(ACCOUNT_TIME)).taskUpserts)
+            .toEqual([{ value: LOCAL_TASK, updatedAt: AFTER_ACCOUNT }]);
+        expect(listener).toHaveBeenCalledWith({ origin: "local" });
+    });
+
+    it("Keep mine restores a local value over an account deletion using supersededAt when lastSynced has no stamp", async () => {
+        const store = new LocalStagingStore(window.localStorage);
+        const entry = {
+            key: "task:gone", entity: "task", id: "gone",
+            localValue: { kind: "value" as const, value: { ...LOCAL_TASK, id: "gone" } },
+            accountValue: { kind: "deleted" as const, deletedAt: null },
+            supersededAt: SUPERSEDED_AT,
+        };
+        await store.update(OWNER_A, (record) => ({
+            ...record,
+            initialized: true,
+            lastSynced: accountBaseline({ tasks: {} }),
+            state: makeAppState({ settings: { ...defaultSettings } }),
+            supersededChanges: { "task:gone": entry },
+        }), { origin: "sync" });
+        const data = new StagedDataAccess(OWNER_A, store, makeSyncExecutor().executor);
+
+        await data.resolveSupersededChange("task:gone", "keep-mine");
+
+        const record = store.read(OWNER_A);
+        const expected = strictlyAfter(SUPERSEDED_AT);
+        expect(record.state.tasks.gone).toEqual({ ...LOCAL_TASK, id: "gone" });
+        expect(record.taskUpdatedAt.gone).toBe(expected);
+        expect(record.supersededChanges).toEqual({});
+        expect(data.pendingCount()).toBe(1);
+        expect(buildPushPlan(record, new Date(ACCOUNT_TIME)).taskUpserts)
+            .toEqual([{ value: { ...LOCAL_TASK, id: "gone" }, updatedAt: expected }]);
+    });
+
+    it("Keep mine re-stages a local deletion after the account's revived row, and Use the account's clears a pending tombstone", async () => {
+        const store = new LocalStagingStore(window.localStorage);
+        const deletionEntry = {
+            key: "task:t1", entity: "task", id: "t1",
+            localValue: { kind: "deleted" as const, deletedAt: "2026-01-02T00:00:00.000000Z" },
+            accountValue: { kind: "value" as const, value: ACCOUNT_TASK },
+            supersededAt: SUPERSEDED_AT,
+        };
+        await store.update(OWNER_A, (record) => ({
+            ...record,
+            initialized: true,
+            lastSynced: accountBaseline(),
+            state: makeAppState({ tasks: { t1: { ...ACCOUNT_TASK } }, settings: { ...defaultSettings } }),
+            supersededChanges: { "task:t1": deletionEntry },
+        }), { origin: "sync" });
+        const data = new StagedDataAccess(OWNER_A, store, makeSyncExecutor().executor);
+
+        await data.resolveSupersededChange("task:t1", "keep-mine");
+        let record = store.read(OWNER_A);
+        expect(record.state.tasks.t1).toBeUndefined();
+        expect(record.taskTombstones.t1).toEqual({ id: "t1", deletedAt: AFTER_ACCOUNT });
+        expect(record.supersededChanges).toEqual({});
+        expect(data.pendingCount()).toBe(1);
+        expect(buildPushPlan(record, new Date(ACCOUNT_TIME)).taskTombstones)
+            .toEqual([{ id: "t1", deletedAt: AFTER_ACCOUNT }]);
+
+        await store.update(OWNER_A, (current) => ({
+            ...current,
+            state: makeAppState({ tasks: {}, settings: { ...defaultSettings } }),
+            taskUpdatedAt: {},
+            taskTombstones: { t1: { id: "t1", deletedAt: AFTER_ACCOUNT } },
+            supersededChanges: { "task:t1": deletionEntry },
+        }), { origin: "sync" });
+        await data.resolveSupersededChange("task:t1", "use-account");
+        record = store.read(OWNER_A);
+        expect(record.state.tasks.t1).toEqual(ACCOUNT_TASK);
+        expect(record.taskUpdatedAt).toEqual({});
+        expect(record.taskTombstones).toEqual({});
+        expect(record.supersededChanges).toEqual({});
+        expect(data.pendingCount()).toBe(0);
     });
 });

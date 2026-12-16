@@ -24,15 +24,6 @@ class UninitializedDataAccess extends InMemoryDataAccess {
     }
 }
 
-/** A fake whose Delete Changes list is fixed by the test. */
-class ListedDataAccess extends InMemoryDataAccess {
-    labels: string[] = [];
-
-    override pendingItems(): string[] {
-        return [...this.labels];
-    }
-}
-
 /** A fake whose upload succeeds but whose timer-completion step still failed. */
 class CompletionPendingDataAccess extends InMemoryDataAccess {
     override async sync(options: SyncOptions): Promise<SyncResult> {
@@ -107,16 +98,14 @@ describe("SyncControls", () => {
         render(wrap(data, <SyncControls />));
         await waitFor(() => expect(screen.getByTestId("sync-status")).toHaveTextContent("Not synced yet"));
         expect(screen.queryByTestId("pending-badge")).not.toBeInTheDocument();
-        expect(screen.getByRole("button", { name: "Delete Changes" })).toBeDisabled();
+        expect(screen.queryByRole("button", { name: "Delete Changes" })).not.toBeInTheDocument();
 
-        // Staged local edits are unsynced work even though there is no baseline
-        // to count, so Delete Changes stays usable while the badge stays hidden.
         await act(async () => {
             await data.createTask("Pending", 1);
         });
         expect(screen.queryByTestId("pending-badge")).not.toBeInTheDocument();
         expect(screen.getByTestId("sync-status")).toHaveTextContent("Not synced yet");
-        expect(screen.getByRole("button", { name: "Delete Changes" })).toBeEnabled();
+        expect(screen.queryByRole("button", { name: "Delete Changes" })).not.toBeInTheDocument();
     });
 
     it("shows an ordinary sync error without implying data loss", async () => {
@@ -156,7 +145,7 @@ describe("SyncControls", () => {
         await waitFor(() => expect(screen.getByTestId("sync-status")).toHaveTextContent("Synced"));
     });
 
-    it("requires typed confirmation before deleting staged changes", async () => {
+    it("has no Delete Changes control or typed confirmation", async () => {
         const data = new InMemoryDataAccess(makeAppState());
         render(wrap(data, <SyncControls />));
         await waitFor(() => expect(screen.getByTestId("sync-status")).toHaveTextContent("Synced"));
@@ -164,136 +153,10 @@ describe("SyncControls", () => {
             await data.createTask("Pending", 1);
         });
 
-        const openButton = screen.getByRole("button", { name: "Delete Changes" });
-        expect(openButton).toBeEnabled();
-        act(() => openButton.click());
-
-        const dialog = screen.getByRole("dialog", { name: "Delete staged changes?" });
-        const deleteButton = screen.getAllByRole("button", { name: "Delete Changes" })[1];
-        expect(dialog).toBeInTheDocument();
-        expect(deleteButton).toBeDisabled();
-
-        fireEvent.change(screen.getByLabelText("Confirmation"), { target: { value: "confirm" } });
-        expect(deleteButton).toBeEnabled();
-        await act(async () => deleteButton.click());
-
+        expect(screen.queryByRole("button", { name: "Delete Changes" })).not.toBeInTheDocument();
         expect(screen.queryByRole("dialog", { name: "Delete staged changes?" })).not.toBeInTheDocument();
-        expect(data.pendingCount()).toBe(0);
-        expect(data.store.state.tasks).toEqual(makeAppState().tasks);
-        expect(openButton).toBeDisabled();
-    });
-
-    it("cancels deletion without removing staged changes", async () => {
-        const data = new InMemoryDataAccess(makeAppState());
-        render(wrap(data, <SyncControls />));
-        await waitFor(() => expect(screen.getByTestId("sync-status")).toHaveTextContent("Synced"));
-        await act(async () => {
-            await data.createTask("Pending", 1);
-        });
-
-        act(() => screen.getByRole("button", { name: "Delete Changes" }).click());
-        expect(screen.getByRole("dialog").parentElement).toBe(document.body);
-        act(() => screen.getByRole("button", { name: "Cancel" }).click());
-
-        expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+        expect(screen.queryByLabelText("Confirmation")).not.toBeInTheDocument();
         expect(data.pendingCount()).toBe(1);
-    });
-});
-
-describe("SyncControls Delete Changes list", () => {
-    const THREE = ["Task 'Alpha'", "Habit 'Stretch' on 2026-11-30", "Settings"];
-
-    /** Mounts the controls, stages one local edit, and opens Delete Changes. */
-    async function openDeleteChanges(data: InMemoryDataAccess) {
-        render(wrap(data, <SyncControls />));
-        await waitFor(() => expect(screen.getByTestId("sync-status")).toHaveTextContent("Synced"));
-        await act(async () => {
-            await data.createTask("Pending", 1);
-        });
-        act(() => screen.getByRole("button", { name: "Delete Changes" }).click());
-        return screen.getByRole("dialog", { name: "Delete staged changes?" });
-    }
-
-    function renderedLabels(): string[] {
-        return within(screen.getByTestId("delete-changes-items"))
-            .getAllByRole("listitem")
-            .map((item) => item.textContent ?? "");
-    }
-
-    it("lists three pending items by name with no more line", async () => {
-        const data = new ListedDataAccess(makeAppState());
-        data.labels = THREE;
-
-        await openDeleteChanges(data);
-
-        expect(renderedLabels()).toEqual(THREE);
-        expect(screen.queryByTestId("delete-changes-more")).not.toBeInTheDocument();
-    });
-
-    it("lists ten of fourteen pending items and says and 4 more", async () => {
-        const data = new ListedDataAccess(makeAppState());
-        data.labels = Array.from({ length: 14 }, (_, index) => `Task 'Number ${index + 1}'`);
-
-        await openDeleteChanges(data);
-
-        expect(renderedLabels()).toEqual(data.labels.slice(0, 10));
-        expect(screen.getByTestId("delete-changes-more")).toHaveTextContent("and 4 more");
-    });
-
-    it("keeps the data layer's record-type-then-label order", async () => {
-        const data = new ListedDataAccess(makeAppState());
-        // The data layer groups by record type (tasks, then the finished Work
-        // period, then habits) and sorts labels within each type.
-        data.labels = [
-            "Task 'Alpha'",
-            "Task 'Zebra'",
-            "Finished Work period on 'Write report'",
-            "Habit 'Stretch' on 2026-11-30",
-        ];
-
-        await openDeleteChanges(data);
-
-        expect(renderedLabels()).toEqual(data.labels);
-    });
-
-    it("reads the list when the dialog opens, not before", async () => {
-        const data = new ListedDataAccess(makeAppState());
-        data.labels = THREE;
-        render(wrap(data, <SyncControls />));
-        await waitFor(() => expect(screen.getByTestId("sync-status")).toHaveTextContent("Synced"));
-        await act(async () => {
-            await data.createTask("Pending", 1);
-        });
-
-        data.labels = ["Task 'Newer'"];
-        act(() => screen.getByRole("button", { name: "Delete Changes" }).click());
-
-        expect(renderedLabels()).toEqual(["Task 'Newer'"]);
-    });
-
-    it("shows no list before bootstrap and keeps the count-free wording", async () => {
-        // The fake reports items before the first sync, so only the guard can
-        // keep the count and the list out of the dialog.
-        const data = new UninitializedDataAccess(makeAppState(), { pendingAfterSync: 3 });
-        render(wrap(data, <SyncControls />));
-        await waitFor(() => expect(screen.getByTestId("sync-status")).toHaveTextContent("Not synced yet"));
-        await act(async () => {
-            await data.createTask("Pending", 1);
-        });
-        expect(data.isInitialized()).toBe(false);
-        expect(data.pendingCount()).toBeGreaterThan(0);
-        expect(screen.queryByTestId("pending-badge")).not.toBeInTheDocument();
-
-        act(() => screen.getByRole("button", { name: "Delete Changes" }).click());
-
-        const dialog = screen.getByRole("dialog", { name: "Delete staged changes?" });
-        expect(dialog).toHaveTextContent(
-            "This permanently removes your staged changes from this device and restores the last synced data.",
-        );
-        expect(dialog).not.toHaveTextContent("1 staged change");
-        expect(dialog).not.toHaveTextContent(/all \d+ staged change/);
-        expect(screen.queryByTestId("delete-changes-items")).not.toBeInTheDocument();
-        expect(screen.queryByTestId("delete-changes-more")).not.toBeInTheDocument();
     });
 });
 
@@ -624,8 +487,7 @@ describe("SyncControls Behind line, lock spinner and superseded notice (#296)", 
         await waitFor(() => expect(screen.queryByTestId("sync-lock-spinner")).toBeNull());
         expect(screen.getByRole("button", { name: /sync data/i })).toBeInTheDocument();
         expect(screen.queryByTestId("sync-behind")).toBeNull();
-        // Delete Changes stays until #297 removes it.
-        expect(screen.getByRole("button", { name: "Delete Changes" })).toBeInTheDocument();
+        expect(screen.queryByRole("button", { name: "Delete Changes" })).not.toBeInTheDocument();
     });
 
     it("says the Surface may be behind after a failed Behind pull, separately from Sync failed", async () => {
@@ -653,18 +515,47 @@ describe("SyncControls Behind line, lock spinner and superseded notice (#296)", 
         expect(within(notice).getByTestId("superseded-notice-text")).toHaveTextContent(
             "2 of your changes were replaced by newer account changes",
         );
-        // Primary action placeholder until #297 provides it.
-        expect(within(notice).getByRole("button", { name: "Take the account source of truth" })).toBeDisabled();
+        expect(within(notice).getByRole("button", { name: "Take the account source of truth" })).toBeEnabled();
         fireEvent.click(within(notice).getByRole("button", { name: "Review" }));
-        expect(within(notice).getAllByTestId("superseded-review-item").map((item) => item.textContent))
-            .toEqual(["Task 'Write report'", "Settings"]);
+        const dialog = screen.getByRole("dialog", { name: "Superseded changes" });
+        expect(within(dialog).getAllByTestId("superseded-review-item")).toHaveLength(2);
+        expect(dialog).toHaveTextContent("Task 'Write report'");
+        expect(dialog).toHaveTextContent("Write report");
+        expect(dialog).toHaveTextContent("Write the report");
+        expect(dialog).toHaveTextContent("Settings");
+        expect(dialog).not.toHaveTextContent(FORBIDDEN);
         expect(notice.textContent).not.toMatch(FORBIDDEN);
+
+        fireEvent.click(within(dialog).getByRole("button", { name: "Close" }));
+        expect(screen.queryByRole("dialog", { name: "Superseded changes" })).toBeNull();
+        expect(data.supersededChanges()).toHaveLength(2);
 
         const before = data.store.state;
         fireEvent.click(within(notice).getByRole("button", { name: "Dismiss" }));
         expect(screen.queryByTestId("superseded-notice")).toBeNull();
         expect(data.supersededChanges()).toHaveLength(2);
         expect(data.store.state).toEqual(before);
+    });
+
+    it("takes the account source of truth in one press with no typed confirmation", async () => {
+        const data = new InMemoryDataAccess(makeAppState());
+        render(wrap(data, <SyncControls />));
+        await waitFor(() => expect(screen.getByTestId("sync-status")).toHaveTextContent("Synced"));
+        await act(async () => {
+            await data.createTask("Pending", 1);
+        });
+        act(() => data.setAccountSyncState({ supersededChanges: [SUPERSEDED] }));
+        const notice = await screen.findByTestId("superseded-notice");
+        const beforeManual = data.syncCalls.filter((call) => call.reason === "manual").length;
+
+        fireEvent.click(within(notice).getByRole("button", { name: "Take the account source of truth" }));
+
+        await waitFor(() => expect(screen.queryByTestId("superseded-notice")).toBeNull());
+        await waitFor(() => expect(data.syncCalls.filter((call) => call.reason === "manual")).toHaveLength(beforeManual + 1));
+        expect(data.supersededChanges()).toEqual([]);
+        expect(data.pendingCount()).toBe(0);
+        expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+        expect(screen.queryByLabelText("Confirmation")).not.toBeInTheDocument();
     });
 
     it("uses no forbidden words in any Behind copy", () => {

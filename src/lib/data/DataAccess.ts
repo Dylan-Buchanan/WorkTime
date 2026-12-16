@@ -32,6 +32,9 @@ import type {
 
 export type SyncedPMState = Pick<ProjectManagerState, "projects" | "tasks" | "meta">;
 
+/** How one superseded journal entry is resolved from the Review dialog. */
+export type SupersededResolution = "use-account" | "keep-mine";
+
 export type SyncStatus = "idle" | "syncing" | "success" | "error";
 export type SyncReason =
     | "bootstrap"
@@ -353,6 +356,12 @@ export interface DataAccess {
      * newest first. Never counted as Pending items.
      */
     supersededChanges(): SupersededChange[];
+    /**
+     * Resolves one superseded record: "use-account" takes the account side from
+     * the Last-synced copy; "keep-mine" re-stages the journal's local value (or
+     * deletion) with an Edit time strictly after the account's.
+     */
+    resolveSupersededChange(key: string, resolution: SupersededResolution): Promise<void>;
     /** Exactly the records the next sync would send. */
     pendingCount(): number;
     /**
@@ -363,7 +372,7 @@ export interface DataAccess {
      */
     pendingKeys(): ReadonlySet<string>;
     /**
-     * The Delete Changes list: one display label per Pending item (the same
+     * The Pending items list: one display label per Pending item (the same
      * records as `pendingKeys`), grouped by record type then by label. Empty
      * before the first sync, when there is no baseline to diff against.
      */
