@@ -87,6 +87,24 @@ describe("possible duplicates", () => {
         expect(input).toEqual(before);
     });
 
+    it("archives only the retired unlinked Task when same-named timer Tasks have no metadata", () => {
+        const input = state(task("u1", { projectId: "p1", sortOrder: 0 }), task("u2", { projectId: "p1", sortOrder: 1 }));
+        input.tasks = {
+            t1: { ...timer, id: "t1", name: "Plan work" },
+            t2: { ...timer, id: "t2", name: "Plan work", created_at: "2026-01-02T03:00:00Z" },
+        };
+        input.todos.t = { id: "t", title: "Plan work", currentTaskId: "t2", rule: null, dueDate: null,
+            isArchived: false, position: 0, estimate: 1, createdAt: date, updatedAt: date };
+        const before = structuredClone(input);
+        const next = resolveDuplicateGroup(input, findDuplicateGroups(input)[0].key, "u1");
+        expect(next.pmTasks.u2).toEqual({ ...input.pmTasks.u2, isArchived: true });
+        expect(next.pmTasks.u1.isArchived).toBe(false);
+        expect(next.pmTasks.u1.appTaskId).toBeUndefined();
+        expect(Object.keys(next.pmTasks).sort()).toEqual(["u1", "u2"]);
+        expect(next).toMatchObject({ tasks: before.tasks, todos: before.todos, logs: before.logs });
+        expect(findDuplicateGroups(next)).toEqual([]);
+    });
+
     it("rejects an invalid keeper or a changed set of members", () => {
         const input = state(task("a"), task("b"));
         const key = findDuplicateGroups(input)[0].key;

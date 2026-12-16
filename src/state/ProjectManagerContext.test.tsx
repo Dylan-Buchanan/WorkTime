@@ -1005,6 +1005,71 @@ describe("StateSyncBridge", () => {
         expect(view.current.pm.state.tasks.pt1).toMatchObject({ appTaskId: "bt1", estimatePomos: 2 });
     });
 
+    describe("legacy unlinked duplicates", () => {
+        const day = "2026-01-01";
+        const legacyTimer = (id: string, hour: string) => workStartBackend({ id, name: "Legacy work", created_at: `${day}T${hour}:00:00Z` });
+
+        async function renderLegacy(timerIds: string[], pmTasks: Record<string, PMTask>) {
+            const hours = ["09", "11"];
+            const data = new InMemoryDataAccess(makeAppState({
+                tasks: Object.fromEntries(timerIds.map((id, index) => [id, legacyTimer(id, hours[index])])),
+            }));
+            await data.savePMState({ ...serverState(["p1"]), tasks: pmTasks });
+            const create = vi.spyOn(data, "createTask");
+            const view = await renderWorkStart(data);
+            await waitFor(() => expect(Object.keys(view.current.app.state?.tasks ?? {})).toHaveLength(timerIds.length));
+            await waitFor(() => expect(Object.keys(view.current.pm.state.tasks).sort()).toEqual(Object.keys(pmTasks).sort()));
+            await act(async () => { await view.current.app.refresh(); });
+            return { data, create, view };
+        }
+
+        const unlinked = (id: string, patch: Partial<PMTask> = {}) =>
+            makePMTask({ id, title: "Legacy work", projectId: "p1", createdAt: `${day}T08:00:00.000Z`, ...patch });
+
+        it("mints no PM Task for two timer Tasks matching the kept Task after resolution", async () => {
+            const { data, create, view } = await renderLegacy(["t1", "t2"], {
+                u1: unlinked("u1"), u2: unlinked("u2", { isArchived: true, sortOrder: 1 }),
+            });
+            expect(Object.keys(view.current.pm.state.tasks).sort()).toEqual(["u1", "u2"]);
+            expect(view.current.pm.state.tasks.u1.isArchived).toBe(false);
+            expect(view.current.pm.state.tasks.u1.appTaskId).toBeUndefined();
+            expect(view.current.pm.state.tasks.u2.isArchived).toBe(true);
+            expect(view.current.pm.state.tasks.u2.appTaskId).toBeUndefined();
+            expect(create).not.toHaveBeenCalled();
+            expect(Object.values(data.store.state.tasks).map((task) => [task.id, task.archived])).toEqual([["t1", false], ["t2", false]]);
+            expect(Object.keys((await data.loadPMState())?.tasks ?? {}).sort()).toEqual(["u1", "u2"]);
+        });
+
+        it("links the kept Task to a single matching timer Task without minting", async () => {
+            const { view } = await renderLegacy(["t1"], {
+                u1: unlinked("u1"), u2: unlinked("u2", { isArchived: true, sortOrder: 1 }),
+            });
+            await waitFor(() => expect(view.current.pm.state.tasks.u1.appTaskId).toBe("t1"));
+            expect(Object.keys(view.current.pm.state.tasks).sort()).toEqual(["u1", "u2"]);
+            expect(view.current.pm.state.tasks.u2.appTaskId).toBeUndefined();
+        });
+
+        it("mints no PM Task while two unlinked duplicates await review", async () => {
+            const { create, view } = await renderLegacy(["t1", "t2"], {
+                u1: unlinked("u1"), u2: unlinked("u2", { sortOrder: 1 }),
+            });
+            expect(Object.keys(view.current.pm.state.tasks).sort()).toEqual(["u1", "u2"]);
+            expect(view.current.pm.state.tasks.u1.appTaskId).toBeUndefined();
+            expect(view.current.pm.state.tasks.u2.appTaskId).toBeUndefined();
+            expect(create).not.toHaveBeenCalled();
+        });
+
+        it("mints no PM Task for a later same-day timer Task and never relinks the Archived Task", async () => {
+            const { view } = await renderLegacy(["t1", "t2"], {
+                u1: unlinked("u1", { appTaskId: "t1" }), u2: unlinked("u2", { isArchived: true, sortOrder: 1 }),
+            });
+            expect(Object.keys(view.current.pm.state.tasks).sort()).toEqual(["u1", "u2"]);
+            expect(view.current.pm.state.tasks.u1.appTaskId).toBe("t1");
+            expect(view.current.pm.state.tasks.u2.isArchived).toBe(true);
+            expect(view.current.pm.state.tasks.u2.appTaskId).toBeUndefined();
+        });
+    });
+
     it.each([false, true])("baselines a persisted running Work timer without advancing Backlog (bridge mounts after load=%s)", async (mountAfterLoad) => {
         const data = await workStartData();
         data.store.state.timer = makeActiveTimer({ task_id: "bt1" });
