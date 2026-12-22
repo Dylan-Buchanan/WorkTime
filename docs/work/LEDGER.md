@@ -19,7 +19,7 @@ F-009 | Week placement engine | S-002 | closed 2026-12-08 @d870b84:docs/work/fea
 F-010 | Week calendar agenda | S-002 | closed 2026-12-08 @d870b84:docs/work/features/F-010-week-calendar-agenda.md
 F-011 | Day chips | S-002 | closed 2026-12-08 @d870b84:docs/work/features/F-011-day-chips.md
 F-012 | A calmer Today card that leads with the next task | none | closed 2026-12-13 @e24b9f5:docs/work/features/F-012-a-calmer-today-card.md
-F-013 | Hiding GitHub repositories | none | open
+F-013 | Hiding GitHub repositories | none | closed 2026-12-21 @3cb53cf:docs/work/features/F-013-hiding-github-repositories.md
 F-014 | Project Manager changes merge per Task and Project | S-003 | closed 2026-12-21 @919c93f:docs/work/features/F-014-project-manager-merges-per-task-and-project.md
 F-015 | One Task stays one Task | S-003 | closed 2026-12-21 @919c93f:docs/work/features/F-015-one-task-stays-one-task.md
 F-016 | A Surface that is behind takes the account source of truth | S-003 | closed 2026-12-21 @919c93f:docs/work/features/F-016-a-surface-that-is-behind-takes-the-account-source-of-truth.md
