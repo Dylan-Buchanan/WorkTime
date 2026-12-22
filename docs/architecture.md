@@ -40,6 +40,12 @@ The **Week overview** is a live projection, not stored reservations: every rende
 - **Blocked**, **Waiting**, and prerequisite-blocked Tasks go to the Unplaced tray.
 - The plan stops 13 weeks after the current week.
 
+## Project Manager
+
+- A **Task**'s **Task link** to its timer Task is part of the Task. Repair a missing or stale link by matching Project, normalised title, and creation day: exactly one match links silently, and zero or several matches go to the duplicate review instead of creating a Task.
+- Duplicate resolution is a user action only; no load, sync, merge, or repair path merges, archives, or deletes a duplicate. Resolving folds the retired Task's Project Manager metadata into the keeper and leaves the retired Task **Archived**. Its log rows stay with it because log rows are immutable, and the Archived view is the undo. Recommend the Task with more work history, but the user's choice always wins.
+- The duplicate review is a list in the Project Manager, not a prompt; it never blocks a sync or an edit.
+
 ## Local storage
 
 The frontend-owned, per-owner staging store (`worktime:staging:v1:*`, implemented in `src/lib/data/staging/`) is the only general application-data persistence exception. It holds only the owner's local app and Project Manager state plus sync metadata. Keep the store in frontend localStorage and keep the UI-only `pm_state_v1` state and GoTrue `sb-...-auth-token` key outside it.
@@ -101,3 +107,9 @@ Keep these Surface-local keys outside sync, `Settings`, and the staging store.
 - "Sync failed" shows immediately for a manual sync, and for **Auto-sync** only once retries run out. It stays until the next successful sync; ordinary triggers keep trying.
 - Closing the app or pressing Sync data cancels a waiting retry and syncs immediately.
 - A sync whose push succeeded but whose timer-completion step failed shows amber "Synced. A finished Work period couldn't be confirmed yet and will retry.", updates the badge, and keeps 1 **Pending item**.
+
+### Behind and taking the account source of truth
+
+- A **Surface** is **Behind** when the account's last change is later than its last pull; its own push advances the last pull, so the last writer is never **Behind**.
+- Only being **Behind** locks editing synced data: while a **Behind** Surface pulls, synced data stays unavailable until the pull succeeds. Ordinary **Auto-sync** on a current Surface never locks, because being offline is not being **Behind** and cannot be known. A failed pull unlocks and reports "may be behind" instead of leaving the app locked.
+- The sync bar's notice is the entry point, never a prompt; nothing blocks on the user's answer. **Take the account source of truth** is the only discard action: one press discards every **Staged change** and pulls fresh, with no typed confirmation. **Delete Changes** is removed, not hidden.

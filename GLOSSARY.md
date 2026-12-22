@@ -80,6 +80,10 @@ _Avoid_: Project rank, project order, sort order
 A unit of work, usually in a **Project**, that has a **Status** and is worked on in **Work periods**.
 _Avoid_: PM task, app task, timer task
 
+**Task link**:
+The connection between a timer **Task** and its **Project Manager** Task. A **Task** without one is incomplete, and a missing or stale link is repaired by matching; zero or several matches go to the duplicate review instead of creating a Task.
+_Avoid_: appTaskId, foreign key, heuristic link
+
 **Status**:
 Where a **Task** stands in its workflow: Backlog, Next, In Progress, **Blocked**, or **Done**.
 _Avoid_: State, stage, column

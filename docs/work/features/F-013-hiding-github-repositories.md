@@ -5,7 +5,7 @@ scale: feature
 parent: none
 depends_on: []
 status: ready
-executor: opus-5.5
+executor: none
 adrs: []
 ---
 
