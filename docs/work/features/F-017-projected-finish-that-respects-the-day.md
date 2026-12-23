@@ -4,7 +4,7 @@ title: A Projected finish that respects the day
 scale: feature
 parent: none
 depends_on: []
-status: draft
+status: ready
 executor: gemini-4-neon-medium
 adrs: []
 ---
@@ -97,6 +97,7 @@ What the card shows, first match wins:
 - **Busy time is used exactly as it is**, which narrows the issue's "all events today", so the card and the Week calendar agree on what a meeting is.
 - **Due work is ordered by whose hours close soonest, not by Project priority**, so the warning means the work does not fit even in a good order. The card can assume a different order from the Week calendar.
 - **Breaks and minimum pieces follow the Week calendar**, so both pages treat a gap the same way.
+- **Tasks with no Project count every day of the week**, although the Week calendar only plans them Monday to Friday. Opening the Timer page on a weekend suggests the user plans to work.
 - **The finish stops at End of day** and the warning carries the overflow, instead of showing tomorrow's date.
 - **The weekly card is removed, not updated**, because the Week calendar replaced it.
 
@@ -114,5 +115,4 @@ issue-301 and issue-302 touch different files and can run at the same time. issu
 
 ## Open Questions
 
-- Does the user accept the states added while writing the issues: the finish time when a Project closes early (AC-5), \"No more work fits today.\" (AC-17), Focus and Breaks counting only what fits (AC-13), and the shorter card title?
-- Should Tasks with no Project count on weekends? The card counts them; the Week calendar only plans them Monday to Friday.
+- None
