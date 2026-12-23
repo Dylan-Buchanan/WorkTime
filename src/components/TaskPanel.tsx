@@ -1,4 +1,4 @@
-import React, { useCallback, useMemo, useState, useSyncExternalStore } from "react";
+import React, { useCallback, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { useAppState } from "../state/AppStateContext";
 import { useSounds } from "../hooks/useSounds";
 import { usePM } from "../state/ProjectManagerContext";
@@ -21,6 +21,7 @@ import {
     applyTaskPanelProjectOrder,
     getTaskPanelProjectOrder,
     NO_PROJECT_GROUP_KEY,
+    resetTaskPanelProjectOrder,
     saveTaskPanelProjectOrder,
     subscribeToTaskPanelProjectOrder,
 } from "../lib/pm/taskPanelProjectOrder";
@@ -79,6 +80,7 @@ export const TaskPanel: React.FC = () => {
     const [name, setName] = useState("");
     const [targetInput, setTargetInput] = useState("4");
     const [sortOption, setSortOption] = useState<TaskSortOption>(loadSavedTaskSort);
+    const sortSelectRef = useRef<HTMLSelectElement>(null);
     const minute = useMinuteTick();
     const collapsedGroups = useSyncExternalStore(
         subscribeToTaskGroupCollapseSession,
@@ -326,6 +328,7 @@ export const TaskPanel: React.FC = () => {
             <div className="flex items-center justify-between gap-2">
                 <span className="text-[10px] uppercase tracking-wide text-neutral-500">Sort</span>
                 <select
+                    ref={sortSelectRef}
                     value={sortOption}
                     onChange={(e) => {
                         const value = e.target.value as TaskSortOption;
@@ -341,6 +344,18 @@ export const TaskPanel: React.FC = () => {
                     <option value="estimateAsc">Estimate (asc)</option>
                     <option value="estimateDesc">Estimate (desc)</option>
                 </select>
+                {savedProjectOrder.length > 0 && (
+                    <button
+                        type="button"
+                        onClick={() => {
+                            resetTaskPanelProjectOrder();
+                            sortSelectRef.current?.focus();
+                        }}
+                        className="shrink-0 rounded border border-neutral-700 px-2 py-1.5 sm:py-1 text-[10px] text-neutral-400 transition hover:bg-neutral-700/60 hover:text-neutral-200"
+                    >
+                        Reset order
+                    </button>
+                )}
             </div>
             {timerPageMode === "timer" && <form
                 onSubmit={async (e) => {
