@@ -690,6 +690,169 @@ describe("ProjectManagerContext board ordering persistence", () => {
     });
 });
 
+describe("ProjectManagerContext Manual order", () => {
+    async function orderData(tasks: Record<string, Partial<PMTask>>) {
+        const data = new InMemoryDataAccess(makeAppState());
+        await data.savePMState({
+            projects: {},
+            tasks: Object.fromEntries(Object.entries(tasks).map(([id, patch]) => [id, makePMTask({ id, ...patch })])),
+            meta: { initializedAt: "2026-01-01T00:00:00Z" },
+        });
+        return data;
+    }
+
+    it("updateTask with a new Status moves the Task to the bottom without renumbering siblings", async () => {
+        const data = await orderData({
+            moving: { status: "Next", sortOrder: 0, updatedAt: "2026-01-01T00:00:00.000Z" },
+            source: { status: "Next", sortOrder: 5, updatedAt: "2026-01-02T00:00:00.000Z" },
+            targetStart: { status: "In Progress", sortOrder: 0, updatedAt: "2026-01-03T00:00:00.000Z" },
+            targetGap: { status: "In Progress", sortOrder: 7, updatedAt: "2026-01-04T00:00:00.000Z" },
+        });
+        const view = await renderWorkStart(data, { withoutBridge: true });
+        const siblings = ["source", "targetStart", "targetGap"];
+        const before = Object.fromEntries(siblings.map((id) => [id, {
+            sortOrder: view.current.pm.state.tasks[id].sortOrder,
+            updatedAt: view.current.pm.state.tasks[id].updatedAt,
+        }]));
+
+        await act(async () => { view.current.pm.updateTask("moving", { status: "In Progress" }); });
+
+        const after = view.current.pm.state.tasks;
+        expect(after.moving).toMatchObject({ status: "In Progress", sortOrder: 8 });
+        for (const id of siblings) expect(after[id]).toMatchObject(before[id]);
+        await waitFor(async () => {
+            const persisted = (await data.loadPMState())?.tasks;
+            expect(persisted?.moving).toMatchObject({ status: "In Progress", sortOrder: 8 });
+            for (const id of siblings) expect(persisted?.[id]).toMatchObject(before[id]);
+        });
+    });
+
+    it("updateTask with the same Status or without a Status keeps sortOrder", async () => {
+        const data = await orderData({
+            moving: { status: "Next", sortOrder: 3, updatedAt: "2026-01-01T00:00:00.000Z" },
+            sibling: { status: "Next", sortOrder: 8, updatedAt: "2026-01-02T00:00:00.000Z" },
+        });
+        const view = await renderWorkStart(data, { withoutBridge: true });
+
+        await act(async () => { view.current.pm.updateTask("moving", { status: "Next" }); });
+        expect(view.current.pm.state.tasks.moving.sortOrder).toBe(3);
+
+        await act(async () => { view.current.pm.updateTask("moving", { title: "Renamed" }); });
+        expect(view.current.pm.state.tasks.moving.sortOrder).toBe(3);
+        await waitFor(async () => expect((await data.loadPMState())?.tasks.moving.sortOrder).toBe(3));
+    });
+
+    it("updateTask with both status and sortOrder keeps the given sortOrder", async () => {
+        const data = await orderData({
+            moving: { status: "Next", sortOrder: 0 },
+            sibling: { status: "In Progress", sortOrder: 5, updatedAt: "2026-01-02T00:00:00.000Z" },
+        });
+        const view = await renderWorkStart(data, { withoutBridge: true });
+
+        await act(async () => { view.current.pm.updateTask("moving", { status: "In Progress", sortOrder: 2 }); });
+
+        expect(view.current.pm.state.tasks.moving).toMatchObject({ status: "In Progress", sortOrder: 2 });
+        expect(view.current.pm.state.tasks.sibling).toMatchObject({
+            sortOrder: 5,
+            updatedAt: "2026-01-02T00:00:00.000Z",
+        });
+    });
+
+    it("recordWorkStart on a Next Task puts it at the bottom of In Progress", async () => {
+        const data = await orderData({
+            pt1: { status: "Next", sortOrder: 0, updatedAt: "2026-01-01T00:00:00.000Z" },
+            running: { status: "In Progress", sortOrder: 7, updatedAt: "2026-01-02T00:00:00.000Z" },
+        });
+        const view = await renderWorkStart(data, { withoutBridge: true });
+        const at = "2026-11-08T12:00:00.000Z";
+
+        await act(async () => { view.current.pm.recordWorkStart("pt1", at); });
+
+        expect(view.current.pm.state.tasks.pt1).toMatchObject({
+            status: "In Progress",
+            sortOrder: 8,
+            waiting: null,
+            updatedAt: at,
+        });
+        expect(view.current.pm.state.tasks.running).toMatchObject({
+            sortOrder: 7,
+            updatedAt: "2026-01-02T00:00:00.000Z",
+        });
+        await waitFor(async () => {
+            const persisted = (await data.loadPMState())?.tasks;
+            expect(persisted?.pt1).toMatchObject({ status: "In Progress", sortOrder: 8, waiting: null });
+            expect(persisted?.running).toMatchObject({ sortOrder: 7, updatedAt: "2026-01-02T00:00:00.000Z" });
+        });
+    });
+
+    it("recordWorkStart on a Waiting In Progress Task clears Waiting and keeps sortOrder", async () => {
+        const since = "2026-11-08T09:00:00.000Z";
+        const data = await orderData({
+            pt1: {
+                status: "In Progress",
+                sortOrder: 3,
+                waiting: { type: "agent", since },
+                updatedAt: "2026-01-01T00:00:00.000Z",
+            },
+            sibling: { status: "In Progress", sortOrder: 7, updatedAt: "2026-01-02T00:00:00.000Z" },
+        });
+        const view = await renderWorkStart(data, { withoutBridge: true });
+        const at = "2026-11-08T12:00:00.000Z";
+
+        await act(async () => { view.current.pm.recordWorkStart("pt1", at); });
+
+        expect(view.current.pm.state.tasks.pt1).toMatchObject({
+            status: "In Progress",
+            sortOrder: 3,
+            waiting: null,
+            updatedAt: at,
+        });
+        expect(view.current.pm.state.tasks.sibling).toMatchObject({
+            sortOrder: 7,
+            updatedAt: "2026-01-02T00:00:00.000Z",
+        });
+    });
+
+    it("createTask in a column with positions 0 and 7 gets 8", async () => {
+        const data = await orderData({
+            zero: { status: "Next", sortOrder: 0 },
+            seven: { status: "Next", sortOrder: 7 },
+        });
+        const view = await renderWorkStart(data, { withoutBridge: true });
+
+        await act(async () => { await view.current.pm.createTask("New Next Task", { status: "Next" }); });
+
+        const created = Object.values(view.current.pm.state.tasks).find((task) => task.title === "New Next Task");
+        expect(created).toMatchObject({ status: "Next", sortOrder: 8 });
+        await waitFor(async () => {
+            const persisted = Object.values((await data.loadPMState())?.tasks ?? {}).find((task) => task.title === "New Next Task");
+            expect(persisted).toMatchObject({ status: "Next", sortOrder: 8 });
+        });
+    });
+
+    it("moveTaskToStatus with tied siblings inserts at the index shown on the board", async () => {
+        const data = await orderData({
+            moving: { status: "Next", sortOrder: 0 },
+            late: { status: "In Progress", sortOrder: 0, createdAt: "2026-01-02T00:00:00.000Z" },
+            early: { status: "In Progress", sortOrder: 0, createdAt: "2026-01-01T00:00:00.000Z" },
+        });
+        const view = await renderWorkStart(data, { withoutBridge: true });
+
+        await act(async () => { view.current.pm.moveTaskToStatus("moving", "In Progress", 1); });
+
+        const after = view.current.pm.state.tasks;
+        expect(after.moving).toMatchObject({ status: "In Progress", sortOrder: 1 });
+        expect(after.early.sortOrder).toBe(0);
+        expect(after.late.sortOrder).toBe(2);
+        await waitFor(async () => {
+            const persisted = (await data.loadPMState())?.tasks;
+            expect(persisted?.moving).toMatchObject({ status: "In Progress", sortOrder: 1 });
+            expect(persisted?.early.sortOrder).toBe(0);
+            expect(persisted?.late.sortOrder).toBe(2);
+        });
+    });
+});
+
 describe("ProjectManagerContext waiting flag", () => {
     function WaitingProbe() {
         const { state, updateTask, archiveTask, moveTaskToStatus } = usePM();

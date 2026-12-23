@@ -46,7 +46,7 @@ export function projectRemainingWorkPeriods(tasks: readonly PMTask[]): Map<strin
     return remaining;
 }
 
-/** Week calendar Status order: separate from What's next's board order. */
+/** Status order shared by the Week calendar and What's next: In Progress, Next, Backlog, Blocked, Done. */
 const WEEK_STATUS_RANK: Readonly<Record<TaskStatus, number>> = {
     "In Progress": 0,
     Next: 1,
@@ -57,7 +57,7 @@ const WEEK_STATUS_RANK: Readonly<Record<TaskStatus, number>> = {
 
 const MISSING_WEEK_STATUS_RANK = 5;
 
-function weekStatusRank(task: PMTask): number {
+export function weekStatusRank(task: Pick<PMTask, "status">): number {
     return WEEK_STATUS_RANK[task.status] ?? MISSING_WEEK_STATUS_RANK;
 }
 
@@ -74,7 +74,7 @@ export interface WeekTaskSortContext {
  * The Project's priority when it is a live, prioritised Project; otherwise
  * undefined, which sorts after every prioritised Project.
  */
-function projectPriorityOf(task: PMTask, projects: Readonly<Record<string, Project>>): number | undefined {
+export function projectPriorityOf(task: Pick<PMTask, "projectId">, projects: Readonly<Record<string, Project>>): number | undefined {
     if (!task.projectId) return undefined;
     const project = projects[task.projectId];
     if (!project || project.isArchived) return undefined;
@@ -113,6 +113,24 @@ function compareDueDates(a: PMTask, b: PMTask): number {
     if (keyA === null) return 1;
     if (keyB === null) return -1;
     return keyA < keyB ? -1 : 1;
+}
+
+/** Manual order: position, then oldest, then id. */
+export function compareManualOrder(a: PMTask, b: PMTask): number {
+    if (a.sortOrder !== b.sortOrder) return a.sortOrder - b.sortOrder;
+    if (a.createdAt !== b.createdAt) return a.createdAt < b.createdAt ? -1 : 1;
+    if (a.id === b.id) return 0;
+    return a.id < b.id ? -1 : 1;
+}
+
+/** The position that puts a Task at the bottom of a Status. */
+export function bottomPosition(tasks: Readonly<Record<string, PMTask>>, status: TaskStatus, exceptId?: string): number {
+    let highest: number | undefined;
+    for (const task of Object.values(tasks)) {
+        if (task.status !== status || task.id === exceptId) continue;
+        if (highest === undefined || task.sortOrder > highest) highest = task.sortOrder;
+    }
+    return highest === undefined ? 0 : highest + 1;
 }
 
 function compareStableTiebreak(a: PMTask, b: PMTask): number {

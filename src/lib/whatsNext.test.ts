@@ -87,8 +87,8 @@ describe("one-per-tier promotion", () => {
         });
 
         expect(result.top.map((entry) => [entry.task.id, entry.tier])).toEqual([
-            ["long", "top-pick"],
-            ["small", "quick-win"],
+            ["small", "top-pick"],
+            ["long", "quick-win"],
         ]);
         expect(result.continuation).toEqual([]);
     });
@@ -149,7 +149,7 @@ describe("base comparator tiebreaks", () => {
         expect(result.top[0].task.id).toBe("small");
     });
 
-    it("ranks sortOrder before title", () => {
+    it("ignores sortOrder and ranks title for no-Project Tasks", () => {
         const result = rank({
             pmTasks: [
                 pmTask({ id: "late-sort", title: "A task", estimatePomos: 2, sortOrder: 5 }),
@@ -157,7 +157,7 @@ describe("base comparator tiebreaks", () => {
             ],
         });
 
-        expect(result.top[0].task.id).toBe("early-sort");
+        expect(result.top[0].task.id).toBe("late-sort");
     });
 
     it("ranks title with a stable locale comparison", () => {
@@ -197,7 +197,7 @@ describe("base comparator tiebreaks", () => {
         ]);
     });
 
-    it("breaks next-up ties with the base comparator", () => {
+    it("breaks next-up ties with the sorted order", () => {
         const result = rank({
             pmTasks: [
                 pmTask({ id: "top", title: "Top", priority: "High", estimatePomos: 2 }),
@@ -208,9 +208,9 @@ describe("base comparator tiebreaks", () => {
         });
 
         expect(result.top.map((entry) => [entry.task.id, entry.tier])).toEqual([
-            ["top", "top-pick"],
+            ["due-medium", "top-pick"],
             ["quick", "quick-win"],
-            ["high-undated", "next-up"],
+            ["top", "next-up"],
         ]);
     });
 });
@@ -218,8 +218,8 @@ describe("base comparator tiebreaks", () => {
 describe("next-up due-soon scope (D4)", () => {
     function pool(dueDate?: string): readonly PMTask[] {
         return [
-            pmTask({ id: "high-top", title: "High top", priority: "High", estimatePomos: 2 }),
-            pmTask({ id: "quick", title: "Quick", priority: "Low", estimatePomos: 1 }),
+            pmTask({ id: "high-top", title: "High top", priority: "High", estimatePomos: 2, dueDate: "2026-08-12" }),
+            pmTask({ id: "quick", title: "Quick", priority: "Low", estimatePomos: 1, dueDate: "2026-08-13" }),
             pmTask({ id: "candidate", title: "Candidate", priority: "Medium", estimatePomos: 4, dueDate }),
         ];
     }
@@ -258,18 +258,419 @@ describe("next-up due-soon scope (D4)", () => {
     });
 });
 
-describe("continuation list", () => {
-    it("dedupes against the top slots and puts un-estimated tasks last", () => {
+describe("board order and workable-now ranking", () => {
+    const mainProject = project({ id: "main", priority: 0 });
+    const MAIN = { main: mainProject };
+
+    it("lets Manual order beat remaining work within a Project and Status", () => {
         const result = rank({
             pmTasks: [
-                pmTask({ id: "top-pick", title: "Top pick", priority: "High", estimatePomos: 3 }),
-                pmTask({ id: "quick-win", title: "Quick win", priority: "Low", estimatePomos: 1 }),
-                pmTask({ id: "next-up", title: "Next up", priority: "Medium", estimatePomos: 5, dueDate: "2026-08-13" }),
-                pmTask({ id: "due-later", title: "Due later", priority: "Medium", estimatePomos: 2, dueDate: "2026-08-20" }),
-                pmTask({ id: "undated", title: "Undated", priority: "Medium", estimatePomos: 4 }),
-                pmTask({ id: "unknown-high", title: "Unknown high", priority: "High" }),
-                pmTask({ id: "unknown-medium", title: "Unknown medium", priority: "Medium" }),
+                pmTask({ id: "position-zero", projectId: "main", sortOrder: 0, estimatePomos: 3 }),
+                pmTask({ id: "position-one", projectId: "main", sortOrder: 1, estimatePomos: 1 }),
             ],
+            projects: MAIN,
+        });
+
+        expect(result.top.map((entry) => [entry.task.id, entry.tier])).toEqual([
+            ["position-zero", "top-pick"],
+            ["position-one", "quick-win"],
+        ]);
+    });
+
+    it("lets Manual order beat deadline and Task priority", () => {
+        const result = rank({
+            pmTasks: [
+                pmTask({ id: "position-zero", projectId: "main", sortOrder: 0, priority: "Low", estimatePomos: 2 }),
+                pmTask({ id: "position-one", projectId: "main", sortOrder: 1, priority: "High", estimatePomos: 1, dueDate: "2026-08-12" }),
+            ],
+            projects: MAIN,
+        });
+
+        expect(result.top[0].task.id).toBe("position-zero");
+    });
+
+    it("breaks a tied Manual order position by the older Task", () => {
+        const result = rank({
+            pmTasks: [
+                pmTask({ id: "newer", projectId: "main", sortOrder: 0, createdAt: "2026-01-02T00:00:00.000Z", estimatePomos: 1 }),
+                pmTask({ id: "older", projectId: "main", sortOrder: 0, createdAt: "2026-01-01T00:00:00.000Z", estimatePomos: 1 }),
+            ],
+            projects: MAIN,
+        });
+
+        expect(result.top[0].task.id).toBe("older");
+    });
+
+    it("lets Status beat length within a Project", () => {
+        const result = rank({
+            pmTasks: [
+                pmTask({ id: "backlog-short", projectId: "main", status: "Backlog", estimatePomos: 1 }),
+                pmTask({ id: "next-long", projectId: "main", status: "Next", estimatePomos: 5 }),
+            ],
+            projects: MAIN,
+        });
+
+        expect(result.top[0].task.id).toBe("next-long");
+    });
+
+    it("ranks In Progress before Next within a Project", () => {
+        const result = rank({
+            pmTasks: [
+                pmTask({ id: "next", projectId: "main", status: "Next", estimatePomos: 1 }),
+                pmTask({ id: "progress", projectId: "main", status: "In Progress", estimatePomos: 5 }),
+            ],
+            projects: MAIN,
+        });
+
+        expect(result.top[0].task.id).toBe("progress");
+    });
+
+    it("lets Project priority beat Status", () => {
+        const result = rank({
+            pmTasks: [
+                pmTask({ id: "priority-zero-backlog", projectId: "zero", status: "Backlog", estimatePomos: 1 }),
+                pmTask({ id: "priority-five-progress", projectId: "five", status: "In Progress", estimatePomos: 5 }),
+            ],
+            projects: {
+                zero: project({ id: "zero", priority: 0 }),
+                five: project({ id: "five", priority: 5 }),
+            },
+        });
+
+        expect(result.top[0].task.id).toBe("priority-zero-backlog");
+    });
+
+    it("orders Project priorities zero, then three, then blank", () => {
+        const result = rank({
+            pmTasks: [
+                pmTask({ id: "blank", projectId: "blank", estimatePomos: 1 }),
+                pmTask({ id: "three", projectId: "three", estimatePomos: 1 }),
+                pmTask({ id: "zero", projectId: "zero", estimatePomos: 1 }),
+            ],
+            projects: {
+                blank: project({ id: "blank" }),
+                three: project({ id: "three", priority: 3 }),
+                zero: project({ id: "zero", priority: 0 }),
+            },
+        });
+
+        expect(result.top.map((entry) => entry.task.id)).toEqual(["zero", "three"]);
+        expect(result.continuation.map((entry) => entry.task.id)).toEqual(["blank"]);
+    });
+
+    it("breaks equal Project priority by fewer total remaining Work periods", () => {
+        const result = rank({
+            pmTasks: [
+                pmTask({ id: "eight-left", projectId: "heavy", estimatePomos: 8 }),
+                pmTask({ id: "three-left", projectId: "light", estimatePomos: 3 }),
+            ],
+            projects: {
+                heavy: project({ id: "heavy", priority: 1 }),
+                light: project({ id: "light", priority: 1 }),
+            },
+        });
+
+        expect(result.top[0].task.id).toBe("three-left");
+    });
+
+    it("breaks a complete Project tie by lower Project id", () => {
+        const result = rank({
+            pmTasks: [
+                pmTask({ id: "task-b", projectId: "b", estimatePomos: 2 }),
+                pmTask({ id: "task-a", projectId: "a", estimatePomos: 2 }),
+            ],
+            projects: {
+                a: project({ id: "a", priority: 1 }),
+                b: project({ id: "b", priority: 1 }),
+            },
+        });
+
+        expect(result.top[0].task.id).toBe("task-a");
+    });
+
+    it("totals remaining Work periods over every Task in the Project", () => {
+        const result = rank({
+            pmTasks: [
+                pmTask({ id: "a-estimated", projectId: "a", estimatePomos: 1 }),
+                pmTask({ id: "a-occupant", projectId: "a", estimatePomos: 1 }),
+                pmTask({ id: "b-estimated", projectId: "b", estimatePomos: 1 }),
+            ],
+            projects: {
+                a: project({ id: "a", priority: 1 }),
+                b: project({ id: "b", priority: 1 }),
+            },
+            currentOccupantId: "a-occupant",
+        });
+
+        expect(result.top[0].task.id).toBe("b-estimated");
+    });
+
+    it("counts an Archived Project as having no priority", () => {
+        const result = rank({
+            pmTasks: [
+                pmTask({ id: "archived-priority-zero", projectId: "archived", estimatePomos: 1 }),
+                pmTask({ id: "live-priority-five", projectId: "five", estimatePomos: 1 }),
+            ],
+            projects: {
+                archived: project({ id: "archived", priority: 0, isArchived: true }),
+                five: project({ id: "five", priority: 5 }),
+            },
+        });
+
+        expect(result.top[0].task.id).toBe("live-priority-five");
+    });
+
+    it("puts no Project after a Project without priority", () => {
+        const result = rank({
+            pmTasks: [
+                pmTask({ id: "no-project", projectId: null, priority: "High", dueDate: "2026-08-12", estimatePomos: 2 }),
+                pmTask({ id: "blank-project", projectId: "blank", status: "Backlog", estimatePomos: 2 }),
+            ],
+            projects: { blank: project({ id: "blank" }) },
+        });
+
+        expect(result.top[0].task.id).toBe("blank-project");
+    });
+
+    it("orders no-Project Tasks by Status, due date, priority, remaining, title, and id, ignoring sortOrder", () => {
+        const first = (pmTasks: readonly PMTask[]) => rank({ pmTasks }).top[0]?.task.id;
+
+        expect(first([
+            pmTask({ id: "backlog", status: "Backlog", estimatePomos: 1 }),
+            pmTask({ id: "next", status: "Next", estimatePomos: 1 }),
+        ])).toBe("next");
+        expect(first([
+            pmTask({ id: "in-progress", status: "In Progress", estimatePomos: 1 }),
+            pmTask({ id: "next", status: "Next", estimatePomos: 1 }),
+        ])).toBe("in-progress");
+        expect(first([
+            pmTask({ id: "undated", estimatePomos: 1 }),
+            pmTask({ id: "dated", dueDate: "2026-08-12", estimatePomos: 1 }),
+        ])).toBe("dated");
+        expect(first([
+            pmTask({ id: "later", dueDate: "2026-08-14", estimatePomos: 1 }),
+            pmTask({ id: "earlier", dueDate: "2026-08-12", estimatePomos: 1 }),
+        ])).toBe("earlier");
+        expect(first([
+            pmTask({ id: "low", priority: "Low", estimatePomos: 1 }),
+            pmTask({ id: "high", priority: "High", estimatePomos: 1 }),
+        ])).toBe("high");
+        expect(first([
+            pmTask({ id: "large", estimatePomos: 3 }),
+            pmTask({ id: "small", estimatePomos: 1 }),
+        ])).toBe("small");
+        expect(first([
+            pmTask({ id: "beta", title: "Beta", estimatePomos: 1 }),
+            pmTask({ id: "alpha", title: "Alpha", estimatePomos: 1 }),
+        ])).toBe("alpha");
+        expect(first([
+            pmTask({ id: "b-task", title: "Same", estimatePomos: 1 }),
+            pmTask({ id: "a-task", title: "Same", estimatePomos: 1 }),
+        ])).toBe("a-task");
+        expect(first([
+            pmTask({ id: "late-sort", title: "Alpha", sortOrder: 5, estimatePomos: 1 }),
+            pmTask({ id: "early-sort", title: "Beta", sortOrder: 0, estimatePomos: 1 }),
+        ])).toBe("late-sort");
+    });
+
+    it("lowers a Project whose hours have closed", () => {
+        const result = rank({
+            pmTasks: [
+                pmTask({ id: "closed-top-priority", projectId: "closed", estimatePomos: 1 }),
+                pmTask({ id: "open-low-priority", projectId: "open", estimatePomos: 5 }),
+            ],
+            projects: {
+                closed: project({ id: "closed", priority: 0, workableEnd: "17:00" }),
+                open: project({ id: "open", priority: 5, workableEnd: "21:00" }),
+            },
+            reference: new Date(2026, 7, 12, 17, 30),
+        });
+
+        expect(result.top[0].task.id).toBe("open-low-priority");
+    });
+
+    it("lowers a Project that has not opened yet", () => {
+        const result = rank({
+            pmTasks: [
+                pmTask({ id: "priority-zero-not-open", projectId: "not-open", estimatePomos: 1 }),
+                pmTask({ id: "priority-five-open", projectId: "open", estimatePomos: 5 }),
+            ],
+            projects: {
+                "not-open": project({ id: "not-open", priority: 0, workableStart: "09:00" }),
+                open: project({ id: "open", priority: 5, workableStart: "07:00" }),
+            },
+            reference: new Date(2026, 7, 12, 8, 0),
+        });
+
+        expect(result.top[0].task.id).toBe("priority-five-open");
+    });
+
+    it("treats the opening time as inclusive", () => {
+        const projects = {
+            priorityZero: project({ id: "priorityZero", priority: 0, workableStart: "09:00" }),
+            earlier: project({ id: "earlier", priority: 5, workableStart: "07:00" }),
+        };
+        const pmTasks = [
+            pmTask({ id: "priority-zero", projectId: "priorityZero", estimatePomos: 1 }),
+            pmTask({ id: "earlier-open", projectId: "earlier", estimatePomos: 1 }),
+        ];
+        const before = rank({ pmTasks, projects, reference: new Date(2026, 7, 12, 8, 59) });
+        const atOpen = rank({ pmTasks, projects, reference: new Date(2026, 7, 12, 9, 0) });
+
+        expect(before.top[0].task.id).toBe("earlier-open");
+        expect(atOpen.top[0].task.id).toBe("priority-zero");
+    });
+
+    it("requires at least ten minutes before closing", () => {
+        const projects = {
+            closing: project({ id: "closing", priority: 0, workableEnd: "17:00" }),
+            later: project({ id: "later", priority: 5, workableEnd: "18:00" }),
+        };
+        const pmTasks = [
+            pmTask({ id: "closing-soon", projectId: "closing", estimatePomos: 1 }),
+            pmTask({ id: "open-later", projectId: "later", estimatePomos: 1 }),
+        ];
+        const atTenMinutes = rank({ pmTasks, projects, reference: new Date(2026, 7, 12, 16, 50) });
+        const atNineMinutes = rank({ pmTasks, projects, reference: new Date(2026, 7, 12, 16, 51) });
+
+        expect(atTenMinutes.top[0].task.id).toBe("closing-soon");
+        expect(atNineMinutes.top[0].task.id).toBe("open-later");
+    });
+
+    it("keeps normal order when every Project is closed", () => {
+        const result = rank({
+            pmTasks: [
+                pmTask({ id: "priority-zero-backlog", projectId: "zero", status: "Backlog", estimatePomos: 1 }),
+                pmTask({ id: "priority-five-progress", projectId: "five", status: "In Progress", estimatePomos: 5 }),
+            ],
+            projects: {
+                zero: project({ id: "zero", priority: 0 }),
+                five: project({ id: "five", priority: 5 }),
+            },
+            reference: new Date(2026, 7, 12, 23, 0),
+        });
+
+        expect(result.top.map((entry) => entry.task.id)).toEqual([
+            "priority-zero-backlog",
+            "priority-five-progress",
+        ]);
+    });
+
+    it("ranks a no-Project Task above a closed Project Task", () => {
+        const result = rank({
+            pmTasks: [
+                pmTask({ id: "no-project", projectId: null, priority: "Low", estimatePomos: 5 }),
+                pmTask({ id: "closed-priority-zero", projectId: "zero", priority: "High", estimatePomos: 1 }),
+            ],
+            projects: { zero: project({ id: "zero", priority: 0 }) },
+            reference: new Date(2026, 7, 12, 23, 0),
+        });
+
+        expect(result.top[0].task.id).toBe("no-project");
+    });
+
+    it("keeps Quick win inside the first remaining Project group", () => {
+        const result = rank({
+            pmTasks: [
+                pmTask({ id: "top", projectId: "zero", sortOrder: 0, estimatePomos: 2 }),
+                pmTask({ id: "zero-eight", projectId: "zero", sortOrder: 1, estimatePomos: 8 }),
+                pmTask({ id: "five-one", projectId: "five", sortOrder: 0, estimatePomos: 1 }),
+            ],
+            projects: {
+                zero: project({ id: "zero", priority: 0 }),
+                five: project({ id: "five", priority: 5 }),
+            },
+        });
+
+        expect(result.top.map((entry) => [entry.task.id, entry.tier])).toEqual([
+            ["top", "top-pick"],
+            ["zero-eight", "quick-win"],
+        ]);
+    });
+
+    it("ignores Status and Manual order inside the Quick win Project group", () => {
+        const result = rank({
+            pmTasks: [
+                pmTask({ id: "top", projectId: "main", status: "In Progress", sortOrder: 0, estimatePomos: 2 }),
+                pmTask({ id: "next-four", projectId: "main", status: "Next", sortOrder: 1, estimatePomos: 4 }),
+                pmTask({ id: "backlog-one", projectId: "main", status: "Backlog", sortOrder: 2, estimatePomos: 1 }),
+            ],
+            projects: MAIN,
+        });
+
+        expect(result.top.map((entry) => [entry.task.id, entry.tier])).toEqual([
+            ["top", "top-pick"],
+            ["backlog-one", "quick-win"],
+        ]);
+    });
+
+    it("moves Quick win to the next Project when the first only had the Top pick", () => {
+        const result = rank({
+            pmTasks: [
+                pmTask({ id: "top", projectId: "zero", estimatePomos: 2 }),
+                pmTask({ id: "five-long", projectId: "five", sortOrder: 0, estimatePomos: 5 }),
+                pmTask({ id: "five-short", projectId: "five", sortOrder: 1, estimatePomos: 1 }),
+            ],
+            projects: {
+                zero: project({ id: "zero", priority: 0 }),
+                five: project({ id: "five", priority: 5 }),
+            },
+        });
+
+        expect(result.top.map((entry) => [entry.task.id, entry.tier])).toEqual([
+            ["top", "top-pick"],
+            ["five-short", "quick-win"],
+        ]);
+    });
+
+    it("picks Next up as the first remaining High or due-soon estimated Task", () => {
+        const result = rank({
+            pmTasks: [
+                pmTask({ id: "top", projectId: "main", sortOrder: 0, estimatePomos: 2 }),
+                pmTask({ id: "quick", projectId: "main", sortOrder: 1, estimatePomos: 1 }),
+                pmTask({ id: "medium-undated", projectId: "main", sortOrder: 2, priority: "Medium", estimatePomos: 3 }),
+                pmTask({ id: "due-friday", projectId: "main", sortOrder: 3, priority: "Medium", dueDate: "2026-08-14", estimatePomos: 4 }),
+            ],
+            projects: MAIN,
+        });
+
+        expect(result.top.map((entry) => [entry.task.id, entry.tier])).toEqual([
+            ["top", "top-pick"],
+            ["quick", "quick-win"],
+            ["due-friday", "next-up"],
+        ]);
+    });
+
+    it("never fills a top slot with an un-estimated Task", () => {
+        const result = rank({
+            pmTasks: [
+                pmTask({ id: "no-estimate", projectId: "main", sortOrder: 0 }),
+                pmTask({ id: "estimated", projectId: "main", sortOrder: 1, estimatePomos: 2 }),
+            ],
+            projects: MAIN,
+        });
+
+        expect(result.top.map((entry) => [entry.task.id, entry.tier])).toEqual([["estimated", "top-pick"]]);
+        expect(result.continuation.map((entry) => entry.task.id)).toEqual(["no-estimate"]);
+    });
+});
+
+describe("continuation list", () => {
+    it("dedupes against the top slots and puts un-estimated tasks last", () => {
+        const projects = {
+            main: project({ id: "main", priority: 0 }),
+        };
+        const result = rank({
+            pmTasks: [
+                pmTask({ id: "top-pick", title: "Top pick", projectId: "main", sortOrder: 0, priority: "High", estimatePomos: 3 }),
+                pmTask({ id: "quick-win", title: "Quick win", projectId: "main", sortOrder: 1, priority: "Low", estimatePomos: 1 }),
+                pmTask({ id: "next-up", title: "Next up", projectId: "main", sortOrder: 2, priority: "Medium", estimatePomos: 5, dueDate: "2026-08-13" }),
+                pmTask({ id: "due-later", title: "Due later", projectId: "main", sortOrder: 3, priority: "Medium", estimatePomos: 2, dueDate: "2026-08-20" }),
+                pmTask({ id: "undated", title: "Undated", projectId: "main", sortOrder: 4, priority: "Medium", estimatePomos: 4 }),
+                pmTask({ id: "unknown-high", title: "Unknown high", projectId: "main", sortOrder: 5, priority: "High" }),
+                pmTask({ id: "unknown-medium", title: "Unknown medium", projectId: "main", sortOrder: 6, priority: "Medium" }),
+            ],
+            projects,
         });
 
         expect(result.top.map((entry) => [entry.task.id, entry.tier])).toEqual([
@@ -304,6 +705,7 @@ describe("continuation list", () => {
 
     it("groups by project sortOrder regardless of input order", () => {
         const projects = {
+            promoted: project({ id: "promoted", name: "Promoted", priority: 0, sortOrder: 0 }),
             alpha: project({ id: "alpha", name: "Alpha", sortOrder: 1 }),
             beta: project({ id: "beta", name: "Beta", sortOrder: 2 }),
         };
@@ -312,8 +714,8 @@ describe("continuation list", () => {
             pmTask({ id: "a-low", title: "A low", projectId: "alpha", estimatePomos: 4 }),
             pmTask({ id: "b-mid", title: "B mid", projectId: "beta", estimatePomos: 5 }),
             pmTask({ id: "a-mid", title: "A mid", projectId: "alpha", estimatePomos: 3 }),
-            pmTask({ id: "b-top", title: "B top", projectId: "beta", estimatePomos: 2 }),
-            pmTask({ id: "a-top", title: "A top", projectId: "alpha", estimatePomos: 1 }),
+            pmTask({ id: "b-top", title: "B top", projectId: "promoted", sortOrder: 1, estimatePomos: 2 }),
+            pmTask({ id: "a-top", title: "A top", projectId: "promoted", sortOrder: 0, estimatePomos: 1 }),
         ];
         const result = rank({ pmTasks, projects });
 
@@ -327,7 +729,7 @@ describe("continuation list", () => {
 
     it("orders statuses within a project as Backlog, Next, In Progress", () => {
         const projects = {
-            promoted: project({ id: "promoted", name: "Promoted", sortOrder: 2 }),
+            promoted: project({ id: "promoted", name: "Promoted", priority: 0, sortOrder: 2 }),
             work: project({ id: "work", name: "Work", sortOrder: 1 }),
         };
         const result = rank({
@@ -335,9 +737,9 @@ describe("continuation list", () => {
                 pmTask({ id: "work-progress", projectId: "work", status: "In Progress", estimatePomos: 5 }),
                 pmTask({ id: "work-next", projectId: "work", status: "Next", estimatePomos: 6 }),
                 pmTask({ id: "work-backlog", projectId: "work", status: "Backlog", estimatePomos: 7 }),
-                pmTask({ id: "promoted-top", projectId: "promoted", estimatePomos: 1 }),
-                pmTask({ id: "promoted-quick", projectId: "promoted", estimatePomos: 2 }),
-                pmTask({ id: "promoted-other", projectId: "promoted", estimatePomos: 8 }),
+                pmTask({ id: "promoted-top", projectId: "promoted", sortOrder: 0, estimatePomos: 1 }),
+                pmTask({ id: "promoted-quick", projectId: "promoted", sortOrder: 1, estimatePomos: 2 }),
+                pmTask({ id: "promoted-other", projectId: "promoted", sortOrder: 2, estimatePomos: 8 }),
             ],
             projects,
         });

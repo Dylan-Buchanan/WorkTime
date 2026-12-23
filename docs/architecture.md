@@ -49,11 +49,22 @@ The **Week overview** is a live projection, not stored reservations: every rende
 - **Blocked**, **Waiting**, and prerequisite-blocked Tasks go to the Unplaced tray.
 - The plan stops 13 weeks after the current week.
 
+## What's next
+
+**What's next** ranks eligible **Tasks** in `src/lib/whatsNext.ts`; the Switch sheet shows the result.
+
+- **Tasks** that can be worked on now come first: no **Project**, or the reference time is inside the **Project**'s workable hours with at least 10 minutes left before they close. Closed **Project** hours lower a **Task**'s rank; they never hide or exclude it, and **Projects** not workable on the day stay excluded.
+- Then **Project** group: **Projects** with a **Project priority** (lower goes first), then **Projects** without one, then no **Project**. Between **Projects**, fewer total remaining **Work periods** goes first, then the lower **Project** id.
+- Within a **Project**, **Status** runs In Progress, Next, Backlog, then **Manual order** (`compareManualOrder`). **Tasks** with no **Project** skip **Manual order** and compare by **Status**, due date, **Task** priority, remaining **Work periods**, title, and id.
+- The **Top pick** is the first candidate with an **Estimate**. The **Quick win** stays in the first remaining candidate's **Project** group and takes its smallest remaining **Work periods**, ignoring **Status** and **Manual order**; no-**Project** **Tasks** form one last group. **Next up** is the first remaining estimated **Task** that is High priority or due by the end of this week.
+- Other options keep the continuation order, including Backlog-first **Status** and un-estimated **Tasks** last.
+
 ## Project Manager
 
 - A **Task**'s **Task link** to its timer Task is part of the Task. Repair a missing or stale link by matching Project, normalised title, and creation day: exactly one match links silently, and zero or several matches go to the duplicate review instead of creating a Task.
 - Duplicate resolution is a user action only; no load, sync, merge, or repair path merges, archives, or deletes a duplicate. Resolving folds the retired Task's Project Manager metadata into the keeper and leaves the retired Task **Archived**. Its log rows stay with it because log rows are immutable, and the Archived view is the undo. Recommend the Task with more work history, but the user's choice always wins.
 - The duplicate review is a list in the Project Manager, not a prompt; it never blocks a sync or an edit.
+- **Manual order** is `compareManualOrder`: `sortOrder` ascending, then `createdAt` ascending, then `id` ascending, using `<` and `>`. A **Status** change without a drag, and a new **Task**, take `bottomPosition` and write only that **Task**.
 
 ## Local storage
 
