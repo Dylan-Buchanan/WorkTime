@@ -146,6 +146,23 @@ describe("Projected finish", () => {
             .toMatchObject({ finish: at(11, 10), breakMinutes: 5 });
     });
 
+    it.each([
+        ["resets after a long gap", at(7), 0, at(9, 55), 5],
+        ["keeps the count after a short gap", at(8, 50), 0, at(10, 5), 15],
+        ["resets after a running break and a long gap", at(7), 15 * 60_000, at(9, 55), 5],
+    ] as const)("%s before Start of day", (_name, now, runningBreakMs, finish, breakMinutes) => {
+        expect(project({ now, runningBreakMs, completedInCycle: 3, work: [due(2)] }))
+            .toMatchObject({ finish, breakMinutes });
+    });
+
+    it.each([0, -25])("places nothing but keeps due leftovers when workMinutes is %i", workMinutes => {
+        const work = [due(2), due(0.5), flexible(3), ...[NaN, Infinity, -1, EPSILON].map(value => due(value))];
+        expect(project({ work, settings: { ...settings, workMinutes }, busyIntervals: [block(at(10), at(11))] })).toEqual({
+            dayEnd: at(21), dayEnded: false, finish: null, focusMinutes: 0,
+            breakMinutes: 0, meetingMinutes: 0, leftoverDueWorkPeriods: 2.5,
+        });
+    });
+
     it("counts only free running break time inside Working hours before work", () => {
         expect(project({ runningBreakMs: 180_000 })).toMatchObject({ finish: at(10, 28), breakMinutes: 3 });
         expect(project({
