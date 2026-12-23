@@ -78,9 +78,19 @@ Summary: This repository implements a cross-platform Pomodoro-style time tracker
 -   **Waiting indicators** — The timer pill shows a WAITING · AGENT / PERSON badge with an × to clear it. Task lists and Today show waiting dots, and waiting tasks are pinned to the top of Today.
 -   **What's next** — A ranking suggests a top pick, a quick win, and next-up tasks, with other options listed below.
 -   **Switch and Waiting sheet** — The timer page's Switch and Waiting buttons open an overlay sheet that hands the running Work period to another task in two clicks.
--   **Hideable timer panels** — Two controls beside the Timer / Quick add switch hide the projected-finish card and the Today work view independently. The choice is stored per browser in the surface-local, unsynced `worktime:timer-panels:v1` key, so a fresh profile shows both blocks.
+-   **Hideable timer panels** — Two controls beside the Timer / Quick add switch hide the projected-finish card (labelled "Projected finish") and the Today work view independently. The choice is stored per browser in the surface-local, unsynced `worktime:timer-panels:v1` key, so a fresh profile shows both blocks.
 -   **Work-period-aware logs** — Work period logs (one row per Slice) carry a `work_window_id` (migration `20261108000000_log_work_window_id.sql`), and the Today summary counts Work periods rather than Slices.
 -   **Upgrade note** — Users with a saved partial Work period resume position lose only that resume position on upgrade (staging schema v10). Work periods already credited are untouched. The Today summary now counts a switched Work period once.
+
+---
+
+## Projected finish
+
+-   **Daily card** — The Timer page's Projected finish card answers when today's work will really be done, using the shared `projectFinish` rules from `src/lib/projectedFinish.ts`. It is worked out live and never stored.
+-   **Meetings and Schedule items** — Google Calendar **Busy time** and pet **Schedule item** blocks are unavailable time, not added minutes. Overlapping blocks count once, a Work period splits only into pieces of at least 10 minutes, and breaks are cut short by unavailable time. Only Busy time feeds the Meetings figure; all-day, declined, “Free”, Task-pushed, and unselected-calendar events do not count.
+-   **Working hours and ordering** — Work fits inside Working hours and each Project's workable hours. Due and overdue work goes first by soonest closing hours, then flexible work. Before Start of day work counts from Start of day; after End of day the card reads “Your day ended at” followed by the End of day time.
+-   **End of day and warning** — The finish never passes End of day. Leftover due work shows the amber warning “About N work periods due today may not get finished.” with N rounded up; flexible work never triggers it. When only flexible work remains and none fits, the card shows “No more work fits today.” in neutral style.
+-   **Breakdown and calendar trouble** — The breakdown shows Focus, Breaks, and Meetings (hidden at zero) and their total. A failed calendar read silently keeps the last known meetings for today; when a calendar is connected but nothing is usable, the card shows “Meetings not included”. Not connected shows no note.
 
 ---
 
