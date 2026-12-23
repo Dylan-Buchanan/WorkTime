@@ -6,7 +6,7 @@
 
 **Issues Required**: #304
 
-**Feature**: F-019 · **Executor**: qwen4-35b · **Covers**: AC-18
+**Feature**: F-019 · **Executor**: deepseek-v4.1-flash · **Covers**: AC-18
 
 ## Requirements to Complete the Issue
 

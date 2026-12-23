@@ -6,7 +6,7 @@ Pressing a Project's arrow in the timer page task list saves the place of every 
 
 **Issues Required**: #286
 
-**Feature**: F-019 · **Executor**: qwen4-35b · **Covers**: AC-16, AC-17
+**Feature**: F-019 · **Executor**: deepseek-v4.1-flash · **Covers**: AC-16, AC-17
 
 ## Requirements to Complete the Issue
 
