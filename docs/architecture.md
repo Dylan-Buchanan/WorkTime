@@ -18,6 +18,15 @@ Standing rules for how WorkTime is built. Domain terms are defined in `GLOSSARY.
 - Only `AppStateContext` command wrappers publish leave and enter transitions through `subscribeTimerTransitions`. Keep state diffs out of transition detection. Refresh, hydration, reconciliation, and natural Work completion stay silent. A locally applied break completion can publish an enter transition with reason `break-end` when it starts the next Work period. See `src/state/timerTransitions.ts`.
 - `src/lib/energy/` contains the pure energy rules. `src/state/EnergyContext.tsx` owns start-time row creation through timer transitions and `setRating`. Reconciliation-driven starts get no energy row.
 
+## Projected finish
+
+The Timer page's **Projected finish** is worked out live on every render and is never stored. Its rules live in `src/lib/projectedFinish.ts`.
+
+- **Busy time** and **Schedule item** blocks are unavailable time, not minutes added to the finish; overlapping unavailable time is counted once.
+- Work goes into the free time inside **Working hours** and the **Project**'s workable hours. Due and overdue work goes first, then flexible work, ordered so work whose hours close soonest is placed first.
+- The finish never passes **End of day**. Work that does not fit is reported as leftover due work periods in the amber warning, and a Work period may split only into pieces of at least 10 minutes.
+- The card reads its meetings only from the shared **Busy time** source for today's **Working hours** window. A failed read keeps the last known **Busy time**; when a calendar is connected and nothing is usable, the card shows "Meetings not included".
+
 ## Goals and decks
 
 - `src/components/GoalsPage.tsx` and `src/components/goals/` own the UI. Keep Goals, deck, evidence, and Goal tracker file logic in the pure layer under `src/lib/goals/`, alongside its unit tests. Browser export adapters also live under `src/lib/goals/`.

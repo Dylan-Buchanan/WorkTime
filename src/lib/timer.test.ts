@@ -224,7 +224,6 @@ describe("buildProjectionBacklog", () => {
             dueTodayOrOverduePomodoros: 1,
             unscheduledPomodoros: 1.5,
             excludedFuturePomodoros: 4,
-            remainingByProject: new Map<string | null, number>([["saturday", 1.5], [null, 1]]),
         });
     });
 

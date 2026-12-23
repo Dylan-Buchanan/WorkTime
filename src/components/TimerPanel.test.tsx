@@ -12,9 +12,11 @@ import { HabitProvider } from "../state/HabitContext";
 import { SyncProvider } from "../state/SyncContext";
 import { TauriCloseProvider } from "../state/TauriCloseContext";
 import { InMemoryDataAccess } from "../lib/data/InMemoryDataAccess";
+import { GoogleCalendarIntegrationError, type GoogleCalendarBusyResult } from "../lib/data/GoogleCalendarDataAccess";
 import { normalizeProjectSchedule } from "../lib/projectSchedule";
 import { toLocalDateKey } from "../lib/timer";
-import { makeActiveTimer, makeAppState } from "../test/mockTauri";
+import { defaultSettings, makeActiveTimer, makeAppState } from "../test/mockTauri";
+import { CalendarRangesContext, createRangeStore, type CalendarDataAccess, type RangeStore } from "../state/CalendarRangesContext";
 import type { AppStateData, PMTask, PetActivityRecord, PetScheduleItem, Project, Task } from "../state/types";
 import type { Todo } from "../lib/todos";
 import { getAgingTodoDismissals } from "../lib/todos/agingTodoDismissals";
@@ -53,7 +55,7 @@ vi.mock("../state/PetActivityContext", async (importOriginal) => {
 });
 
 const OWNER = "timer-panel-owner";
-const DAILY_RULES = "Includes no due date and due today/overdue. Projects must be workable today. Unfinished tasks at or over estimate count as 1p remaining. Excludes future-due, Done, archived, and no-estimate.";
+const DAILY_RULES = "Fits work around Google Calendar meetings and pet Schedule items, inside your Working hours and each Project's hours. Includes overdue, due today, and no due date. Unfinished tasks at or over estimate count as 1p remaining. Excludes future-due, Blocked, Done, archived, and no-estimate.";
 
 function makePMTask(overrides: Partial<PMTask>): PMTask {
     return {
@@ -154,7 +156,7 @@ const TodoHydrationProbe = () => {
     return <span hidden data-testid="todo-hydrated">{todos?.hydrated ? "yes" : "no"}</span>;
 };
 
-function wrap(data: InMemoryDataAccess, switchTaskId?: string, children?: React.ReactNode, memoEnabled = false, todoEnabled = false, energyEnabled = false) {
+function wrap(data: InMemoryDataAccess, switchTaskId?: string, children?: React.ReactNode, memoEnabled = false, todoEnabled = false, energyEnabled = false, calendarStore?: RangeStore) {
     const content = <>
         <SelectionProbe />
         {children}
@@ -169,7 +171,7 @@ function wrap(data: InMemoryDataAccess, switchTaskId?: string, children?: React.
             </HabitProvider>
         </ProjectManagerProvider>
     );
-    return (
+    const page = (
         <MemoryRouter>
             <TauriCloseProvider>
                 <DataProvider dataAccess={data}>
@@ -183,16 +185,19 @@ function wrap(data: InMemoryDataAccess, switchTaskId?: string, children?: React.
             </TauriCloseProvider>
         </MemoryRouter>
     );
+    return calendarStore
+        ? <CalendarRangesContext.Provider value={calendarStore}>{page}</CalendarRangesContext.Provider>
+        : page;
 }
 
-async function renderWithTasks(tasks: Record<string, PMTask>, projects: Record<string, Project> = {}, appState?: Partial<AppStateData>) {
+async function renderWithTasks(tasks: Record<string, PMTask>, projects: Record<string, Project> = {}, appState?: Partial<AppStateData>, calendarStore?: RangeStore) {
     const data = new InMemoryDataAccess(makeAppState(appState));
     await data.savePMState({
         projects,
         tasks,
         meta: { initializedAt: "2026-01-01T00:00:00.000Z" },
     });
-    render(wrap(data));
+    render(wrap(data, undefined, undefined, false, false, false, calendarStore));
     return data;
 }
 
@@ -721,6 +726,12 @@ describe("TimerPanel task details", () => {
 });
 
 describe("TimerPanel projected finish", () => {
+    beforeEach(() => {
+        vi.useFakeTimers({ toFake: ["Date"] });
+        vi.setSystemTime(new Date(2026, 7, 12, 10, 0, 0));
+    });
+    afterEach(() => { vi.useRealTimers(); });
+
     it("projects Saturday work without counting the weekday project's running timer", async () => {
         vi.useFakeTimers({ toFake: ["Date"] });
         const start = new Date(2026, 7, 15, 10);
@@ -772,7 +783,7 @@ describe("TimerPanel projected finish", () => {
         vi.setSystemTime(new Date(2026, 7, 15, 10));
         try {
             const tasks = {
-                weekday: makePMTask({ id: "weekday", projectId: "weekday", estimatePomos: 3, dueDate: "2026-08-15" }),
+                weekday: makePMTask({ id: "weekday", projectId: "weekday", estimatePomos: 3 }),
                 ...(futureTask && { future: makePMTask({ id: "future", projectId: "weekday", estimatePomos: 2, dueDate: "2026-08-16" }) }),
             };
             await renderWithTasks(tasks, { weekday: makeProject("weekday") });
@@ -975,6 +986,287 @@ describe("TimerPanel projected finish with pet Schedule item time", () => {
         } finally {
             vi.useRealTimers();
         }
+    });
+});
+
+describe("TimerPanel projected finish with meetings and day limits", () => {
+    beforeEach(() => {
+        vi.useFakeTimers({ toFake: ["Date"] });
+        vi.setSystemTime(new Date(2026, 7, 12, 10, 0, 0));
+    });
+    afterEach(() => { vi.useRealTimers(); });
+
+    const timeFormatter = new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit" });
+
+    function finishLabel(): string | null {
+        const card = screen.getByText("Finish by").parentElement;
+        return card?.querySelector(".text-3xl")?.textContent ?? null;
+    }
+
+    function makeBusyAccess() {
+        const fetchBusyIntervals = vi.fn<CalendarDataAccess["fetchBusyIntervals"]>();
+        return { access: { fetchBusyIntervals } as CalendarDataAccess, fetchBusyIntervals };
+    }
+
+    function busyResult(overrides: Partial<GoogleCalendarBusyResult> = {}): GoogleCalendarBusyResult {
+        return {
+            intervals: [],
+            refreshedAt: new Date().toISOString(),
+            sources: [{ connectionId: "connection-1", accountEmail: null, calendarCount: 1, busyMinutes: 0, errorCode: null }],
+            ...overrides,
+        };
+    }
+
+    function dueTask(overrides: Partial<PMTask> = {}): PMTask {
+        return makePMTask({ id: "due", estimatePomos: 1, dueDate: "2026-08-12", ...overrides });
+    }
+
+    it("fits due Work periods around a meeting and includes Meetings in the breakdown total", async () => {
+        const { access, fetchBusyIntervals } = makeBusyAccess();
+        fetchBusyIntervals.mockResolvedValue(busyResult({
+            intervals: [{
+                start: new Date(2026, 7, 12, 10, 30).toISOString(),
+                end: new Date(2026, 7, 12, 11, 30).toISOString(),
+            }],
+        }));
+        const store = createRangeStore({ dataAccess: access });
+
+        await renderWithTasks({ due: dueTask({ estimatePomos: 2 }) }, {}, undefined, store);
+
+        await waitFor(() => expect(screen.getByText("Meetings 1h")).toBeInTheDocument());
+        expect(finishLabel()).toBe(timeFormatter.format(new Date(2026, 7, 12, 11, 55)));
+        expect(screen.getByText("Focus 50m")).toBeInTheDocument();
+        expect(screen.getByText("Breaks 5m")).toBeInTheDocument();
+        expect(screen.getByText("1h 55m total")).toBeInTheDocument();
+        expect(screen.queryByText("Meetings not included")).not.toBeInTheDocument();
+    });
+
+    it("hides the Meetings figure when there are no meetings", async () => {
+        const { access, fetchBusyIntervals } = makeBusyAccess();
+        fetchBusyIntervals.mockResolvedValue(busyResult());
+        const store = createRangeStore({ dataAccess: access });
+
+        await renderWithTasks({ due: dueTask() }, {}, undefined, store);
+
+        await waitFor(() => expect(fetchBusyIntervals).toHaveBeenCalled());
+        await waitFor(() => expect(finishLabel()).toBe(timeFormatter.format(new Date(2026, 7, 12, 10, 25))));
+        expect(screen.queryByText(/Meetings/)).not.toBeInTheDocument();
+    });
+
+    it("caps too much due work at End of day and warns with the rounded-up count", async () => {
+        vi.setSystemTime(new Date(2026, 7, 12, 18, 0, 0));
+
+        await renderWithTasks({ due: dueTask({ estimatePomos: 12 }) });
+
+        expect(await screen.findByText("About 5 work periods due today may not get finished.")).toBeInTheDocument();
+        expect(finishLabel()).toBe(timeFormatter.format(new Date(2026, 7, 12, 22, 0)));
+    });
+
+    it("uses the singular warning for one leftover Work period", async () => {
+        vi.setSystemTime(new Date(2026, 7, 12, 21, 40, 0));
+
+        await renderWithTasks({ due: dueTask() });
+
+        expect(await screen.findByText("About 1 work period due today may not get finished.")).toBeInTheDocument();
+        expect(finishLabel()).toBe(timeFormatter.format(new Date(2026, 7, 12, 22, 0)));
+    });
+
+    it("caps too much flexible work at End of day without a warning", async () => {
+        vi.setSystemTime(new Date(2026, 7, 12, 18, 0, 0));
+
+        await renderWithTasks({ flex: makePMTask({ id: "flex", estimatePomos: 12 }) });
+
+        await waitFor(() => expect(finishLabel()).toBe(timeFormatter.format(new Date(2026, 7, 12, 22, 0))));
+        expect(screen.queryByText(/due today may not get finished/)).not.toBeInTheDocument();
+    });
+
+    it("shows the End of day message with the warning when due work is left", async () => {
+        vi.setSystemTime(new Date(2026, 7, 12, 22, 30, 0));
+
+        await renderWithTasks({ due: dueTask() });
+
+        expect(await screen.findByText("Your day ended at 10:00 PM")).toBeInTheDocument();
+        expect(screen.getByText("About 1 work period due today may not get finished.")).toBeInTheDocument();
+        expect(screen.queryByText("Finish by")).not.toBeInTheDocument();
+    });
+
+    it("shows all caught up after End of day when nothing is left", async () => {
+        vi.setSystemTime(new Date(2026, 7, 12, 22, 30, 0));
+
+        await renderWithTasks({});
+
+        expect(await screen.findByText("You're all caught up for today. Great work!")).toBeInTheDocument();
+    });
+
+    it("warns for due work in a Project not workable today instead of claiming all caught up", async () => {
+        vi.setSystemTime(new Date(2026, 7, 15, 10, 0, 0));
+
+        await renderWithTasks({
+            weekday: makePMTask({ id: "weekday", projectId: "weekday", estimatePomos: 2, dueDate: "2026-08-15" }),
+        }, { weekday: makeProject("weekday") });
+
+        expect(await screen.findByText("About 2 work periods due today may not get finished.")).toBeInTheDocument();
+        expect(screen.queryByText("You're all caught up for today. Great work!")).not.toBeInTheDocument();
+        expect(screen.queryByText("Finish by")).not.toBeInTheDocument();
+    });
+
+    it("shows No more work fits today when only flexible work remains in a closed Project", async () => {
+        vi.setSystemTime(new Date(2026, 7, 12, 18, 0, 0));
+
+        await renderWithTasks({
+            flex: makePMTask({ id: "flex", projectId: "weekday", estimatePomos: 1 }),
+        }, { weekday: makeProject("weekday") });
+
+        expect(await screen.findByText("No more work fits today.")).toBeInTheDocument();
+        expect(screen.queryByText(/due today may not get finished/)).not.toBeInTheDocument();
+    });
+
+    it("leaves Blocked due Tasks out of the card, chips, and in-scope count", async () => {
+        await renderWithTasks({
+            blocked: dueTask({ id: "blocked", status: "Blocked", estimatePomos: 2 }),
+        });
+
+        expect(await screen.findByText("You're all caught up for today. Great work!")).toBeInTheDocument();
+        expect(screen.queryByText("2p in scope")).not.toBeInTheDocument();
+        expect(screen.queryByText(/Due now/)).not.toBeInTheDocument();
+    });
+
+    it("includes Waiting and prerequisite-gated due Tasks", async () => {
+        await renderWithTasks({
+            prereq: makePMTask({ id: "prereq" }),
+            waiting: dueTask({
+                id: "waiting",
+                status: "In Progress",
+                waiting: { type: "agent", since: "2026-01-01T00:00:00Z" },
+            }),
+            dependent: dueTask({ id: "dependent", relatedTo: ["prereq"] }),
+        });
+
+        await waitFor(() => expect(finishLabel()).toBe(timeFormatter.format(new Date(2026, 7, 12, 10, 55))));
+        expect(screen.getByText("2p in scope")).toBeInTheDocument();
+        expect(screen.getByText("Due now · 2p")).toBeInTheDocument();
+    });
+
+    it("shows no calendar note when no calendar is connected", async () => {
+        const { access, fetchBusyIntervals } = makeBusyAccess();
+        fetchBusyIntervals.mockRejectedValue(new GoogleCalendarIntegrationError("GOOGLE_CALENDAR_NOT_CONFIGURED", "not connected"));
+        const store = createRangeStore({ dataAccess: access });
+
+        await renderWithTasks({ due: dueTask() }, {}, undefined, store);
+
+        await waitFor(() => expect(store.peekBusy(new Date(2026, 7, 12, 0), new Date(2026, 7, 12, 22)).error).not.toBeNull());
+        expect(screen.queryByText("Meetings not included")).not.toBeInTheDocument();
+    });
+
+    it("shows Meetings not included when the first calendar read fails", async () => {
+        const { access, fetchBusyIntervals } = makeBusyAccess();
+        fetchBusyIntervals.mockRejectedValue(new Error("offline"));
+        const store = createRangeStore({ dataAccess: access });
+
+        await renderWithTasks({ due: dueTask() }, {}, undefined, store);
+
+        expect(await screen.findByText("Meetings not included")).toBeInTheDocument();
+    });
+
+    it("shows Meetings not included when every source failed and there are no intervals", async () => {
+        const { access, fetchBusyIntervals } = makeBusyAccess();
+        fetchBusyIntervals.mockResolvedValue(busyResult({
+            intervals: [],
+            sources: [{ connectionId: "connection-1", accountEmail: null, calendarCount: 1, busyMinutes: 0, errorCode: "GOOGLE_UPSTREAM_ERROR" }],
+        }));
+        const store = createRangeStore({ dataAccess: access });
+
+        await renderWithTasks({ due: dueTask() }, {}, undefined, store);
+
+        expect(await screen.findByText("Meetings not included")).toBeInTheDocument();
+    });
+
+    it("keeps the meetings and shows no note after a failed read following a good one", async () => {
+        const { access, fetchBusyIntervals } = makeBusyAccess();
+        fetchBusyIntervals.mockResolvedValue(busyResult({
+            intervals: [{
+                start: new Date(2026, 7, 12, 10, 30).toISOString(),
+                end: new Date(2026, 7, 12, 11, 30).toISOString(),
+            }],
+        }));
+        const store = createRangeStore({ dataAccess: access });
+
+        await renderWithTasks({ due: dueTask({ estimatePomos: 2 }) }, {}, undefined, store);
+        expect(await screen.findByText("Meetings 1h")).toBeInTheDocument();
+
+        fetchBusyIntervals.mockRejectedValue(new Error("offline"));
+        await act(async () => {
+            await store.forceBusy(new Date(2026, 7, 12, 0), new Date(2026, 7, 12, 22)).catch(() => undefined);
+        });
+        await waitFor(() => expect(store.peekBusy(new Date(2026, 7, 12, 0), new Date(2026, 7, 12, 22)).error).not.toBeNull());
+        expect(screen.getByText("Meetings 1h")).toBeInTheDocument();
+        expect(screen.queryByText("Meetings not included")).not.toBeInTheDocument();
+    });
+
+    it("shows no calendar note while the first read is still loading", async () => {
+        const { access, fetchBusyIntervals } = makeBusyAccess();
+        fetchBusyIntervals.mockReturnValue(new Promise<GoogleCalendarBusyResult>(() => undefined));
+        const store = createRangeStore({ dataAccess: access });
+
+        await renderWithTasks({ due: dueTask() }, {}, undefined, store);
+
+        await waitFor(() => expect(fetchBusyIntervals).toHaveBeenCalled());
+        expect(finishLabel()).toBe(timeFormatter.format(new Date(2026, 7, 12, 10, 25)));
+        expect(screen.queryByText("Meetings not included")).not.toBeInTheDocument();
+    });
+
+    it("requests today's 09:00-22:00 Busy time before Start of day and counts work from 09:00", async () => {
+        vi.setSystemTime(new Date(2026, 7, 12, 7, 0, 0));
+        const { access, fetchBusyIntervals } = makeBusyAccess();
+        fetchBusyIntervals.mockResolvedValue(busyResult());
+        const store = createRangeStore({ dataAccess: access });
+
+        await renderWithTasks({ due: dueTask() }, {}, {
+            settings: { ...defaultSettings, start_of_day: "09:00", end_of_day: "22:00" },
+        }, store);
+
+        await waitFor(() => expect(fetchBusyIntervals).toHaveBeenCalledWith({
+            timeMin: new Date(2026, 7, 12, 9, 0).toISOString(),
+            timeMax: new Date(2026, 7, 12, 22, 0).toISOString(),
+        }));
+        await waitFor(() => expect(finishLabel()).toBe(timeFormatter.format(new Date(2026, 7, 12, 9, 25))));
+    });
+
+    it("counts a running break before the next Work period", async () => {
+        const breakTimer = makeActiveTimer({
+            task_id: "app-break",
+            kind: "ShortBreak",
+            started_at: new Date(2026, 7, 12, 10, 0).toISOString(),
+            ends_at: new Date(2026, 7, 12, 10, 3).toISOString(),
+            planned_secs: 300,
+            accumulated_secs: 120,
+        });
+
+        await renderWithTasks({ due: dueTask() }, {}, { timer: breakTimer });
+
+        await waitFor(() => expect(finishLabel()).toBe(timeFormatter.format(new Date(2026, 7, 12, 10, 28))));
+        expect(screen.getByText("Breaks 3m")).toBeInTheDocument();
+    });
+
+    it("reduces remaining work for a running Work period", async () => {
+        const appTask = makeAppTask("app-running", "Running work");
+        const workTimer = makeActiveTimer({
+            task_id: appTask.id,
+            kind: "Work",
+            started_at: new Date(2026, 7, 12, 10, 0).toISOString(),
+            window_started_at: new Date(2026, 7, 12, 10, 0).toISOString(),
+            ends_at: new Date(2026, 7, 12, 10, 25).toISOString(),
+            planned_secs: 1500,
+        });
+        vi.setSystemTime(new Date(2026, 7, 12, 10, 12, 0));
+
+        await renderWithTasks({
+            due: dueTask({ appTaskId: appTask.id, estimatePomos: 2 }),
+        }, {}, { tasks: { [appTask.id]: appTask }, active_task: appTask.id, timer: workTimer });
+
+        await waitFor(() => expect(finishLabel()).toBe(timeFormatter.format(new Date(2026, 7, 12, 10, 55))));
+        expect(screen.getByText("Focus 38m")).toBeInTheDocument();
+        expect(screen.getByText("Breaks 5m")).toBeInTheDocument();
     });
 });
 

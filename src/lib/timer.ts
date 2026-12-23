@@ -153,7 +153,6 @@ export interface ProjectionBacklog {
     dueTodayOrOverduePomodoros: number;
     unscheduledPomodoros: number;
     excludedFuturePomodoros: number;
-    remainingByProject: Map<string | null, number>;
 }
 
 function emptyProjectionBacklog(): ProjectionBacklog {
@@ -162,7 +161,6 @@ function emptyProjectionBacklog(): ProjectionBacklog {
         dueTodayOrOverduePomodoros: 0,
         unscheduledPomodoros: 0,
         excludedFuturePomodoros: 0,
-        remainingByProject: new Map(),
     };
 }
 
@@ -170,7 +168,6 @@ function addToBacklog(backlog: ProjectionBacklog, task: ProjectionBacklogTask, c
     backlog.totalPomodoros += task.remainingPomodoros;
     if (category === "due") backlog.dueTodayOrOverduePomodoros += task.remainingPomodoros;
     if (category === "unscheduled") backlog.unscheduledPomodoros += task.remainingPomodoros;
-    backlog.remainingByProject.set(task.projectId, (backlog.remainingByProject.get(task.projectId) ?? 0) + task.remainingPomodoros);
 }
 
 /**
