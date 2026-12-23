@@ -2,7 +2,7 @@ import * as completionHooks from "../state/TaskCompletionContext";
 import { TaskCompletionProvider } from "../state/TaskCompletionContext";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import { TASK_SORT_LS_KEY, TaskPanel } from "./TaskPanel";
+import { TASK_SORT_LS_KEY, TASK_SORT_OPTIONS, TaskPanel } from "./TaskPanel";
 import { AppStateProvider, useAppState } from "../state/AppStateContext";
 import { SyncProvider } from "../state/SyncContext";
 import { TauriCloseProvider } from "../state/TauriCloseContext";
@@ -73,6 +73,43 @@ describe("TaskPanel waiting", () => {
         expect(dot).toHaveAttribute("title", `Waiting on ${type}`);
         expect(dot.closest("li")).toHaveAttribute("title", `Project: No project\nPriority: Medium\nEstimate: 2 pomodoros\nWaiting on ${type}`);
         expect(screen.getByText("ACTIVE")).toBeInTheDocument();
+    });
+});
+
+describe("TaskPanel blocked dot", () => {
+    async function blockedTaskData(waiting?: PMTask["waiting"]): Promise<InMemoryDataAccess> {
+        const appTask = {
+            id: "app-task", name: "Blocked task", target_pomodoros: 1, completed_pomodoros: 0,
+            created_at: "2026-01-01T00:00:00Z", completed_at: null, break_skips: 0, archived: false,
+        };
+        const task: PMTask = {
+            id: "pm-task", title: "Blocked task", appTaskId: appTask.id, projectId: null,
+            status: "Blocked", priority: "Medium", estimatePomos: 2, timeSpentMinutes: 0, tags: [], links: [], checklist: [],
+            sortOrder: 0, isArchived: false, createdAt: "2026-01-01T00:00:00Z", updatedAt: "2026-01-01T00:00:00Z",
+            relatedTo: [], waiting,
+        };
+        const data = new InMemoryDataAccess(makeAppState({ tasks: { [appTask.id]: appTask } }));
+        await data.savePMState({ projects: {}, tasks: { [task.id]: task }, meta: { initializedAt: "2026-01-01T00:00:00Z" } });
+        return data;
+    }
+
+    it.each(TASK_SORT_OPTIONS)("shows the Blocked image and tooltip line under %s sort", async (sort) => {
+        const data = await blockedTaskData();
+        render(wrap(data, <TaskPanel />));
+        const dot = await screen.findByRole("img", { name: "Blocked" });
+        expect(dot).toHaveAttribute("title", "Blocked");
+        if (sort !== "relevance") fireEvent.change(sortSelect(), { target: { value: sort } });
+        const row = dot.closest("li");
+        expect(row?.getAttribute("title")?.endsWith("Estimate: 2 pomodoros\nBlocked")).toBe(true);
+    });
+
+    it("shows only the Blocked image and keeps the Waiting on tooltip line when both apply", async () => {
+        const data = await blockedTaskData({ type: "person", since: "2026-08-12T09:00:00Z" });
+        render(wrap(data, <TaskPanel />));
+        const dot = await screen.findByRole("img", { name: "Blocked" });
+        expect(screen.queryByRole("img", { name: "Waiting on person" })).toBeNull();
+        const row = dot.closest("li");
+        expect(row?.getAttribute("title")?.endsWith("Blocked\nWaiting on person")).toBe(true);
     });
 });
 
