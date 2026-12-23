@@ -1,8 +1,14 @@
 import { describe, expect, it, vi } from "vitest";
 import { fireEvent, render, screen } from "@testing-library/react";
-import { WaitingBadge, WaitingDot } from "./WaitingIndicator";
+import { WaitingBadge, BlockedDot, WaitingDot } from "./WaitingIndicator";
 
 describe("waiting indicators", () => {
+    it("renders the Blocked dot as an image named Blocked", () => {
+        render(<BlockedDot />);
+        const dot = screen.getByRole("img", { name: "Blocked" });
+        expect(dot).toHaveAttribute("title", "Blocked");
+    });
+
     it.each(["agent", "person"] as const)("labels the %s dot for assistive technology and hover", (type) => {
         render(<WaitingDot waiting={{ type, since: "2026-08-12T09:00:00Z" }} />);
         expect(screen.getByRole("img", { name: `Waiting on ${type}` })).toHaveAttribute("title", `Waiting on ${type}`);

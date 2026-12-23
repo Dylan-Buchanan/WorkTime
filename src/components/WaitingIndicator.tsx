@@ -13,6 +13,12 @@ export function WaitingDot({ waiting }: { waiting: PMTaskWaiting }) {
     );
 }
 
+export function BlockedDot() {
+    return (
+        <span role="img" aria-label="Blocked" title="Blocked" className="h-2 w-2 shrink-0 rounded-full bg-red-500" />
+    );
+}
+
 export function WaitingBadge({ waiting, nowMs, onClear }: { waiting: PMTaskWaiting; nowMs: number; onClear: () => void }) {
     return (
         <span
