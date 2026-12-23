@@ -46,7 +46,7 @@ export function projectRemainingWorkPeriods(tasks: readonly PMTask[]): Map<strin
     return remaining;
 }
 
-/** Week calendar Status order: separate from What's next's board order. */
+/** Status order shared by the Week calendar and What's next: In Progress, Next, Backlog, Blocked, Done. */
 const WEEK_STATUS_RANK: Readonly<Record<TaskStatus, number>> = {
     "In Progress": 0,
     Next: 1,
@@ -57,7 +57,7 @@ const WEEK_STATUS_RANK: Readonly<Record<TaskStatus, number>> = {
 
 const MISSING_WEEK_STATUS_RANK = 5;
 
-function weekStatusRank(task: PMTask): number {
+export function weekStatusRank(task: Pick<PMTask, "status">): number {
     return WEEK_STATUS_RANK[task.status] ?? MISSING_WEEK_STATUS_RANK;
 }
 
@@ -74,7 +74,7 @@ export interface WeekTaskSortContext {
  * The Project's priority when it is a live, prioritised Project; otherwise
  * undefined, which sorts after every prioritised Project.
  */
-function projectPriorityOf(task: PMTask, projects: Readonly<Record<string, Project>>): number | undefined {
+export function projectPriorityOf(task: Pick<PMTask, "projectId">, projects: Readonly<Record<string, Project>>): number | undefined {
     if (!task.projectId) return undefined;
     const project = projects[task.projectId];
     if (!project || project.isArchived) return undefined;
