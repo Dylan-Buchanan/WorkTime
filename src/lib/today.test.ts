@@ -5,7 +5,7 @@ import { defaultAppState, startWorkTimer, setActiveTask } from "./engine";
 import type { Habit, HabitCompletion, PMTask, PomodoroLogEntry, Project, Task } from "../state/types";
 import {
     computeActiveFractionComplete,
-    buildProjectionBacklogs,
+    buildProjectionBacklog,
     classifyDueScope,
     collectEligibleProjectionTasks,
     getDailyProjectionScope,
@@ -389,7 +389,7 @@ describe("buildTodayTasks", () => {
             ],
         };
         const eligible = collectEligibleProjectionTasks(input);
-        const { daily } = buildProjectionBacklogs(eligible, input.reference, input.projects);
+        const daily = buildProjectionBacklog(eligible, input.reference, input.projects);
         const today = buildTodayTasks(input);
 
         expect(today.tasks.map((task) => task.id)).toEqual(["overdue", "today", "this-week"]);
@@ -414,7 +414,7 @@ describe("buildTodayTasks", () => {
             ],
         };
         const eligible = collectEligibleProjectionTasks(input);
-        const { daily } = buildProjectionBacklogs(eligible, input.reference, input.projects);
+        const daily = buildProjectionBacklog(eligible, input.reference, input.projects);
 
         expect(daily.totalPomodoros).toBe(6.5);
         expect(daily.dueTodayOrOverduePomodoros).toBe(3.5);

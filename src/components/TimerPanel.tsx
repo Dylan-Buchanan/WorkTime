@@ -5,14 +5,13 @@ import { usePM } from "../state/ProjectManagerContext";
 import { TaskInspector } from "./ProjectManager/TaskInspector";
 import {
     EPSILON,
-    buildProjectionBacklogs,
+    buildProjectionBacklog,
     collectEligibleProjectionTasks,
     computeElapsedSecs,
     computeActiveFractionComplete,
     formatDurationMinutes,
     formatMs,
     formatPomodoroCount,
-    getLocalWeekWindow,
     toLocalDateKey,
     type ProjectionBacklog,
 } from "../lib/timer";
@@ -20,7 +19,7 @@ import { useOptionalTodos } from "../state/TodoContext";
 import { isProjectWorkableOnDate } from "../lib/projectSchedule";
 import { addProjectedDuration, combinedProjectFinish, extendFinishForBlocks, FINISH_BLOCK_CAP_DAYS } from "../lib/projection";
 import { projectScheduleItemBlocks } from "../lib/pets/projection";
-import { CalendarDays, CalendarRange, Check, Clock3, Coffee, Info, ListTodo, Target } from "lucide-react";
+import { CalendarDays, Check, Clock3, Coffee, Info, ListTodo, Target } from "lucide-react";
 import { TodaySurface } from "./TodaySurface";
 import { WaitingBadge } from "./WaitingIndicator";
 import { waitingOf } from "../lib/pm/waiting";
@@ -50,8 +49,7 @@ import { AgingTodosBanner } from "./AgingTodosBanner";
 import { EnergyStartRow } from "./energy/EnergyStartRow";
 import { LogEnergyChip } from "./energy/LogEnergyChip";
 
-const DAILY_PROJECTED_FINISH_RULES = "Includes no due date and due today/overdue. Projects must be workable today. Unfinished tasks at or over estimate count as 1p remaining. Excludes future-due, Done, archived, and no-estimate.";
-const WEEKLY_PROJECTED_FINISH_RULES = "Includes no due date, due today/overdue, and due later this week. Unfinished tasks at or over estimate count as 1p remaining. Excludes later-due, Done, archived, and no-estimate.";
+const PROJECTED_FINISH_RULES = "Includes no due date and due today/overdue. Projects must be workable today. Unfinished tasks at or over estimate count as 1p remaining. Excludes future-due, Done, archived, and no-estimate.";
 
 /** Shared size for the timer action rows so every control lines up. */
 const ACTION_BUTTON = "inline-flex min-w-[8.5rem] items-center justify-center rounded border px-4 py-2.5 text-xs font-medium transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-300 disabled:cursor-not-allowed disabled:opacity-50";
@@ -72,7 +70,6 @@ type FinishProjection =
           totalPomodoros: number;
           dueTodayPomodoros: number;
           unscheduledPomodoros: number;
-          dueThisWeekPomodoros: number;
           futureDuePomodoros: number;
           totalMinutes: number;
           workMinutes: number;
@@ -83,57 +80,42 @@ type FinishProjection =
           totalPomodoros: number;
           dueTodayPomodoros: number;
           unscheduledPomodoros: number;
-          dueThisWeekPomodoros: number;
           futureDuePomodoros: number;
       };
 
 interface ProjectionCardProps {
     projection: FinishProjection;
-    scope: "daily" | "weekly";
 }
 
-const ProjectionCard: React.FC<ProjectionCardProps> = ({ projection, scope }) => {
+const ProjectionCard: React.FC<ProjectionCardProps> = ({ projection }) => {
     const [infoOpen, setInfoOpen] = useState(false);
-    const isWeekly = scope === "weekly";
-    const title = isWeekly ? "Weekly projected finish" : "Daily projected finish";
-    const rules = isWeekly ? WEEKLY_PROJECTED_FINISH_RULES : DAILY_PROJECTED_FINISH_RULES;
-    const rulesId = `${scope}-projected-finish-rules`;
-    const ScopeIcon = isWeekly ? CalendarRange : CalendarDays;
-    const theme = isWeekly
-        ? {
-              border: "border-fuchsia-400/20",
-              glow: "bg-fuchsia-500/10",
-              icon: "bg-fuchsia-400/10 text-fuchsia-300 ring-fuchsia-400/20",
-              label: "text-fuchsia-300",
-              bar: "bg-fuchsia-400",
-              chip: "border-fuchsia-400/15 bg-fuchsia-400/5",
-          }
-        : {
-              border: "border-sky-400/20",
-              glow: "bg-sky-500/10",
-              icon: "bg-sky-400/10 text-sky-300 ring-sky-400/20",
-              label: "text-sky-300",
-              bar: "bg-sky-400",
-              chip: "border-sky-400/15 bg-sky-400/5",
-          };
+    const title = "Projected finish";
+    const rules = PROJECTED_FINISH_RULES;
+    const rulesId = "projected-finish-rules";
+    const theme = {
+        border: "border-sky-400/20",
+        glow: "bg-sky-500/10",
+        icon: "bg-sky-400/10 text-sky-300 ring-sky-400/20",
+        label: "text-sky-300",
+        bar: "bg-sky-400",
+        chip: "border-sky-400/15 bg-sky-400/5",
+    };
 
     if (!projection.hasWork) {
         const hasExcludedWork = projection.futureDuePomodoros > EPSILON;
         return (
-            <section className={`relative w-full overflow-hidden rounded-xl border bg-neutral-900/75 p-4 text-left shadow-lg shadow-black/10 ${theme.border}`}>
+            <section aria-label="Projected finish" className={`relative w-full overflow-hidden rounded-xl border bg-neutral-900/75 p-4 text-left shadow-lg shadow-black/10 ${theme.border}`}>
                 <div className={`pointer-events-none absolute -right-8 -top-10 h-28 w-28 rounded-full blur-3xl ${theme.glow}`} />
                 <div className="relative flex items-start gap-3">
                     <div className={`grid h-9 w-9 shrink-0 place-items-center rounded-lg ring-1 ${hasExcludedWork ? "bg-amber-400/10 text-amber-300 ring-amber-400/20" : "bg-emerald-400/10 text-emerald-300 ring-emerald-400/20"}`}>
-                        {hasExcludedWork ? <ScopeIcon size={17} aria-hidden /> : <Check size={17} aria-hidden />}
+                        {hasExcludedWork ? <CalendarDays size={17} aria-hidden /> : <Check size={17} aria-hidden />}
                     </div>
                     <div className="min-w-0 flex-1">
                         <div className={`text-[10px] font-semibold uppercase tracking-[0.16em] ${theme.label}`}>{title}</div>
                         <div className="mt-1 text-sm leading-snug text-neutral-200">
                             {hasExcludedWork
-                                ? isWeekly
-                                    ? `No work due this week. ${formatPomodoroCount(projection.futureDuePomodoros)} later-due work remains outside this projection.`
-                                    : `No work due today. ${formatPomodoroCount(projection.futureDuePomodoros)} future-due work remains outside this projection.`
-                                : isWeekly ? "You're all caught up for this week. Great work!" : "You're all caught up for today. Great work!"}
+                                ? `No work due today. ${formatPomodoroCount(projection.futureDuePomodoros)} future-due work remains outside this projection.`
+                                : "You're all caught up for today. Great work!"}
                         </div>
                     </div>
                     <button
@@ -155,12 +137,12 @@ const ProjectionCard: React.FC<ProjectionCardProps> = ({ projection, scope }) =>
     const focusPercent = projection.totalMinutes > 0 ? Math.min(100, Math.max(0, (projection.workMinutes / projection.totalMinutes) * 100)) : 0;
 
     return (
-        <section className={`relative w-full overflow-hidden rounded-xl border bg-neutral-900/75 p-4 text-left shadow-lg shadow-black/10 ${theme.border}`}>
+        <section aria-label="Projected finish" className={`relative w-full overflow-hidden rounded-xl border bg-neutral-900/75 p-4 text-left shadow-lg shadow-black/10 ${theme.border}`}>
             <div className={`pointer-events-none absolute -right-8 -top-10 h-32 w-32 rounded-full blur-3xl ${theme.glow}`} />
             <div className="relative flex items-start justify-between gap-3">
                 <div className="flex min-w-0 items-center gap-2.5">
                     <div className={`grid h-9 w-9 shrink-0 place-items-center rounded-lg ring-1 ${theme.icon}`}>
-                        <ScopeIcon size={17} aria-hidden />
+                        <CalendarDays size={17} aria-hidden />
                     </div>
                     <div>
                         <div className={`text-[10px] font-semibold uppercase tracking-[0.16em] ${theme.label}`}>{title}</div>
@@ -206,54 +188,14 @@ const ProjectionCard: React.FC<ProjectionCardProps> = ({ projection, scope }) =>
             <div className="relative mt-3 flex flex-wrap gap-1.5 text-[10px] text-neutral-400">
                 {projection.dueTodayPomodoros > EPSILON && <span className="rounded-full border border-neutral-500/15 bg-neutral-500/[0.08] px-2 py-1">Due now · {formatPomodoroCount(projection.dueTodayPomodoros)}</span>}
                 {projection.unscheduledPomodoros > EPSILON && <span className="rounded-full border border-neutral-500/15 bg-neutral-500/[0.08] px-2 py-1">Flexible · {formatPomodoroCount(projection.unscheduledPomodoros)}</span>}
-                {projection.dueThisWeekPomodoros > EPSILON && <span className="rounded-full border border-neutral-500/15 bg-neutral-500/[0.08] px-2 py-1">Later this week · {formatPomodoroCount(projection.dueThisWeekPomodoros)}</span>}
             </div>
             {projection.extendsPastWindow && (
                 <div className="relative mt-3 rounded-md bg-amber-400/5 px-2.5 py-1.5 text-[10px] text-amber-300/90 ring-1 ring-inset ring-amber-400/10">
-                    {isWeekly ? "May spill into next week—consider reprioritizing." : "May spill into tomorrow—consider reprioritizing."}
+                    May spill into tomorrow—consider reprioritizing.
                 </div>
             )}
             {infoOpen && <div id={rulesId} className="relative mt-3 border-t border-neutral-500/15 pt-3 text-[10px] leading-relaxed text-neutral-500">{rules}</div>}
         </section>
-    );
-};
-
-const ProjectionSwitcher: React.FC<{ projections: { daily: FinishProjection; weekly: FinishProjection } }> = ({ projections }) => {
-    const [scope, setScope] = useState<"daily" | "weekly">("daily");
-    const options = [
-        { scope: "daily" as const, label: "Today", icon: CalendarDays, projection: projections.daily },
-        { scope: "weekly" as const, label: "This week", icon: CalendarRange, projection: projections.weekly },
-    ];
-
-    return (
-        <div className="w-full">
-            <div className="mb-2 grid grid-cols-2 rounded-lg bg-neutral-900/80 p-1 ring-1 ring-inset ring-neutral-500/10" aria-label="Projection range">
-                {options.map((option) => {
-                    const selected = option.scope === scope;
-                    const OptionIcon = option.icon;
-                    return (
-                        <button
-                            key={option.scope}
-                            type="button"
-                            className={`flex items-center justify-center gap-2 rounded-md px-3 py-2 text-[11px] font-medium transition-all ${
-                                selected
-                                    ? option.scope === "daily"
-                                        ? "bg-sky-400/10 text-sky-200 shadow-sm ring-1 ring-inset ring-sky-400/15"
-                                        : "bg-fuchsia-400/10 text-fuchsia-200 shadow-sm ring-1 ring-inset ring-fuchsia-400/15"
-                                    : "text-neutral-500 hover:bg-neutral-500/[0.08] hover:text-neutral-300"
-                            }`}
-                            onClick={() => setScope(option.scope)}
-                            aria-pressed={selected}
-                        >
-                            <OptionIcon size={13} aria-hidden />
-                            <span>{option.label}</span>
-                            <span className="text-[9px] opacity-60">{formatPomodoroCount(option.projection.totalPomodoros)}</span>
-                        </button>
-                    );
-                })}
-            </div>
-            <ProjectionCard scope={scope} projection={projections[scope]} />
-        </div>
     );
 };
 
@@ -600,7 +542,7 @@ export const TimerPanel: React.FC = () => {
         });
     }, [blockMinute, petScheduleItems, petActivityRecords, petNaps, calendarBusyIntervals, projectionStartOfDay, projectionEndOfDay]);
 
-    const finishProjections = useMemo<{ daily: FinishProjection; weekly: FinishProjection } | null>(() => {
+    const finishProjection = useMemo<FinishProjection | null>(() => {
         if (!state?.settings) return null;
         const settings = state.settings;
         const workMinutes = settings.work_minutes;
@@ -610,7 +552,6 @@ export const TimerPanel: React.FC = () => {
         const pmTasks = Object.values(pmState.tasks || {});
         const projectionStart = new Date();
         const todayKey = toLocalDateKey(projectionStart);
-        const weekEndKey = getLocalWeekWindow(projectionStart).endKey;
         const workMs = workMinutes * 60000;
         const shortBreakMs = (settings.short_break_minutes || 0) * 60000;
         const longBreakMs = (settings.long_break_minutes || 0) * 60000;
@@ -623,19 +564,18 @@ export const TimerPanel: React.FC = () => {
             activeWorkFraction: activeFractionComplete,
         });
 
-        const backlogs = buildProjectionBacklogs(eligibleTasks, projectionStart, pmState.projects);
+        const backlog = buildProjectionBacklog(eligibleTasks, projectionStart, pmState.projects);
         const activeProjectId = timer?.kind === "Work" && linkedTask?.appTaskId === timer.task_id ? linkedTask.projectId : null;
         const activeProject = activeProjectId ? pmState.projects[activeProjectId] : undefined;
         const dailyTimer = activeProject && !isProjectWorkableOnDate(activeProject, projectionStart) ? null : timer;
 
-        const createProjection = (backlog: ProjectionBacklog, windowEndKey: string, activeTimer: typeof timer): FinishProjection => {
+        const createProjection = (backlog: ProjectionBacklog, activeTimer: typeof timer): FinishProjection => {
             const totalRemaining = backlog.totalPomodoros;
             if (totalRemaining <= EPSILON) return {
                 hasWork: false,
                 totalPomodoros: 0,
                 dueTodayPomodoros: backlog.dueTodayOrOverduePomodoros,
                 unscheduledPomodoros: backlog.unscheduledPomodoros,
-                dueThisWeekPomodoros: backlog.dueThisWeekPomodoros,
                 futureDuePomodoros: backlog.excludedFuturePomodoros,
             };
 
@@ -687,7 +627,7 @@ export const TimerPanel: React.FC = () => {
             }
             if (petBlocks.length > 0) finishDate = extendFinishForBlocks(projectionStart, finishDate, petBlocks);
             const finishDayKey = toLocalDateKey(finishDate);
-            const extendsPastWindow = finishDayKey > windowEndKey;
+            const extendsPastWindow = finishDayKey > todayKey;
             const dayLabelFormatter = new Intl.DateTimeFormat(undefined, { weekday: "short", month: "short", day: "numeric" });
             const timeFormatter = new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit" });
 
@@ -703,7 +643,6 @@ export const TimerPanel: React.FC = () => {
                 totalPomodoros: totalRemaining,
                 dueTodayPomodoros: backlog.dueTodayOrOverduePomodoros,
                 unscheduledPomodoros: backlog.unscheduledPomodoros,
-                dueThisWeekPomodoros: backlog.dueThisWeekPomodoros,
                 futureDuePomodoros: backlog.excludedFuturePomodoros,
                 totalMinutes,
                 workMinutes: workMinutesTotal,
@@ -711,10 +650,7 @@ export const TimerPanel: React.FC = () => {
             };
         };
 
-        return {
-            daily: createProjection(backlogs.daily, todayKey, dailyTimer),
-            weekly: createProjection(backlogs.weekly, weekEndKey, timer),
-        };
+        return createProjection(backlog, dailyTimer);
     }, [state?.settings, state?.tasks, state?.current_cycle_pomodoros, pmState.tasks, pmState.projects, timer, ms, tick, activeWorkPlannedSecs, activeRemainingSecs, activeFractionComplete, linkedTask, petBlocks]);
 
     const activePomodoroSummary = useMemo(() => {
@@ -792,13 +728,13 @@ export const TimerPanel: React.FC = () => {
                                 <button
                                     type="button"
                                     className={panelVisibility.projections ? PANEL_TOGGLE_SHOWN : PANEL_TOGGLE_HIDDEN}
-                                    aria-label={panelVisibility.projections ? "Hide projections" : "Show projections"}
+                                    aria-label={panelVisibility.projections ? "Hide projected finish" : "Show projected finish"}
                                     aria-pressed={panelVisibility.projections}
-                                    title={panelVisibility.projections ? "Hide projections" : "Show projections"}
+                                    title={panelVisibility.projections ? "Hide projected finish" : "Show projected finish"}
                                     onClick={() => togglePanelVisibility("projections")}
                                 >
                                     <CalendarDays size={12} aria-hidden />
-                                    <span className="hidden sm:inline">Projections</span>
+                                    <span className="hidden sm:inline">Projected finish</span>
                                 </button>
                                 <button
                                     type="button"
@@ -988,8 +924,8 @@ export const TimerPanel: React.FC = () => {
                             <span className="text-neutral-600"> (goal {formatPomodoroCount(activePomodoroSummary.target)})</span>
                         </div>
                     )}
-                    {panelVisibility.projections && finishProjections && (
-                        <ProjectionSwitcher projections={finishProjections} />
+                    {panelVisibility.projections && finishProjection && (
+                        <ProjectionCard projection={finishProjection} />
                     )}
                     {panelVisibility.today && <TodaySurface onSelectTask={selectTaskFromToday} />}
                     {/* Accessible linear progress */}

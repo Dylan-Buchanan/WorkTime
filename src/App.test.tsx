@@ -265,10 +265,10 @@ describe("App synced-data lock while a Behind Surface pulls (#296)", () => {
             expect(appearance.closest("[data-surface-local]")).not.toBeNull();
             fireEvent.click(appearance);
             expect(appearance).toHaveAttribute("aria-expanded", "true");
-            const projections = screen.getByRole("button", { name: /projections/i });
-            const shown = projections.getAttribute("aria-pressed");
-            fireEvent.click(projections);
-            expect(screen.getByRole("button", { name: /projections/i }).getAttribute("aria-pressed")).not.toBe(shown);
+            const projectedFinish = screen.getByRole("button", { name: /projected finish/i });
+            const shown = projectedFinish.getAttribute("aria-pressed");
+            fireEvent.click(projectedFinish);
+            expect(screen.getByRole("button", { name: /projected finish/i }).getAttribute("aria-pressed")).not.toBe(shown);
 
             await act(async () => release());
             await waitFor(() => expect(content).not.toHaveAttribute("aria-busy"));
