@@ -154,6 +154,10 @@ _Avoid_: Easy task, low-hanging fruit
 Time taken by calendar events, which isn't available for **Work periods**.
 _Avoid_: Busy intervals, meetings, blocks
 
+**Projected finish**:
+The time today's remaining work is expected to be done, given **Working hours**, **Busy time**, and **Schedule items**. It is never later than End of day.
+_Avoid_: Today estimate, daily projection, ETA
+
 ### To-dos
 
 **To-do**:

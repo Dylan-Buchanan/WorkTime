@@ -23,3 +23,4 @@ F-013 | Hiding GitHub repositories | none | closed 2026-12-21 @3cb53cf:docs/work
 F-014 | Project Manager changes merge per Task and Project | S-003 | closed 2026-12-21 @919c93f:docs/work/features/F-014-project-manager-merges-per-task-and-project.md
 F-015 | One Task stays one Task | S-003 | closed 2026-12-21 @919c93f:docs/work/features/F-015-one-task-stays-one-task.md
 F-016 | A Surface that is behind takes the account source of truth | S-003 | closed 2026-12-21 @919c93f:docs/work/features/F-016-a-surface-that-is-behind-takes-the-account-source-of-truth.md
+F-017 | A Projected finish that respects the day | none | open
