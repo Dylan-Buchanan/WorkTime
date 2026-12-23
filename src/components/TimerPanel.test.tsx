@@ -750,14 +750,18 @@ describe("TimerPanel projected finish", () => {
             const finish = new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit" })
                 .format(new Date(2026, 7, 15, 10, 55));
             expect(screen.getByText(finish)).toBeInTheDocument();
-
-            fireEvent.click(screen.getByRole("button", { name: /This week/ }));
-            expect(screen.getByText("4.5p in scope")).toBeInTheDocument();
-            expect(screen.getByText("Due now · 2.5p")).toBeInTheDocument();
-            expect(screen.getByText("Flexible · 2p")).toBeInTheDocument();
         } finally {
             vi.useRealTimers();
         }
+    });
+
+    it("renders no This week switch on the Timer page", async () => {
+        await renderWithTasks({
+            today: makePMTask({ id: "today", estimatePomos: 1, dueDate: toLocalDateKey(new Date()) }),
+        });
+
+        expect(await screen.findByRole("region", { name: "Projected finish" })).toBeInTheDocument();
+        expect(screen.queryByRole("button", { name: /This week/ })).not.toBeInTheDocument();
     });
 
     it.each([
@@ -772,11 +776,7 @@ describe("TimerPanel projected finish", () => {
                 ...(futureTask && { future: makePMTask({ id: "future", projectId: "weekday", estimatePomos: 2, dueDate: "2026-08-16" }) }),
             };
             await renderWithTasks(tasks, { weekday: makeProject("weekday") });
-            fireEvent.click(await screen.findByRole("button", { name: /This week/ }));
-            expect(await screen.findByText("Due now · 3p")).toBeInTheDocument();
-
-            fireEvent.click(screen.getByRole("button", { name: /^Today/, pressed: false }));
-            expect(screen.getByText(message)).toBeInTheDocument();
+            expect(await screen.findByText(message)).toBeInTheDocument();
             const toggle = within(screen.getByRole("region", { name: "Today" })).getByRole("button", { name: /Today/ });
             if (futureTask) expect(within(toggle).getByText("2 work periods left")).toBeInTheDocument();
             else expect(screen.getByText("Nothing left for today")).toBeInTheDocument();
@@ -805,30 +805,11 @@ describe("TimerPanel projected finish", () => {
             future: makePMTask({ id: "future", estimatePomos: 2, dueDate: futureDateKey() }),
         });
 
-        await waitFor(() => expect(screen.getByText("Daily projected finish")).toBeInTheDocument());
+        await waitFor(() => expect(screen.getByRole("region", { name: "Projected finish" })).toBeInTheDocument());
         expect(screen.getByText("Due now · 1p")).toBeInTheDocument();
         expect(screen.queryByText(DAILY_RULES)).not.toBeInTheDocument();
         fireEvent.click(screen.getAllByRole("button", { name: "Info" })[0]);
         expect(screen.getByText(DAILY_RULES)).toBeInTheDocument();
-    });
-
-    it("includes later-this-week tasks in a distinct weekly projection", async () => {
-        vi.useFakeTimers({ toFake: ["Date"] });
-        vi.setSystemTime(new Date(2026, 7, 12, 10, 0));
-        try {
-            await renderWithTasks({
-                friday: makePMTask({ id: "friday", estimatePomos: 2, dueDate: "2026-08-14" }),
-                nextWeek: makePMTask({ id: "next-week", estimatePomos: 3, dueDate: "2026-08-17" }),
-            });
-
-            await waitFor(() => expect(screen.getByText("No work due today. 5p future-due work remains outside this projection.")).toBeInTheDocument());
-            fireEvent.click(screen.getByRole("button", { name: /This week/ }));
-            expect(screen.getByText("Weekly projected finish")).toBeInTheDocument();
-            expect(screen.getByText("Later this week · 2p")).toBeInTheDocument();
-            expect(screen.queryByText("Later this week · 5p")).not.toBeInTheDocument();
-        } finally {
-            vi.useRealTimers();
-        }
     });
 
     it("shows overage against the original goal and keeps the unfinished task projected", async () => {
@@ -935,7 +916,7 @@ describe("TimerPanel projected finish with pet Schedule item time", () => {
         await renderWithTasks({
             today: makePMTask({ id: "today", estimatePomos: 1, dueDate: toLocalDateKey(now) }),
         });
-        await screen.findByText("Daily projected finish");
+        await screen.findByRole("region", { name: "Projected finish" });
     }
 
     it("moves the daily finish label ten minutes later for a 10-min fixed-time item", async () => {
@@ -985,39 +966,12 @@ describe("TimerPanel projected finish with pet Schedule item time", () => {
             render(wrap(data, undefined, <PetActivityLogProbe taskId="today" onLog={() => {
                 petMocks.activity = { state: { records: { [record.id]: record } } };
             }} />));
-            await screen.findByText("Daily projected finish");
+            await screen.findByRole("region", { name: "Projected finish" });
             expect(finishLabel()).toBe(finishFormatter.format(new Date(2026, 7, 15, 10, 35)));
 
             fireEvent.click(screen.getByRole("button", { name: "Log pet Activity record" }));
 
             expect(finishLabel()).toBe(finishFormatter.format(workOnlyFinish));
-        } finally {
-            vi.useRealTimers();
-        }
-    });
-
-    it("moves the weekly finish label ten minutes later for a 10-min fixed-time item", async () => {
-        vi.useFakeTimers({ toFake: ["Date"] });
-        try {
-            vi.setSystemTime(now);
-            await renderProjection(10);
-            fireEvent.click(screen.getByRole("button", { name: /This week/ }));
-            expect(screen.getByText("Weekly projected finish")).toBeInTheDocument();
-            expect(finishLabel()).toBe(finishFormatter.format(petAdjustedFinish));
-        } finally {
-            vi.useRealTimers();
-        }
-    });
-
-    it("leaves the weekly finish label unchanged when the item has no duration", async () => {
-        vi.useFakeTimers({ toFake: ["Date"] });
-        try {
-            vi.setSystemTime(now);
-            await renderProjection();
-            fireEvent.click(screen.getByRole("button", { name: /This week/ }));
-            expect(screen.getByText("Weekly projected finish")).toBeInTheDocument();
-            expect(finishLabel()).toBe(finishFormatter.format(workOnlyFinish));
-            expect(finishLabel()).not.toBe(finishFormatter.format(petAdjustedFinish));
         } finally {
             vi.useRealTimers();
         }
@@ -1081,8 +1035,8 @@ describe("TimerPanel today surface", () => {
             today: makePMTask({ id: "today", title: "Due today", estimatePomos: 1, dueDate: toLocalDateKey(new Date()) }),
         });
 
-        await waitFor(() => expect(screen.getByText("Daily projected finish")).toBeInTheDocument());
-        const projectionLabel = screen.getByText("Daily projected finish");
+        await waitFor(() => expect(screen.getByRole("region", { name: "Projected finish" })).toBeInTheDocument());
+        const projectionLabel = screen.getByRole("region", { name: "Projected finish" });
         const todayRegion = screen.getByRole("region", { name: "Today" });
         expect(projectionLabel.compareDocumentPosition(todayRegion) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
         const toggle = within(todayRegion).getByRole("button", { name: /Today/ });
@@ -1165,11 +1119,11 @@ describe("TimerPanel panel visibility", () => {
             meta: { initializedAt: "2026-01-01T00:00:00.000Z" },
         });
         const view = render(wrap(data));
-        await waitFor(() => expect(screen.getByText("Daily projected finish")).toBeInTheDocument());
+        await waitFor(() => expect(screen.getByRole("region", { name: "Projected finish" })).toBeInTheDocument());
         return { data, ...view };
     }
 
-    const projectionRange = () => document.querySelector('[aria-label="Projection range"]');
+    const projectionRange = () => screen.queryByRole("region", { name: "Projected finish" });
     const todayRegion = () => screen.queryByRole("region", { name: "Today" });
 
     it("shows both blocks and both controls by default", async () => {
@@ -1177,19 +1131,18 @@ describe("TimerPanel panel visibility", () => {
 
         expect(projectionRange()).not.toBeNull();
         expect(todayRegion()).not.toBeNull();
-        expect(screen.getByRole("button", { name: "Hide projections" })).toHaveAttribute("aria-pressed", "true");
+        expect(screen.getByRole("button", { name: "Hide projected finish" })).toHaveAttribute("aria-pressed", "true");
         expect(screen.getByRole("button", { name: "Hide Today view" })).toHaveAttribute("aria-pressed", "true");
     });
 
     it("hides only the projections while keeping the Today view", async () => {
         await renderVisibilityPage();
 
-        fireEvent.click(screen.getByRole("button", { name: "Hide projections" }));
+        fireEvent.click(screen.getByRole("button", { name: "Hide projected finish" }));
 
         expect(projectionRange()).toBeNull();
-        expect(screen.queryByText("Daily projected finish")).toBeNull();
         expect(todayRegion()).not.toBeNull();
-        expect(screen.getByRole("button", { name: "Show projections" })).toHaveAttribute("aria-pressed", "false");
+        expect(screen.getByRole("button", { name: "Show projected finish" })).toHaveAttribute("aria-pressed", "false");
     });
 
     it("hides only the Today view while keeping the projections", async () => {
@@ -1199,20 +1152,19 @@ describe("TimerPanel panel visibility", () => {
 
         expect(todayRegion()).toBeNull();
         expect(projectionRange()).not.toBeNull();
-        expect(screen.getByText("Daily projected finish")).toBeInTheDocument();
         expect(screen.getByRole("button", { name: "Show Today view" })).toHaveAttribute("aria-pressed", "false");
     });
 
     it("hides both blocks and brings each back independently", async () => {
         await renderVisibilityPage();
 
-        fireEvent.click(screen.getByRole("button", { name: "Hide projections" }));
+        fireEvent.click(screen.getByRole("button", { name: "Hide projected finish" }));
         fireEvent.click(screen.getByRole("button", { name: "Hide Today view" }));
 
         expect(projectionRange()).toBeNull();
         expect(todayRegion()).toBeNull();
 
-        fireEvent.click(screen.getByRole("button", { name: "Show projections" }));
+        fireEvent.click(screen.getByRole("button", { name: "Show projected finish" }));
         expect(projectionRange()).not.toBeNull();
         expect(todayRegion()).toBeNull();
 
@@ -1224,12 +1176,12 @@ describe("TimerPanel panel visibility", () => {
     it("restores the hidden state after a remount", async () => {
         const { data, unmount } = await renderVisibilityPage();
 
-        fireEvent.click(screen.getByRole("button", { name: "Hide projections" }));
+        fireEvent.click(screen.getByRole("button", { name: "Hide projected finish" }));
         fireEvent.click(screen.getByRole("button", { name: "Hide Today view" }));
         unmount();
 
         render(wrap(data));
-        await waitFor(() => expect(screen.getByRole("button", { name: "Show projections" })).toBeInTheDocument());
+        await waitFor(() => expect(screen.getByRole("button", { name: "Show projected finish" })).toBeInTheDocument());
 
         expect(projectionRange()).toBeNull();
         expect(todayRegion()).toBeNull();
@@ -1261,9 +1213,9 @@ describe("TimerPanel panel visibility", () => {
             await seedCollections(data, { todos: [makeAgingTodo("todo-1", { title: "Stale item" })] });
             render(wrap(data, undefined, <TodoHydrationProbe />, false, true));
             await waitFor(() => expect(screen.getByTestId("todo-hydrated")).toHaveTextContent("yes"));
-            await waitFor(() => expect(screen.getByText("Daily projected finish")).toBeInTheDocument());
+            await waitFor(() => expect(screen.getByRole("region", { name: "Projected finish" })).toBeInTheDocument());
 
-            fireEvent.click(screen.getByRole("button", { name: "Hide projections" }));
+            fireEvent.click(screen.getByRole("button", { name: "Hide projected finish" }));
             fireEvent.click(screen.getByRole("button", { name: "Hide Today view" }));
 
             expect(projectionRange()).toBeNull();
@@ -1797,7 +1749,7 @@ describe("TimerPanel Quick add", () => {
         expect(screen.queryByText("READY")).toBeNull();
         expect(screen.queryByRole("button", { name: "Start Focus" })).toBeNull();
         expect(screen.queryByRole("region", { name: "Today" })).toBeNull();
-        expect(document.querySelector('[aria-label="Projection range"]')).toBeNull();
+        expect(screen.queryByRole("region", { name: "Projected finish" })).toBeNull();
         expect(screen.getByLabelText("Title")).toBeInTheDocument();
         expect(screen.getByRole("button", { name: "Add task" })).toBeDisabled();
         // No timer: the header row has no countdown.

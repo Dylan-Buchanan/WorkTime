@@ -75,7 +75,7 @@ export interface EligibleProjectionTask {
 }
 
 /**
- * Computes eligible remaining work before applying the daily and weekly scopes.
+ * Computes eligible remaining work before applying due-date scopes.
  */
 export function collectEligibleProjectionTasks(input: ProjectionEligibilityInput): EligibleProjectionTask[] {
     const activeFractionRaw = input.activeWorkFraction;
@@ -128,7 +128,7 @@ function dueScopeFor(dueKey: string | null, todayKey: string, weekEndKey: string
     return "future";
 }
 
-/** Classify a due date into the same buckets `buildProjectionBacklogs` uses. */
+/** Classify a due date into the same buckets `buildProjectionBacklog` uses. */
 export function classifyDueScope(dueDate: string | null | undefined, reference: Date): DueScope {
     return dueScopeFor(
         parseDueDateKey(dueDate),
@@ -152,14 +152,8 @@ export interface ProjectionBacklog {
     totalPomodoros: number;
     dueTodayOrOverduePomodoros: number;
     unscheduledPomodoros: number;
-    dueThisWeekPomodoros: number;
     excludedFuturePomodoros: number;
     remainingByProject: Map<string | null, number>;
-}
-
-export interface ProjectionBacklogs {
-    daily: ProjectionBacklog;
-    weekly: ProjectionBacklog;
 }
 
 function emptyProjectionBacklog(): ProjectionBacklog {
@@ -167,31 +161,28 @@ function emptyProjectionBacklog(): ProjectionBacklog {
         totalPomodoros: 0,
         dueTodayOrOverduePomodoros: 0,
         unscheduledPomodoros: 0,
-        dueThisWeekPomodoros: 0,
         excludedFuturePomodoros: 0,
         remainingByProject: new Map(),
     };
 }
 
-function addToBacklog(backlog: ProjectionBacklog, task: ProjectionBacklogTask, category: "due" | "unscheduled" | "thisWeek") {
+function addToBacklog(backlog: ProjectionBacklog, task: ProjectionBacklogTask, category: "due" | "unscheduled") {
     backlog.totalPomodoros += task.remainingPomodoros;
     if (category === "due") backlog.dueTodayOrOverduePomodoros += task.remainingPomodoros;
     if (category === "unscheduled") backlog.unscheduledPomodoros += task.remainingPomodoros;
-    if (category === "thisWeek") backlog.dueThisWeekPomodoros += task.remainingPomodoros;
     backlog.remainingByProject.set(task.projectId, (backlog.remainingByProject.get(task.projectId) ?? 0) + task.remainingPomodoros);
 }
 
 /**
- * Builds daily and ISO-week projection backlogs from already-eligible task work.
+ * Builds the projected-finish backlog from already-eligible task work.
  * The caller supplies the reference date so the computation has no wall-clock dependency.
  */
-export function buildProjectionBacklogs(
+export function buildProjectionBacklog(
     tasks: readonly ProjectionBacklogTask[],
     reference: Date,
     projects: Readonly<Record<string, Partial<ProjectSchedule>>>,
-): ProjectionBacklogs {
-    const daily = emptyProjectionBacklog();
-    const weekly = emptyProjectionBacklog();
+): ProjectionBacklog {
+    const backlog = emptyProjectionBacklog();
     const todayKey = toLocalDateKey(reference);
     const { endKey: weekEndKey } = getLocalWeekWindow(reference);
 
@@ -201,19 +192,14 @@ export function buildProjectionBacklogs(
         const project = task.projectId ? projects[task.projectId] : undefined;
         const dailyScope = getDailyProjectionScope(scope, project, reference);
         if (dailyScope) {
-            addToBacklog(daily, task, dailyScope);
+            addToBacklog(backlog, task, dailyScope);
         }
         if (scope === "thisWeek" || scope === "future") {
-            daily.excludedFuturePomodoros += task.remainingPomodoros;
-        }
-        if (scope === "future") {
-            weekly.excludedFuturePomodoros += task.remainingPomodoros;
-        } else {
-            addToBacklog(weekly, task, scope);
+            backlog.excludedFuturePomodoros += task.remainingPomodoros;
         }
     }
 
-    return { daily, weekly };
+    return backlog;
 }
 
 export function formatPomodoroCount(value: number): string {
