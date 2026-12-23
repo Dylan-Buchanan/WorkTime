@@ -151,7 +151,7 @@ The single **Task** **What's next** ranks first.
 _Avoid_: Best task
 
 **Quick win**:
-A small **Task** that **What's next** offers as a fast completion.
+The shortest **Task** in the first remaining **Project** group of **What's next**, ignoring **Status** and **Manual order**. It can be a long **Task** when that **Project** has nothing shorter.
 _Avoid_: Easy task, low-hanging fruit
 
 **Busy time**:
