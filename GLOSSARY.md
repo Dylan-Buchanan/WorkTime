@@ -76,6 +76,14 @@ _Avoid_: Workspace, list
 A number from 0 to 99 ranking a **Project** against others when planning the week and in **What's next**; lower goes first. A **Project** without one comes after every **Project** that has one. Duplicate priorities are allowed, and 0 is a real priority, not blank.
 _Avoid_: Project rank, project order, sort order
 
+**Project arrangement**:
+The order the user has placed **Projects** in by hand on the timer page. It is separate from **Project priority** and wins over it there.
+_Avoid_: Project order, group order
+
+**Off hours**:
+Describes a **Project** whose workable hours or days do not cover the current time, or that has less than 10 minutes of them left. Its **Tasks** can still be started.
+_Avoid_: Closed, inactive, unavailable
+
 **Task**:
 A unit of work, usually in a **Project**, that has a **Status** and is worked on in **Work periods**.
 _Avoid_: PM task, app task, timer task
@@ -91,6 +99,10 @@ _Avoid_: State, stage, column
 **Manual order**:
 The order the user has arranged **Tasks** in within one **Status**.
 _Avoid_: Column order, sort order, position
+
+**Relevance**:
+The order of the timer page's **Task** list that shows what to act on first, following **Project priority**, **Status**, and **Manual order**. Unlike **What's next**, it lists every **Task**, including **Waiting** and **Blocked** ones.
+_Avoid_: Default order, smart sort, recommended
 
 **Blocked**:
 The **Status** of a **Task** that can't move forward because of an obstacle.
