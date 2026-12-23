@@ -6,7 +6,7 @@ The Timer page's **Projected finish** ignores Google Calendar meetings and adds 
 
 **Issues Required**: None
 
-**Feature**: F-017 · **Executor**: opus-5.6 · **Covers**: AC-2, AC-3, AC-4, AC-5, AC-7, AC-8, AC-10, AC-11 (calculation only for each)
+**Feature**: F-017 · **Executor**: gpt-6.3-astra · **Covers**: AC-2, AC-3, AC-4, AC-5, AC-7, AC-8, AC-10, AC-11 (calculation only for each)
 
 ## Requirements to Complete the Issue
 

@@ -6,7 +6,7 @@ The Timer page has a Today / This week switch above its projected finish card. T
 
 **Issues Required**: None
 
-**Feature**: F-017 · **Executor**: qwen4-35b · **Covers**: AC-1 (except the day pill, which issue-154 removes), AC-16
+**Feature**: F-017 · **Executor**: deepseek-v4.1-flash · **Covers**: AC-1 (except the day pill, which issue-154 removes), AC-16
 
 ## Requirements to Complete the Issue
 
