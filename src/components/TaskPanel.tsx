@@ -215,6 +215,8 @@ export const TaskPanel: React.FC = () => {
 
     const groupedTasks = useMemo(() => {
         void minute;
+        const reference = new Date();
+        const remainingWorkByProject = projectRemainingWorkPeriods(Object.values(pmState.tasks || {}));
         const map = new Map<
             string,
             {
@@ -222,6 +224,7 @@ export const TaskPanel: React.FC = () => {
                 label: string;
                 color: string;
                 items: Array<(typeof sortedTasks)[number]>;
+                offHoursTitle: string | null;
             }
         >();
         const orderedGroups: Array<{
@@ -229,6 +232,7 @@ export const TaskPanel: React.FC = () => {
             label: string;
             color: string;
             items: Array<(typeof sortedTasks)[number]>;
+            offHoursTitle: string | null;
         }> = [];
 
         sortedTasks.forEach((entry) => {
@@ -240,6 +244,7 @@ export const TaskPanel: React.FC = () => {
                     label: entry.groupLabel,
                     color: entry.projectColor,
                     items: [] as Array<(typeof sortedTasks)[number]>,
+                    offHoursTitle: null,
                 };
                 map.set(key, group);
                 orderedGroups.push(group);
@@ -247,18 +252,28 @@ export const TaskPanel: React.FC = () => {
             group.items.push(entry);
         });
 
+        const relevanceContext = {
+            projects: pmState.projects,
+            remainingWorkByProject,
+            reference,
+        };
         const relevanceGroups = sortOption === "relevance"
             ? [...orderedGroups].sort((a, b) => compareRelevanceGroups(
                 { key: a.key },
                 { key: b.key },
-                {
-                    projects: pmState.projects,
-                    remainingWorkByProject: projectRemainingWorkPeriods(Object.values(pmState.tasks || {})),
-                    reference: new Date(),
-                },
+                relevanceContext,
             ))
             : orderedGroups;
-        return applyTaskPanelProjectOrder(relevanceGroups, savedProjectOrder);
+        const orderedGroupsWithOffHours = applyTaskPanelProjectOrder(relevanceGroups, savedProjectOrder).map((group) => {
+            const groupProject = sortOption === "relevance" && group.key !== NO_PROJECT_GROUP_KEY
+                ? pmState.projects[group.key]
+                : undefined;
+            const offHoursTitle = groupProject && !isProjectWorkableNow(groupProject, reference)
+                ? offHoursLabel(groupProject)
+                : null;
+            return { ...group, offHoursTitle };
+        });
+        return orderedGroupsWithOffHours;
     }, [sortedTasks, savedProjectOrder, sortOption, pmState.projects, pmState.tasks, minute]);
 
     const realGroupKeys = useMemo(
@@ -367,10 +382,7 @@ export const TaskPanel: React.FC = () => {
                 {groupedTasks.map((group) => {
                     const collapsed = collapsedGroups[group.key] ?? false;
                     const isRealProject = group.key !== NO_PROJECT_GROUP_KEY;
-                    const groupProject = isRealProject ? pmState.projects[group.key] : undefined;
-                    const offHours = sortOption === "relevance" && groupProject !== undefined
-                        && !isProjectWorkableNow(groupProject, new Date());
-                    const offHoursTitle = offHours && groupProject ? offHoursLabel(groupProject) : null;
+                    const offHoursTitle = group.offHoursTitle;
                     const position = realGroupKeys.indexOf(group.key);
                     const canMoveUp = isRealProject && position > 0;
                     const canMoveDown = isRealProject && position >= 0 && position < realGroupKeys.length - 1;
