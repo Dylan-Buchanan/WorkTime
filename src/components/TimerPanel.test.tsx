@@ -1063,12 +1063,73 @@ describe("TimerPanel projected finish with meetings and day limits", () => {
     });
 
     it("uses the singular warning for one leftover Work period", async () => {
-        vi.setSystemTime(new Date(2026, 7, 12, 21, 40, 0));
+        vi.setSystemTime(new Date(2026, 7, 12, 21, 45, 0));
 
         await renderWithTasks({ due: dueTask() });
 
         expect(await screen.findByText("About 1 work period due today may not get finished.")).toBeInTheDocument();
         expect(finishLabel()).toBe(timeFormatter.format(new Date(2026, 7, 12, 22, 0)));
+    });
+
+    it("shows No more work fits today when only flexible work is left in the last minutes", async () => {
+        vi.setSystemTime(new Date(2026, 7, 12, 21, 55, 0));
+
+        await renderWithTasks({ flex: makePMTask({ id: "flex", estimatePomos: 1 }) });
+
+        expect(await screen.findByText("No more work fits today.")).toBeInTheDocument();
+        expect(screen.queryByText(/due today may not get finished/)).not.toBeInTheDocument();
+        expect(screen.queryByText("Finish by")).not.toBeInTheDocument();
+    });
+
+    it("shows only the warning when due work is left in the last minutes", async () => {
+        vi.setSystemTime(new Date(2026, 7, 12, 21, 55, 0));
+
+        await renderWithTasks({ due: dueTask() });
+
+        expect(await screen.findByText("About 1 work period due today may not get finished.")).toBeInTheDocument();
+        expect(screen.queryByText("No more work fits today.")).not.toBeInTheDocument();
+        expect(screen.queryByText("Finish by")).not.toBeInTheDocument();
+    });
+
+    it("shows No more work fits today when only flexible work is left and a meeting runs to End of day", async () => {
+        vi.setSystemTime(new Date(2026, 7, 12, 18, 0, 0));
+        const { access, fetchBusyIntervals } = makeBusyAccess();
+        fetchBusyIntervals.mockResolvedValue(busyResult({
+            intervals: [{
+                start: new Date(2026, 7, 12, 18, 0).toISOString(),
+                end: new Date(2026, 7, 12, 22, 0).toISOString(),
+            }],
+        }));
+        const store = createRangeStore({ dataAccess: access });
+
+        await renderWithTasks(
+            { flex: makePMTask({ id: "flex", estimatePomos: 1 }) },
+            {},
+            undefined,
+            store,
+        );
+
+        expect(await screen.findByText("No more work fits today.")).toBeInTheDocument();
+        expect(screen.queryByText(/due today may not get finished/)).not.toBeInTheDocument();
+        expect(screen.queryByText("Finish by")).not.toBeInTheDocument();
+    });
+
+    it("shows only the warning when due work is left and a meeting runs to End of day", async () => {
+        vi.setSystemTime(new Date(2026, 7, 12, 18, 0, 0));
+        const { access, fetchBusyIntervals } = makeBusyAccess();
+        fetchBusyIntervals.mockResolvedValue(busyResult({
+            intervals: [{
+                start: new Date(2026, 7, 12, 18, 0).toISOString(),
+                end: new Date(2026, 7, 12, 22, 0).toISOString(),
+            }],
+        }));
+        const store = createRangeStore({ dataAccess: access });
+
+        await renderWithTasks({ due: dueTask() }, {}, undefined, store);
+
+        expect(await screen.findByText("About 1 work period due today may not get finished.")).toBeInTheDocument();
+        expect(screen.queryByText("No more work fits today.")).not.toBeInTheDocument();
+        expect(screen.queryByText("Finish by")).not.toBeInTheDocument();
     });
 
     it("caps too much flexible work at End of day without a warning", async () => {

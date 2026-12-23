@@ -177,6 +177,34 @@ describe("Projected finish", () => {
             .toMatchObject({ finish: at(10, 35), focusMinutes: 30, breakMinutes: 5 });
     });
 
+    it.each([
+        ["flexible-only", [flexible(1)], 0],
+        ["due-only", [due(1)], 1],
+    ] as const)("returns no finish when only %s work is left in the last minutes", (_name, work, leftover) => {
+        expect(project({ now: at(20, 55), work: [...work] }))
+            .toMatchObject({ finish: null, focusMinutes: 0, leftoverDueWorkPeriods: leftover });
+    });
+
+    it.each([
+        ["flexible-only", [flexible(1)], 0],
+        ["due-only", [due(1)], 1],
+    ] as const)("returns no finish when only %s work is left and a meeting runs to End of day", (_name, work, leftover) => {
+        expect(project({
+            now: at(18), work: [...work], busyIntervals: [block(at(18), at(21))],
+        })).toMatchObject({
+            finish: null, focusMinutes: 0, meetingMinutes: 0, leftoverDueWorkPeriods: leftover,
+        });
+    });
+
+    it("cuts the break at unavailable time before dropping it at End of day", () => {
+        expect(project({
+            now: at(20, 21), work: [due(1.16)], completedInCycle: 3,
+            busyIntervals: [block(at(20, 50), at(20, 52))],
+        })).toMatchObject({
+            finish: at(20, 56), focusMinutes: 29, breakMinutes: 4, meetingMinutes: 2,
+        });
+    });
+
     it("merges unsorted Busy time without mutating inputs", () => {
         const first = block(at(10), at(10, 45));
         const second = block(at(10, 30), at(11));
