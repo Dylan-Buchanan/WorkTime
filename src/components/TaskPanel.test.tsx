@@ -1,6 +1,6 @@
 import * as completionHooks from "../state/TaskCompletionContext";
 import { TaskCompletionProvider } from "../state/TaskCompletionContext";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { TASK_SORT_LS_KEY, TaskPanel } from "./TaskPanel";
 import { AppStateProvider, useAppState } from "../state/AppStateContext";
@@ -50,6 +50,10 @@ beforeEach(() => {
     resetTaskPanelProjectOrder();
 });
 
+afterEach(() => {
+    vi.useRealTimers();
+});
+
 describe("TaskPanel waiting", () => {
     it.each(["agent", "person"] as const)("shows an accessible %s dot and a row tooltip line", async (type) => {
         const appTask = {
@@ -93,17 +97,58 @@ describe("TaskPanel sort persistence", () => {
         expect(sortSelect().value).toBe("dueDate");
     });
 
-    it("falls back to the default sort when the stored value is invalid", () => {
+    it("lists exactly the six sort options in order", () => {
+        const data = new InMemoryDataAccess(makeAppState());
+        render(wrap(data, <TaskPanel />));
+        expect(Array.from(sortSelect().options).map((option) => [option.value, option.textContent])).toEqual([
+            ["relevance", "Relevance"],
+            ["project", "Project"],
+            ["priority", "Importance"],
+            ["dueDate", "Due date"],
+            ["estimateAsc", "Estimate (asc)"],
+            ["estimateDesc", "Estimate (desc)"],
+        ]);
+    });
+
+    it("falls back to Relevance when the stored value is invalid without writing storage", () => {
         localStorage.setItem(TASK_SORT_LS_KEY, "bogus");
         const data = new InMemoryDataAccess(makeAppState());
         render(wrap(data, <TaskPanel />));
-        expect(sortSelect().value).toBe("default");
+        expect(sortSelect().value).toBe("relevance");
+        expect(localStorage.getItem(TASK_SORT_LS_KEY)).toBe("bogus");
     });
 
-    it("falls back to the default sort when nothing is stored", () => {
+    it("falls back to Relevance when nothing is stored without writing storage", () => {
         const data = new InMemoryDataAccess(makeAppState());
         render(wrap(data, <TaskPanel />));
-        expect(sortSelect().value).toBe("default");
+        expect(sortSelect().value).toBe("relevance");
+        expect(localStorage.getItem(TASK_SORT_LS_KEY)).toBeNull();
+    });
+
+    it("treats the saved legacy Default value as Relevance without writing storage", () => {
+        localStorage.setItem(TASK_SORT_LS_KEY, "default");
+        const data = new InMemoryDataAccess(makeAppState());
+        render(wrap(data, <TaskPanel />));
+        expect(sortSelect().value).toBe("relevance");
+        expect(localStorage.getItem(TASK_SORT_LS_KEY)).toBe("default");
+    });
+
+    it("falls back to Relevance when storage throws without writing storage", () => {
+        const getItem = Storage.prototype.getItem;
+        const setItem = vi.spyOn(Storage.prototype, "setItem");
+        const getSpy = vi.spyOn(Storage.prototype, "getItem").mockImplementation(function (this: Storage, key: string) {
+            if (key === TASK_SORT_LS_KEY) throw new Error("blocked");
+            return getItem.call(this, key);
+        });
+        try {
+            const data = new InMemoryDataAccess(makeAppState());
+            render(wrap(data, <TaskPanel />));
+            expect(sortSelect().value).toBe("relevance");
+            expect(setItem).not.toHaveBeenCalledWith(TASK_SORT_LS_KEY, expect.anything());
+        } finally {
+            getSpy.mockRestore();
+            setItem.mockRestore();
+        }
     });
 });
 
@@ -426,5 +471,188 @@ describe("TaskPanel project group order", () => {
         expect(screen.getByText("Alpha task (0/1)")).toBeInTheDocument();
         expect(screen.getByText("Beta task (0/1)")).toBeInTheDocument();
         expect(activate).not.toHaveBeenCalled();
+    });
+});
+
+function rowTitles(root: HTMLElement): string[] {
+    return within(root).getAllByRole("listitem").map((row) => row.querySelector("span")?.textContent ?? "");
+}
+
+describe("TaskPanel relevance ordering", () => {
+    it("orders rows inside a group and activating a row does not move it", async () => {
+        const appTasks: Record<string, Task> = {
+            done: fixtureAppTask("done", "Done task"),
+            backlog: fixtureAppTask("backlog", "Backlog task"),
+            blocked: fixtureAppTask("blocked", "Blocked task"),
+            loose: fixtureAppTask("loose", "Loose task"),
+            waiting: fixtureAppTask("waiting", "Waiting task"),
+            next: fixtureAppTask("next", "Next task"),
+            inProgress: fixtureAppTask("inProgress", "In progress task"),
+        };
+        const pmTasks: Record<string, PMTask> = {
+            pDone: fixturePMTask("pDone", "Done task", "p-a", "done"),
+            pBacklog: fixturePMTask("pBacklog", "Backlog task", "p-a", "backlog"),
+            pBlocked: fixturePMTask("pBlocked", "Blocked task", "p-a", "blocked"),
+            pWaiting: {
+                ...fixturePMTask("pWaiting", "Waiting task", "p-a", "waiting"),
+                waiting: { type: "agent", since: FIXTURE_NOW },
+            },
+            pNext: { ...fixturePMTask("pNext", "Next task", "p-a", "next"), status: "Next" },
+            pInProgress: fixturePMTask("pInProgress", "In progress task", "p-a", "inProgress"),
+        };
+        Object.assign(pmTasks.pDone, { status: "Done" });
+        Object.assign(pmTasks.pBacklog, { status: "Backlog" });
+        Object.assign(pmTasks.pBlocked, { status: "Blocked" });
+        const data = new InMemoryDataAccess(makeAppState({ tasks: appTasks }));
+        await data.savePMState({
+            projects: { "p-a": fixtureProject("p-a", "Alpha project") },
+            tasks: pmTasks,
+            meta: { initializedAt: FIXTURE_NOW },
+        });
+        const view = render(wrap(data, <TaskPanel />));
+        await screen.findByText("Waiting task (0/1)");
+        const alpha = view.container.querySelector<HTMLElement>('[data-group-key="p-a"]');
+        if (!alpha) throw new Error("Alpha group not found");
+        const expected = [
+            "Waiting task (0/1)",
+            "In progress task (0/1)",
+            "Next task (0/1)",
+            "Backlog task (0/1)",
+            "Blocked task (0/1)",
+            "Done task (0/1)",
+        ];
+        expect(rowTitles(alpha)).toEqual(expected);
+
+        fireEvent.click(within(alpha).getByText("Backlog task (0/1)"));
+        await waitFor(() => expect(screen.getByText("ACTIVE")).toBeInTheDocument());
+        expect(rowTitles(alpha)).toEqual(expected);
+    });
+
+    it("keeps a saved Project order for an Off hours Project and shows its moon", async () => {
+        vi.useFakeTimers({ toFake: ["Date"] });
+        vi.setSystemTime(new Date(2026, 7, 12, 12, 0, 0));
+        localStorage.setItem(TASK_PANEL_PROJECT_ORDER_STORAGE_KEY, JSON.stringify(["p-a", "p-b"]));
+        const data = new InMemoryDataAccess(makeAppState({
+            tasks: {
+                a1: fixtureAppTask("a1", "Alpha task"),
+                b1: fixtureAppTask("b1", "Beta task"),
+                n1: fixtureAppTask("n1", "Loose task"),
+            },
+        }));
+        await data.savePMState({
+            projects: {
+                "p-a": { ...fixtureProject("p-a", "Alpha project"), workableEnd: "11:00" },
+                "p-b": fixtureProject("p-b", "Beta project"),
+            },
+            tasks: {
+                pa: fixturePMTask("pa", "Alpha task", "p-a", "a1"),
+                pb: fixturePMTask("pb", "Beta task", "p-b", "b1"),
+                pn: fixturePMTask("pn", "Loose task", null, "n1"),
+            },
+            meta: { initializedAt: FIXTURE_NOW },
+        });
+        const view = render(wrap(data, <TaskPanel />));
+        await screen.findByText("Alpha task (0/1)");
+
+        expect(renderedGroupKeys(view.container)).toEqual(["p-a", "p-b", NO_PROJECT_GROUP_KEY]);
+        const alpha = view.container.querySelector<HTMLElement>('[data-group-key="p-a"]');
+        if (!alpha) throw new Error("Alpha group not found");
+        const moon = within(alpha).getByRole("img", {
+            name: "Off hours: Mon, Tue, Wed, Thu, Fri, 9:00 AM – 11:00 AM",
+        });
+        expect(moon).toHaveAttribute("title", "Off hours: Mon, Tue, Wed, Thu, Fri, 9:00 AM – 11:00 AM");
+        const beta = view.container.querySelector<HTMLElement>('[data-group-key="p-b"]');
+        if (!beta) throw new Error("Beta group not found");
+        expect(within(beta).queryByRole("img", { name: /Off hours:/ })).toBeNull();
+    });
+
+    it("moves a Project below a later-closing Project within a minute and shows the moon", async () => {
+        vi.useFakeTimers({ toFake: ["Date", "setInterval", "clearInterval"] });
+        vi.setSystemTime(new Date(2026, 7, 12, 16, 50, 0));
+        const data = new InMemoryDataAccess(makeAppState({
+            tasks: {
+                a1: fixtureAppTask("a1", "Alpha task"),
+                b1: fixtureAppTask("b1", "Beta task"),
+            },
+        }));
+        await data.savePMState({
+            projects: {
+                "p-a": { ...fixtureProject("p-a", "Alpha project"), workableEnd: "17:00" },
+                "p-b": { ...fixtureProject("p-b", "Beta project"), workableEnd: "21:00" },
+            },
+            tasks: {
+                pa: fixturePMTask("pa", "Alpha task", "p-a", "a1"),
+                pb: fixturePMTask("pb", "Beta task", "p-b", "b1"),
+            },
+            meta: { initializedAt: FIXTURE_NOW },
+        });
+        const view = render(wrap(data, <TaskPanel />));
+        await screen.findByText("Alpha task (0/1)");
+        expect(renderedGroupKeys(view.container)).toEqual(["p-a", "p-b"]);
+        expect(screen.queryByRole("img", { name: /Off hours:/ })).toBeNull();
+
+        await act(async () => {
+            vi.setSystemTime(new Date(2026, 7, 12, 16, 51, 0));
+            vi.advanceTimersByTime(60_000);
+        });
+
+        expect(renderedGroupKeys(view.container)).toEqual(["p-b", "p-a"]);
+        const moon = screen.getByRole("img", {
+            name: "Off hours: Mon, Tue, Wed, Thu, Fri, 9:00 AM – 5:00 PM",
+        });
+        expect(moon).toHaveAttribute("title", "Off hours: Mon, Tue, Wed, Thu, Fri, 9:00 AM – 5:00 PM");
+    });
+
+    it("shows no moon under Due date", async () => {
+        vi.useFakeTimers({ toFake: ["Date"] });
+        vi.setSystemTime(new Date(2026, 7, 12, 12, 0, 0));
+        const data = new InMemoryDataAccess(makeAppState({
+            tasks: { a1: fixtureAppTask("a1", "Alpha task") },
+        }));
+        await data.savePMState({
+            projects: {
+                "p-a": { ...fixtureProject("p-a", "Alpha project"), workableEnd: "11:00" },
+            },
+            tasks: { pa: fixturePMTask("pa", "Alpha task", "p-a", "a1") },
+            meta: { initializedAt: FIXTURE_NOW },
+        });
+        render(wrap(data, <TaskPanel />));
+        await screen.findByText("Alpha task (0/1)");
+        expect(screen.getByRole("img", { name: /Off hours:/ })).toBeInTheDocument();
+
+        fireEvent.change(sortSelect(), { target: { value: "dueDate" } });
+
+        expect(screen.queryByRole("img", { name: /Off hours:/ })).toBeNull();
+    });
+
+    it("keeps No project last when every Project is Off hours", async () => {
+        vi.useFakeTimers({ toFake: ["Date"] });
+        vi.setSystemTime(new Date(2026, 7, 15, 12, 0, 0)); // Saturday
+        const data = new InMemoryDataAccess(makeAppState({
+            tasks: {
+                a1: fixtureAppTask("a1", "Alpha task"),
+                b1: fixtureAppTask("b1", "Beta task"),
+                n1: fixtureAppTask("n1", "Loose task"),
+            },
+        }));
+        await data.savePMState({
+            projects: {
+                "p-a": fixtureProject("p-a", "Alpha project"),
+                "p-b": fixtureProject("p-b", "Beta project"),
+            },
+            tasks: {
+                pa: fixturePMTask("pa", "Alpha task", "p-a", "a1"),
+                pb: fixturePMTask("pb", "Beta task", "p-b", "b1"),
+                pn: fixturePMTask("pn", "Loose task", null, "n1"),
+            },
+            meta: { initializedAt: FIXTURE_NOW },
+        });
+        const view = render(wrap(data, <TaskPanel />));
+        await screen.findByText("Alpha task (0/1)");
+
+        expect(renderedGroupKeys(view.container)).toEqual(["p-a", "p-b", NO_PROJECT_GROUP_KEY]);
+        expect(screen.getAllByRole("img", {
+            name: "Off hours: Mon, Tue, Wed, Thu, Fri, 9:00 AM – 5:00 PM",
+        })).toHaveLength(2);
     });
 });

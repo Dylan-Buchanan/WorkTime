@@ -1,8 +1,10 @@
 import type { Project, WorkableWeekday } from "../state/types";
+import { DEFAULT_WORKING_HOURS, resolveWorkingWindow } from "./workingHours";
 
 export const DEFAULT_WORKABLE_START = "09:00";
 export const DEFAULT_WORKABLE_END = "17:00";
 export const DEFAULT_WORKABLE_DAYS: WorkableWeekday[] = [1, 2, 3, 4, 5];
+export const MIN_WORKABLE_MINUTES = 10;
 
 const TIME_PATTERN = /^(?:[01]\d|2[0-3]):[0-5]\d$/;
 
@@ -34,4 +36,25 @@ export function normalizeProjectSchedule(value: Partial<ProjectSchedule> | null 
 
 export function isProjectWorkableOnDate(project: Partial<ProjectSchedule>, reference: Date): boolean {
     return normalizeProjectSchedule(project).workableDays.includes(reference.getDay() as WorkableWeekday);
+}
+
+export function formatScheduleTime(value: string): string {
+    const [hours, minutes] = value.split(":").map(Number);
+    const period = hours >= 12 ? "PM" : "AM";
+    const displayHours = hours % 12 || 12;
+    return `${displayHours}:${String(minutes).padStart(2, "0")} ${period}`;
+}
+
+/** A Project is workable now on a workable day, at or after its start, and with at least 10 minutes before its end. */
+export function isProjectWorkableNow(project: Partial<ProjectSchedule>, reference: Date): boolean {
+    if (!isProjectWorkableOnDate(project, reference)) return false;
+    const schedule = normalizeProjectSchedule(project);
+    const window = resolveWorkingWindow(
+        reference,
+        schedule.workableStart,
+        schedule.workableEnd,
+        DEFAULT_WORKING_HOURS,
+    );
+    const refMs = reference.getTime();
+    return refMs >= window.start && window.end - refMs >= MIN_WORKABLE_MINUTES * 60_000;
 }
