@@ -161,8 +161,9 @@ export function projectFinish(input: ProjectedFinishInput): ProjectedFinish {
             if (!groups.some(other => other.remainingMs > 0)) break;
             const long = completed % Math.max(1, settings.segmentLength) === 0;
             const length = long ? longBreakMs : settings.shortBreakMinutes * MINUTE;
-            if (cursor + length > end) continue;
-            pendingBreakMs = Math.min(length, freeEnd - cursor);
+            const breakLength = Math.min(length, freeEnd - cursor);
+            if (breakLength <= 0 || (freeEnd === end && cursor + length > end)) continue;
+            pendingBreakMs = breakLength;
             if (long && pendingBreakMs > 0) completed = 0;
             cursor += pendingBreakMs;
             lastActivityEnd = cursor;
@@ -171,7 +172,7 @@ export function projectFinish(input: ProjectedFinishInput): ProjectedFinish {
     }
 
     const overflow = groups.some(group => group.close === end && group.remainingMs > 0);
-    const finish = !dayEnded && overflow ? dayEnd : lastWorkEnd === null ? null : new Date(lastWorkEnd);
+    const finish = lastWorkEnd === null ? null : overflow ? dayEnd : new Date(lastWorkEnd);
     const meetings = finish ? mergeBusyIntervals(busyIntervals, new Date(placementStart), finish) : [];
     return {
         dayEnd,
