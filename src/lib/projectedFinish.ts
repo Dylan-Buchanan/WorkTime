@@ -108,14 +108,23 @@ export function projectFinish(input: ProjectedFinishInput): ProjectedFinish {
     const { start, end } = resolveWorkingWindow(now, settings.startOfDay, settings.endOfDay, DEFAULT_WORKING_HOURS);
     const placementStart = Math.max(now.getTime(), start);
     const dayEnd = new Date(end);
+    const dayEnded = now.getTime() >= end;
     const workMs = settings.workMinutes * MINUTE;
+    if (!(workMs > 0)) {
+        const leftoverDueWorkPeriods = input.work.reduce((sum, { due, remainingWorkPeriods: left }) =>
+            sum + (due && Number.isFinite(left) && left > EPSILON ? left : 0), 0);
+        return { dayEnd, dayEnded, finish: null, focusMinutes: 0, breakMinutes: 0, meetingMinutes: 0, leftoverDueWorkPeriods };
+    }
     const groups = rankedGroups(input, start, end, workMs);
     const unavailable = mergeBusyIntervals([...busyIntervals, ...scheduleItemBlocks], new Date(placementStart), dayEnd);
     const runningEnd = Math.min(end, now.getTime() + input.runningBreakMs);
     const longBreakMs = settings.longBreakMinutes * MINUTE;
     let completed = input.completedInCycle;
     let lastWorkEnd: number | null = null;
-    let lastActivityEnd = placementStart;
+    // Time before Start of day counts toward the gap that resets the completed count.
+    let lastActivityEnd = input.runningBreakMs > 0
+        ? Math.min(now.getTime() + input.runningBreakMs, placementStart)
+        : now.getTime();
     let focusMs = 0;
     let breakMs = 0;
     let pendingBreakMs = 0;
@@ -161,7 +170,6 @@ export function projectFinish(input: ProjectedFinishInput): ProjectedFinish {
         cursor = block.end.getTime();
     }
 
-    const dayEnded = now.getTime() >= end;
     const overflow = groups.some(group => group.close === end && group.remainingMs > 0);
     const finish = !dayEnded && overflow ? dayEnd : lastWorkEnd === null ? null : new Date(lastWorkEnd);
     const meetings = finish ? mergeBusyIntervals(busyIntervals, new Date(placementStart), finish) : [];
