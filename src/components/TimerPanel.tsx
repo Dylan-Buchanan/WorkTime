@@ -6,19 +6,20 @@ import { TaskInspector } from "./ProjectManager/TaskInspector";
 import {
     EPSILON,
     buildProjectionBacklog,
+    classifyDueScope,
     collectEligibleProjectionTasks,
     computeElapsedSecs,
     computeActiveFractionComplete,
     formatDurationMinutes,
     formatMs,
     formatPomodoroCount,
-    toLocalDateKey,
-    type ProjectionBacklog,
+    formatWorkPeriodCount,
 } from "../lib/timer";
 import { useOptionalTodos } from "../state/TodoContext";
-import { isProjectWorkableOnDate } from "../lib/projectSchedule";
-import { addProjectedDuration, combinedProjectFinish, extendFinishForBlocks, FINISH_BLOCK_CAP_DAYS } from "../lib/projection";
+import { projectFinish, type ProjectedFinishWork } from "../lib/projectedFinish";
 import { projectScheduleItemBlocks } from "../lib/pets/projection";
+import { DEFAULT_WORKING_HOURS, resolveWorkingWindow } from "../lib/workingHours";
+import { calendarStatusOf } from "./weekOverview/weekPlanView";
 import { CalendarDays, Check, Clock3, Coffee, Info, ListTodo, Target } from "lucide-react";
 import { TodaySurface } from "./TodaySurface";
 import { WaitingBadge } from "./WaitingIndicator";
@@ -39,7 +40,7 @@ import { useOptionalResumeMemo } from "../state/ResumeMemoContext";
 import { useOptionalEnergy } from "../state/EnergyContext";
 import { useOptionalPets } from "../state/PetContext";
 import { useOptionalPetActivity } from "../state/PetActivityContext";
-import { useCalendarBusy } from "../state/CalendarBusyContext";
+import { useCalendarRanges, type CalendarBusyData, type CalendarRead } from "../state/CalendarBusyContext";
 import type { EnergyRatingPatch } from "../state/types";
 import { getResumeNote } from "../lib/resume";
 import { getTimerPanelVisibility, type TimerPanelVisibility } from "../lib/timerPage";
@@ -49,7 +50,8 @@ import { AgingTodosBanner } from "./AgingTodosBanner";
 import { EnergyStartRow } from "./energy/EnergyStartRow";
 import { LogEnergyChip } from "./energy/LogEnergyChip";
 
-const PROJECTED_FINISH_RULES = "Includes no due date and due today/overdue. Projects must be workable today. Unfinished tasks at or over estimate count as 1p remaining. Excludes future-due, Done, archived, and no-estimate.";
+const PROJECTED_FINISH_RULES = "Fits work around Google Calendar meetings and pet Schedule items, inside your Working hours and each Project's hours. Includes overdue, due today, and no due date. Unfinished tasks at or over estimate count as 1p remaining. Excludes future-due, Blocked, Done, archived, and no-estimate.";
+const MISSING_CALENDAR_READ: CalendarRead<CalendarBusyData> = { data: null, refreshedAt: null, status: "missing", error: null };
 
 /** Shared size for the timer action rows so every control lines up. */
 const ACTION_BUTTON = "inline-flex min-w-[8.5rem] items-center justify-center rounded border px-4 py-2.5 text-xs font-medium transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-300 disabled:cursor-not-allowed disabled:opacity-50";
@@ -60,28 +62,20 @@ const PANEL_TOGGLE = "inline-flex h-6 items-center gap-1 rounded-md px-1.5 text-
 const PANEL_TOGGLE_SHOWN = `${PANEL_TOGGLE} bg-neutral-800 text-neutral-100 shadow-sm ring-1 ring-inset ring-neutral-500/15`;
 const PANEL_TOGGLE_HIDDEN = `${PANEL_TOGGLE} text-neutral-500 hover:bg-neutral-500/[0.08] hover:text-neutral-300`;
 
-type FinishProjection =
-    | {
-          hasWork: true;
-          finishDate: Date;
-          finishLabel: string;
-          dayLabel: string;
-          extendsPastWindow: boolean;
-          totalPomodoros: number;
-          dueTodayPomodoros: number;
-          unscheduledPomodoros: number;
-          futureDuePomodoros: number;
-          totalMinutes: number;
-          workMinutes: number;
-          breakMinutes: number;
-      }
-    | {
-          hasWork: false;
-          totalPomodoros: number;
-          dueTodayPomodoros: number;
-          unscheduledPomodoros: number;
-          futureDuePomodoros: number;
-      };
+interface FinishProjection {
+    totalPomodoros: number;
+    dueTodayPomodoros: number;
+    unscheduledPomodoros: number;
+    futureDuePomodoros: number;
+    dayEnded: boolean;
+    finishLabel: string | null;
+    dayEndLabel: string;
+    focusMinutes: number;
+    breakMinutes: number;
+    meetingMinutes: number;
+    leftoverDueWorkPeriods: number;
+    meetingsNotIncluded: boolean;
+}
 
 interface ProjectionCardProps {
     projection: FinishProjection;
@@ -98,10 +92,12 @@ const ProjectionCard: React.FC<ProjectionCardProps> = ({ projection }) => {
         icon: "bg-sky-400/10 text-sky-300 ring-sky-400/20",
         label: "text-sky-300",
         bar: "bg-sky-400",
-        chip: "border-sky-400/15 bg-sky-400/5",
     };
 
-    if (!projection.hasWork) {
+    const hasInScopeWork = projection.totalPomodoros > EPSILON;
+    const hasLeftoverDue = projection.leftoverDueWorkPeriods > EPSILON;
+
+    if (!hasInScopeWork && !hasLeftoverDue) {
         const hasExcludedWork = projection.futureDuePomodoros > EPSILON;
         return (
             <section aria-label="Projected finish" className={`relative w-full overflow-hidden rounded-xl border bg-neutral-900/75 p-4 text-left shadow-lg shadow-black/10 ${theme.border}`}>
@@ -134,7 +130,12 @@ const ProjectionCard: React.FC<ProjectionCardProps> = ({ projection }) => {
         );
     }
 
-    const focusPercent = projection.totalMinutes > 0 ? Math.min(100, Math.max(0, (projection.workMinutes / projection.totalMinutes) * 100)) : 0;
+    const totalMinutes = projection.focusMinutes + projection.breakMinutes + projection.meetingMinutes;
+    const focusPercent = totalMinutes > 0 ? Math.min(100, Math.max(0, (projection.focusMinutes / totalMinutes) * 100)) : 0;
+    const showBreakdown = !projection.dayEnded && projection.finishLabel !== null;
+    const warning = hasLeftoverDue
+        ? `About ${formatWorkPeriodCount(projection.leftoverDueWorkPeriods - EPSILON)} due today may not get finished.`
+        : null;
 
     return (
         <section aria-label="Projected finish" className={`relative w-full overflow-hidden rounded-xl border bg-neutral-900/75 p-4 text-left shadow-lg shadow-black/10 ${theme.border}`}>
@@ -146,7 +147,7 @@ const ProjectionCard: React.FC<ProjectionCardProps> = ({ projection }) => {
                     </div>
                     <div>
                         <div className={`text-[10px] font-semibold uppercase tracking-[0.16em] ${theme.label}`}>{title}</div>
-                        <div className="mt-0.5 text-[10px] text-neutral-500">{formatPomodoroCount(projection.totalPomodoros)} in scope</div>
+                        {hasInScopeWork && <div className="mt-0.5 text-[10px] text-neutral-500">{formatPomodoroCount(projection.totalPomodoros)} in scope</div>}
                     </div>
                 </div>
                 <div className="flex items-center gap-1">
@@ -163,35 +164,54 @@ const ProjectionCard: React.FC<ProjectionCardProps> = ({ projection }) => {
                 </div>
             </div>
 
-            <div className="relative mt-4 flex items-end justify-between gap-3">
-                <div>
-                    <div className="text-[10px] uppercase tracking-[0.14em] text-neutral-500">Finish by</div>
-                    <div className="mt-0.5 text-3xl font-semibold tracking-tight text-neutral-50">{projection.finishLabel}</div>
+            {projection.dayEnded ? (
+                <div className="relative mt-4">
+                    <div className="text-2xl font-semibold tracking-tight text-neutral-50">Your day ended at {projection.dayEndLabel}</div>
                 </div>
-                <div className={`mb-1 rounded-full border px-2.5 py-1 text-[10px] font-medium ${theme.chip} ${theme.label}`}>{projection.dayLabel}</div>
-            </div>
+            ) : projection.finishLabel === null ? (
+                hasLeftoverDue ? null : (
+                    <div className="relative mt-4 text-sm leading-snug text-neutral-300">No more work fits today.</div>
+                )
+            ) : (
+                <div className="relative mt-4 flex items-end justify-between gap-3">
+                    <div>
+                        <div className="text-[10px] uppercase tracking-[0.14em] text-neutral-500">Finish by</div>
+                        <div className="mt-0.5 text-3xl font-semibold tracking-tight text-neutral-50">{projection.finishLabel}</div>
+                    </div>
+                </div>
+            )}
 
-            <div className="relative mt-4">
-                <div className="mb-1.5 flex items-center justify-between text-[10px] text-neutral-500">
-                    <span className="inline-flex items-center gap-1"><Target size={11} aria-hidden /> Focus {formatDurationMinutes(projection.workMinutes)}</span>
-                    <span className="inline-flex items-center gap-1"><Coffee size={11} aria-hidden /> Breaks {formatDurationMinutes(projection.breakMinutes)}</span>
+            {showBreakdown && (
+                <div className="relative mt-4">
+                    <div className="mb-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-[10px] text-neutral-500">
+                        <span className="inline-flex items-center gap-1"><Target size={11} aria-hidden /> Focus {formatDurationMinutes(projection.focusMinutes)}</span>
+                        <span className="inline-flex items-center gap-1"><Coffee size={11} aria-hidden /> Breaks {formatDurationMinutes(projection.breakMinutes)}</span>
+                        {projection.meetingMinutes > EPSILON && (
+                            <span className="inline-flex items-center gap-1"><CalendarDays size={11} aria-hidden /> Meetings {formatDurationMinutes(projection.meetingMinutes)}</span>
+                        )}
+                    </div>
+                    <div className="h-1.5 overflow-hidden rounded-full bg-neutral-800" aria-label={`${Math.round(focusPercent)}% focus time`}>
+                        <div className={`h-full rounded-full ${theme.bar}`} style={{ width: `${focusPercent}%` }} />
+                    </div>
+                    <div className="mt-1.5 flex flex-wrap items-center gap-1 text-[10px] text-neutral-500">
+                        <Clock3 size={11} aria-hidden />
+                        <span>{formatDurationMinutes(totalMinutes)} total</span>
+                    </div>
+                    {projection.meetingsNotIncluded && (
+                        <div className="mt-1.5 text-[10px] text-neutral-500">Meetings not included</div>
+                    )}
                 </div>
-                <div className="h-1.5 overflow-hidden rounded-full bg-neutral-800" aria-label={`${Math.round(focusPercent)}% focus time`}>
-                    <div className={`h-full rounded-full ${theme.bar}`} style={{ width: `${focusPercent}%` }} />
-                </div>
-                <div className="mt-1.5 flex items-center gap-1 text-[10px] text-neutral-500">
-                    <Clock3 size={11} aria-hidden />
-                    <span>{formatDurationMinutes(projection.totalMinutes)} total</span>
-                </div>
-            </div>
+            )}
 
-            <div className="relative mt-3 flex flex-wrap gap-1.5 text-[10px] text-neutral-400">
-                {projection.dueTodayPomodoros > EPSILON && <span className="rounded-full border border-neutral-500/15 bg-neutral-500/[0.08] px-2 py-1">Due now · {formatPomodoroCount(projection.dueTodayPomodoros)}</span>}
-                {projection.unscheduledPomodoros > EPSILON && <span className="rounded-full border border-neutral-500/15 bg-neutral-500/[0.08] px-2 py-1">Flexible · {formatPomodoroCount(projection.unscheduledPomodoros)}</span>}
-            </div>
-            {projection.extendsPastWindow && (
-                <div className="relative mt-3 rounded-md bg-amber-400/5 px-2.5 py-1.5 text-[10px] text-amber-300/90 ring-1 ring-inset ring-amber-400/10">
-                    May spill into tomorrow—consider reprioritizing.
+            {hasInScopeWork && (
+                <div className="relative mt-3 flex flex-wrap gap-1.5 text-[10px] text-neutral-400">
+                    {projection.dueTodayPomodoros > EPSILON && <span className="rounded-full border border-neutral-500/15 bg-neutral-500/[0.08] px-2 py-1">Due now · {formatPomodoroCount(projection.dueTodayPomodoros)}</span>}
+                    {projection.unscheduledPomodoros > EPSILON && <span className="rounded-full border border-neutral-500/15 bg-neutral-500/[0.08] px-2 py-1">Flexible · {formatPomodoroCount(projection.unscheduledPomodoros)}</span>}
+                </div>
+            )}
+            {warning && (
+                <div className={`relative ${!projection.dayEnded && projection.finishLabel === null ? "mt-4" : "mt-3"} rounded-md bg-amber-400/5 px-2.5 py-1.5 text-[10px] text-amber-300/90 ring-1 ring-inset ring-amber-400/10`}>
+                    {warning}
                 </div>
             )}
             {infoOpen && <div id={rulesId} className="relative mt-3 border-t border-neutral-500/15 pt-3 text-[10px] leading-relaxed text-neutral-500">{rules}</div>}
@@ -225,7 +245,29 @@ export const TimerPanel: React.FC = () => {
     const energy = useOptionalEnergy();
     const pets = useOptionalPets();
     const petActivity = useOptionalPetActivity();
-    const calendar = useCalendarBusy();
+    const ranges = useCalendarRanges();
+    const projectionStartOfDay = state?.settings?.start_of_day ?? DEFAULT_WORKING_HOURS.startOfDay;
+    const projectionEndOfDay = state?.settings?.end_of_day ?? DEFAULT_WORKING_HOURS.endOfDay;
+    const workingWindow = resolveWorkingWindow(new Date(), projectionStartOfDay, projectionEndOfDay, DEFAULT_WORKING_HOURS);
+    const settingsReady = Boolean(state?.settings);
+    const busyRead = useMemo<CalendarRead<CalendarBusyData>>(
+        () => (settingsReady
+            ? ranges.getBusy(new Date(workingWindow.start), new Date(workingWindow.end))
+            : MISSING_CALENDAR_READ),
+        [ranges, settingsReady, workingWindow.start, workingWindow.end],
+    );
+    const notConnected = calendarStatusOf([busyRead]).calendarStatus === "not-connected";
+    const busyIntervals = useMemo(
+        () => (notConnected ? [] : busyRead.data?.intervals ?? []),
+        [busyRead, notConnected],
+    );
+    const meetingsNotIncluded = useMemo(() => {
+        if (notConnected) return false;
+        if (busyRead.data === null) return busyRead.error !== null;
+        if (busyRead.data.intervals.length > 0) return false;
+        return busyRead.data.sources.length > 0
+            && busyRead.data.sources.every((source) => source.errorCode !== null);
+    }, [busyRead, notConnected]);
     const petScheduleItemsMap = pets?.state.scheduleItems;
     const petNapsMap = pets?.state.naps;
     const petRecordsMap = petActivity?.state.records;
@@ -241,7 +283,6 @@ export const TimerPanel: React.FC = () => {
         () => petRecordsMap ? Object.values(petRecordsMap) : [],
         [petRecordsMap],
     );
-    const calendarBusyIntervals = calendar.snapshot.intervals;
     const startEnergyPatch = useRef<EnergyRatingPatch>({});
     const startFocus = async () => {
         if (!energy) {
@@ -287,7 +328,6 @@ export const TimerPanel: React.FC = () => {
     const isBreak = timer && timer.kind !== "Work";
     const workMinutesSetting = state?.settings?.work_minutes ?? 0;
     const activeWorkPlannedSecs = timer?.kind === "Work" ? Math.max(workMinutesSetting * 60, timer.planned_secs || 0) : 0;
-    const activeRemainingSecs = timer?.kind === "Work" ? ms / 1000 : 0;
     const activeFractionComplete = computeActiveFractionComplete(timer, Date.now(), workMinutesSetting);
 
     // Planned total (stable) from backend; fallback to computed if missing
@@ -524,134 +564,77 @@ export const TimerPanel: React.FC = () => {
     // The clock is still read inside the memo: a record logged this minute must
     // fulfil its item on the next render instead of waiting for the bucket roll.
     const blockMinute = Math.floor(Date.now() / 60000);
-    const projectionStartOfDay = state?.settings?.start_of_day;
-    const projectionEndOfDay = state?.settings?.end_of_day;
     const petBlocks = useMemo(() => {
-        if (!projectionStartOfDay || !projectionEndOfDay) return [];
         const now = new Date();
+        if (now.getTime() >= workingWindow.end) return [];
         return projectScheduleItemBlocks({
             now,
             scheduleItems: petScheduleItems,
             activityRecords: petActivityRecords,
             naps: petNaps,
-            busyIntervals: calendarBusyIntervals,
+            busyIntervals,
             startOfDay: projectionStartOfDay,
             endOfDay: projectionEndOfDay,
             rangeStart: now,
-            rangeEnd: new Date(now.getTime() + (FINISH_BLOCK_CAP_DAYS + 1) * 24 * 60 * 60 * 1000),
+            rangeEnd: new Date(workingWindow.end),
         });
-    }, [blockMinute, petScheduleItems, petActivityRecords, petNaps, calendarBusyIntervals, projectionStartOfDay, projectionEndOfDay]);
+    }, [blockMinute, petScheduleItems, petActivityRecords, petNaps, busyIntervals, projectionStartOfDay, projectionEndOfDay, workingWindow.end]);
 
     const finishProjection = useMemo<FinishProjection | null>(() => {
         if (!state?.settings) return null;
         const settings = state.settings;
-        const workMinutes = settings.work_minutes;
-        if (!Number.isFinite(workMinutes) || workMinutes <= 0) return null;
-
         const backendTasks = state.tasks || {};
         const pmTasks = Object.values(pmState.tasks || {});
-        const projectionStart = new Date();
-        const todayKey = toLocalDateKey(projectionStart);
-        const workMs = workMinutes * 60000;
-        const shortBreakMs = (settings.short_break_minutes || 0) * 60000;
-        const longBreakMs = (settings.long_break_minutes || 0) * 60000;
-        const segmentLength = Math.max(1, settings.segment_length || 1);
+        const projectionNow = new Date();
         const eligibleTasks = collectEligibleProjectionTasks({
             pmTasks,
             backendTasks,
             projects: pmState.projects,
             activeWorkTaskId: timer?.kind === "Work" ? timer.task_id : null,
             activeWorkFraction: activeFractionComplete,
+        }).filter((entry) => entry.task.status !== "Blocked");
+        const backlog = buildProjectionBacklog(eligibleTasks, projectionNow, pmState.projects);
+        const work: ProjectedFinishWork[] = eligibleTasks
+            .map((entry) => ({ entry, scope: classifyDueScope(entry.dueDate, projectionNow) }))
+            .filter(({ scope }) => scope === "due" || scope === "unscheduled")
+            .map(({ entry, scope }) => ({
+                remainingWorkPeriods: entry.remainingPomodoros,
+                due: scope === "due",
+                projectSchedule: entry.projectId ? pmState.projects[entry.projectId] : null,
+            }));
+        const result = projectFinish({
+            now: projectionNow,
+            work,
+            settings: {
+                workMinutes: settings.work_minutes,
+                shortBreakMinutes: settings.short_break_minutes || 0,
+                longBreakMinutes: settings.long_break_minutes || 0,
+                segmentLength: Math.max(1, settings.segment_length || 1),
+                startOfDay: projectionStartOfDay,
+                endOfDay: projectionEndOfDay,
+            },
+            busyIntervals,
+            scheduleItemBlocks: petBlocks,
+            completedInCycle: state.current_cycle_pomodoros ?? 0,
+            runningBreakMs: timer && timer.kind !== "Work" ? ms : 0,
         });
+        const timeFormatter = new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit" });
 
-        const backlog = buildProjectionBacklog(eligibleTasks, projectionStart, pmState.projects);
-        const activeProjectId = timer?.kind === "Work" && linkedTask?.appTaskId === timer.task_id ? linkedTask.projectId : null;
-        const activeProject = activeProjectId ? pmState.projects[activeProjectId] : undefined;
-        const dailyTimer = activeProject && !isProjectWorkableOnDate(activeProject, projectionStart) ? null : timer;
-
-        const createProjection = (backlog: ProjectionBacklog, activeTimer: typeof timer): FinishProjection => {
-            const totalRemaining = backlog.totalPomodoros;
-            if (totalRemaining <= EPSILON) return {
-                hasWork: false,
-                totalPomodoros: 0,
-                dueTodayPomodoros: backlog.dueTodayOrOverduePomodoros,
-                unscheduledPomodoros: backlog.unscheduledPomodoros,
-                futureDuePomodoros: backlog.excludedFuturePomodoros,
-            };
-
-            let totalMs = 0;
-            let futurePomodoros = totalRemaining;
-            let cycleCount = state.current_cycle_pomodoros || 0;
-
-            if (activeTimer) {
-                if (ms > 0) totalMs += ms;
-                if (activeTimer.kind === "Work") {
-                    const remainingFraction = activeWorkPlannedSecs > 0 ? Math.min(1, Math.max(0, activeRemainingSecs / activeWorkPlannedSecs)) : 0;
-                    futurePomodoros = Math.max(0, futurePomodoros - remainingFraction);
-                    cycleCount += 1;
-                    if (futurePomodoros > EPSILON) {
-                        const takeLong = cycleCount >= segmentLength;
-                        totalMs += takeLong ? longBreakMs : shortBreakMs;
-                        if (takeLong) cycleCount = 0;
-                    }
-                } else if (activeTimer.kind === "LongBreak") {
-                    cycleCount = 0;
-                }
-            }
-
-            let future = futurePomodoros;
-            while (future > EPSILON) {
-                const chunk = Math.min(1, future);
-                totalMs += chunk * workMs;
-                future -= chunk;
-                if (future > EPSILON) {
-                    if (chunk >= 1 - EPSILON) {
-                        cycleCount += 1;
-                        const takeLong = cycleCount >= segmentLength;
-                        totalMs += takeLong ? longBreakMs : shortBreakMs;
-                        if (takeLong) cycleCount = 0;
-                    } else {
-                        totalMs += shortBreakMs;
-                    }
-                }
-            }
-
-            const assignedWorkloads = [...backlog.remainingByProject.entries()]
-                .filter(([projectId]) => projectId !== null)
-                .map(([projectId, remaining]) => ({ durationMs: totalMs * (remaining / totalRemaining), schedule: pmState.projects[projectId!] }));
-            let finishDate = combinedProjectFinish(projectionStart, assignedWorkloads);
-            const unassignedRemaining = backlog.remainingByProject.get(null) ?? 0;
-            if (unassignedRemaining > EPSILON) {
-                const unassignedFinish = addProjectedDuration(projectionStart, totalMs * (unassignedRemaining / totalRemaining), settings.end_of_day);
-                if (unassignedFinish > finishDate) finishDate = unassignedFinish;
-            }
-            if (petBlocks.length > 0) finishDate = extendFinishForBlocks(projectionStart, finishDate, petBlocks);
-            const finishDayKey = toLocalDateKey(finishDate);
-            const extendsPastWindow = finishDayKey > todayKey;
-            const dayLabelFormatter = new Intl.DateTimeFormat(undefined, { weekday: "short", month: "short", day: "numeric" });
-            const timeFormatter = new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit" });
-
-            const totalMinutes = totalMs / 60000;
-            const workMinutesTotal = totalRemaining * workMinutes;
-
-            return {
-                hasWork: true,
-                finishDate,
-                finishLabel: timeFormatter.format(finishDate),
-                dayLabel: finishDayKey === todayKey ? "Today" : dayLabelFormatter.format(finishDate),
-                extendsPastWindow,
-                totalPomodoros: totalRemaining,
-                dueTodayPomodoros: backlog.dueTodayOrOverduePomodoros,
-                unscheduledPomodoros: backlog.unscheduledPomodoros,
-                futureDuePomodoros: backlog.excludedFuturePomodoros,
-                totalMinutes,
-                workMinutes: workMinutesTotal,
-                breakMinutes: Math.max(0, totalMinutes - workMinutesTotal),
-            };
+        return {
+            totalPomodoros: backlog.totalPomodoros,
+            dueTodayPomodoros: backlog.dueTodayOrOverduePomodoros,
+            unscheduledPomodoros: backlog.unscheduledPomodoros,
+            futureDuePomodoros: backlog.excludedFuturePomodoros,
+            dayEnded: result.dayEnded,
+            finishLabel: result.finish ? timeFormatter.format(result.finish) : null,
+            dayEndLabel: timeFormatter.format(result.dayEnd),
+            focusMinutes: result.focusMinutes,
+            breakMinutes: result.breakMinutes,
+            meetingMinutes: result.meetingMinutes,
+            leftoverDueWorkPeriods: result.leftoverDueWorkPeriods,
+            meetingsNotIncluded,
         };
-
-        return createProjection(backlog, dailyTimer);
-    }, [state?.settings, state?.tasks, state?.current_cycle_pomodoros, pmState.tasks, pmState.projects, timer, ms, tick, activeWorkPlannedSecs, activeRemainingSecs, activeFractionComplete, linkedTask, petBlocks]);
+    }, [state?.settings, state?.tasks, state?.current_cycle_pomodoros, pmState.tasks, pmState.projects, timer, ms, tick, activeFractionComplete, petBlocks, busyIntervals, meetingsNotIncluded, projectionStartOfDay, projectionEndOfDay]);
 
     const activePomodoroSummary = useMemo(() => {
         if (!activeAppTaskId) return null;
