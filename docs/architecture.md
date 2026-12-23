@@ -23,7 +23,7 @@ Standing rules for how WorkTime is built. Domain terms are defined in `GLOSSARY.
 The Timer page's **Projected finish** is worked out live on every render and is never stored. Its rules live in `src/lib/projectedFinish.ts`.
 
 - **Busy time** and **Schedule item** blocks are unavailable time, not minutes added to the finish; overlapping unavailable time is counted once.
-- Work goes into the free time inside **Working hours** and the **Project**'s workable hours. Due and overdue work goes first, then flexible work, ordered so work whose hours close soonest is placed first.
+- Work goes into the free time inside **Working hours** and the **Project**'s workable hours. Due and overdue work goes first, then flexible work, ordered so work whose hours close soonest is placed first. A **Task** with no **Project** counts every day of the week, although the Week calendar plans it only Monday to Friday.
 - The finish never passes **End of day**. Work that does not fit is reported as leftover due work periods in the amber warning, and a Work period may split only into pieces of at least 10 minutes.
 - The card reads its meetings only from the shared **Busy time** source for today's **Working hours** window. A failed read keeps the last known **Busy time**; when a calendar is connected and nothing is usable, the card shows "Meetings not included".
 
