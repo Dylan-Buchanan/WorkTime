@@ -14,6 +14,7 @@ import { normalizeWaiting, withWaitingInvariant } from "../lib/pm/waiting";
 import { withCompletionStamp } from "../lib/pm/completion";
 import { reorderChecklistItems, type ChecklistZone } from "../lib/pm/checklistOrder";
 import { normalizeProjectPriority } from "../lib/projectPriority";
+import { bottomPosition, compareManualOrder } from "../lib/taskOrder";
 
 // LocalStorage key
 const LS_KEY = "pm_state_v1";
@@ -595,14 +596,18 @@ export const ProjectManagerProvider: React.FC<{
                     title,
                     projectId,
                     dueDate,
+                    sortOrder: opts.sortOrder ?? linked.sortOrder,
                     waiting: Object.prototype.hasOwnProperty.call(opts, "waiting")
                         ? normalizeWaiting((opts as any).waiting)
                         : normalizeWaiting(linked.waiting),
                     updatedAt: createdAt,
                 };
+                if (task.status !== linked.status && opts.sortOrder === undefined) {
+                    task.sortOrder = bottomPosition(prev.tasks, task.status, linked.id);
+                }
                 return withWaitingInvariant(withCompletionStamp(linked, task, task.updatedAt));
             }
-            const sortOrder = Object.values(prev.tasks).filter((t) => t.status === status).length;
+            const sortOrder = bottomPosition(prev.tasks, status);
             const task: PMTask = {
                 id,
                 title,
@@ -711,6 +716,9 @@ export const ProjectManagerProvider: React.FC<{
             const task = prev.tasks[id];
             if (!task) return prev;
             const merged = { ...task, ...normalizedPatch, updatedAt: now() };
+            if (merged.status !== task.status && !Object.prototype.hasOwnProperty.call(normalizedPatch, "sortOrder")) {
+                merged.sortOrder = bottomPosition(prev.tasks, merged.status, id);
+            }
             return { ...prev, tasks: { ...prev.tasks, [id]: withWaitingInvariant(withCompletionStamp(task, merged, merged.updatedAt)) } };
         });
     };
@@ -729,7 +737,11 @@ export const ProjectManagerProvider: React.FC<{
             const task = prev.tasks[taskId];
             if (!task) return prev;
             const next = applyWorkStart(task, at);
-            return next === task ? prev : { ...prev, tasks: { ...prev.tasks, [taskId]: next } };
+            if (next === task) return prev;
+            const updated = next.status !== task.status
+                ? { ...next, sortOrder: bottomPosition(prev.tasks, next.status, taskId) }
+                : next;
+            return { ...prev, tasks: { ...prev.tasks, [taskId]: updated } };
         });
     }, [persist]);
     const ensureMetadataForAppTask = (appTaskId: string, meta: { title: string; estimatePomos?: number; createdAt?: string }): PMTask => {
@@ -797,7 +809,7 @@ export const ProjectManagerProvider: React.FC<{
                 .sort((a, b) => a.sortOrder - b.sortOrder || a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id));
             if (existing.length > 0) return { next: prev, task: existing[0], changed: false };
 
-            const sortOrder = Object.values(prev.tasks).filter((task) => task.status === "Backlog").length;
+            const sortOrder = bottomPosition(prev.tasks, "Backlog");
             const created: PMTask = {
                 id: newId,
                 title: meta.title || "Untitled",
@@ -863,7 +875,7 @@ export const ProjectManagerProvider: React.FC<{
             if (!moving) return prev;
             const siblings = Object.values(tasks)
                 .filter((s) => s.status === status && s.id !== id)
-                .sort((a, b) => a.sortOrder - b.sortOrder);
+                .sort(compareManualOrder);
             const targetIndex = index === undefined || index < 0 || index > siblings.length ? siblings.length : index;
             const orderedIds: string[] = [];
             for (let i = 0; i < siblings.length; i++) {
