@@ -374,6 +374,28 @@ _Avoid_: Slot, reservation, time block
 One installed way of using the app, either the browser app or the desktop app. Some preferences and notes stay on the surface where they were made.
 _Avoid_: Client, device, platform
 
+### Appearance
+
+**Colour mode**:
+The Light, Dark, or System choice that sets whether a **Palette** or **Seasonal theme** shows its light or dark version.
+_Avoid_: Theme, theme preference, appearance mode
+
+**Palette**:
+A preset set of app colours the user chooses, shown whenever no **Seasonal theme** is.
+_Avoid_: Theme, colour scheme, skin
+
+**Seasonal theme**:
+A complete look, with its own colours and artwork, tied to a span of dates. It is either a **Season** or an **Occasion**, and it replaces the **Palette** while it shows.
+_Avoid_: Theme, holiday theme, skin
+
+**Season**:
+One of the four **Seasonal themes** that together cover the whole year: Winter, Spring, Summer, and Fall.
+_Avoid_: Autumn, quarter
+
+**Occasion**:
+A **Seasonal theme** that takes the place of the **Season** around it for a short time, such as Halloween.
+_Avoid_: Holiday, event
+
 ### Sync
 
 **Staged change**:

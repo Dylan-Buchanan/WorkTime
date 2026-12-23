@@ -4,9 +4,12 @@ Written by workfiles.py. Do not edit. One line per ID ever issued.
 Format: `ID | title | parent | state`. State is open, closed, dropped, or rescaled.
 Recover a closed or dropped file: `git show <sha>:<path>` (the part after @).
 
+M-001 | An app that changes with the year | none | open
 S-001 | Sync reliability | none | closed 2026-12-02 @c79fe8c:docs/work/segments/S-001-sync-reliability.md
 S-002 | Merged Week calendar | none | closed 2026-12-08 @d870b84:docs/work/segments/S-002-merged-week-calendar.md
 S-003 | A stale Surface cannot damage the account | none | closed 2026-12-21 @919c93f:docs/work/segments/S-003-a-stale-surface-cannot-damage-the-account.md
+S-004 | Colours that change with the year | M-001 | open
+S-005 | Scenes behind the app | M-001 | open
 F-001 | Uploads that never stall or quietly lose edits | S-001 | closed 2026-12-02 @c79fe8c:docs/work/features/F-001-uploads-never-stall.md
 F-002 | A Pending item count you can trust | S-001 | closed 2026-12-02 @c79fe8c:docs/work/features/F-002-pending-count-you-can-trust.md
 F-003 | Lists save only what changed | S-001 | closed 2026-12-02 @c79fe8c:docs/work/features/F-003-lists-save-only-what-changed.md
