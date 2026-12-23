@@ -4,7 +4,7 @@ title: What's next follows the board
 scale: feature
 parent: none
 depends_on: []
-status: draft
+status: ready
 executor: gemini-4-neon-medium
 adrs: []
 ---
@@ -37,6 +37,8 @@ After this feature **What's next** follows the board. **Tasks** that can be work
 **Late at night.** Every **Project** is closed. The sheet uses the normal order instead of going empty.
 
 **Starting a Task.** The user starts a Next **Task**. It moves to the bottom of In Progress, below the **Tasks** already there.
+
+**Switching away and back.** The user switches from **Task** A to **Task** B in the same **Project**. A stays In Progress, so the next Switch ranks it above every Next **Task**. Marking A as **Waiting** or moving it back to Next avoids that.
 
 **Changing Status in the inspector or list.** The **Task** goes to the bottom of its new column. Dragging still puts it exactly where it is dropped.
 
@@ -80,7 +82,7 @@ Ranking:
 
 ## Decisions
 
-- **The board is the plan.** Due date and **Task** priority sit below **Manual order**, so they only decide between **Tasks** with no **Project**. The user moves urgent **Tasks** up by hand.
+- **The board is the plan.** Due date and **Task** priority sit below **Manual order**, so they never decide between **Tasks** in a **Project**, only between **Tasks** with no **Project**. The user moves urgent **Tasks** up by hand.
 - **"Can be worked on now", not "can be finished today".** Requiring a full fit would skip a large **Task** at the top of a column every afternoon. **Busy time** affects every **Task** equally, so it cannot change the order.
 - **What's next and Week order stay different.** They share **Project priority**, remaining work, and **Status**. **Week order** then uses priority and due date, which matter more when planning several days.
 - **The Quick win stays inside one Project.** It can be a long **Task** when that **Project** has nothing shorter.
