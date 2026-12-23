@@ -1,13 +1,16 @@
-import React, { useCallback, useMemo, useState, useSyncExternalStore } from "react";
+import React, { useCallback, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { useAppState } from "../state/AppStateContext";
 import { useSounds } from "../hooks/useSounds";
 import { usePM } from "../state/ProjectManagerContext";
-import { PMTask } from "../state/types";
-import { ChevronDown, ChevronRight, ChevronUp } from "lucide-react";
+import { PMTask, Project } from "../state/types";
+import { ChevronDown, ChevronRight, ChevronUp, Moon } from "lucide-react";
 import { useOptionalTodos } from "../state/TodoContext";
 import { waitingOf } from "../lib/pm/waiting";
 import { useTaskCompletion } from "../state/TaskCompletionContext";
 import { findPMTaskByAppTaskId } from "../lib/pm/workStart";
+import { useMinuteTick } from "../hooks/useMinuteTick";
+import { compareRelevanceGroups, compareRelevanceRows } from "../lib/pm/taskPanelRelevance";
+import { formatScheduleTime, isProjectWorkableNow, normalizeProjectSchedule } from "../lib/projectSchedule";
 import { getTimerPageMode, subscribeToQuickAddSession } from "../lib/pm/quickAddSession";
 import {
     getCollapsedTaskGroups,
@@ -18,24 +21,45 @@ import {
     applyTaskPanelProjectOrder,
     getTaskPanelProjectOrder,
     NO_PROJECT_GROUP_KEY,
+    resetTaskPanelProjectOrder,
     saveTaskPanelProjectOrder,
     subscribeToTaskPanelProjectOrder,
 } from "../lib/pm/taskPanelProjectOrder";
-import { WaitingDot } from "./WaitingIndicator";
-import { taskPriorityRank } from "../lib/taskOrder";
+import { BlockedDot, WaitingDot } from "./WaitingIndicator";
+import { projectRemainingWorkPeriods, taskPriorityRank } from "../lib/taskOrder";
 
 export const TASK_SORT_LS_KEY = "task_panel_sort_v1";
 
-export const TASK_SORT_OPTIONS = ["default", "project", "priority", "dueDate", "estimateAsc", "estimateDesc"] as const;
+export const TASK_SORT_OPTIONS = ["relevance", "project", "priority", "dueDate", "estimateAsc", "estimateDesc"] as const;
 export type TaskSortOption = (typeof TASK_SORT_OPTIONS)[number];
+
+const WEEKDAY_ORDER = [1, 2, 3, 4, 5, 6, 0] as const;
+const WEEKDAY_LABELS: Readonly<Record<number, string>> = {
+    0: "Sun",
+    1: "Mon",
+    2: "Tue",
+    3: "Wed",
+    4: "Thu",
+    5: "Fri",
+    6: "Sat",
+};
+
+function offHoursLabel(project: Project): string {
+    const schedule = normalizeProjectSchedule(project);
+    const days = WEEKDAY_ORDER
+        .filter((day) => schedule.workableDays.includes(day))
+        .map((day) => WEEKDAY_LABELS[day])
+        .join(", ");
+    return `Off hours: ${days}, ${formatScheduleTime(schedule.workableStart)} – ${formatScheduleTime(schedule.workableEnd)}`;
+}
 
 function loadSavedTaskSort(): TaskSortOption {
     try {
         const raw = window.localStorage.getItem(TASK_SORT_LS_KEY);
-        if (!raw) return "default";
-        return (TASK_SORT_OPTIONS as readonly string[]).includes(raw) ? (raw as TaskSortOption) : "default";
+        if (!raw || raw === "default") return "relevance";
+        return (TASK_SORT_OPTIONS as readonly string[]).includes(raw) ? (raw as TaskSortOption) : "relevance";
     } catch {
-        return "default";
+        return "relevance";
     }
 }
 
@@ -56,6 +80,8 @@ export const TaskPanel: React.FC = () => {
     const [name, setName] = useState("");
     const [targetInput, setTargetInput] = useState("4");
     const [sortOption, setSortOption] = useState<TaskSortOption>(loadSavedTaskSort);
+    const sortSelectRef = useRef<HTMLSelectElement>(null);
+    const minute = useMinuteTick();
     const collapsedGroups = useSyncExternalStore(
         subscribeToTaskGroupCollapseSession,
         getCollapsedTaskGroups,
@@ -134,7 +160,12 @@ export const TaskPanel: React.FC = () => {
     }, [tasks, pmTasksByAppTaskId, pmTasksByTitle, pmState.projects, todoTaskIds]);
 
     const sortedTasks = useMemo(() => {
-        if (sortOption === "default") return decoratedTasks;
+        if (sortOption === "relevance") {
+            return [...decoratedTasks].sort((a, b) => compareRelevanceRows(
+                { pmTask: a.pmTask, index: a.index },
+                { pmTask: b.pmTask, index: b.index },
+            ));
+        }
         const withSort = [...decoratedTasks];
         if (sortOption === "project") {
             withSort.sort((a, b) => {
@@ -185,6 +216,9 @@ export const TaskPanel: React.FC = () => {
     }, [decoratedTasks, sortOption]);
 
     const groupedTasks = useMemo(() => {
+        void minute;
+        const reference = new Date();
+        const remainingWorkByProject = projectRemainingWorkPeriods(Object.values(pmState.tasks || {}));
         const map = new Map<
             string,
             {
@@ -192,6 +226,7 @@ export const TaskPanel: React.FC = () => {
                 label: string;
                 color: string;
                 items: Array<(typeof sortedTasks)[number]>;
+                offHoursTitle: string | null;
             }
         >();
         const orderedGroups: Array<{
@@ -199,6 +234,7 @@ export const TaskPanel: React.FC = () => {
             label: string;
             color: string;
             items: Array<(typeof sortedTasks)[number]>;
+            offHoursTitle: string | null;
         }> = [];
 
         sortedTasks.forEach((entry) => {
@@ -210,6 +246,7 @@ export const TaskPanel: React.FC = () => {
                     label: entry.groupLabel,
                     color: entry.projectColor,
                     items: [] as Array<(typeof sortedTasks)[number]>,
+                    offHoursTitle: null,
                 };
                 map.set(key, group);
                 orderedGroups.push(group);
@@ -217,8 +254,29 @@ export const TaskPanel: React.FC = () => {
             group.items.push(entry);
         });
 
-        return applyTaskPanelProjectOrder(orderedGroups, savedProjectOrder);
-    }, [sortedTasks, savedProjectOrder]);
+        const relevanceContext = {
+            projects: pmState.projects,
+            remainingWorkByProject,
+            reference,
+        };
+        const relevanceGroups = sortOption === "relevance"
+            ? [...orderedGroups].sort((a, b) => compareRelevanceGroups(
+                { key: a.key },
+                { key: b.key },
+                relevanceContext,
+            ))
+            : orderedGroups;
+        const orderedGroupsWithOffHours = applyTaskPanelProjectOrder(relevanceGroups, savedProjectOrder).map((group) => {
+            const groupProject = sortOption === "relevance" && group.key !== NO_PROJECT_GROUP_KEY
+                ? pmState.projects[group.key]
+                : undefined;
+            const offHoursTitle = groupProject && !isProjectWorkableNow(groupProject, reference)
+                ? offHoursLabel(groupProject)
+                : null;
+            return { ...group, offHoursTitle };
+        });
+        return orderedGroupsWithOffHours;
+    }, [sortedTasks, savedProjectOrder, sortOption, pmState.projects, pmState.tasks, minute]);
 
     const realGroupKeys = useMemo(
         () => groupedTasks.filter((group) => group.key !== NO_PROJECT_GROUP_KEY).map((group) => group.key),
@@ -270,6 +328,7 @@ export const TaskPanel: React.FC = () => {
             <div className="flex items-center justify-between gap-2">
                 <span className="text-[10px] uppercase tracking-wide text-neutral-500">Sort</span>
                 <select
+                    ref={sortSelectRef}
                     value={sortOption}
                     onChange={(e) => {
                         const value = e.target.value as TaskSortOption;
@@ -278,13 +337,25 @@ export const TaskPanel: React.FC = () => {
                     }}
                     className="flex-1 bg-neutral-800/60 border border-neutral-700 rounded px-2 py-1.5 sm:py-1 text-[11px] focus:outline-none focus:ring-1 focus:ring-indigo-500"
                 >
-                    <option value="default">Default</option>
+                    <option value="relevance">Relevance</option>
                     <option value="project">Project</option>
                     <option value="priority">Importance</option>
                     <option value="dueDate">Due date</option>
                     <option value="estimateAsc">Estimate (asc)</option>
                     <option value="estimateDesc">Estimate (desc)</option>
                 </select>
+                {savedProjectOrder.length > 0 && (
+                    <button
+                        type="button"
+                        onClick={() => {
+                            resetTaskPanelProjectOrder();
+                            sortSelectRef.current?.focus();
+                        }}
+                        className="shrink-0 rounded border border-neutral-700 px-2 py-1.5 sm:py-1 text-[10px] text-neutral-400 transition hover:bg-neutral-700/60 hover:text-neutral-200"
+                    >
+                        Reset order
+                    </button>
+                )}
             </div>
             {timerPageMode === "timer" && <form
                 onSubmit={async (e) => {
@@ -326,6 +397,7 @@ export const TaskPanel: React.FC = () => {
                 {groupedTasks.map((group) => {
                     const collapsed = collapsedGroups[group.key] ?? false;
                     const isRealProject = group.key !== NO_PROJECT_GROUP_KEY;
+                    const offHoursTitle = group.offHoursTitle;
                     const position = realGroupKeys.indexOf(group.key);
                     const canMoveUp = isRealProject && position > 0;
                     const canMoveDown = isRealProject && position >= 0 && position < realGroupKeys.length - 1;
@@ -345,6 +417,11 @@ export const TaskPanel: React.FC = () => {
                                     {collapsed ? <ChevronRight size={14} /> : <ChevronDown size={14} />}
                                     <span className="h-2 w-2 rounded-full" style={{ backgroundColor: group.color }} aria-hidden />
                                     <span className="min-w-0 flex-1 truncate">{group.label}</span>
+                                    {offHoursTitle && (
+                                        <span role="img" aria-label={offHoursTitle} title={offHoursTitle}>
+                                            <Moon size={11} className="text-neutral-500 shrink-0" aria-hidden />
+                                        </span>
+                                    )}
                                     <span className="text-[10px] text-neutral-500">{group.items.length}</span>
                                 </button>
                                 {isRealProject && (
@@ -380,6 +457,7 @@ export const TaskPanel: React.FC = () => {
                                 <ul className="space-y-1 px-2 pb-2">
                                     {group.items.map(({ task: t, projectName, pmTask, estimate, dueTimestamp }) => {
                                         const waiting = pmTask ? waitingOf(pmTask) : null;
+                                        const blocked = pmTask?.status === "Blocked";
                                         const dueLabel = dueTimestamp ? new Date(dueTimestamp).toLocaleDateString() : null;
                                         const tooltipParts: string[] = [];
                                         if (pmTask) {
@@ -390,6 +468,7 @@ export const TaskPanel: React.FC = () => {
                                             tooltipParts.push("Project: No project");
                                         }
                                         tooltipParts.push(`Estimate: ${estimate} pomodoros`);
+                                        if (blocked) tooltipParts.push("Blocked");
                                         if (waiting) tooltipParts.push(`Waiting on ${waiting.type}`);
                                         const active = state?.active_task === t.id;
                                         const renderKey = `${t.id}:${pmTask?.estimatePomos ?? ""}:${pmTask?.priority ?? ""}:${pmTask?.projectId ?? ""}:${pmTask?.dueDate ?? ""}`;
@@ -409,7 +488,7 @@ export const TaskPanel: React.FC = () => {
                                                     {t.name} ({Math.round(t.completed_pomodoros * 10) / 10}/{pmTask?.estimatePomos ?? t.target_pomodoros})
                                                 </span>
                                                 {active && <span className="rounded bg-indigo-600 px-1.5 py-0.5 text-[9px] font-medium tracking-wide text-white">ACTIVE</span>}
-                                                {waiting && <WaitingDot waiting={waiting} />}
+                                                {blocked ? <BlockedDot /> : waiting && <WaitingDot waiting={waiting} />}
                                                 {active && !t.completed_at && (
                                                     <button
                                                         onMouseEnter={() => play("hover")}

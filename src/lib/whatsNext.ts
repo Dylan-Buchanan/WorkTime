@@ -1,6 +1,6 @@
 import type { PMTask, Project, Task, TaskPriority, TaskStatus } from "../state/types";
 import { waitingOf } from "./pm/waiting";
-import { isProjectWorkableOnDate, normalizeProjectSchedule } from "./projectSchedule";
+import { isProjectWorkableNow, isProjectWorkableOnDate } from "./projectSchedule";
 import {
     compareManualOrder,
     projectPriorityOf,
@@ -10,7 +10,6 @@ import {
     weekStatusRank,
 } from "./taskOrder";
 import { EPSILON, classifyDueScope, parseDueDateKey } from "./timer";
-import { DEFAULT_WORKING_HOURS, resolveWorkingWindow } from "./workingHours";
 
 export type PromotionTier = "top-pick" | "quick-win" | "next-up";
 
@@ -237,9 +236,6 @@ function collectCandidates(input: {
     return candidates;
 }
 
-/** A Project closing sooner than this is not workable now; the Week calendar uses the same minimum piece. */
-const MIN_WORKABLE_MINUTES = 10;
-
 interface RankingContext {
     projects: Readonly<Record<string, Project>>;
     remainingWorkByProject: ReadonlyMap<string, number>;
@@ -250,15 +246,7 @@ function isWorkableNow(projectId: string | null, context: RankingContext): boole
     if (projectId === null) return true;
     const project = context.projects[projectId];
     if (!project) return true;
-    const schedule = normalizeProjectSchedule(project);
-    const window = resolveWorkingWindow(
-        context.reference,
-        schedule.workableStart,
-        schedule.workableEnd,
-        DEFAULT_WORKING_HOURS,
-    );
-    const refMs = context.reference.getTime();
-    return refMs >= window.start && window.end - refMs >= MIN_WORKABLE_MINUTES * 60_000;
+    return isProjectWorkableNow(project, context.reference);
 }
 
 interface ProjectGroup {

@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from "react";
 import { normalizeProjectPriority } from "../../lib/projectPriority";
+import { formatScheduleTime } from "../../lib/projectSchedule";
 import { usePM } from "../../state/ProjectManagerContext";
 import { useSounds } from "../../hooks/useSounds";
 // import { SidebarProjectSkeleton } from './Skeletons';
@@ -20,13 +21,6 @@ const TIME_OPTIONS = Array.from({ length: 48 }, (_, index) => {
     const minutes = index % 2 === 0 ? "00" : "30";
     return `${String(hours).padStart(2, "0")}:${minutes}`;
 });
-
-function formatScheduleTime(value: string): string {
-    const [hours, minutes] = value.split(":").map(Number);
-    const period = hours >= 12 ? "PM" : "AM";
-    const displayHours = hours % 12 || 12;
-    return `${displayHours}:${String(minutes).padStart(2, "0")} ${period}`;
-}
 
 const ScheduleTimeSelect: React.FC<{ label: string; value: string; options: string[]; onChange: (value: string) => void }> = ({ label, value, options, onChange }) => {
     const [open, setOpen] = useState(false);

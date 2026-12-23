@@ -14,6 +14,7 @@ import { useOptionalPetActivity } from "../../state/PetActivityContext";
 import { useOptionalTodos } from "../../state/TodoContext";
 import { findPMTaskByAppTaskId } from "../../lib/pm/workStart";
 import { DEFAULT_WORKING_HOURS } from "../../lib/workingHours";
+import { useMinuteTick } from "../../hooks/useMinuteTick";
 import {
     activeWorkFromTimer,
     busyChunkRanges,
@@ -46,28 +47,6 @@ export interface UseWeekPlanOptions {
     taskLinks?: Pick<GoogleCalendarDataAccess, "loadTaskLinks">;
     /** Test clock; defaults to the real clock, re-read every minute and when plan data changes. */
     now?: Date;
-}
-
-const MINUTE_MS = 60_000;
-
-/** A counter that moves once a minute while the page is visible, so a live plan moves with time. */
-function useMinuteTick(): number {
-    const [minute, setMinute] = useState(0);
-    useEffect(() => {
-        const isVisible = () => typeof document === "undefined" || document.visibilityState === "visible";
-        const tick = () => {
-            if (!isVisible()) return;
-            setMinute((value) => value + 1);
-        };
-        const id = setInterval(tick, MINUTE_MS);
-        // A hidden document does not tick; on return, one bump catches the clock up.
-        if (typeof document !== "undefined") document.addEventListener("visibilitychange", tick);
-        return () => {
-            clearInterval(id);
-            if (typeof document !== "undefined") document.removeEventListener("visibilitychange", tick);
-        };
-    }, []);
-    return minute;
 }
 
 /** A duration-less Schedule item stands in as a one-minute item to find its occurrence starts. */
