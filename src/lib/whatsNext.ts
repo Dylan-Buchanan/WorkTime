@@ -1,8 +1,16 @@
 import type { PMTask, Project, Task, TaskPriority, TaskStatus } from "../state/types";
 import { waitingOf } from "./pm/waiting";
-import { isProjectWorkableOnDate } from "./projectSchedule";
-import { TASK_PRIORITY_RANK, taskPriorityRank } from "./taskOrder";
+import { isProjectWorkableOnDate, normalizeProjectSchedule } from "./projectSchedule";
+import {
+    compareManualOrder,
+    projectPriorityOf,
+    projectRemainingWorkPeriods,
+    TASK_PRIORITY_RANK,
+    taskPriorityRank,
+    weekStatusRank,
+} from "./taskOrder";
 import { EPSILON, classifyDueScope, parseDueDateKey } from "./timer";
+import { DEFAULT_WORKING_HOURS, resolveWorkingWindow } from "./workingHours";
 
 export type PromotionTier = "top-pick" | "quick-win" | "next-up";
 
@@ -229,10 +237,93 @@ function collectCandidates(input: {
     return candidates;
 }
 
-/** Priority, then due date with nulls last, then remaining, sort order, title, id. */
-function compareCandidates(a: RankedCandidate, b: RankedCandidate): number {
-    const priorityDelta = taskPriorityRank(a.task) - taskPriorityRank(b.task);
-    if (priorityDelta !== 0) return priorityDelta;
+/** A Project closing sooner than this is not workable now; the Week calendar uses the same minimum piece. */
+const MIN_WORKABLE_MINUTES = 10;
+
+interface RankingContext {
+    projects: Readonly<Record<string, Project>>;
+    remainingWorkByProject: ReadonlyMap<string, number>;
+    reference: Date;
+}
+
+function isWorkableNow(projectId: string | null, context: RankingContext): boolean {
+    if (projectId === null) return true;
+    const project = context.projects[projectId];
+    if (!project) return true;
+    const schedule = normalizeProjectSchedule(project);
+    const window = resolveWorkingWindow(
+        context.reference,
+        schedule.workableStart,
+        schedule.workableEnd,
+        DEFAULT_WORKING_HOURS,
+    );
+    const refMs = context.reference.getTime();
+    return refMs >= window.start && window.end - refMs >= MIN_WORKABLE_MINUTES * 60_000;
+}
+
+interface ProjectGroup {
+    group: number;
+    projectId: string | null;
+    priority: number | undefined;
+}
+
+/** Prioritised live Project first, then a live Project without priority, then no Project. */
+function projectGroupOf(projectId: string | null, projects: Readonly<Record<string, Project>>): ProjectGroup {
+    if (projectId === null) return { group: 2, projectId: null, priority: undefined };
+    const project = projects[projectId];
+    if (!project) return { group: 2, projectId: null, priority: undefined };
+    const priority = projectPriorityOf({ projectId }, projects);
+    return { group: priority === undefined ? 1 : 0, projectId, priority };
+}
+
+function compareProjectGroups(a: RankedCandidate, b: RankedCandidate, context: RankingContext): number {
+    const groupA = projectGroupOf(a.projectId, context.projects);
+    const groupB = projectGroupOf(b.projectId, context.projects);
+    if (groupA.group !== groupB.group) return groupA.group - groupB.group;
+    if (groupA.group === 2) return 0;
+
+    if (groupA.priority !== groupB.priority) {
+        if (groupA.priority === undefined) return 1;
+        if (groupB.priority === undefined) return -1;
+        return groupA.priority - groupB.priority;
+    }
+
+    const remainingA = groupA.projectId ? context.remainingWorkByProject.get(groupA.projectId) ?? 0 : 0;
+    const remainingB = groupB.projectId ? context.remainingWorkByProject.get(groupB.projectId) ?? 0 : 0;
+    if (remainingA !== remainingB) return remainingA - remainingB;
+
+    if (groupA.projectId === groupB.projectId) return 0;
+    if (groupA.projectId === null) return 1;
+    if (groupB.projectId === null) return -1;
+    return groupA.projectId < groupB.projectId ? -1 : 1;
+}
+
+function compareTitleThenId(a: RankedCandidate, b: RankedCandidate): number {
+    const titleDelta = a.task.title.localeCompare(b.task.title, "en");
+    if (titleDelta !== 0) return titleDelta;
+    if (a.task.id === b.task.id) return 0;
+    return a.task.id < b.task.id ? -1 : 1;
+}
+
+/**
+ * Workable now, then Project group and Project order, Status, Manual order
+ * inside one Project, then the no-Project due date, priority, remaining, title,
+ * and id order.
+ */
+function compareCandidates(a: RankedCandidate, b: RankedCandidate, context: RankingContext): number {
+    const workableA = isWorkableNow(a.projectId, context);
+    const workableB = isWorkableNow(b.projectId, context);
+    if (workableA !== workableB) return workableA ? -1 : 1;
+
+    const projectDelta = compareProjectGroups(a, b, context);
+    if (projectDelta !== 0) return projectDelta;
+
+    const statusDelta = weekStatusRank(a.task) - weekStatusRank(b.task);
+    if (statusDelta !== 0) return statusDelta;
+
+    if (a.projectId !== null && a.projectId === b.projectId) {
+        return compareManualOrder(a.task, b.task);
+    }
 
     if (a.dueKey !== b.dueKey) {
         if (a.dueKey === null) return 1;
@@ -240,11 +331,14 @@ function compareCandidates(a: RankedCandidate, b: RankedCandidate): number {
         return a.dueKey < b.dueKey ? -1 : 1;
     }
 
+    const priorityDelta = taskPriorityRank(a.task) - taskPriorityRank(b.task);
+    if (priorityDelta !== 0) return priorityDelta;
+
     if (a.remainingPomodoros !== b.remainingPomodoros) {
         return a.remainingPomodoros - b.remainingPomodoros;
     }
 
-    return compareStableTiebreak(a, b);
+    return compareTitleThenId(a, b);
 }
 
 /**
@@ -299,19 +393,14 @@ function compareStableTiebreak(a: RankedCandidate, b: RankedCandidate): number {
     return a.task.id < b.task.id ? -1 : 1;
 }
 
-/** Smallest remaining pomodoros, ties broken by the base comparator. */
+/** Smallest remaining pomodoros in the pool's first Project group; ties keep the sorted order. */
 function pickQuickWin(pool: readonly RankedCandidate[]): RankedCandidate | null {
+    if (pool.length === 0) return null;
+    const projectId = pool[0].projectId;
     let best: RankedCandidate | null = null;
     for (const candidate of pool) {
-        if (!best) {
-            best = candidate;
-            continue;
-        }
-        if (candidate.remainingPomodoros < best.remainingPomodoros) {
-            best = candidate;
-            continue;
-        }
-        if (candidate.remainingPomodoros === best.remainingPomodoros && compareCandidates(candidate, best) < 0) {
+        if (candidate.projectId !== projectId) continue;
+        if (best === null || candidate.remainingPomodoros < best.remainingPomodoros) {
             best = candidate;
         }
     }
@@ -331,12 +420,16 @@ export function rankWhatsNext(input: {
     reference: Date;
 }): WhatsNextResult {
     const candidates = collectCandidates(input);
+    const context: RankingContext = {
+        projects: input.projects,
+        remainingWorkByProject: projectRemainingWorkPeriods(input.pmTasks),
+        reference: input.reference,
+    };
     const estimated = candidates
         .filter((candidate) => candidate.remainingPomodoros > 0)
-        .sort(compareCandidates);
+        .sort((a, b) => compareCandidates(a, b, context));
     const unestimated = candidates
-        .filter((candidate) => candidate.remainingPomodoros <= 0)
-        .sort(compareCandidates);
+        .filter((candidate) => candidate.remainingPomodoros <= 0);
 
     const top: RankedCandidate[] = [];
     const promoted = new Set<string>();
