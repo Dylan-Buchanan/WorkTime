@@ -47,20 +47,21 @@ The "This week" version of the card is removed. The **Week calendar** now does t
 
 - AC-1: The "This week" card, the Today / This week switch, the day pill beside the time, and the "Later this week" chip are gone. Only the Projected finish card for today remains.
 - AC-2: Work is never placed during Busy time or a Schedule item's block. Where those overlap, the time is counted once.
-- AC-3: A meeting that does not take time the work could have used does not move the finish. Example: at 9:00, one hour of work in a Project that opens at 13:00 finishes at 14:00, with or without a 10:00–11:00 meeting.
-- AC-4: Due and overdue work is placed before flexible work.
-- AC-5: The finish time is never later than End of day.
-- AC-6: The amber warning shows only when due or overdue work does not fit today, including when its Project's hours close first, and it states how much is left over. Flexible work never causes or adds to a warning.
+- AC-3: A meeting that does not take time the work could have used does not move the finish. Example: at 9:00, two 25-minute Work periods in a Project that opens at 13:00 finish at 13:55, with or without a 10:00–11:00 meeting.
+- AC-4: Due and overdue work is placed before flexible work. Within each, work whose workable hours close soonest goes first. Flexible work can fill time that due work cannot use yet, and stops when due work's hours open.
+- AC-5: The finish time is never later than End of day. When work that could still run until End of day does not fit, the finish time is End of day. When the only work left over belongs to Projects whose hours close earlier, the finish time is the end of the last work that does fit.
+- AC-6: The amber warning shows only when due or overdue work does not fit today, including when its Project's hours close first, and it reads "About N work periods due today may not get finished." with N rounded up to a whole Work period. Flexible work never causes or adds to a warning.
 - AC-7: Due and overdue work in a Project that is not workable today counts in the warning but not in the finish time, and replaces the "all caught up" message when it is the only due work.
 - AC-8: Before Start of day, work is counted from Start of day.
 - AC-9: After End of day, the card reads "Your day ended at <time>" instead of a finish time, with the warning when due work is left.
-- AC-10: A Work period can split around unavailable time, but no piece is shorter than 10 minutes.
-- AC-11: A running, paused, or stopped timer gets no special placement. Minutes already worked reduce the work left, and what is left goes in free time from now on.
-- AC-12: Blocked Tasks count in neither the finish time nor the warning. Waiting Tasks count in both.
-- AC-13: The time breakdown reads Focus, Breaks, Meetings, and the total includes all three. Meetings is hidden when it is zero and never includes Schedule items.
+- AC-10: A Work period can split around unavailable time, but a split never leaves a piece shorter than 10 minutes. A break is cut short when unavailable time starts, and is not made up afterwards.
+- AC-11: A running, paused, or stopped Work period gets no special placement. Minutes already worked reduce the work left, and what is left goes in free time from now on. The rest of a running break is counted before the next work.
+- AC-12: Blocked Tasks count nowhere on the card. Waiting Tasks and Tasks with an unfinished Prerequisite count as normal.
+- AC-13: The time breakdown reads Focus, Breaks, Meetings, and the total includes all three. Meetings counts only Busy time inside Working hours between now and the finish time, counts overlaps once, never includes Schedule items, and is hidden when it is zero. Focus and Breaks count only what fits today.
 - AC-14: Busy time is the only source of meetings: all-day, declined, and "Free" events, events WorkTime created for a Task, and unselected calendars do not count.
 - AC-15: A failed calendar read uses the last known meetings for today silently. "Meetings not included" shows only when a calendar is connected and nothing is available for today.
 - AC-16: The "Projections" show/hide control is labelled "Projected finish" and keeps the visibility the user already chose.
+- AC-17: When only flexible work is left and none of it fits today, the card reads "No more work fits today." in its neutral style, with no warning.
 
 ## UI and Behavior Details
 
@@ -68,7 +69,18 @@ The "This week" version of the card is removed. The **Week calendar** now does t
 - Breakdown example: `Focus 3h · Breaks 40m · Meetings 1h 30m`, then the total of all three.
 - The warning reuses the card's existing amber line.
 - "Meetings not included" is one small muted line, not amber.
+- The card's title is "Projected finish".
 - The Info text describes the new rules.
+
+What the card shows, first match wins:
+
+| Situation | Main line | Warning | Breakdown |
+| --- | --- | --- | --- |
+| No due or flexible work left | The existing "all caught up" or "No work due today…" message | No | No |
+| End of day has passed | `Your day ended at 9:00 PM` | If due work is left | No |
+| Nothing fits today, due work is left | None; the warning is the message | Yes | No |
+| Nothing fits today, only flexible work is left | `No more work fits today.` | No | No |
+| Some work fits | `Finish by 4:30 PM` | If due work is left over | Yes |
 
 ## Out of Scope
 
@@ -83,6 +95,8 @@ The "This week" version of the card is removed. The **Week calendar** now does t
 
 - **Meetings are time that cannot be worked, not minutes added to the end.** Adding minutes makes the finish too late when a meeting falls where no work could happen. Schedule items move to the same rule, so some finish times change on days without meetings.
 - **Busy time is used exactly as it is**, which narrows the issue's "all events today", so the card and the Week calendar agree on what a meeting is.
+- **Due work is ordered by whose hours close soonest, not by Project priority**, so the warning means the work does not fit even in a good order. The card can assume a different order from the Week calendar.
+- **Breaks and minimum pieces follow the Week calendar**, so both pages treat a gap the same way.
 - **The finish stops at End of day** and the warning carries the overflow, instead of showing tomorrow's date.
 - **The weekly card is removed, not updated**, because the Week calendar replaced it.
 
@@ -90,22 +104,15 @@ The "This week" version of the card is removed. The **Week calendar** now does t
 
 | Order | Issue | Depends on | Parallel / Sequential |
 | ----- | ----- | ---------- | --------------------- |
+| 1 | issue-301 | - | Parallel |
+| 2 | issue-302 | - | Parallel |
+| 3 | issue-154 | issue-301, issue-302 | Sequential |
 
 ## Dependency Check
 
-Written with the issues.
-
-## Sketch
-
-1. Remove the "This week" card and its weekly calculation.
-2. Build the calculation that fits today's work around Busy time and Schedule items, with tests.
-3. Connect it to the card: today's meeting data, End of day limit, warning, and Meetings figure.
+issue-301 and issue-302 touch different files and can run at the same time. issue-154 needs both. There are no cycles.
 
 ## Open Questions
 
-- Which due work is placed first when Projects have different hours?
-- What happens to a break that runs into a meeting?
-- Do Tasks with an unfinished Prerequisite count?
-- Which meeting minutes does the Meetings figure count?
-- How is the leftover amount rounded and worded?
-- How do the three issues map to GitHub issue 154?
+- Does the user accept the states added while writing the issues: the finish time when a Project closes early (AC-5), \"No more work fits today.\" (AC-17), Focus and Breaks counting only what fits (AC-13), and the shorter card title?
+- Should Tasks with no Project count on weekends? The card counts them; the Week calendar only plans them Monday to Friday.
