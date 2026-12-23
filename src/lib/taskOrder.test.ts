@@ -3,6 +3,8 @@ import type { PMTask, Project } from "../state/types";
 import {
     MISSING_TASK_PRIORITY_RANK,
     TASK_PRIORITY_RANK,
+    bottomPosition,
+    compareManualOrder,
     projectRemainingWorkPeriods,
     remainingWorkPeriods,
     sortTasksForWeek,
@@ -79,6 +81,96 @@ describe("remainingWorkPeriods", () => {
     it("counts a negative or non-finite worked amount as 0", () => {
         expect(remainingWorkPeriods(pmTask({ estimatePomos: 2, workedPomos: -3 }))).toBe(2);
         expect(remainingWorkPeriods(pmTask({ estimatePomos: 2, workedPomos: Number.NaN }))).toBe(2);
+    });
+});
+
+describe("compareManualOrder", () => {
+    it("sorts by position, then createdAt, then id", () => {
+        const tasks = [
+            pmTask({ id: "z-late-position", sortOrder: 2, createdAt: "2026-01-01T00:00:00.000Z" }),
+            pmTask({ id: "later", sortOrder: 0, createdAt: "2026-01-03T00:00:00.000Z" }),
+            pmTask({ id: "b", sortOrder: 0, createdAt: "2026-01-01T00:00:00.000Z" }),
+            pmTask({ id: "a", sortOrder: 0, createdAt: "2026-01-01T00:00:00.000Z" }),
+            pmTask({ id: "oldest", sortOrder: 0, createdAt: "2025-12-31T00:00:00.000Z" }),
+        ];
+
+        expect(ids([...tasks].sort(compareManualOrder))).toEqual([
+            "oldest",
+            "a",
+            "b",
+            "later",
+            "z-late-position",
+        ]);
+    });
+
+    it("gives the same result for shuffled input", () => {
+        const tasks = [
+            pmTask({ id: "z", sortOrder: 2, createdAt: "2026-01-01T00:00:00.000Z" }),
+            pmTask({ id: "b", sortOrder: 0, createdAt: "2026-01-02T00:00:00.000Z" }),
+            pmTask({ id: "a", sortOrder: 0, createdAt: "2026-01-01T00:00:00.000Z" }),
+            pmTask({ id: "c", sortOrder: 0, createdAt: "2026-01-01T00:00:00.000Z" }),
+        ];
+        const expected = ["a", "c", "b", "z"];
+        const orders = [
+            tasks,
+            [...tasks].reverse(),
+            [tasks[1], tasks[3], tasks[0], tasks[2]],
+            [tasks[2], tasks[0], tasks[3], tasks[1]],
+        ];
+
+        for (const order of orders) {
+            expect(ids([...order].sort(compareManualOrder))).toEqual(expected);
+        }
+    });
+
+    it("compares ids by code unit rather than locale", () => {
+        const sameTime = "2026-01-01T00:00:00.000Z";
+        const tasks = [
+            pmTask({ id: "a", sortOrder: 0, createdAt: sameTime }),
+            pmTask({ id: "B", sortOrder: 0, createdAt: sameTime }),
+        ];
+
+        expect(ids([...tasks].sort(compareManualOrder))).toEqual(["B", "a"]);
+    });
+});
+
+describe("bottomPosition", () => {
+    it("returns 0 for an empty Status", () => {
+        expect(bottomPosition({}, "Next")).toBe(0);
+        expect(bottomPosition({
+            backlog: pmTask({ id: "backlog", status: "Backlog", sortOrder: 4 }),
+        }, "Next")).toBe(0);
+    });
+
+    it("returns the highest position plus 1 when positions have gaps", () => {
+        const tasks = {
+            zero: pmTask({ id: "zero", status: "Next", sortOrder: 0 }),
+            seven: pmTask({ id: "seven", status: "Next", sortOrder: 7 }),
+            other: pmTask({ id: "other", status: "Backlog", sortOrder: 20 }),
+        };
+
+        expect(bottomPosition(tasks, "Next")).toBe(8);
+    });
+
+    it("counts Archived Tasks", () => {
+        const tasks = {
+            active: pmTask({ id: "active", status: "Next", sortOrder: 2 }),
+            archived: pmTask({ id: "archived", status: "Next", sortOrder: 9, isArchived: true }),
+        };
+
+        expect(bottomPosition(tasks, "Next")).toBe(10);
+    });
+
+    it("ignores exceptId", () => {
+        const tasks = {
+            active: pmTask({ id: "active", status: "Next", sortOrder: 2 }),
+            excluded: pmTask({ id: "excluded", status: "Next", sortOrder: 7 }),
+        };
+
+        expect(bottomPosition(tasks, "Next", "excluded")).toBe(3);
+        expect(bottomPosition({
+            excluded: tasks.excluded,
+        }, "Next", "excluded")).toBe(0);
     });
 });
 

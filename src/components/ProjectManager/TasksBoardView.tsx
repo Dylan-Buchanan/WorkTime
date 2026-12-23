@@ -5,6 +5,7 @@ import { DndContext, useSensor, useSensors, PointerSensor, DragEndEvent, DragSta
 import { arrayMove, SortableContext, verticalListSortingStrategy, useSortable } from "@dnd-kit/sortable";
 import { CSS } from "@dnd-kit/utilities";
 import { PMTask, TaskStatus } from "../../state/types";
+import { compareManualOrder } from "../../lib/taskOrder";
 
 const columns: TaskStatus[] = ["Backlog", "Next", "In Progress", "Blocked", "Done"];
 
@@ -34,11 +35,11 @@ export const TasksBoardView: React.FC = () => {
         .forEach((t) => {
             tasksByStatus[t.status].push(t);
         });
-    columns.forEach((c) => tasksByStatus[c].sort((a, b) => a.sortOrder - b.sortOrder));
+    columns.forEach((c) => tasksByStatus[c].sort(compareManualOrder));
     const tasksInStatus = (status: TaskStatus): PMTask[] =>
         Object.values(state.tasks)
             .filter((t) => t.status === status)
-            .sort((a, b) => a.sortOrder - b.sortOrder);
+            .sort(compareManualOrder);
 
     const onDragStart = (e: DragStartEvent) => {
         const taskId = e.active.id.toString().split(":")[1];

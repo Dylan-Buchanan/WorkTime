@@ -1,6 +1,7 @@
 import React from "react";
 import { usePM } from "../../state/ProjectManagerContext";
 import { PMTask } from "../../state/types";
+import { compareManualOrder } from "../../lib/taskOrder";
 // import { TaskRowSkeleton } from "./Skeletons";
 import { EmptyState } from "./EmptyState";
 
@@ -33,7 +34,7 @@ export const TasksListView: React.FC<{ filter?: string }> = ({ filter = "" }) =>
                 />
             </div>
         );
-    const sorted = filtered.sort((a, b) => a.sortOrder - b.sortOrder);
+    const sorted = filtered.sort(compareManualOrder);
     return (
         <div className="text-xs divide-y divide-neutral-800">
             {sorted.map((t) => (

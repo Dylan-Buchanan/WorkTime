@@ -115,6 +115,24 @@ function compareDueDates(a: PMTask, b: PMTask): number {
     return keyA < keyB ? -1 : 1;
 }
 
+/** Manual order: position, then oldest, then id. */
+export function compareManualOrder(a: PMTask, b: PMTask): number {
+    if (a.sortOrder !== b.sortOrder) return a.sortOrder - b.sortOrder;
+    if (a.createdAt !== b.createdAt) return a.createdAt < b.createdAt ? -1 : 1;
+    if (a.id === b.id) return 0;
+    return a.id < b.id ? -1 : 1;
+}
+
+/** The position that puts a Task at the bottom of a Status. */
+export function bottomPosition(tasks: Readonly<Record<string, PMTask>>, status: TaskStatus, exceptId?: string): number {
+    let highest: number | undefined;
+    for (const task of Object.values(tasks)) {
+        if (task.status !== status || task.id === exceptId) continue;
+        if (highest === undefined || task.sortOrder > highest) highest = task.sortOrder;
+    }
+    return highest === undefined ? 0 : highest + 1;
+}
+
 function compareStableTiebreak(a: PMTask, b: PMTask): number {
     if (a.sortOrder !== b.sortOrder) return a.sortOrder - b.sortOrder;
     const titleA = a.title.toLowerCase();
