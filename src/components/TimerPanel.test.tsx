@@ -12,9 +12,11 @@ import { HabitProvider } from "../state/HabitContext";
 import { SyncProvider } from "../state/SyncContext";
 import { TauriCloseProvider } from "../state/TauriCloseContext";
 import { InMemoryDataAccess } from "../lib/data/InMemoryDataAccess";
+import { GoogleCalendarIntegrationError, type GoogleCalendarBusyResult } from "../lib/data/GoogleCalendarDataAccess";
 import { normalizeProjectSchedule } from "../lib/projectSchedule";
 import { toLocalDateKey } from "../lib/timer";
-import { makeActiveTimer, makeAppState } from "../test/mockTauri";
+import { defaultSettings, makeActiveTimer, makeAppState } from "../test/mockTauri";
+import { CalendarRangesContext, createRangeStore, type CalendarDataAccess, type RangeStore } from "../state/CalendarRangesContext";
 import type { AppStateData, PMTask, PetActivityRecord, PetScheduleItem, Project, Task } from "../state/types";
 import type { Todo } from "../lib/todos";
 import { getAgingTodoDismissals } from "../lib/todos/agingTodoDismissals";
@@ -53,7 +55,7 @@ vi.mock("../state/PetActivityContext", async (importOriginal) => {
 });
 
 const OWNER = "timer-panel-owner";
-const DAILY_RULES = "Includes no due date and due today/overdue. Projects must be workable today. Unfinished tasks at or over estimate count as 1p remaining. Excludes future-due, Done, archived, and no-estimate.";
+const DAILY_RULES = "Fits work around Google Calendar meetings and pet Schedule items, inside your Working hours and each Project's hours. Includes overdue, due today, and no due date. Unfinished tasks at or over estimate count as 1p remaining. Excludes future-due, Blocked, Done, archived, and no-estimate.";
 
 function makePMTask(overrides: Partial<PMTask>): PMTask {
     return {
@@ -154,7 +156,7 @@ const TodoHydrationProbe = () => {
     return <span hidden data-testid="todo-hydrated">{todos?.hydrated ? "yes" : "no"}</span>;
 };
 
-function wrap(data: InMemoryDataAccess, switchTaskId?: string, children?: React.ReactNode, memoEnabled = false, todoEnabled = false, energyEnabled = false) {
+function wrap(data: InMemoryDataAccess, switchTaskId?: string, children?: React.ReactNode, memoEnabled = false, todoEnabled = false, energyEnabled = false, calendarStore?: RangeStore) {
     const content = <>
         <SelectionProbe />
         {children}
@@ -169,7 +171,7 @@ function wrap(data: InMemoryDataAccess, switchTaskId?: string, children?: React.
             </HabitProvider>
         </ProjectManagerProvider>
     );
-    return (
+    const page = (
         <MemoryRouter>
             <TauriCloseProvider>
                 <DataProvider dataAccess={data}>
@@ -183,16 +185,19 @@ function wrap(data: InMemoryDataAccess, switchTaskId?: string, children?: React.
             </TauriCloseProvider>
         </MemoryRouter>
     );
+    return calendarStore
+        ? <CalendarRangesContext.Provider value={calendarStore}>{page}</CalendarRangesContext.Provider>
+        : page;
 }
 
-async function renderWithTasks(tasks: Record<string, PMTask>, projects: Record<string, Project> = {}, appState?: Partial<AppStateData>) {
+async function renderWithTasks(tasks: Record<string, PMTask>, projects: Record<string, Project> = {}, appState?: Partial<AppStateData>, calendarStore?: RangeStore) {
     const data = new InMemoryDataAccess(makeAppState(appState));
     await data.savePMState({
         projects,
         tasks,
         meta: { initializedAt: "2026-01-01T00:00:00.000Z" },
     });
-    render(wrap(data));
+    render(wrap(data, undefined, undefined, false, false, false, calendarStore));
     return data;
 }
 
@@ -721,6 +726,12 @@ describe("TimerPanel task details", () => {
 });
 
 describe("TimerPanel projected finish", () => {
+    beforeEach(() => {
+        vi.useFakeTimers({ toFake: ["Date"] });
+        vi.setSystemTime(new Date(2026, 7, 12, 10, 0, 0));
+    });
+    afterEach(() => { vi.useRealTimers(); });
+
     it("projects Saturday work without counting the weekday project's running timer", async () => {
         vi.useFakeTimers({ toFake: ["Date"] });
         const start = new Date(2026, 7, 15, 10);
@@ -750,14 +761,18 @@ describe("TimerPanel projected finish", () => {
             const finish = new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit" })
                 .format(new Date(2026, 7, 15, 10, 55));
             expect(screen.getByText(finish)).toBeInTheDocument();
-
-            fireEvent.click(screen.getByRole("button", { name: /This week/ }));
-            expect(screen.getByText("4.5p in scope")).toBeInTheDocument();
-            expect(screen.getByText("Due now · 2.5p")).toBeInTheDocument();
-            expect(screen.getByText("Flexible · 2p")).toBeInTheDocument();
         } finally {
             vi.useRealTimers();
         }
+    });
+
+    it("renders no This week switch on the Timer page", async () => {
+        await renderWithTasks({
+            today: makePMTask({ id: "today", estimatePomos: 1, dueDate: toLocalDateKey(new Date()) }),
+        });
+
+        expect(await screen.findByRole("region", { name: "Projected finish" })).toBeInTheDocument();
+        expect(screen.queryByRole("button", { name: /This week/ })).not.toBeInTheDocument();
     });
 
     it.each([
@@ -768,15 +783,11 @@ describe("TimerPanel projected finish", () => {
         vi.setSystemTime(new Date(2026, 7, 15, 10));
         try {
             const tasks = {
-                weekday: makePMTask({ id: "weekday", projectId: "weekday", estimatePomos: 3, dueDate: "2026-08-15" }),
+                weekday: makePMTask({ id: "weekday", projectId: "weekday", estimatePomos: 3 }),
                 ...(futureTask && { future: makePMTask({ id: "future", projectId: "weekday", estimatePomos: 2, dueDate: "2026-08-16" }) }),
             };
             await renderWithTasks(tasks, { weekday: makeProject("weekday") });
-            fireEvent.click(await screen.findByRole("button", { name: /This week/ }));
-            expect(await screen.findByText("Due now · 3p")).toBeInTheDocument();
-
-            fireEvent.click(screen.getByRole("button", { name: /^Today/, pressed: false }));
-            expect(screen.getByText(message)).toBeInTheDocument();
+            expect(await screen.findByText(message)).toBeInTheDocument();
             const toggle = within(screen.getByRole("region", { name: "Today" })).getByRole("button", { name: /Today/ });
             if (futureTask) expect(within(toggle).getByText("2 work periods left")).toBeInTheDocument();
             else expect(screen.getByText("Nothing left for today")).toBeInTheDocument();
@@ -805,30 +816,11 @@ describe("TimerPanel projected finish", () => {
             future: makePMTask({ id: "future", estimatePomos: 2, dueDate: futureDateKey() }),
         });
 
-        await waitFor(() => expect(screen.getByText("Daily projected finish")).toBeInTheDocument());
+        await waitFor(() => expect(screen.getByRole("region", { name: "Projected finish" })).toBeInTheDocument());
         expect(screen.getByText("Due now · 1p")).toBeInTheDocument();
         expect(screen.queryByText(DAILY_RULES)).not.toBeInTheDocument();
         fireEvent.click(screen.getAllByRole("button", { name: "Info" })[0]);
         expect(screen.getByText(DAILY_RULES)).toBeInTheDocument();
-    });
-
-    it("includes later-this-week tasks in a distinct weekly projection", async () => {
-        vi.useFakeTimers({ toFake: ["Date"] });
-        vi.setSystemTime(new Date(2026, 7, 12, 10, 0));
-        try {
-            await renderWithTasks({
-                friday: makePMTask({ id: "friday", estimatePomos: 2, dueDate: "2026-08-14" }),
-                nextWeek: makePMTask({ id: "next-week", estimatePomos: 3, dueDate: "2026-08-17" }),
-            });
-
-            await waitFor(() => expect(screen.getByText("No work due today. 5p future-due work remains outside this projection.")).toBeInTheDocument());
-            fireEvent.click(screen.getByRole("button", { name: /This week/ }));
-            expect(screen.getByText("Weekly projected finish")).toBeInTheDocument();
-            expect(screen.getByText("Later this week · 2p")).toBeInTheDocument();
-            expect(screen.queryByText("Later this week · 5p")).not.toBeInTheDocument();
-        } finally {
-            vi.useRealTimers();
-        }
     });
 
     it("shows overage against the original goal and keeps the unfinished task projected", async () => {
@@ -935,7 +927,7 @@ describe("TimerPanel projected finish with pet Schedule item time", () => {
         await renderWithTasks({
             today: makePMTask({ id: "today", estimatePomos: 1, dueDate: toLocalDateKey(now) }),
         });
-        await screen.findByText("Daily projected finish");
+        await screen.findByRole("region", { name: "Projected finish" });
     }
 
     it("moves the daily finish label ten minutes later for a 10-min fixed-time item", async () => {
@@ -985,7 +977,7 @@ describe("TimerPanel projected finish with pet Schedule item time", () => {
             render(wrap(data, undefined, <PetActivityLogProbe taskId="today" onLog={() => {
                 petMocks.activity = { state: { records: { [record.id]: record } } };
             }} />));
-            await screen.findByText("Daily projected finish");
+            await screen.findByRole("region", { name: "Projected finish" });
             expect(finishLabel()).toBe(finishFormatter.format(new Date(2026, 7, 15, 10, 35)));
 
             fireEvent.click(screen.getByRole("button", { name: "Log pet Activity record" }));
@@ -995,32 +987,347 @@ describe("TimerPanel projected finish with pet Schedule item time", () => {
             vi.useRealTimers();
         }
     });
+});
 
-    it("moves the weekly finish label ten minutes later for a 10-min fixed-time item", async () => {
+describe("TimerPanel projected finish with meetings and day limits", () => {
+    beforeEach(() => {
         vi.useFakeTimers({ toFake: ["Date"] });
-        try {
-            vi.setSystemTime(now);
-            await renderProjection(10);
-            fireEvent.click(screen.getByRole("button", { name: /This week/ }));
-            expect(screen.getByText("Weekly projected finish")).toBeInTheDocument();
-            expect(finishLabel()).toBe(finishFormatter.format(petAdjustedFinish));
-        } finally {
-            vi.useRealTimers();
-        }
+        vi.setSystemTime(new Date(2026, 7, 12, 10, 0, 0));
+    });
+    afterEach(() => { vi.useRealTimers(); });
+
+    const timeFormatter = new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit" });
+
+    function finishLabel(): string | null {
+        const card = screen.getByText("Finish by").parentElement;
+        return card?.querySelector(".text-3xl")?.textContent ?? null;
+    }
+
+    function makeBusyAccess() {
+        const fetchBusyIntervals = vi.fn<CalendarDataAccess["fetchBusyIntervals"]>();
+        return { access: { fetchBusyIntervals } as CalendarDataAccess, fetchBusyIntervals };
+    }
+
+    function busyResult(overrides: Partial<GoogleCalendarBusyResult> = {}): GoogleCalendarBusyResult {
+        return {
+            intervals: [],
+            refreshedAt: new Date().toISOString(),
+            sources: [{ connectionId: "connection-1", accountEmail: null, calendarCount: 1, busyMinutes: 0, errorCode: null }],
+            ...overrides,
+        };
+    }
+
+    function dueTask(overrides: Partial<PMTask> = {}): PMTask {
+        return makePMTask({ id: "due", estimatePomos: 1, dueDate: "2026-08-12", ...overrides });
+    }
+
+    it("fits due Work periods around a meeting and includes Meetings in the breakdown total", async () => {
+        const { access, fetchBusyIntervals } = makeBusyAccess();
+        fetchBusyIntervals.mockResolvedValue(busyResult({
+            intervals: [{
+                start: new Date(2026, 7, 12, 10, 30).toISOString(),
+                end: new Date(2026, 7, 12, 11, 30).toISOString(),
+            }],
+        }));
+        const store = createRangeStore({ dataAccess: access });
+
+        await renderWithTasks({ due: dueTask({ estimatePomos: 2 }) }, {}, undefined, store);
+
+        await waitFor(() => expect(screen.getByText("Meetings 1h")).toBeInTheDocument());
+        expect(finishLabel()).toBe(timeFormatter.format(new Date(2026, 7, 12, 11, 55)));
+        expect(screen.getByText("Focus 50m")).toBeInTheDocument();
+        expect(screen.getByText("Breaks 5m")).toBeInTheDocument();
+        expect(screen.getByText("1h 55m total")).toBeInTheDocument();
+        expect(screen.queryByText("Meetings not included")).not.toBeInTheDocument();
     });
 
-    it("leaves the weekly finish label unchanged when the item has no duration", async () => {
-        vi.useFakeTimers({ toFake: ["Date"] });
-        try {
-            vi.setSystemTime(now);
-            await renderProjection();
-            fireEvent.click(screen.getByRole("button", { name: /This week/ }));
-            expect(screen.getByText("Weekly projected finish")).toBeInTheDocument();
-            expect(finishLabel()).toBe(finishFormatter.format(workOnlyFinish));
-            expect(finishLabel()).not.toBe(finishFormatter.format(petAdjustedFinish));
-        } finally {
-            vi.useRealTimers();
-        }
+    it("hides the Meetings figure when there are no meetings", async () => {
+        const { access, fetchBusyIntervals } = makeBusyAccess();
+        fetchBusyIntervals.mockResolvedValue(busyResult());
+        const store = createRangeStore({ dataAccess: access });
+
+        await renderWithTasks({ due: dueTask() }, {}, undefined, store);
+
+        await waitFor(() => expect(fetchBusyIntervals).toHaveBeenCalled());
+        await waitFor(() => expect(finishLabel()).toBe(timeFormatter.format(new Date(2026, 7, 12, 10, 25))));
+        expect(screen.queryByText(/Meetings/)).not.toBeInTheDocument();
+    });
+
+    it("caps too much due work at End of day and warns with the rounded-up count", async () => {
+        vi.setSystemTime(new Date(2026, 7, 12, 18, 0, 0));
+
+        await renderWithTasks({ due: dueTask({ estimatePomos: 12 }) });
+
+        expect(await screen.findByText("About 5 work periods due today may not get finished.")).toBeInTheDocument();
+        expect(finishLabel()).toBe(timeFormatter.format(new Date(2026, 7, 12, 22, 0)));
+    });
+
+    it("uses the singular warning for one leftover Work period", async () => {
+        vi.setSystemTime(new Date(2026, 7, 12, 21, 45, 0));
+
+        await renderWithTasks({ due: dueTask() });
+
+        expect(await screen.findByText("About 1 work period due today may not get finished.")).toBeInTheDocument();
+        expect(finishLabel()).toBe(timeFormatter.format(new Date(2026, 7, 12, 22, 0)));
+    });
+
+    it("shows No more work fits today when only flexible work is left in the last minutes", async () => {
+        vi.setSystemTime(new Date(2026, 7, 12, 21, 55, 0));
+
+        await renderWithTasks({ flex: makePMTask({ id: "flex", estimatePomos: 1 }) });
+
+        expect(await screen.findByText("No more work fits today.")).toBeInTheDocument();
+        expect(screen.queryByText(/due today may not get finished/)).not.toBeInTheDocument();
+        expect(screen.queryByText("Finish by")).not.toBeInTheDocument();
+    });
+
+    it("shows only the warning when due work is left in the last minutes", async () => {
+        vi.setSystemTime(new Date(2026, 7, 12, 21, 55, 0));
+
+        await renderWithTasks({ due: dueTask() });
+
+        expect(await screen.findByText("About 1 work period due today may not get finished.")).toBeInTheDocument();
+        expect(screen.queryByText("No more work fits today.")).not.toBeInTheDocument();
+        expect(screen.queryByText("Finish by")).not.toBeInTheDocument();
+    });
+
+    it("shows No more work fits today when only flexible work is left and a meeting runs to End of day", async () => {
+        vi.setSystemTime(new Date(2026, 7, 12, 18, 0, 0));
+        const { access, fetchBusyIntervals } = makeBusyAccess();
+        fetchBusyIntervals.mockResolvedValue(busyResult({
+            intervals: [{
+                start: new Date(2026, 7, 12, 18, 0).toISOString(),
+                end: new Date(2026, 7, 12, 22, 0).toISOString(),
+            }],
+        }));
+        const store = createRangeStore({ dataAccess: access });
+
+        await renderWithTasks(
+            { flex: makePMTask({ id: "flex", estimatePomos: 1 }) },
+            {},
+            undefined,
+            store,
+        );
+
+        expect(await screen.findByText("No more work fits today.")).toBeInTheDocument();
+        expect(screen.queryByText(/due today may not get finished/)).not.toBeInTheDocument();
+        expect(screen.queryByText("Finish by")).not.toBeInTheDocument();
+    });
+
+    it("shows only the warning when due work is left and a meeting runs to End of day", async () => {
+        vi.setSystemTime(new Date(2026, 7, 12, 18, 0, 0));
+        const { access, fetchBusyIntervals } = makeBusyAccess();
+        fetchBusyIntervals.mockResolvedValue(busyResult({
+            intervals: [{
+                start: new Date(2026, 7, 12, 18, 0).toISOString(),
+                end: new Date(2026, 7, 12, 22, 0).toISOString(),
+            }],
+        }));
+        const store = createRangeStore({ dataAccess: access });
+
+        await renderWithTasks({ due: dueTask() }, {}, undefined, store);
+
+        expect(await screen.findByText("About 1 work period due today may not get finished.")).toBeInTheDocument();
+        expect(screen.queryByText("No more work fits today.")).not.toBeInTheDocument();
+        expect(screen.queryByText("Finish by")).not.toBeInTheDocument();
+    });
+
+    it("caps too much flexible work at End of day without a warning", async () => {
+        vi.setSystemTime(new Date(2026, 7, 12, 18, 0, 0));
+
+        await renderWithTasks({ flex: makePMTask({ id: "flex", estimatePomos: 12 }) });
+
+        await waitFor(() => expect(finishLabel()).toBe(timeFormatter.format(new Date(2026, 7, 12, 22, 0))));
+        expect(screen.queryByText(/due today may not get finished/)).not.toBeInTheDocument();
+    });
+
+    it("shows the End of day message with the warning when due work is left", async () => {
+        vi.setSystemTime(new Date(2026, 7, 12, 22, 30, 0));
+
+        await renderWithTasks({ due: dueTask() });
+
+        expect(await screen.findByText("Your day ended at 10:00 PM")).toBeInTheDocument();
+        expect(screen.getByText("About 1 work period due today may not get finished.")).toBeInTheDocument();
+        expect(screen.queryByText("Finish by")).not.toBeInTheDocument();
+    });
+
+    it("shows all caught up after End of day when nothing is left", async () => {
+        vi.setSystemTime(new Date(2026, 7, 12, 22, 30, 0));
+
+        await renderWithTasks({});
+
+        expect(await screen.findByText("You're all caught up for today. Great work!")).toBeInTheDocument();
+    });
+
+    it("warns for due work in a Project not workable today instead of claiming all caught up", async () => {
+        vi.setSystemTime(new Date(2026, 7, 15, 10, 0, 0));
+
+        await renderWithTasks({
+            weekday: makePMTask({ id: "weekday", projectId: "weekday", estimatePomos: 2, dueDate: "2026-08-15" }),
+        }, { weekday: makeProject("weekday") });
+
+        expect(await screen.findByText("About 2 work periods due today may not get finished.")).toBeInTheDocument();
+        expect(screen.queryByText("You're all caught up for today. Great work!")).not.toBeInTheDocument();
+        expect(screen.queryByText("Finish by")).not.toBeInTheDocument();
+    });
+
+    it("shows No more work fits today when only flexible work remains in a closed Project", async () => {
+        vi.setSystemTime(new Date(2026, 7, 12, 18, 0, 0));
+
+        await renderWithTasks({
+            flex: makePMTask({ id: "flex", projectId: "weekday", estimatePomos: 1 }),
+        }, { weekday: makeProject("weekday") });
+
+        expect(await screen.findByText("No more work fits today.")).toBeInTheDocument();
+        expect(screen.queryByText(/due today may not get finished/)).not.toBeInTheDocument();
+    });
+
+    it("leaves Blocked due Tasks out of the card, chips, and in-scope count", async () => {
+        await renderWithTasks({
+            blocked: dueTask({ id: "blocked", status: "Blocked", estimatePomos: 2 }),
+        });
+
+        expect(await screen.findByText("You're all caught up for today. Great work!")).toBeInTheDocument();
+        expect(screen.queryByText("2p in scope")).not.toBeInTheDocument();
+        expect(screen.queryByText(/Due now/)).not.toBeInTheDocument();
+    });
+
+    it("includes Waiting and prerequisite-gated due Tasks", async () => {
+        await renderWithTasks({
+            prereq: makePMTask({ id: "prereq" }),
+            waiting: dueTask({
+                id: "waiting",
+                status: "In Progress",
+                waiting: { type: "agent", since: "2026-01-01T00:00:00Z" },
+            }),
+            dependent: dueTask({ id: "dependent", relatedTo: ["prereq"] }),
+        });
+
+        await waitFor(() => expect(finishLabel()).toBe(timeFormatter.format(new Date(2026, 7, 12, 10, 55))));
+        expect(screen.getByText("2p in scope")).toBeInTheDocument();
+        expect(screen.getByText("Due now · 2p")).toBeInTheDocument();
+    });
+
+    it("shows no calendar note when no calendar is connected", async () => {
+        const { access, fetchBusyIntervals } = makeBusyAccess();
+        fetchBusyIntervals.mockRejectedValue(new GoogleCalendarIntegrationError("GOOGLE_CALENDAR_NOT_CONFIGURED", "not connected"));
+        const store = createRangeStore({ dataAccess: access });
+
+        await renderWithTasks({ due: dueTask() }, {}, undefined, store);
+
+        await waitFor(() => expect(store.peekBusy(new Date(2026, 7, 12, 0), new Date(2026, 7, 12, 22)).error).not.toBeNull());
+        expect(screen.queryByText("Meetings not included")).not.toBeInTheDocument();
+    });
+
+    it("shows Meetings not included when the first calendar read fails", async () => {
+        const { access, fetchBusyIntervals } = makeBusyAccess();
+        fetchBusyIntervals.mockRejectedValue(new Error("offline"));
+        const store = createRangeStore({ dataAccess: access });
+
+        await renderWithTasks({ due: dueTask() }, {}, undefined, store);
+
+        expect(await screen.findByText("Meetings not included")).toBeInTheDocument();
+    });
+
+    it("shows Meetings not included when every source failed and there are no intervals", async () => {
+        const { access, fetchBusyIntervals } = makeBusyAccess();
+        fetchBusyIntervals.mockResolvedValue(busyResult({
+            intervals: [],
+            sources: [{ connectionId: "connection-1", accountEmail: null, calendarCount: 1, busyMinutes: 0, errorCode: "GOOGLE_UPSTREAM_ERROR" }],
+        }));
+        const store = createRangeStore({ dataAccess: access });
+
+        await renderWithTasks({ due: dueTask() }, {}, undefined, store);
+
+        expect(await screen.findByText("Meetings not included")).toBeInTheDocument();
+    });
+
+    it("keeps the meetings and shows no note after a failed read following a good one", async () => {
+        const { access, fetchBusyIntervals } = makeBusyAccess();
+        fetchBusyIntervals.mockResolvedValue(busyResult({
+            intervals: [{
+                start: new Date(2026, 7, 12, 10, 30).toISOString(),
+                end: new Date(2026, 7, 12, 11, 30).toISOString(),
+            }],
+        }));
+        const store = createRangeStore({ dataAccess: access });
+
+        await renderWithTasks({ due: dueTask({ estimatePomos: 2 }) }, {}, undefined, store);
+        expect(await screen.findByText("Meetings 1h")).toBeInTheDocument();
+
+        fetchBusyIntervals.mockRejectedValue(new Error("offline"));
+        await act(async () => {
+            await store.forceBusy(new Date(2026, 7, 12, 0), new Date(2026, 7, 12, 22)).catch(() => undefined);
+        });
+        await waitFor(() => expect(store.peekBusy(new Date(2026, 7, 12, 0), new Date(2026, 7, 12, 22)).error).not.toBeNull());
+        expect(screen.getByText("Meetings 1h")).toBeInTheDocument();
+        expect(screen.queryByText("Meetings not included")).not.toBeInTheDocument();
+    });
+
+    it("shows no calendar note while the first read is still loading", async () => {
+        const { access, fetchBusyIntervals } = makeBusyAccess();
+        fetchBusyIntervals.mockReturnValue(new Promise<GoogleCalendarBusyResult>(() => undefined));
+        const store = createRangeStore({ dataAccess: access });
+
+        await renderWithTasks({ due: dueTask() }, {}, undefined, store);
+
+        await waitFor(() => expect(fetchBusyIntervals).toHaveBeenCalled());
+        expect(finishLabel()).toBe(timeFormatter.format(new Date(2026, 7, 12, 10, 25)));
+        expect(screen.queryByText("Meetings not included")).not.toBeInTheDocument();
+    });
+
+    it("requests today's 09:00-22:00 Busy time before Start of day and counts work from 09:00", async () => {
+        vi.setSystemTime(new Date(2026, 7, 12, 7, 0, 0));
+        const { access, fetchBusyIntervals } = makeBusyAccess();
+        fetchBusyIntervals.mockResolvedValue(busyResult());
+        const store = createRangeStore({ dataAccess: access });
+
+        await renderWithTasks({ due: dueTask() }, {}, {
+            settings: { ...defaultSettings, start_of_day: "09:00", end_of_day: "22:00" },
+        }, store);
+
+        await waitFor(() => expect(fetchBusyIntervals).toHaveBeenCalledWith({
+            timeMin: new Date(2026, 7, 12, 9, 0).toISOString(),
+            timeMax: new Date(2026, 7, 12, 22, 0).toISOString(),
+        }));
+        await waitFor(() => expect(finishLabel()).toBe(timeFormatter.format(new Date(2026, 7, 12, 9, 25))));
+    });
+
+    it("counts a running break before the next Work period", async () => {
+        const breakTimer = makeActiveTimer({
+            task_id: "app-break",
+            kind: "ShortBreak",
+            started_at: new Date(2026, 7, 12, 10, 0).toISOString(),
+            ends_at: new Date(2026, 7, 12, 10, 3).toISOString(),
+            planned_secs: 300,
+            accumulated_secs: 120,
+        });
+
+        await renderWithTasks({ due: dueTask() }, {}, { timer: breakTimer });
+
+        await waitFor(() => expect(finishLabel()).toBe(timeFormatter.format(new Date(2026, 7, 12, 10, 28))));
+        expect(screen.getByText("Breaks 3m")).toBeInTheDocument();
+    });
+
+    it("reduces remaining work for a running Work period", async () => {
+        const appTask = makeAppTask("app-running", "Running work");
+        const workTimer = makeActiveTimer({
+            task_id: appTask.id,
+            kind: "Work",
+            started_at: new Date(2026, 7, 12, 10, 0).toISOString(),
+            window_started_at: new Date(2026, 7, 12, 10, 0).toISOString(),
+            ends_at: new Date(2026, 7, 12, 10, 25).toISOString(),
+            planned_secs: 1500,
+        });
+        vi.setSystemTime(new Date(2026, 7, 12, 10, 12, 0));
+
+        await renderWithTasks({
+            due: dueTask({ appTaskId: appTask.id, estimatePomos: 2 }),
+        }, {}, { tasks: { [appTask.id]: appTask }, active_task: appTask.id, timer: workTimer });
+
+        await waitFor(() => expect(finishLabel()).toBe(timeFormatter.format(new Date(2026, 7, 12, 10, 55))));
+        expect(screen.getByText("Focus 38m")).toBeInTheDocument();
+        expect(screen.getByText("Breaks 5m")).toBeInTheDocument();
     });
 });
 
@@ -1081,8 +1388,8 @@ describe("TimerPanel today surface", () => {
             today: makePMTask({ id: "today", title: "Due today", estimatePomos: 1, dueDate: toLocalDateKey(new Date()) }),
         });
 
-        await waitFor(() => expect(screen.getByText("Daily projected finish")).toBeInTheDocument());
-        const projectionLabel = screen.getByText("Daily projected finish");
+        await waitFor(() => expect(screen.getByRole("region", { name: "Projected finish" })).toBeInTheDocument());
+        const projectionLabel = screen.getByRole("region", { name: "Projected finish" });
         const todayRegion = screen.getByRole("region", { name: "Today" });
         expect(projectionLabel.compareDocumentPosition(todayRegion) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
         const toggle = within(todayRegion).getByRole("button", { name: /Today/ });
@@ -1165,11 +1472,11 @@ describe("TimerPanel panel visibility", () => {
             meta: { initializedAt: "2026-01-01T00:00:00.000Z" },
         });
         const view = render(wrap(data));
-        await waitFor(() => expect(screen.getByText("Daily projected finish")).toBeInTheDocument());
+        await waitFor(() => expect(screen.getByRole("region", { name: "Projected finish" })).toBeInTheDocument());
         return { data, ...view };
     }
 
-    const projectionRange = () => document.querySelector('[aria-label="Projection range"]');
+    const projectionRange = () => screen.queryByRole("region", { name: "Projected finish" });
     const todayRegion = () => screen.queryByRole("region", { name: "Today" });
 
     it("shows both blocks and both controls by default", async () => {
@@ -1177,19 +1484,18 @@ describe("TimerPanel panel visibility", () => {
 
         expect(projectionRange()).not.toBeNull();
         expect(todayRegion()).not.toBeNull();
-        expect(screen.getByRole("button", { name: "Hide projections" })).toHaveAttribute("aria-pressed", "true");
+        expect(screen.getByRole("button", { name: "Hide projected finish" })).toHaveAttribute("aria-pressed", "true");
         expect(screen.getByRole("button", { name: "Hide Today view" })).toHaveAttribute("aria-pressed", "true");
     });
 
     it("hides only the projections while keeping the Today view", async () => {
         await renderVisibilityPage();
 
-        fireEvent.click(screen.getByRole("button", { name: "Hide projections" }));
+        fireEvent.click(screen.getByRole("button", { name: "Hide projected finish" }));
 
         expect(projectionRange()).toBeNull();
-        expect(screen.queryByText("Daily projected finish")).toBeNull();
         expect(todayRegion()).not.toBeNull();
-        expect(screen.getByRole("button", { name: "Show projections" })).toHaveAttribute("aria-pressed", "false");
+        expect(screen.getByRole("button", { name: "Show projected finish" })).toHaveAttribute("aria-pressed", "false");
     });
 
     it("hides only the Today view while keeping the projections", async () => {
@@ -1199,20 +1505,19 @@ describe("TimerPanel panel visibility", () => {
 
         expect(todayRegion()).toBeNull();
         expect(projectionRange()).not.toBeNull();
-        expect(screen.getByText("Daily projected finish")).toBeInTheDocument();
         expect(screen.getByRole("button", { name: "Show Today view" })).toHaveAttribute("aria-pressed", "false");
     });
 
     it("hides both blocks and brings each back independently", async () => {
         await renderVisibilityPage();
 
-        fireEvent.click(screen.getByRole("button", { name: "Hide projections" }));
+        fireEvent.click(screen.getByRole("button", { name: "Hide projected finish" }));
         fireEvent.click(screen.getByRole("button", { name: "Hide Today view" }));
 
         expect(projectionRange()).toBeNull();
         expect(todayRegion()).toBeNull();
 
-        fireEvent.click(screen.getByRole("button", { name: "Show projections" }));
+        fireEvent.click(screen.getByRole("button", { name: "Show projected finish" }));
         expect(projectionRange()).not.toBeNull();
         expect(todayRegion()).toBeNull();
 
@@ -1224,12 +1529,12 @@ describe("TimerPanel panel visibility", () => {
     it("restores the hidden state after a remount", async () => {
         const { data, unmount } = await renderVisibilityPage();
 
-        fireEvent.click(screen.getByRole("button", { name: "Hide projections" }));
+        fireEvent.click(screen.getByRole("button", { name: "Hide projected finish" }));
         fireEvent.click(screen.getByRole("button", { name: "Hide Today view" }));
         unmount();
 
         render(wrap(data));
-        await waitFor(() => expect(screen.getByRole("button", { name: "Show projections" })).toBeInTheDocument());
+        await waitFor(() => expect(screen.getByRole("button", { name: "Show projected finish" })).toBeInTheDocument());
 
         expect(projectionRange()).toBeNull();
         expect(todayRegion()).toBeNull();
@@ -1261,9 +1566,9 @@ describe("TimerPanel panel visibility", () => {
             await seedCollections(data, { todos: [makeAgingTodo("todo-1", { title: "Stale item" })] });
             render(wrap(data, undefined, <TodoHydrationProbe />, false, true));
             await waitFor(() => expect(screen.getByTestId("todo-hydrated")).toHaveTextContent("yes"));
-            await waitFor(() => expect(screen.getByText("Daily projected finish")).toBeInTheDocument());
+            await waitFor(() => expect(screen.getByRole("region", { name: "Projected finish" })).toBeInTheDocument());
 
-            fireEvent.click(screen.getByRole("button", { name: "Hide projections" }));
+            fireEvent.click(screen.getByRole("button", { name: "Hide projected finish" }));
             fireEvent.click(screen.getByRole("button", { name: "Hide Today view" }));
 
             expect(projectionRange()).toBeNull();
@@ -1797,7 +2102,7 @@ describe("TimerPanel Quick add", () => {
         expect(screen.queryByText("READY")).toBeNull();
         expect(screen.queryByRole("button", { name: "Start Focus" })).toBeNull();
         expect(screen.queryByRole("region", { name: "Today" })).toBeNull();
-        expect(document.querySelector('[aria-label="Projection range"]')).toBeNull();
+        expect(screen.queryByRole("region", { name: "Projected finish" })).toBeNull();
         expect(screen.getByLabelText("Title")).toBeInTheDocument();
         expect(screen.getByRole("button", { name: "Add task" })).toBeDisabled();
         // No timer: the header row has no countdown.

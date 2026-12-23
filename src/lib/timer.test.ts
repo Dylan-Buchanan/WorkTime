@@ -5,7 +5,7 @@ import {
     computeElapsedSecs,
     computePlannedSecs,
     computeRemainingMs,
-    buildProjectionBacklogs,
+    buildProjectionBacklog,
     formatDurationMinutes,
     formatMs,
     formatPomodoroCount,
@@ -189,9 +189,9 @@ describe("date helpers", () => {
     });
 });
 
-describe("buildProjectionBacklogs", () => {
-    it("adds later-this-week work only to the weekly backlog", () => {
-        const result = buildProjectionBacklogs([
+describe("buildProjectionBacklog", () => {
+    it("keeps later-this-week work out of the backlog and counts it as future-due", () => {
+        const result = buildProjectionBacklog([
             { dueDate: "2026-08-09", remainingPomodoros: 1, projectId: "alpha" },
             { dueDate: "2026-08-12", remainingPomodoros: 2, projectId: "alpha" },
             { dueDate: null, remainingPomodoros: 3, projectId: null },
@@ -199,19 +199,13 @@ describe("buildProjectionBacklogs", () => {
             { dueDate: "2026-08-17", remainingPomodoros: 5, projectId: "beta" },
         ], new Date(2026, 7, 12, 12), {});
 
-        expect(result.daily.totalPomodoros).toBe(6);
-        expect(result.daily.dueTodayOrOverduePomodoros).toBe(3);
-        expect(result.daily.unscheduledPomodoros).toBe(3);
-        expect(result.daily.excludedFuturePomodoros).toBe(9);
-        expect(result.weekly.totalPomodoros).toBe(10);
-        expect(result.weekly.dueThisWeekPomodoros).toBe(4);
-        expect(result.weekly.excludedFuturePomodoros).toBe(5);
-        expect(result.weekly.remainingByProject.get("alpha")).toBe(3);
-        expect(result.weekly.remainingByProject.get("beta")).toBe(4);
-        expect(result.weekly.remainingByProject.get(null)).toBe(3);
+        expect(result.totalPomodoros).toBe(6);
+        expect(result.dueTodayOrOverduePomodoros).toBe(3);
+        expect(result.unscheduledPomodoros).toBe(3);
+        expect(result.excludedFuturePomodoros).toBe(9);
     });
 
-    it("excludes off-day projects from the daily backlog and retains them in the weekly backlog", () => {
+    it("excludes off-day projects from the backlog", () => {
         const reference = new Date(2026, 7, 15, 12);
         const tasks = [
             { dueDate: "2026-08-14", remainingPomodoros: 2, projectId: "weekday" },
@@ -220,30 +214,25 @@ describe("buildProjectionBacklogs", () => {
             { dueDate: null, remainingPomodoros: 1.5, projectId: "saturday" },
             { dueDate: "2026-08-15", remainingPomodoros: 1, projectId: null },
         ];
-        const { daily, weekly } = buildProjectionBacklogs(tasks, reference, {
+        const result = buildProjectionBacklog(tasks, reference, {
             weekday: {},
             saturday: { workableDays: [6] },
         });
 
-        expect(daily).toEqual({
+        expect(result).toEqual({
             totalPomodoros: 2.5,
             dueTodayOrOverduePomodoros: 1,
             unscheduledPomodoros: 1.5,
-            dueThisWeekPomodoros: 0,
             excludedFuturePomodoros: 4,
-            remainingByProject: new Map<string | null, number>([["saturday", 1.5], [null, 1]]),
         });
-        expect(weekly).toEqual(buildProjectionBacklogs(tasks, reference, {}).weekly);
-        expect(weekly.totalPomodoros).toBe(11.5);
     });
 
     it("ignores non-positive and non-finite remaining work", () => {
-        const result = buildProjectionBacklogs([
+        const result = buildProjectionBacklog([
             { remainingPomodoros: 0, projectId: null },
             { remainingPomodoros: Number.NaN, projectId: null },
         ], new Date(2026, 7, 12), {});
-        expect(result.daily.totalPomodoros).toBe(0);
-        expect(result.weekly.totalPomodoros).toBe(0);
+        expect(result.totalPomodoros).toBe(0);
     });
 });
 
