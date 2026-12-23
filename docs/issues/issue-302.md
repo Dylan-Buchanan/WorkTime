@@ -37,7 +37,7 @@ The Timer page's **Projected finish** ignores Google Calendar meetings and adds 
 
 **Result**
 
-14. R-14: `finish` is the window's end when leftover work belongs to a group whose hours run to the window's end. Otherwise it is the end of the last placed work, or null when nothing was placed.
+14. R-14: `finish` is null when no work was placed. Otherwise it is the window's end when leftover work belongs to a group whose hours run to the window's end, or else the end of the last placed work.
 15. R-15: `leftoverDueWorkPeriods` is all due work not placed, as a number of Work periods that can be fractional. It includes due entries with no hours today. Flexible work is never included.
 16. R-16: `focusMinutes` is the placed work. `breakMinutes` is the placed breaks that have work after them, including the running break's part of the window that is not unavailable.
 17. R-17: `meetingMinutes` is the merged length of `busyIntervals` between the placement start (the later of `now` and the window start) and `finish`. Schedule items never add to it. It is 0 when `finish` is null.
