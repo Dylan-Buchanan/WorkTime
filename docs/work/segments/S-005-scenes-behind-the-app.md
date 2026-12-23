@@ -13,7 +13,7 @@ adrs: []
 
 ## Goal
 
-Each **Seasonal theme** has its own scene behind the app. On the timer page the scene moves gently, and it is livelier on breaks.
+Each **Seasonal theme** has its own **Scene** behind the app, in the style the user prefers. On the timer page it moves gently, and it is livelier on breaks.
 
 ## Feature Order
 
@@ -28,14 +28,15 @@ This segment needs the **Seasonal themes** and settings from S-004. Motion follo
 
 ## Done When
 
-- All eight scenes show in light and dark, with text readable on every page.
+- All eight **Scenes** show in both styles, in light and dark, with text readable on every page.
 - Motion follows the timer, the Motion setting, and the device's reduced-motion setting.
 
 ## Orchestrator Notes
 
-- The app shell paints a solid background (`src/App.tsx`, `AuthenticatedShell`), so artwork behind the pages needs that to change.
+- One PR for the segment. Issue order is in each feature file.
+- The approved prototype is commit `666b17b` on the local branch `prototype/issue-170-seasonal-theming`. Its Winter and Fall are the quality bar. Its code is throwaway: reuse the drawing ideas, not the structure. Never merge it, and do not delete the branch until M-001 closes.
+- Its Projects screenshots named Halloween show Winter. Look at Halloween in the running prototype instead.
 - Analytics, Goals, Projects, and Pet put text straight on the background. The timer page does too, including the time remaining.
-- Offline caching skips files over 2 MB by default.
 
 ## Test Environment
 
@@ -47,4 +48,4 @@ This segment needs the **Seasonal themes** and settings from S-004. Motion follo
 
 ## Open Questions
 
-- The prototype has to confirm artwork strength and which motions stay.
+- None

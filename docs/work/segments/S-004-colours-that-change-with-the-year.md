@@ -35,6 +35,8 @@ Seasonal themes follow Palettes, because both use the same colour sets and a **S
 ## Orchestrator Notes
 
 - `docs/THEME.md` describes the colour system this extends. Update it with the work.
+- One PR for the segment. Issue order is in each feature file.
+- The approved prototype is commit `666b17b` on the local branch `prototype/issue-170-seasonal-theming`. Read it with `git show`. Never merge it, and do not delete the branch until M-001 closes.
 - The app must show the right colours on first paint. `index.html` applies the **Colour mode** before React loads, and `scripts/verify-pwa-build.mjs` checks for it.
 
 ## Test Environment
@@ -47,4 +49,4 @@ Seasonal themes follow Palettes, because both use the same colour sets and a **S
 
 ## Open Questions
 
-- The prototype has to confirm how far status colours may shift.
+- None

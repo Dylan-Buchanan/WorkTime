@@ -396,6 +396,10 @@ _Avoid_: Autumn, quarter
 A **Seasonal theme** that takes the place of the **Season** around it for a short time, such as Halloween.
 _Avoid_: Holiday, event
 
+**Scene**:
+The artwork a **Seasonal theme** shows behind the app. It comes in two styles: Horizon, a landscape, and Atmosphere, large soft shapes.
+_Avoid_: Wallpaper, background image
+
 ### Sync
 
 **Staged change**:

@@ -27,7 +27,7 @@ The user picks one of six **Palettes** in Settings › Appearance and the whole 
 A **Palette** is more than an accent colour, because most of the app is grey:
 
 - **Changes fully:** the tint of backgrounds, borders, and text; the main accent; the second accent, which marks agents.
-- **Shifts slightly:** status colours. Red stays clearly red.
+- **Shifts slightly:** status colours, by at most 6 degrees of hue. Red stays clearly red.
 - **Never changes:** **Project** and habit colours, chart colours, and exported decks with their slide previews.
 
 ## User Flows
@@ -50,10 +50,10 @@ A **Palette** is more than an accent colour, because most of the app is grey:
 - AC-6: A choice of **Palette** or **Colour mode** reaches every open tab of the same browser without a reload.
 - AC-7: A missing or unreadable stored choice shows Default. When storage is blocked, the choice still works until the app closes.
 - AC-8: **Project** colours, habit colours, chart colours, exported decks, and slide previews are the same in every **Palette**.
-- AC-9: The **Work period** badge and the timer ring use the main accent. Work and break are clearly different in every **Palette**, including Forest.
-- AC-10: Errors, warnings, success, **Blocked**, and **Done** can be told apart at a glance in every **Palette**.
-- AC-11: Text and controls meet the contrast levels in the M-001 Completion Gate, including in Dusk.
-- AC-12: The colour of the browser or window frame follows the **Palette** where it follows **Colour mode** today.
+- AC-9: The **Work period** badge and ring use the main accent. The break badge and ring are green, or sky blue when the main accent is green or teal, as in Forest. In Default the ring stays as it is today, the same colour for both.
+- AC-10: Errors, warnings, success, **Blocked**, and **Done** can be told apart at a glance in every **Palette**. Neither accent looks like a warning or an error.
+- AC-11: Every **Palette** except Default meets the contrast levels in the M-001 Completion Gate.
+- AC-12: The colour of the browser or window frame follows the **Palette** where it follows **Colour mode** today. It may settle just after launch.
 
 ## UI and Behavior Details
 
@@ -73,23 +73,21 @@ A **Palette** is more than an accent colour, because most of the app is grey:
 
 - **Tint the greys, not only the accent.** An accent alone would hardly show.
 - **Status colours keep their hue family**, so meaning never moves between looks.
+- **Accents keep away from amber and red.** In the prototype a burnt orange button looked like a warning. Ember is a muted clay for this reason.
 - **The second accent replaces violet.** Violet mostly marks agents, so agent items change colour but stay distinct.
 
 ## Issues
 
 | Order | Issue | Depends on | Parallel / Sequential |
 | ----- | ----- | ---------- | --------------------- |
+| 1 | issue-306 | - | - |
+| 2 | issue-307 | issue-306 | Sequential |
+| 3 | issue-308 | issue-306 | Parallel |
 
 ## Dependency Check
 
-First feature of the milestone. It depends on nothing. No cycles.
-
-## Sketch
-
-1. Colour sets, stored choice, first paint, and open tabs.
-2. Hardcoded colours, such as the timer ring, that would not follow a **Palette**.
-3. The **Your palette** picker.
+First feature of the milestone. It depends on nothing. issue-307 and issue-308 both build on the colour sets in issue-306 and touch different files. No cycles.
 
 ## Open Questions
 
-- The prototype has to confirm how far status colours may shift, and that Forest and Dusk work.
+- None

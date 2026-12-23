@@ -30,7 +30,7 @@ A **Seasonal theme** replaces the user's **Palette** with its own colours while 
 | Thanksgiving | **Occasion** | Monday to Sunday of the week holding the fourth Thursday of November |
 | Christmas | **Occasion** | Dec 1 to 26 |
 
-In Automatic each of the eight has a switch, all on at first. An **Occasion** covers the **Season** around it. When an **Occasion** is off, that **Season** shows. When a **Season** is off, the user's **Palette** shows. When Thanksgiving week reaches Dec 1, Christmas wins from that day.
+In Automatic each of the eight has a switch, all on at first. An **Occasion** covers the **Season** around it. When an **Occasion** is off, that **Season** shows. When a **Season** is off, the user's **Palette** shows. When Thanksgiving week reaches Dec 1, Christmas wins from that day; if Christmas is off, Thanksgiving finishes its week.
 
 ## User Flows
 
@@ -59,7 +59,7 @@ Which one shows:
 
 When it changes:
 
-- AC-5: A choice made in Settings applies at once, even during a **Work period**.
+- AC-5: A choice made in Settings applies at once, even during a **Work period**, and uses today's date.
 - AC-6: A date change waits while a **Work period** is running, and happens when it ends for any reason. A paused **Work period** or a break does not hold it.
 - AC-7: A date change while the app is open fades over about one second. It is instant when the device asks for reduced motion.
 - AC-8: Launching the app shows the right look from first paint, with no fade, even if a **Work period** is running.
@@ -68,10 +68,10 @@ When it changes:
 Messages, in Automatic only:
 
 - AC-10: A **Seasonal theme** is announced once each time its dates come round, the first time it shows. If the app was closed on the first day, the message comes at the next launch.
-- AC-11: A **Season** that returns after an **Occasion** is not announced again. Winter is announced on Dec 27 when Christmas covered its start.
+- AC-11: A **Season** that began before an **Occasion** is not announced when it returns, even if the app was closed when it began. Fall gets no message on Nov 1. Winter begins with Christmas, so it is announced on Dec 27.
 - AC-12: Turning on Automatic, or turning on a switch, never causes a message for what then shows.
 - AC-13: With several tabs open, the message appears in one of them. It never appears on the sign-in pages.
-- AC-14: **Hide** turns off that **Seasonal theme**'s switch. **Undo** turns it back on. The switch in Settings always can.
+- AC-14: The message names the last day the **Seasonal theme** will show, given the switches. **Hide** turns off that **Seasonal theme**'s switch. **Undo** turns it back on. The switch in Settings always can.
 
 Choosing a **Palette** while a **Seasonal theme** shows, in Automatic or Pick one:
 
@@ -100,6 +100,7 @@ General:
 ## Decisions
 
 - **A Seasonal theme is a complete look**, so autumn colours never sit on an ocean-blue **Palette**.
+- **Main accents:** Halloween is purple, with orange kept for its **Scene**. Fall is russet. Breaks are sky blue in Spring and Christmas and green in the rest.
 - **Never change the look in the middle of focus.** Only the user's own choice may.
 - **Hiding is never final.** It only turns a switch off.
 - **Use the Palette now, not later.** The four **Seasons** cover the year, so in Automatic a **Palette** may never return by itself. **Hide** belongs only to the message that announces a **Seasonal theme**, because hiding one often reveals another.
@@ -108,18 +109,15 @@ General:
 
 | Order | Issue | Depends on | Parallel / Sequential |
 | ----- | ----- | ---------- | --------------------- |
+| 1 | issue-309 | - | - |
+| 2 | issue-310 | - | Parallel |
+| 3 | issue-311 | issue-309, issue-310 | Sequential |
+| 4 | issue-312 | issue-309 | Parallel |
 
 ## Dependency Check
 
-Needs the colour sets, stored choice, and picker from F-020. No cycles.
-
-## Sketch
-
-1. Date rules, modes, switches, and stored choice.
-2. Colours for the eight **Seasonal themes**.
-3. Settings: modes, switches, tiles.
-4. Date change while open, and messages.
+Needs the colour sets, stored choice, and picker from F-020. issue-309 and issue-310 are independent. No cycles.
 
 ## Open Questions
 
-- The prototype has to confirm the Halloween colours stay readable.
+- None
