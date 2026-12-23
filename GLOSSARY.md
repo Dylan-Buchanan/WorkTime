@@ -73,7 +73,7 @@ A named, coloured group of **Tasks**.
 _Avoid_: Workspace, list
 
 **Project priority**:
-A number from 0 to 99 ranking a **Project** against others when planning the week; lower goes first. A **Project** without one comes after every **Project** that has one. Duplicate priorities are allowed, and 0 is a real priority, not blank.
+A number from 0 to 99 ranking a **Project** against others when planning the week and in **What's next**; lower goes first. A **Project** without one comes after every **Project** that has one. Duplicate priorities are allowed, and 0 is a real priority, not blank.
 _Avoid_: Project rank, project order, sort order
 
 **Task**:
@@ -87,6 +87,10 @@ _Avoid_: appTaskId, foreign key, heuristic link
 **Status**:
 Where a **Task** stands in its workflow: Backlog, Next, In Progress, **Blocked**, or **Done**.
 _Avoid_: State, stage, column
+
+**Manual order**:
+The order the user has arranged **Tasks** in within one **Status**.
+_Avoid_: Column order, sort order, position
 
 **Blocked**:
 The **Status** of a **Task** that can't move forward because of an obstacle.
@@ -345,7 +349,7 @@ The day-by-day agenda on the **Week overview** that lists calendar events, **Sch
 _Avoid_: Weekly plan, schedule, timeline, week grid
 
 **Week order**:
-The order the **Week calendar** places and lists **Tasks**: **Project priority**, then fewest remaining **Work periods** in the **Project**, then **Status**, then the **Task**'s High/Medium/Low priority, due date, manual order, title, and id. **Blocked**, **Waiting**, and prerequisite-blocked **Tasks** keep this order in the Unplaced tray.
+The order the **Week calendar** places and lists **Tasks**: **Project priority**, then fewest remaining **Work periods** in the **Project**, then **Status**, then the **Task**'s High/Medium/Low priority, due date, **Manual order**, title, and id. **Blocked**, **Waiting**, and prerequisite-blocked **Tasks** keep this order in the Unplaced tray.
 _Avoid_: Week sort, calendar order, priority order
 
 **Work block**:
