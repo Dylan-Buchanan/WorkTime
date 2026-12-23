@@ -11,7 +11,7 @@ Summary: This repository implements a cross-platform Pomodoro-style time tracker
 ## Main UI pages & components 🔭
 
 -   **Timer** — `src/components/TimerPanel.tsx` (main timer controls, start/pause/stop, task association)
--   **Task panel & sidebar** — `src/components/TaskPanel.tsx`, `src/components/ProjectManager/ProjectsSidebar.tsx` (quick add tasks, select active task; the timer page Task list defaults to Relevance, ordering each Project by Waiting, In Progress, Next, Backlog, no Status, Blocked, Done and Project groups by workable-now, Project priority, fewer remaining Work periods, and Project id, with a moon tooltip for Off hours Projects)
+-   **Task panel & sidebar** — `src/components/TaskPanel.tsx`, `src/components/ProjectManager/ProjectsSidebar.tsx` (quick add tasks, select active task; the timer page Task list defaults to Relevance, ordering each Project by Waiting, In Progress, Next, Backlog, no Status, Blocked, Done and Project groups by workable-now, Project priority, fewer remaining Work periods, and Project id, with a moon tooltip for Off hours Projects; a "Reset order" button appears beside the Sort menu while a saved Project arrangement exists, clearing it for every sort without changing the chosen sort or collapsed groups)
 -   **Project Manager** — `src/components/ProjectManager/*` (includes `ProjectManagerPage.tsx`, `TasksBoardView.tsx`, `TasksListView.tsx`, `TaskInspector.tsx`)
 -   **Analytics** — `src/components/AnalyticsPage.tsx` (charts and metrics powered by `recharts`)
 -   **Goals** — `src/components/GoalsPage.tsx`, `src/components/goals/*` (trackers, period check-ins, deck preview, PowerPoint and tracker exports)

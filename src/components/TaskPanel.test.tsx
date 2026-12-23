@@ -472,6 +472,79 @@ describe("TaskPanel project group order", () => {
         expect(screen.getByText("Beta task (0/1)")).toBeInTheDocument();
         expect(activate).not.toHaveBeenCalled();
     });
+
+    it("shows Reset order only while a saved Project order exists", async () => {
+        const data = await groupedTaskData();
+        render(wrap(data, <TaskPanel />));
+        await screen.findByText("Alpha task (0/1)");
+        expect(screen.queryByRole("button", { name: "Reset order" })).toBeNull();
+
+        fireEvent.click(screen.getByRole("button", { name: "Move Alpha project down" }));
+
+        expect(screen.getByRole("button", { name: "Reset order" })).toBeInTheDocument();
+    });
+
+    it("resets to the automatic order, removes storage, hides, and focuses Sort without activating a task", async () => {
+        const data = await groupedTaskData();
+        const activate = vi.spyOn(data, "setActiveTask");
+        const view = render(wrap(data, <TaskPanel />));
+        await screen.findByText("Alpha task (0/1)");
+        fireEvent.click(screen.getByRole("button", { name: "Move Alpha project down" }));
+        expect(renderedGroupKeys(view.container)).toEqual(["p-b", "p-a", NO_PROJECT_GROUP_KEY]);
+
+        fireEvent.click(screen.getByRole("button", { name: "Reset order" }));
+
+        expect(renderedGroupKeys(view.container)).toEqual(["p-a", "p-b", NO_PROJECT_GROUP_KEY]);
+        expect(localStorage.getItem(TASK_PANEL_PROJECT_ORDER_STORAGE_KEY)).toBeNull();
+        expect(screen.queryByRole("button", { name: "Reset order" })).toBeNull();
+        expect(document.activeElement).toBe(sortSelect());
+        expect(activate).not.toHaveBeenCalled();
+    });
+
+    it("keeps the automatic order after a reset and remount", async () => {
+        const data = await groupedTaskData();
+        const first = render(wrap(data, <TaskPanel />));
+        await screen.findByText("Alpha task (0/1)");
+        fireEvent.click(screen.getByRole("button", { name: "Move Alpha project down" }));
+        fireEvent.click(screen.getByRole("button", { name: "Reset order" }));
+        first.unmount();
+
+        const second = render(wrap(data, <TaskPanel />));
+        await screen.findByText("Alpha task (0/1)");
+        expect(renderedGroupKeys(second.container)).toEqual(["p-a", "p-b", NO_PROJECT_GROUP_KEY]);
+        expect(screen.queryByRole("button", { name: "Reset order" })).toBeNull();
+    });
+
+    it("shows and works with Due date sort while keeping the sort", async () => {
+        const data = await groupedTaskData();
+        const view = render(wrap(data, <TaskPanel />));
+        await screen.findByText("Alpha task (0/1)");
+        fireEvent.change(sortSelect(), { target: { value: "dueDate" } });
+        fireEvent.click(screen.getByRole("button", { name: "Move Alpha project down" }));
+        expect(renderedGroupKeys(view.container)).toEqual(["p-b", "p-a", NO_PROJECT_GROUP_KEY]);
+        expect(screen.getByRole("button", { name: "Reset order" })).toBeInTheDocument();
+
+        fireEvent.click(screen.getByRole("button", { name: "Reset order" }));
+
+        expect(renderedGroupKeys(view.container)).toEqual(["p-a", "p-b", NO_PROJECT_GROUP_KEY]);
+        expect(sortSelect().value).toBe("dueDate");
+        expect(screen.queryByRole("button", { name: "Reset order" })).toBeNull();
+    });
+
+    it("keeps a collapsed group collapsed after a reset", async () => {
+        const data = await groupedTaskData();
+        const view = render(wrap(data, <TaskPanel />));
+        await screen.findByText("Alpha task (0/1)");
+        fireEvent.click(screen.getByRole("button", { name: "Move Alpha project down" }));
+        fireEvent.click(groupToggle("Alpha project", view.container));
+        expect(screen.queryByText("Alpha task (0/1)")).toBeNull();
+
+        fireEvent.click(screen.getByRole("button", { name: "Reset order" }));
+
+        expect(groupToggle("Alpha project", view.container)).toHaveAttribute("aria-expanded", "false");
+        expect(screen.queryByText("Alpha task (0/1)")).toBeNull();
+        expect(screen.getByText("Beta task (0/1)")).toBeInTheDocument();
+    });
 });
 
 function rowTitles(root: HTMLElement): string[] {
