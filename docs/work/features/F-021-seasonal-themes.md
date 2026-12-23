@@ -44,6 +44,8 @@ In Automatic each of the eight has a switch, all on at first. An **Occasion** co
 
 **Midnight during a Work period.** A **Work period** runs from 11:50 PM on Oct 14. Halloween waits until it ends, then the colours fade in.
 
+**Choosing a Palette in Winter.** Winter is showing and the user clicks Ocean. The app stays in Winter, and a note under the swatches says "Saved. Winter is showing instead of Ocean." The user presses **Use Ocean now** and the app turns to Ocean.
+
 **A favourite.** The user chooses Pick one and Fall. It is Fall all year, with no messages.
 
 ## Acceptance Criteria
@@ -71,9 +73,15 @@ Messages, in Automatic only:
 - AC-13: With several tabs open, the message appears in one of them. It never appears on the sign-in pages.
 - AC-14: **Hide** turns off that **Seasonal theme**'s switch. **Undo** turns it back on. The switch in Settings always can.
 
+Choosing a **Palette** while a **Seasonal theme** shows, in Automatic or Pick one:
+
+- AC-15: The choice is saved, the **Seasonal theme** stays, and the note names both, with **Use [Palette] now**.
+- AC-16: **Use [Palette] now** sets Seasonal themes to Off and shows the **Palette** at once. The switches and the picked **Seasonal theme** are kept for next time.
+- AC-17: The note goes away when its **Palette** starts to show or Settings closes. No note appears when the **Palette** is already showing.
+
 General:
 
-- AC-15: F-020 AC-3 to AC-11 also hold for every **Seasonal theme**: full recolouring, first paint, one **Surface**, open tabs, safe fallback, fixed colours, work and break, status colours, and contrast.
+- AC-18: F-020 AC-3 to AC-11 also hold for every **Seasonal theme**: full recolouring, first paint, one **Surface**, open tabs, safe fallback, fixed colours, work and break, status colours, and contrast.
 
 ## UI and Behavior Details
 
@@ -94,6 +102,7 @@ General:
 - **A Seasonal theme is a complete look**, so autumn colours never sit on an ocean-blue **Palette**.
 - **Never change the look in the middle of focus.** Only the user's own choice may.
 - **Hiding is never final.** It only turns a switch off.
+- **Use the Palette now, not later.** The four **Seasons** cover the year, so in Automatic a **Palette** may never return by itself. **Hide** belongs only to the message that announces a **Seasonal theme**, because hiding one often reveals another.
 
 ## Issues
 
@@ -113,5 +122,4 @@ Needs the colour sets, stored choice, and picker from F-020. No cycles.
 
 ## Open Questions
 
-- What happens when the user picks a **Palette** while a **Seasonal theme** shows? The agreed note, "Winter is showing. Ocean returns when it ends.", is usually untrue in Automatic, because another **Season** follows. Recommended: save the choice, say "Saved. Winter is showing instead of Ocean.", and offer **Use Ocean now**, which sets Seasonal themes to Off and keeps the switches.
 - The prototype has to confirm the Halloween colours stay readable.
