@@ -49,7 +49,7 @@ Nothing changes for a user who does not ask for it. Every choice belongs to one 
 - Custom **Palettes** or a custom accent colour.
 - Syncing appearance choices between **Surfaces**.
 - A region or hemisphere setting. Dates are northern-hemisphere and US.
-- More **Occasions** than the four listed in S-004.
+- More **Occasions** than the four listed in F-021.
 - Seasonal sounds, app icons, or exported decks.
 
 ## Segments
@@ -58,11 +58,6 @@ Nothing changes for a user who does not ask for it. Every choice belongs to one 
 | ----- | ------- | --------------- |
 | 1 | S-004 | The user picks a **Palette**, and **Seasonal theme** colours follow the calendar |
 | 2 | S-005 | Each **Seasonal theme** has a scene behind the app, with motion on the timer page |
-
-## Sketch
-
-- S-004: Palettes; Seasonal themes.
-- S-005: Seasonal artwork; Seasonal motion.
 
 ## Open Questions
 

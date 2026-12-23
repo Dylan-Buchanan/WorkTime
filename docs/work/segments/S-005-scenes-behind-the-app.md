@@ -19,6 +19,8 @@ Each **Seasonal theme** has its own scene behind the app. On the timer page the 
 
 | Order | Feature | Depends on | Parallel / Sequential |
 | ----- | ------- | ---------- | --------------------- |
+| 1 | F-022 | F-021 | Sequential |
+| 2 | F-023 | F-022 | Sequential |
 
 ## Dependency Check
 
@@ -42,33 +44,6 @@ This segment needs the **Seasonal themes** and settings from S-004. Motion follo
 - Test accounts and fixtures: the local Supabase test user created by `supabase/seed.sql`.
 - Seed / reset procedure: `supabase db reset`. Never run the seed against a hosted project. Appearance choices are in browser storage, so a new browser profile resets them.
 - Surface type: web.
-
-## Sketch
-
-**Seasonal artwork**
-
-- Scenes are drawn in code. Any **Seasonal theme** can use a supplied image for its timer page scene instead.
-- Artwork setting: Full (default), Subtle, Off. Full is the whole scene on the timer page and a fainter, edges-only version on other pages.
-- The middle of the timer page stays clear. No artwork in dialogs, the full-screen deck preview, or the sign-in pages.
-- Rough issues: background layer and setting; scenes in batches.
-
-**Seasonal motion**
-
-| Seasonal theme | Motion |
-| -------------- | ------ |
-| Winter | Falling snow |
-| Valentine's Day | A few drifting hearts |
-| Spring | A running stream, with occasional petals |
-| Summer | Gentle waves on a shoreline |
-| Fall | Falling leaves |
-| Halloween | Drifting fog, with an occasional bat |
-| Thanksgiving | Sparse leaves and swaying wheat |
-| Christmas | Light snow and softly twinkling lights |
-
-- Snow, leaves, and water are required. The prototype may drop others.
-- Timer page only. Slow and sparse during a **Work period**; livelier on breaks and when no timer runs. Nothing passes behind the timer digits or text.
-- Motion setting: On (default), Breaks only, Off. It needs Artwork at Full, stops while the window is hidden, and stays off when the device asks for reduced motion.
-- Rough issues: motion rules and setting; motion in batches.
 
 ## Open Questions
 

@@ -29,3 +29,7 @@ F-016 | A Surface that is behind takes the account source of truth | S-003 | clo
 F-017 | A Projected finish that respects the day | none | closed 2026-12-23 @bacaf5e:docs/work/features/F-017-projected-finish-that-respects-the-day.md
 F-018 | What's next follows the board | none | closed 2026-12-23 @64b428a:docs/work/features/F-018-whats-next-follows-the-board.md
 F-019 | The timer page list follows the board | none | closed 2026-12-23 @f0659b1:docs/work/features/F-019-the-timer-page-list-follows-the-board.md
+F-020 | Palettes | S-004 | open
+F-021 | Seasonal themes | S-004 | open
+F-022 | Seasonal artwork | S-005 | open
+F-023 | Seasonal motion | S-005 | open
