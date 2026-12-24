@@ -49,7 +49,7 @@ above.
 
 Each look sets six `--look-*` inputs. Two shared rules, one for dark and one for
 light, turn them into the full colour set. A third shared rule sets the timer
-ring, and Forest adds its own break-colour override:
+ring, and Forest, Spring, and Christmas override the break scale to `sky`:
 
 | Input | Meaning |
 | --- | --- |
@@ -64,15 +64,16 @@ ring, and Forest adds its own break-colour override:
   must not change: Project, habit, and chart colours.
 - **Timer ring and break colours are deliberate exceptions.** The break scale
   (`--color-break-300`/`400`/`600`) is a separate accent for break chips and the
-  break timer ring: it follows `emerald` by default and Forest overrides all three
-  steps to `sky`. The shared
+  break timer ring: it follows `emerald` by default, and Forest, Spring, and
+  Christmas override all three steps to `sky`. The shared
   `[data-look]:not([data-look="default"])` rule sets `--timer-ring-work` to
   `indigo-400` and `--timer-ring-break` to `break-400`, so the timer follows the
   main and break accents of the selected Palette. Default keeps the previous fixed
   `#6366F1` for both rings. These are exceptions to the bullet above on purpose:
   the timer ring must keep its exact historical hex in Default while following a
-  Palette elsewhere, and the break accent gets an explicit Forest override rather
-  than a hue shift so break stays distinct from the shifted status scales.
+  Palette elsewhere, and the break accent gets an explicit override in Forest,
+  Spring, and Christmas rather than a hue shift so break stays distinct from the
+  shifted status scales.
 - The rules match any element with both `data-look` and `data-theme`, not only
   `<html>`. `default` has no rules, so nesting it inside another look does not
   bring the Default colours back.

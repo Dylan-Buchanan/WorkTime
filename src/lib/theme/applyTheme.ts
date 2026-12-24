@@ -1,3 +1,4 @@
+import type { LookId } from "./look";
 import { DEFAULT_PALETTE } from "./palette";
 import { THEME_COLOR_BY_RESOLVED_THEME, type ResolvedTheme } from "./themePreference";
 
@@ -54,9 +55,10 @@ export function applyResolvedTheme(theme: ResolvedTheme, target?: Document): Res
 }
 
 /** Applies a look to the document root. `theme` only picks the frame colour. */
-export function applyLook(look: string, theme: ResolvedTheme, target?: Document): void {
+export function applyLook(look: LookId, theme: ResolvedTheme, target?: Document): void {
     const doc = target ?? (typeof document === "undefined" ? undefined : document);
     if (!doc) return;
-    doc.documentElement.setAttribute(LOOK_ATTRIBUTE, look);
+    const safe = Object.prototype.hasOwnProperty.call(THEME_COLOR_BY_LOOK, look) ? look : DEFAULT_PALETTE;
+    doc.documentElement.setAttribute(LOOK_ATTRIBUTE, safe);
     updateThemeColor(theme, doc);
 }
