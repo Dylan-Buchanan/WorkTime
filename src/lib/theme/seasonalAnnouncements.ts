@@ -1,4 +1,4 @@
-import { SEASONAL_THEME_IDS, resolveSeasonalTheme, runOf, seasonOn } from "./seasonal";
+import { SEASONAL_THEME_IDS, localDay, resolveSeasonalTheme, runOf, seasonOn } from "./seasonal";
 import type { LocalDay, SeasonalChoice, SeasonalThemeId } from "./seasonal";
 import { createSurfacePreference } from "./surfacePreference";
 
@@ -47,8 +47,10 @@ export function announcementFor(choice: SeasonalChoice, day: LocalDay, announced
         if (earlier < start && announced[season] !== earlier) announced = { ...announced, [season]: earlier };
     }
 
-    const until = id === "thanksgiving" && run.end.month === 12 && !choice.off.includes("christmas")
-        ? { year: day.year, month: 11, day: 30 }
-        : run.end;
+    // An Occasion can cover the end of a run. `day` itself shows `id`, so this stops there at the latest.
+    let until = run.end;
+    while (resolveSeasonalTheme(choice, until) !== id) {
+        until = localDay(new Date(until.year, until.month - 1, until.day - 1));
+    }
     return { announce: fresh ? { id, until } : null, announced };
 }

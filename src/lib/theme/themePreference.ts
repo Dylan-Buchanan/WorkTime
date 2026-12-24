@@ -82,7 +82,8 @@ export function setThemePreference(
     if (!isThemePreference(preference)) throw new Error(`Unsupported theme preference: ${String(preference)}`);
     try {
         storage?.setItem(THEME_PREFERENCE_STORAGE_KEY, preference);
-        writeFailed = false;
+        // Missing storage keeps nothing, so it counts as a failed write.
+        writeFailed = !storage;
         failedStorage = undefined;
     } catch {
         // Storage can be blocked or full; the in-memory preference still applies

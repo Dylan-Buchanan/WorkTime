@@ -53,9 +53,10 @@ uses today. Date-driven look changes fade for one second unless motion is reduce
 In Automatic, a visible signed-in tab records each run's start on this Surface
 before announcing it. A choice change in any tab records the result silently.
 An Occasion also marks a Season that started earlier, so Winter can still be
-announced after Christmas. Christmas shortens an overlapping Thanksgiving to
-Nov 30. Hide disables the switch and Undo restores it. If storage fails, marks
-last for this launch.
+announced after Christmas. The "until" date is always the last day the theme will
+actually show, given the active switches. Christmas can shorten Thanksgiving to
+Nov 30, and Thanksgiving can end Fall before Nov 30. Hide disables the switch and
+Undo restores it. If storage fails, marks last for this launch.
 
 ## Looks
 
@@ -186,8 +187,8 @@ the bootstrap script are present in the built HTML.
   2040, Occasion priority and clipping, switches, modes, preference parsing, and
   the look date.
 - `src/lib/theme/seasonalAnnouncements.test.ts` — announcing once per run,
-  underlying Seasons, Thanksgiving clipping, and leaving marks alone outside
-  Automatic.
+  underlying Seasons, the last day Thanksgiving and Fall show, and leaving marks
+  alone outside Automatic.
 - `src/lib/theme/bootstrap.test.ts` — the inline script matches `resolveLook`
   every day in 2028 and 2030, stored choices, and blocked storage.
 - `src/hooks/useLook.test.tsx` — `data-look` and the frame colour, live and from
