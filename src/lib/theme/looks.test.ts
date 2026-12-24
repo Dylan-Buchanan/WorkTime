@@ -2,7 +2,7 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { describe, expect, it } from "vitest";
-import { PALETTE_IDS, THEME_COLOR_BY_LOOK, isPaletteId } from ".";
+import { applyLook, PALETTE_IDS, THEME_COLOR_BY_LOOK, type LookId } from ".";
 
 type Vector = [number, number, number];
 
@@ -121,6 +121,12 @@ describe("looks.css", () => {
         expect(looks).toEqual(expect.arrayContaining(PALETTE_IDS.filter((palette) => palette !== "default")));
     });
 
+    it("defines every look with a browser frame colour except Default", () => {
+        expect(looks).toEqual(
+            expect.arrayContaining(Object.keys(THEME_COLOR_BY_LOOK).filter((look) => look !== "default")),
+        );
+    });
+
     it("sets nothing for Default", () => {
         for (const mode of modes) expect(variablesFor("default", mode).size).toBe(0);
     });
@@ -171,8 +177,21 @@ describe.each(cases)("$look in $mode", ({ look, mode }) => {
         expect(distance(labOf("indigo-400", variables), labOf("break-400", variables))).toBeGreaterThanOrEqual(0.12);
     });
 
-    it.runIf(isPaletteId(look))("uses its canvas as the browser frame colour", () => {
-        if (!isPaletteId(look)) return;
+    it("uses its canvas as the browser frame colour", () => {
         expect(THEME_COLOR_BY_LOOK[look][mode]).toBe(hex(rgb("neutral-950")));
+    });
+});
+
+describe("applyLook", () => {
+    it("falls back to Default for an unknown look without writing it to the document", () => {
+        const doc = document.implementation.createHTMLDocument("look-test");
+        const meta = doc.createElement("meta");
+        meta.setAttribute("name", "theme-color");
+        doc.head.append(meta);
+
+        applyLook("unknown" as LookId, "dark", doc);
+
+        expect(doc.documentElement.getAttribute("data-look")).toBe("default");
+        expect(meta.getAttribute("content")).toBe(THEME_COLOR_BY_LOOK.default.dark);
     });
 });
