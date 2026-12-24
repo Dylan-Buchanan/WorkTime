@@ -2,10 +2,10 @@ export const THEME_PREFERENCE_STORAGE_KEY = "worktime:theme:v1";
 
 export const SYSTEM_THEME_MEDIA_QUERY = "(prefers-color-scheme: dark)";
 
-/** The stored choice: an explicit palette or the live OS preference. */
+/** The stored Colour mode: an explicit choice or the live OS preference. */
 export type ThemePreference = "light" | "dark" | "system";
 
-/** The palette actually painted; System resolves to one of these. */
+/** The version actually painted; System resolves to one of these. */
 export type ResolvedTheme = "light" | "dark";
 
 export const DEFAULT_THEME_PREFERENCE: ThemePreference = "dark";
@@ -17,9 +17,9 @@ export const THEME_PREFERENCE_OPTIONS = [
 ] as const satisfies readonly { id: ThemePreference; label: string }[];
 
 /**
- * Browser/PWA chrome colors per resolved theme. The manifest keeps the dark
- * values because Dark is the default; only the live `theme-color` meta follows
- * the user's choice.
+ * Browser/PWA chrome colors per resolved theme in the Default Palette. The
+ * manifest keeps the dark values because Dark is the default; only the live
+ * `theme-color` meta follows the user's choice.
  */
 export const THEME_COLOR_BY_RESOLVED_THEME: Record<ResolvedTheme, string> = {
     light: "#fafafa",
@@ -95,9 +95,22 @@ export function clearThemePreference(storage: StorageLike | undefined = defaultS
     return publish(DEFAULT_THEME_PREFERENCE);
 }
 
+/** Another tab changed the preference, or cleared all of storage (null key). */
+function handleStorage(event: StorageEvent): void {
+    if (event.key !== null && event.key !== THEME_PREFERENCE_STORAGE_KEY) return;
+    publish(readPreference(defaultStorage()));
+}
+
+/** Reports changes from this tab and, through `storage` events, other tabs. */
 export function subscribeToThemePreference(listener: ThemePreferenceListener): () => void {
+    if (listeners.size === 0 && typeof window !== "undefined") window.addEventListener("storage", handleStorage);
     listeners.add(listener);
-    return () => listeners.delete(listener);
+    return () => {
+        const removed = listeners.delete(listener);
+        if (removed && listeners.size === 0 && typeof window !== "undefined") {
+            window.removeEventListener("storage", handleStorage);
+        }
+    };
 }
 
 /** System follows the OS; every other choice is already resolved. */

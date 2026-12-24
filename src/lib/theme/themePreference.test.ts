@@ -3,6 +3,7 @@ import {
     DEFAULT_THEME_PREFERENCE,
     THEME_COLOR_BY_RESOLVED_THEME,
     THEME_PREFERENCE_STORAGE_KEY,
+    applyLook,
     applyResolvedTheme,
     clearThemePreference,
     createThemePreferenceStore,
@@ -92,6 +93,26 @@ describe("surface-local theme preference", () => {
         setThemePreference("light", storage);
         expect(listener).toHaveBeenCalledTimes(3);
     });
+
+    it("follows changes from another tab until unsubscribed", () => {
+        const listener = vi.fn();
+        const unsubscribe = subscribeToThemePreference(listener);
+        const dispatch = (key: string | null) => window.dispatchEvent(new StorageEvent("storage", { key }));
+
+        localStorage.setItem(THEME_PREFERENCE_STORAGE_KEY, "light");
+        dispatch("worktime:other:v1");
+        expect(listener).not.toHaveBeenCalled();
+        dispatch(THEME_PREFERENCE_STORAGE_KEY);
+        expect(listener.mock.calls).toEqual([["light"]]);
+
+        localStorage.clear();
+        dispatch(null);
+        expect(listener.mock.calls).toEqual([["light"], ["dark"]]);
+
+        unsubscribe();
+        dispatch(null);
+        expect(listener).toHaveBeenCalledTimes(2);
+    });
 });
 
 describe("createThemePreferenceStore", () => {
@@ -152,6 +173,22 @@ describe("applyResolvedTheme", () => {
         applyResolvedTheme("dark", doc);
         expect(doc.documentElement.getAttribute("data-theme")).toBe("dark");
         expect(doc.querySelector('meta[name="theme-color"]')?.getAttribute("content")).toBe("#0a0a0a");
+    });
+
+    it("keeps the look's theme-color, whichever is applied last", () => {
+        const doc = createDocument();
+        const color = () => doc.querySelector('meta[name="theme-color"]')?.getAttribute("content");
+
+        applyLook("forest", "dark", doc);
+        expect(doc.documentElement.getAttribute("data-look")).toBe("forest");
+        expect(color()).toBe("#03160c");
+        applyResolvedTheme("dark", doc);
+        expect(color()).toBe("#03160c");
+        applyResolvedTheme("light", doc);
+        expect(color()).toBe("#eefaf3");
+
+        applyLook("default", "light", doc);
+        expect(color()).toBe("#fafafa");
     });
 
     it("is idempotent and tolerates a document without the meta tag", () => {

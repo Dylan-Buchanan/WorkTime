@@ -78,6 +78,7 @@ Keep these Surface-local keys outside sync, `Settings`, and the staging store.
 | Purpose | Key | Implementation |
 | --- | --- | --- |
 | Appearance preference | `worktime:theme:v1` | `src/lib/theme/` |
+| **Palette** | `worktime:palette:v1` | `src/lib/theme/palette.ts` |
 | Resume note | `worktime:resume:v1` | `src/lib/resume/` |
 | Sound preference | `worktime:sound:v1` | `src/lib/sound/` |
 | Aging to-do banner dismissals | `worktime:todo-banner:v1` | `src/lib/todos/agingTodoDismissals.ts` |

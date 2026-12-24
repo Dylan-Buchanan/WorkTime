@@ -1,4 +1,4 @@
-# Theming (Light / Dark / System)
+# Theming (Colour mode and Palettes)
 
 WorkTime is themed with a **theme-relative palette**, not with per-class `dark:`
 variants and not by renaming every color utility to a semantic token. This note
@@ -20,11 +20,13 @@ records the decision and the conventions so future components stay correct.
 
 ## How it works
 
-1. `index.html` sets `<html data-theme="dark">` and runs a tiny inline script
+1. `index.html` sets `<html data-theme="dark" data-look="default">` and runs a tiny inline script
    before first paint. It reads the surface-local preference and writes the
    **resolved** theme (`light` | `dark`) to `data-theme`, plus the
    `meta[name="theme-color"]` content. A stored Light or System preference
-   therefore never flashes the Dark default.
+   therefore never flashes the Dark default. It then reads the **Palette** in a
+   separate `try` and writes `data-look`, so a failure there cannot stop the
+   Colour mode.
 2. `src/index.css` declares `@custom-variant dark (&:where([data-theme="dark"],
    [data-theme="dark"] *))`, so `dark:` utilities follow the resolved theme
    rather than the OS. It also sets `color-scheme` per theme so native controls
@@ -36,6 +38,38 @@ records the decision and the conventions so future components stay correct.
    `prefers-color-scheme` (through `useMediaQuery`) and re-applies the resolved
    theme whenever either changes. `System` therefore updates live without a
    reload.
+5. `src/hooks/useLook.ts` is mounted next to it in `App.tsx` and applies the
+   Palette to `data-look`.
+
+## Looks
+
+A look recolours the same variables a second time. `src/looks.css` holds one for
+every Palette except Default, which has no rules there and keeps the colours
+above.
+
+Each look sets six inputs. Two shared rules, one for dark and one for light, turn
+them into the full colour set:
+
+| Input | Meaning |
+| --- | --- |
+| `--look-tint` | Hue of the neutral ramp |
+| `--look-main`, `--look-main-c` | Hue and chroma of the main accent (the `indigo` scale) |
+| `--look-second`, `--look-second-c` | Hue and chroma of the second accent (the `violet` scale) |
+| `--look-shift` | Degrees added to the hue of `red`, `rose`, `amber`, `yellow`, `emerald`, `green`, and `orange`; at most 6 either way |
+
+- **New colours must come from the existing scales.** Use the neutral, `indigo`,
+  `violet`, and status scales above, so every look recolours them. A hex value or
+  another scale stays the same in every look. That is right only for colours that
+  must not change: Project, habit, and chart colours.
+- The rules match any element with both `data-look` and `data-theme`, not only
+  `<html>`. `default` has no rules, so nesting it inside another look does not
+  bring the Default colours back.
+- Keep `looks.css` outside any `@layer`, so it wins over Tailwind's theme layer.
+- A rule for one look must match the specificity of the shared rules to override
+  them, as Dusk's surfaces do.
+- `.theme-static` must restore every variable that `looks.css` sets.
+- `src/lib/theme/looks.test.ts` finds every look in the file and checks its
+  contrast and how far apart its accents and status colours are.
 
 ## Palette conventions
 
@@ -73,19 +107,30 @@ pattern: a versioned key (`worktime:theme:v1`), injectable storage, safe
 Storage failures fall back to the in-memory preference instead of failing the
 selection.
 
-The preference is **per surface** and deliberately outside `Settings`,
+A `storage` event brings a change from another tab of the same browser. Clearing
+storage there returns to the default.
+
+The Palette is stored the same way under `worktime:palette:v1`.
+`src/lib/theme/palette.ts` builds it on `createSurfacePreference` in
+`surfacePreference.ts`, a small store for Surface-local choices. After a failed
+write it keeps the choice in memory until a write succeeds or another tab changes
+the key. A missing or unknown value gives Default.
+
+Both preferences are **per surface** and deliberately outside `Settings`,
 `settings.data`, the staging store, and every synced key. The [local storage
-rules](architecture.md#local-storage) record the key as the scoped theming
-exception. The default when nothing is stored is **Dark**, so existing users
-see no change.
+rules](architecture.md#local-storage) record both keys as scoped theming
+exceptions. The defaults when nothing is stored are **Dark** and the Default
+Palette, so existing users see no change.
 
 ## Browser / PWA chrome
 
 The manifest keeps the dark `theme_color` / `background_color` because Dark is
 the default install experience. Only the live `meta[name="theme-color"]` follows
-the resolved theme (`#0a0a0a` / `#fafafa`). `scripts/verify-pwa-build.mjs`
-asserts the static default attribute and the bootstrap script are present in the
-built HTML.
+the look and the resolved theme (`#0a0a0a` / `#fafafa` in Default). One function in
+`src/lib/theme/applyTheme.ts` owns the tag; a look's value is its neutral 950. The
+inline script writes only the Default values, so the frame settles once the app
+mounts. `scripts/verify-pwa-build.mjs` asserts the static default attributes and
+the bootstrap script are present in the built HTML.
 
 ## Accepted limits
 
@@ -101,7 +146,14 @@ built HTML.
 ## Tests
 
 - `src/lib/theme/themePreference.test.ts` — defaults, round-trip, corrupt values,
-  storage-throw resilience, subscribe, System resolution, document application.
+  storage-throw resilience, subscribe, other tabs, System resolution, document
+  application.
+- `src/lib/theme/palette.test.ts` — Palette defaults and round-trip, and the shared
+  store's failed writes, subscribers, and other tabs.
+- `src/lib/theme/looks.test.ts` — contrast, colour separation, and frame colours for
+  every look.
+- `src/hooks/useLook.test.tsx` — `data-look` and the frame colour, live and from
+  other tabs.
 - `src/hooks/useThemePreference.test.tsx` — startup application, stored Light,
   immediate flip, live System changes, listener cleanup.
 - `src/components/SettingsPanel.test.tsx` — Appearance section, three options,
