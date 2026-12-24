@@ -1,10 +1,13 @@
 import { act, renderHook } from "@testing-library/react";
-import { beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
     PALETTE_STORAGE_KEY,
+    SEASONAL_STORAGE_KEY,
     THEME_COLOR_BY_LOOK,
     THEME_PREFERENCE_STORAGE_KEY,
     palettePreference,
+    refreshLookDay,
+    seasonalPreference,
     setThemePreference,
 } from "../lib/theme";
 import { useLook } from "./useLook";
@@ -19,6 +22,10 @@ beforeEach(() => {
     meta = document.createElement("meta");
     meta.name = "theme-color";
     document.head.appendChild(meta);
+});
+
+afterEach(() => {
+    vi.useRealTimers();
 });
 
 describe("useLook", () => {
@@ -57,5 +64,52 @@ describe("useLook", () => {
         expect(root).toHaveAttribute("data-look", "default");
         expect(root).toHaveAttribute("data-theme", "dark");
         expect(meta.content).toBe("#0a0a0a");
+    });
+
+    describe("with Seasonal themes", () => {
+        const setToday = (month: number, day: number) => vi.setSystemTime(new Date(2026, month - 1, day, 12));
+
+        beforeEach(() => {
+            vi.useFakeTimers({ toFake: ["Date"] });
+            setToday(10, 14);
+            refreshLookDay();
+        });
+
+        it("shows the Seasonal theme over the Palette and returns to it when Off", () => {
+            const { result } = renderHook(() => useLook());
+            act(() => palettePreference.set("ocean"));
+            expect(result.current).toEqual({ look: "ocean", seasonalTheme: null });
+
+            act(() => seasonalPreference.set({ mode: "automatic", off: [], picked: null }));
+            expect(result.current).toEqual({ look: "fall", seasonalTheme: "fall" });
+            expect(root).toHaveAttribute("data-look", "fall");
+
+            act(() => seasonalPreference.set({ mode: "off", off: [], picked: null }));
+            expect(result.current).toEqual({ look: "ocean", seasonalTheme: null });
+            expect(root).toHaveAttribute("data-look", "ocean");
+        });
+
+        it("follows the look date, and uses today's date for a new choice", () => {
+            const { result } = renderHook(() => useLook());
+            act(() => seasonalPreference.set({ mode: "automatic", off: [], picked: null }));
+
+            setToday(10, 15);
+            act(() => palettePreference.set("rose"));
+            expect(result.current.look).toBe("fall");
+            act(() => refreshLookDay());
+            expect(root).toHaveAttribute("data-look", "halloween");
+
+            setToday(12, 5);
+            act(() => seasonalPreference.set({ mode: "automatic", off: ["fall"], picked: null }));
+            expect(root).toHaveAttribute("data-look", "christmas");
+        });
+
+        it("follows a choice from another tab with today's date", () => {
+            renderHook(() => useLook());
+            setToday(10, 15);
+            localStorage.setItem(SEASONAL_STORAGE_KEY, JSON.stringify({ mode: "automatic", off: [], picked: null }));
+            act(() => void window.dispatchEvent(new StorageEvent("storage", { key: SEASONAL_STORAGE_KEY })));
+            expect(root).toHaveAttribute("data-look", "halloween");
+        });
     });
 });

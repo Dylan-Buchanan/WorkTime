@@ -1,6 +1,10 @@
 @import "tailwindcss";
 @import "./looks.css";
 
+.look-fading, .look-fading *, .look-fading *::before, .look-fading *::after {
+    transition: background-color 1s ease, border-color 1s ease, color 1s ease, fill 1s ease, stroke 1s ease !important;
+}
+
 /* Tailwind v4 only loads tailwind.config.js through an explicit `@config`
    directive, which this project does not use, so the `darkMode: "class"` entry
    in that file is inert. Declare the class-based variant here instead. The app

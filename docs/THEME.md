@@ -39,7 +39,23 @@ records the decision and the conventions so future components stay correct.
    theme whenever either changes. `System` therefore updates live without a
    reload.
 5. `src/hooks/useLook.ts` is mounted next to it in `App.tsx` and applies the
-   Palette to `data-look`.
+   Palette or Seasonal theme to `data-look`.
+
+## Seasonal themes
+
+The inline script in `index.html` repeats the storage keys, theme IDs, local date
+ranges and Occasion priority from `src/lib/theme/` for first paint. Keep both
+implementations in step. The look checks the date every visible minute and on
+return to the page. A running Work period with time left holds the date until
+pause, stop, completion or sign-out. Changing the Seasonal theme choice always
+uses today. Date-driven look changes fade for one second unless motion is reduced.
+
+In Automatic, a visible signed-in tab records each run's start on this Surface
+before announcing it. A choice change in any tab records the result silently.
+An Occasion also marks a Season that started earlier, so Winter can still be
+announced after Christmas. Christmas shortens an overlapping Thanksgiving to
+Nov 30. Hide disables the switch and Undo restores it. If storage fails, marks
+last for this launch.
 
 ## Looks
 
@@ -49,7 +65,7 @@ above.
 
 Each look sets six `--look-*` inputs. Two shared rules, one for dark and one for
 light, turn them into the full colour set. A third shared rule sets the timer
-ring, and Forest adds its own break-colour override:
+ring, and Forest, Spring, and Christmas override the break scale to `sky`:
 
 | Input | Meaning |
 | --- | --- |
@@ -64,15 +80,16 @@ ring, and Forest adds its own break-colour override:
   must not change: Project, habit, and chart colours.
 - **Timer ring and break colours are deliberate exceptions.** The break scale
   (`--color-break-300`/`400`/`600`) is a separate accent for break chips and the
-  break timer ring: it follows `emerald` by default and Forest overrides all three
-  steps to `sky`. The shared
+  break timer ring: it follows `emerald` by default, and Forest, Spring, and
+  Christmas override all three steps to `sky`. The shared
   `[data-look]:not([data-look="default"])` rule sets `--timer-ring-work` to
   `indigo-400` and `--timer-ring-break` to `break-400`, so the timer follows the
   main and break accents of the selected Palette. Default keeps the previous fixed
   `#6366F1` for both rings. These are exceptions to the bullet above on purpose:
   the timer ring must keep its exact historical hex in Default while following a
-  Palette elsewhere, and the break accent gets an explicit Forest override rather
-  than a hue shift so break stays distinct from the shifted status scales.
+  Palette elsewhere, and the break accent gets an explicit override in Forest,
+  Spring, and Christmas rather than a hue shift so break stays distinct from the
+  shifted status scales.
 - The rules match any element with both `data-look` and `data-theme`, not only
   `<html>`. `default` has no rules, so nesting it inside another look does not
   bring the Default colours back.
