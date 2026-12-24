@@ -1,15 +1,21 @@
-import React from "react";
+import React, { useEffect, useState } from "react";
 import { ChevronDown, ChevronRight } from "lucide-react";
 import {
     PALETTE_IDS,
     PALETTE_LABELS,
+    SEASONAL_THEME_LABELS,
     THEME_PREFERENCE_OPTIONS,
+    getLookDay,
     palettePreference,
+    seasonalPreference,
+    withMode,
+    type PaletteId,
 } from "../lib/theme";
 import { useLook } from "../hooks/useLook";
 import { useSounds } from "../hooks/useSounds";
 import { useThemePreference } from "../hooks/useThemePreference";
 import { LookSwatch } from "./LookSwatch";
+import { SeasonalThemeSettings } from "./SeasonalThemeSettings";
 
 export interface AppearanceSettingsProps {
     expanded?: boolean;
@@ -21,9 +27,20 @@ export const AppearanceSettings: React.FC<AppearanceSettingsProps> = ({
     onToggle = () => {},
 }) => {
     const { preference: themePreference, resolvedTheme, setPreference: setThemePreference } = useThemePreference();
-    const { look } = useLook();
+    const { look, seasonalTheme } = useLook();
     const { play } = useSounds();
+    const [paletteNote, setPaletteNote] = useState<PaletteId | null>(null);
     const resolvedThemeLabel = THEME_PREFERENCE_OPTIONS.find((option) => option.id === resolvedTheme)?.label ?? "Dark";
+
+    useEffect(() => {
+        if (!expanded || seasonalTheme === null) setPaletteNote(null);
+    }, [expanded, seasonalTheme]);
+
+    const usePaletteNow = () => {
+        seasonalPreference.set(withMode(seasonalPreference.get(), "off", getLookDay()));
+        play("pressSide");
+        setPaletteNote(null);
+    };
 
     return (
         <section data-surface-local className="pointer-events-auto rounded-md border border-neutral-800 bg-neutral-900/30">
@@ -73,11 +90,25 @@ export const AppearanceSettings: React.FC<AppearanceSettingsProps> = ({
                                 onSelect={() => {
                                     palettePreference.set(palette);
                                     play("pressSide");
+                                    setPaletteNote(seasonalTheme ? palette : null);
                                 }}
                             />
                         ))}
                     </div>
+                    {paletteNote && seasonalTheme && (
+                        <div role="status" aria-live="polite" className="mt-1 space-y-1 rounded border border-neutral-700 bg-neutral-950/40 p-1.5 text-[10px] text-neutral-300">
+                            <p>Saved. {SEASONAL_THEME_LABELS[seasonalTheme]} is showing instead of {PALETTE_LABELS[paletteNote]}.</p>
+                            <button
+                                type="button"
+                                onClick={usePaletteNow}
+                                className="rounded bg-indigo-600 px-2 py-1 text-[10px] font-medium text-white hover:bg-indigo-500"
+                            >
+                                {`Use ${PALETTE_LABELS[paletteNote]} now`}
+                            </button>
+                        </div>
+                    )}
                 </fieldset>
+                <SeasonalThemeSettings />
             </div>
         </section>
     );

@@ -134,6 +134,14 @@ export function runOf(id: SeasonalThemeId, day: LocalDay): { start: LocalDay; en
     return runs.find(({ start, end }) => dayNumber(start) <= dayNumber(day) && dayNumber(day) <= dayNumber(end)) ?? null;
 }
 
+/** The run that contains `day`, or the next one to start after it. */
+export function currentOrNextRun(id: SeasonalThemeId, day: LocalDay): { start: LocalDay; end: LocalDay } {
+    const current = runOf(id, day);
+    if (current) return current;
+    const thisYear = runStartingIn(id, day.year);
+    return dayNumber(day) < dayNumber(thisYear.start) ? thisYear : runStartingIn(id, day.year + 1);
+}
+
 export function seasonOn(day: LocalDay): SeasonId {
     if (runOf("spring", day)) return "spring";
     if (runOf("summer", day)) return "summer";
