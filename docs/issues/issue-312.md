@@ -6,7 +6,7 @@ When the date changes while WorkTime is open, move to the new **Seasonal theme**
 
 **Issues Required**: #309
 
-**Feature**: F-021 · **Executor**: opus-5.6 · **Covers**: AC-6, AC-7, AC-9, AC-10, AC-11, AC-12, AC-13, AC-14
+**Feature**: F-021 · **Executor**: gpt-6.3-astra · **Covers**: AC-6, AC-7, AC-9, AC-10, AC-11, AC-12, AC-13, AC-14
 
 ## Requirements to Complete the Issue
 

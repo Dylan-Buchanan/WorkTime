@@ -6,7 +6,7 @@ Add eight looks to `src/looks.css`, in the way issue-306 added the **Palettes**.
 
 **Issues Required**: #306, #307
 
-**Feature**: F-021 · **Executor**: qwen4-35b · **Covers**: AC-18 (colours, work and break, status colours, contrast)
+**Feature**: F-021 · **Executor**: deepseek-v4.1-flash · **Covers**: AC-18 (colours, work and break, status colours, contrast)
 
 ## Requirements to Complete the Issue
 
