@@ -20,8 +20,10 @@ export const THEME_COLOR_BY_LOOK: Record<PaletteId, Record<ResolvedTheme, string
 };
 
 /**
- * The only writer of the theme-color meta. It reads the look from the document,
- * so applying the theme and the look in either order gives the same colour.
+ * The single writer of the theme-color meta after the app module loads
+ * (`index.html` writes the defaults before first paint). It reads the look
+ * from the document, so applying the theme and the look in either order gives
+ * the same colour.
  */
 function updateThemeColor(theme: ResolvedTheme, doc: Document): void {
     const attribute = doc.documentElement.getAttribute(LOOK_ATTRIBUTE);

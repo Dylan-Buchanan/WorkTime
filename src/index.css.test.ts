@@ -15,6 +15,7 @@ function ruleBlock(selectorPattern: RegExp): string {
     return match[0];
 }
 
+const darkRootBlock = ruleBlock(/:root,\s*\[data-theme="dark"\]\s*\{[\s\S]*?\n\}/);
 const lightBlock = ruleBlock(/\[data-theme="light"\]\s*\{[\s\S]*?\n\}/);
 const staticBlock = ruleBlock(/\.theme-static\s*\{[\s\S]*?\n\}/);
 
@@ -82,8 +83,10 @@ describe("theme layer", () => {
         expect(names).toContain("--color-neutral-500");
         expect(names).toContain("--color-orange-950");
         for (const name of names) {
-            const original = tailwindTheme.match(new RegExp(`${name}: ([^;]+);`))?.[1];
-            expect(staticBlock).toContain(original ? `${name}: ${original};` : `${name}:`);
+            const tailwindValue = tailwindTheme.match(new RegExp(`${name}: ([^;]+);`))?.[1];
+            const original = tailwindValue ?? darkRootBlock.match(new RegExp(`${name}: ([^;]+);`))?.[1];
+            expect(original, `Missing default value for ${name}`).toBeDefined();
+            expect(staticBlock).toContain(`${name}: ${original};`);
         }
     });
 

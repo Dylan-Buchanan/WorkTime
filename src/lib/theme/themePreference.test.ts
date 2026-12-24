@@ -67,6 +67,32 @@ describe("surface-local theme preference", () => {
         expect(clearThemePreference(throwing)).toBe("dark");
     });
 
+    it("keeps the in-memory choice after a failed write until a write succeeds or it is cleared", () => {
+        let blocked = true;
+        const values = new Map<string, string>();
+        const storage: FakeStorage = {
+            getItem: (key) => values.get(key) ?? null,
+            setItem: (key, value) => {
+                if (blocked) throw new Error("quota exceeded");
+                values.set(key, value);
+            },
+            removeItem: (key) => void values.delete(key),
+        };
+
+        expect(setThemePreference("light", storage)).toBe("light");
+        expect(getThemePreference(storage)).toBe("light");
+
+        blocked = false;
+        expect(setThemePreference("system", storage)).toBe("system");
+        expect(getThemePreference(storage)).toBe("system");
+
+        blocked = true;
+        expect(setThemePreference("light", storage)).toBe("light");
+        expect(getThemePreference(storage)).toBe("light");
+        expect(clearThemePreference(storage)).toBe("dark");
+        expect(getThemePreference(storage)).toBe("dark");
+    });
+
     it("clears back to the Dark default", () => {
         const storage = createFakeStorage({ [THEME_PREFERENCE_STORAGE_KEY]: "light" });
         expect(clearThemePreference(storage)).toBe("dark");
