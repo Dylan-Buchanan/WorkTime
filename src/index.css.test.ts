@@ -17,6 +17,7 @@ function ruleBlock(selectorPattern: RegExp): string {
 
 const darkRootBlock = ruleBlock(/:root,\s*\[data-theme="dark"\]\s*\{[\s\S]*?\n\}/);
 const lightBlock = ruleBlock(/\[data-theme="light"\]\s*\{[\s\S]*?\n\}/);
+const themeBlock = ruleBlock(/@theme\s*\{[\s\S]*?\n\}/);
 const staticBlock = ruleBlock(/\.theme-static\s*\{[\s\S]*?\n\}/);
 
 describe("global number input styling", () => {
@@ -73,6 +74,12 @@ describe("theme layer", () => {
         expect(staticBlock).toContain("--color-emerald-950: oklch(26.2% 0.051 172.552)");
     });
 
+    it("keeps the Default timer ring #6366F1 in light and dark", () => {
+        expect(darkRootBlock).toContain("--timer-ring-work: #6366F1;");
+        expect(darkRootBlock).toContain("--timer-ring-break: #6366F1;");
+        expect(lightBlock).not.toContain("--timer-ring-");
+    });
+
     it("loads the looks directly after Tailwind", () => {
         expect(css).toMatch(/^@import "tailwindcss";\s*@import "\.\/looks\.css";/);
     });
@@ -84,7 +91,9 @@ describe("theme layer", () => {
         expect(names).toContain("--color-orange-950");
         for (const name of names) {
             const tailwindValue = tailwindTheme.match(new RegExp(`${name}: ([^;]+);`))?.[1];
-            const original = tailwindValue ?? darkRootBlock.match(new RegExp(`${name}: ([^;]+);`))?.[1];
+            const original = tailwindValue
+                ?? themeBlock.match(new RegExp(`${name}: ([^;]+);`))?.[1]
+                ?? darkRootBlock.match(new RegExp(`${name}: ([^;]+);`))?.[1];
             expect(original, `Missing default value for ${name}`).toBeDefined();
             expect(staticBlock).toContain(`${name}: ${original};`);
         }

@@ -548,7 +548,7 @@ export const TimerPanel: React.FC = () => {
 
     const kindBadge = timer ? (
         <span
-            className={`px-2 py-1 rounded text-[10px] font-medium tracking-wide ${timer.kind === "Work" ? "bg-indigo-600/20 text-indigo-300" : "bg-emerald-600/20 text-emerald-300"} ${
+            className={`px-2 py-1 rounded text-[10px] font-medium tracking-wide ${timer.kind === "Work" ? "bg-indigo-600/20 text-indigo-300" : "bg-break-600/20 text-break-300"} ${
                 isPaused ? "animate-pulse" : ""
             }`}
         >
@@ -741,7 +741,7 @@ export const TimerPanel: React.FC = () => {
                             <div
                                 className="absolute inset-0 rounded-full"
                                 style={{
-                                    background: timer ? `conic-gradient(#6366F1 ${pct * 100}%, var(--color-neutral-800) ${pct * 100}%)` : "var(--color-neutral-800)",
+                                    background: timer ? `conic-gradient(${timer.kind === "Work" ? "var(--timer-ring-work)" : "var(--timer-ring-break)"} ${pct * 100}%, var(--color-neutral-800) ${pct * 100}%)` : "var(--color-neutral-800)",
                                     transition: "background 0.6s linear",
                                 }}
                                 aria-hidden

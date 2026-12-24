@@ -1614,6 +1614,49 @@ describe("focus window display", () => {
 });
 
 
+describe("timer colour tokens", () => {
+    async function renderTimer(overrides: Parameters<typeof makeActiveTimer>[0]) {
+        const task = makeAppTask("a", "Task A");
+        const timer = makeActiveTimer({ task_id: task.id, ...overrides });
+        const data = new InMemoryDataAccess(makeAppState({
+            tasks: { a: task },
+            active_task: task.id,
+            timer,
+        }));
+        const view = render(wrap(data));
+        await screen.findByText(timer.paused ? "PAUSED" : timer.kind.toUpperCase());
+        return view.container.querySelector('[style*="conic-gradient"]') as HTMLElement;
+    }
+
+    it.each([
+        { kind: "Work" as const, token: "--timer-ring-work" },
+        { kind: "ShortBreak" as const, token: "--timer-ring-break" },
+        { kind: "LongBreak" as const, token: "--timer-ring-break" },
+    ])("uses $token for $kind", async ({ kind, token }) => {
+        const ring = await renderTimer({ kind });
+        expect(ring.style.background).toContain(token);
+    });
+
+    it.each(["Work", "ShortBreak", "LongBreak"] as const)("keeps the %s ring while paused", async (kind) => {
+        const ring = await renderTimer({
+            kind,
+            paused: true,
+            paused_remaining_secs: 900,
+        });
+        expect(ring.style.background).toContain(kind === "Work" ? "--timer-ring-work" : "--timer-ring-break");
+    });
+
+    it.each([
+        { kind: "Work" as const, label: "WORK", classes: ["bg-indigo-600/20", "text-indigo-300"] },
+        { kind: "ShortBreak" as const, label: "SHORTBREAK", classes: ["bg-break-600/20", "text-break-300"] },
+        { kind: "LongBreak" as const, label: "LONGBREAK", classes: ["bg-break-600/20", "text-break-300"] },
+    ])("uses the token badge colours for $label", async ({ kind, label, classes }) => {
+        await renderTimer({ kind });
+        expect(screen.getByText(label)).toHaveClass(...classes);
+    });
+});
+
+
 it.each([
     { status: "Done" as const }, { status: "Blocked" as const }, { isArchived: true },
     { waiting: { type: "person" as const, since: "2026-01-01T00:00:00Z" } },
