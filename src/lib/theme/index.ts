@@ -36,3 +36,20 @@ export {
 export type { PaletteId } from "./palette";
 export { createSurfacePreference } from "./surfacePreference";
 export type { SurfacePreference, SurfacePreferenceOptions } from "./surfacePreference";
+export { resolveLook } from "./look";
+export type { LookId } from "./look";
+export { getLookDay, refreshLookDay, subscribeToLookDay } from "./lookDate";
+export {
+    SEASONAL_STORAGE_KEY,
+    SEASONAL_THEME_IDS,
+    SEASONAL_THEME_LABELS,
+    localDay,
+    occasionsOn,
+    resolveSeasonalTheme,
+    runOf,
+    seasonOn,
+    seasonalPreference,
+    withMode,
+    withSwitch,
+} from "./seasonal";
+export type { LocalDay, OccasionId, SeasonId, SeasonalChoice, SeasonalMode, SeasonalThemeId } from "./seasonal";
