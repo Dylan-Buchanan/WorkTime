@@ -1,0 +1,245 @@
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { AppearanceSettings } from "./AppearanceSettings";
+import {
+    PALETTE_STORAGE_KEY,
+    SEASONAL_STORAGE_KEY,
+    SEASONAL_THEME_IDS,
+    SEASONAL_THEME_LABELS,
+    palettePreference,
+    refreshLookDay,
+    seasonalPreference,
+} from "../lib/theme";
+
+const playClip = vi.fn<(src: string) => void>();
+
+beforeAll(() => {
+    vi.stubGlobal("Audio", class {
+        constructor(readonly src: string) {}
+
+        play() {
+            playClip(this.src);
+            return Promise.resolve();
+        }
+    });
+});
+
+afterAll(() => vi.unstubAllGlobals());
+
+function setToday(year: number, month: number, day: number) {
+    vi.setSystemTime(new Date(year, month - 1, day, 12));
+    refreshLookDay();
+}
+
+function expandAppearance() {
+    const group = screen.getByRole("group", { name: "Seasonal themes" });
+    return {
+        group,
+        chooseMode(name: string) {
+            fireEvent.click(within(group).getByRole("radio", { name }));
+        },
+        choosePalette(name: string) {
+            const palette = screen.getByRole("group", { name: "Your palette" });
+            fireEvent.click(within(palette).getByRole("radio", { name }));
+        },
+    };
+}
+
+beforeEach(() => {
+    localStorage.clear();
+    playClip.mockClear();
+    document.documentElement.removeAttribute("data-look");
+    document.documentElement.removeAttribute("data-theme");
+    vi.useFakeTimers({ toFake: ["Date"] });
+    setToday(2026, 12, 28);
+});
+
+afterEach(() => {
+    cleanup();
+    vi.useRealTimers();
+    refreshLookDay();
+});
+
+describe("AppearanceSettings Seasonal themes", () => {
+    it("starts Off with no switches or tiles and lives inside data-surface-local", () => {
+        render(<AppearanceSettings />);
+        const { group } = expandAppearance();
+
+        expect(within(group).getByRole("radio", { name: "Off" })).toBeChecked();
+        expect(within(group).getByRole("radio", { name: "Automatic" })).not.toBeChecked();
+        expect(within(group).getByRole("radio", { name: "Pick one" })).not.toBeChecked();
+        expect(within(group).queryAllByRole("switch")).toEqual([]);
+        expect(within(group).getAllByRole("radio")).toHaveLength(3);
+        expect(group.closest("[data-surface-local]")).not.toBeNull();
+        expect(localStorage.getItem(SEASONAL_STORAGE_KEY)).toBeNull();
+        expect(document.documentElement).toHaveAttribute("data-look", "default");
+    });
+
+    it("shows eight switches in calendar order and marks the current one Showing now", () => {
+        render(<AppearanceSettings />);
+        const { group, chooseMode } = expandAppearance();
+
+        chooseMode("Automatic");
+
+        expect(document.documentElement).toHaveAttribute("data-look", "winter");
+        expect(JSON.parse(localStorage.getItem(SEASONAL_STORAGE_KEY) ?? "{}")).toEqual({
+            mode: "automatic",
+            off: [],
+            picked: null,
+        });
+        expect(playClip).toHaveBeenCalledWith(expect.stringContaining("press-sidepanel-button.mp3"));
+
+        const switches = within(group).getAllByRole("switch");
+        expect(switches.map((element) => document.getElementById(element.getAttribute("aria-labelledby") ?? "")?.textContent)).toEqual(
+            SEASONAL_THEME_IDS.map((id) => SEASONAL_THEME_LABELS[id]),
+        );
+        for (const element of switches) expect(element).toBeChecked();
+
+        const winter = within(group).getByRole("switch", { name: "Winter" });
+        expect(winter).toHaveAccessibleDescription(/Dec 1 – Feb 28/);
+        expect(winter).toHaveAccessibleDescription(/Showing now/);
+        expect(within(group).getByRole("switch", { name: "Thanksgiving" })).toHaveAccessibleDescription("Nov 22 – Nov 28");
+        expect(within(group).getByRole("switch", { name: "Thanksgiving" })).not.toHaveAccessibleDescription(/Showing now/);
+    });
+
+    it("shows Thanksgiving week around Nov 26, 2026", () => {
+        setToday(2026, 11, 26);
+        render(<AppearanceSettings />);
+        const { group, chooseMode } = expandAppearance();
+
+        chooseMode("Automatic");
+
+        const thanksgiving = within(group).getByRole("switch", { name: "Thanksgiving" });
+        expect(thanksgiving).toHaveAccessibleDescription(/Nov 23 – Nov 29/);
+        expect(thanksgiving).toHaveAccessibleDescription(/Showing now/);
+        expect(document.documentElement).toHaveAttribute("data-look", "thanksgiving");
+    });
+
+    it("turning Winter off shows the Palette", () => {
+        palettePreference.set("ocean");
+        render(<AppearanceSettings />);
+        const { group, chooseMode } = expandAppearance();
+
+        chooseMode("Automatic");
+        expect(document.documentElement).toHaveAttribute("data-look", "winter");
+
+        fireEvent.click(within(group).getByRole("switch", { name: "Winter" }));
+
+        expect(document.documentElement).toHaveAttribute("data-look", "ocean");
+        expect(within(group).getByRole("switch", { name: "Winter" })).not.toBeChecked();
+        expect(seasonalPreference.get()).toEqual({ mode: "automatic", off: ["winter"], picked: null });
+    });
+
+    it("Pick one starts on today's Seasonal theme and keeps the chosen one across Off", () => {
+        render(<AppearanceSettings />);
+        const { group, chooseMode } = expandAppearance();
+
+        chooseMode("Pick one");
+        expect(document.documentElement).toHaveAttribute("data-look", "winter");
+        expect(
+            Array.from(group.querySelectorAll<HTMLInputElement>('input[name="seasonal-theme-pick"]')).map((input) => input.value),
+        ).toEqual([...SEASONAL_THEME_IDS]);
+        expect(within(group).getByRole("radio", { name: "Winter" })).toBeChecked();
+        expect(playClip).toHaveBeenCalledWith(expect.stringContaining("press-sidepanel-button.mp3"));
+
+        fireEvent.click(within(group).getByRole("radio", { name: "Fall" }));
+        expect(document.documentElement).toHaveAttribute("data-look", "fall");
+        expect(within(group).getByRole("radio", { name: "Fall" })).toBeChecked();
+
+        chooseMode("Off");
+        expect(document.documentElement).toHaveAttribute("data-look", "default");
+        expect(within(group).queryAllByRole("radio")).toHaveLength(3);
+
+        chooseMode("Pick one");
+        expect(document.documentElement).toHaveAttribute("data-look", "fall");
+        expect(within(group).getByRole("radio", { name: "Fall" })).toBeChecked();
+    });
+
+    it("saves a Palette while a Seasonal theme shows and lets the user use it now", () => {
+        render(<AppearanceSettings />);
+        const { group, chooseMode, choosePalette } = expandAppearance();
+
+        chooseMode("Automatic");
+        fireEvent.click(within(group).getByRole("switch", { name: "Valentine's Day" }));
+        const switchesBefore = within(group).getAllByRole("switch").map((element) => element.getAttribute("aria-checked"));
+
+        choosePalette("Ocean");
+
+        expect(document.documentElement).toHaveAttribute("data-look", "winter");
+        expect(localStorage.getItem(PALETTE_STORAGE_KEY)).toBe("ocean");
+        const note = screen.getByText("Saved. Winter is showing instead of Ocean.");
+        expect(note.closest('[role="status"]')).toHaveAttribute("aria-live", "polite");
+
+        fireEvent.click(screen.getByRole("button", { name: "Use Ocean now" }));
+
+        expect(document.documentElement).toHaveAttribute("data-look", "ocean");
+        expect(screen.queryByText(/Saved\./)).not.toBeInTheDocument();
+        expect(within(group).getByRole("radio", { name: "Off" })).toBeChecked();
+        expect(seasonalPreference.get()).toEqual({ mode: "off", off: ["valentines"], picked: null });
+
+        chooseMode("Automatic");
+        expect(document.documentElement).toHaveAttribute("data-look", "winter");
+        expect(within(group).getAllByRole("switch").map((element) => element.getAttribute("aria-checked"))).toEqual(switchesBefore);
+        expect(within(group).getByRole("switch", { name: "Valentine's Day" })).not.toBeChecked();
+    });
+
+    it("keeps the picked Seasonal theme when Use now turns Seasonal themes off", () => {
+        render(<AppearanceSettings />);
+        const { group, chooseMode, choosePalette } = expandAppearance();
+
+        chooseMode("Pick one");
+        fireEvent.click(within(group).getByRole("radio", { name: "Fall" }));
+        chooseMode("Automatic");
+        choosePalette("Ocean");
+
+        fireEvent.click(screen.getByRole("button", { name: "Use Ocean now" }));
+        expect(document.documentElement).toHaveAttribute("data-look", "ocean");
+        expect(seasonalPreference.get()).toEqual({ mode: "off", off: [], picked: "fall" });
+
+        chooseMode("Pick one");
+        expect(within(group).getByRole("radio", { name: "Fall" })).toBeChecked();
+        expect(document.documentElement).toHaveAttribute("data-look", "fall");
+    });
+
+    it("shows no note when a Palette is chosen with Seasonal themes Off", () => {
+        render(<AppearanceSettings />);
+        const { choosePalette } = expandAppearance();
+
+        choosePalette("Ocean");
+
+        expect(document.documentElement).toHaveAttribute("data-look", "ocean");
+        expect(localStorage.getItem(PALETTE_STORAGE_KEY)).toBe("ocean");
+        expect(screen.queryByText(/Saved\./)).not.toBeInTheDocument();
+        expect(screen.queryByRole("button", { name: "Use Ocean now" })).not.toBeInTheDocument();
+    });
+
+    it("replaces the note on a new Palette and clears it when the Palette shows or the section closes", () => {
+        const view = render(<AppearanceSettings expanded onToggle={() => {}} />);
+        let sections = expandAppearance();
+
+        sections.chooseMode("Automatic");
+        sections.choosePalette("Ocean");
+        expect(screen.getByText("Saved. Winter is showing instead of Ocean.")).toBeInTheDocument();
+
+        sections.choosePalette("Forest");
+        expect(screen.queryByText("Saved. Winter is showing instead of Ocean.")).not.toBeInTheDocument();
+        expect(screen.getByText("Saved. Winter is showing instead of Forest.")).toBeInTheDocument();
+
+        fireEvent.click(within(sections.group).getByRole("switch", { name: "Winter" }));
+        expect(document.documentElement).toHaveAttribute("data-look", "forest");
+        expect(screen.queryByText(/Saved\./)).not.toBeInTheDocument();
+
+        fireEvent.click(within(sections.group).getByRole("switch", { name: "Winter" }));
+        expect(document.documentElement).toHaveAttribute("data-look", "winter");
+        sections.choosePalette("Ocean");
+        expect(screen.getByText("Saved. Winter is showing instead of Ocean.")).toBeInTheDocument();
+
+        view.rerender(<AppearanceSettings expanded={false} onToggle={() => {}} />);
+        expect(screen.queryByText(/Saved\./)).not.toBeInTheDocument();
+
+        view.rerender(<AppearanceSettings expanded onToggle={() => {}} />);
+        expect(screen.queryByText(/Saved\./)).not.toBeInTheDocument();
+        sections = expandAppearance();
+        expect(within(sections.group).getByRole("radio", { name: "Automatic" })).toBeChecked();
+    });
+});
