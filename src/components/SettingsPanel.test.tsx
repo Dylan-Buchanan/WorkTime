@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { SettingsPanel } from "./SettingsPanel";
 import { AppStateProvider } from "../state/AppStateContext";
 import { SyncProvider } from "../state/SyncContext";
@@ -13,7 +13,7 @@ import {
     AGENT_PROVIDER_STORAGE_KEY,
     getAgentApiKey,
 } from "../lib/agent";
-import { THEME_PREFERENCE_STORAGE_KEY } from "../lib/theme";
+import { PALETTE_STORAGE_KEY, THEME_PREFERENCE_STORAGE_KEY } from "../lib/theme";
 import { SOUND_KEYS, SOUND_PREFERENCE_STORAGE_KEY, clearSoundPreference } from "../lib/sound";
 import { play } from "../lib/sound/audioPool";
 
@@ -335,7 +335,7 @@ describe("SettingsPanel reset scope", () => {
         expect(light).not.toBeChecked();
         expect(dark).toBeChecked();
         expect(system).not.toBeChecked();
-        expect(screen.getByRole("status")).toHaveTextContent("Current theme: Dark");
+        expect(screen.getByRole("status")).toHaveTextContent("Current colour mode: Dark");
 
         fireEvent.click(light);
 
@@ -343,7 +343,7 @@ describe("SettingsPanel reset scope", () => {
         expect(dark).not.toBeChecked();
         expect(localStorage.getItem(THEME_PREFERENCE_STORAGE_KEY)).toBe("light");
         expect(document.documentElement).toHaveAttribute("data-theme", "light");
-        expect(screen.getByRole("status")).toHaveTextContent("Current theme: Light");
+        expect(screen.getByRole("status")).toHaveTextContent("Current colour mode: Light");
 
         fireEvent.click(dark);
 
@@ -361,7 +361,55 @@ describe("SettingsPanel reset scope", () => {
 
         expect(localStorage.getItem(THEME_PREFERENCE_STORAGE_KEY)).toBe("system");
         expect(document.documentElement).toHaveAttribute("data-theme", "light");
-        expect(screen.getByRole("status")).toHaveTextContent("Current theme: Light (system)");
+        expect(screen.getByRole("status")).toHaveTextContent("Current colour mode: Light (system)");
+    });
+
+    it("offers the six Palettes in a two-column group and applies Forest at once", async () => {
+        const data = new InMemoryDataAccess(makeAppState());
+        render(wrap(data, <SettingsPanel />));
+
+        expandSection("Appearance");
+        expect(screen.getByRole("group", { name: "Colour mode" })).toBeInTheDocument();
+        expect(screen.getByText("Stored only in this browser or desktop app. System follows your device setting and updates live.")).toBeInTheDocument();
+
+        const paletteGroup = screen.getByRole("group", { name: "Your palette" });
+        expect(paletteGroup.closest("[data-surface-local]")).not.toBeNull();
+        expect(paletteGroup.querySelector(".grid-cols-2")).not.toBeNull();
+        expect(within(paletteGroup).getAllByRole("radio").map((radio) => radio.getAttribute("value"))).toEqual([
+            "default",
+            "ocean",
+            "forest",
+            "ember",
+            "rose",
+            "dusk",
+        ]);
+        expect(screen.getByRole("radio", { name: "Default" })).toBeChecked();
+
+        const forest = screen.getByRole("radio", { name: "Forest" });
+        fireEvent.click(forest);
+
+        expect(forest).toBeChecked();
+        expect(screen.getByRole("radio", { name: "Default" })).not.toBeChecked();
+        expect(localStorage.getItem(PALETTE_STORAGE_KEY)).toBe("forest");
+        expect(document.documentElement).toHaveAttribute("data-look", "forest");
+        expect(playClip).toHaveBeenCalledWith(expect.stringContaining("press-sidepanel-button.mp3"));
+    });
+
+    it("follows a Palette chosen in another tab from a storage event", async () => {
+        const data = new InMemoryDataAccess(makeAppState());
+        render(wrap(data, <SettingsPanel />));
+
+        expandSection("Appearance");
+        expect(screen.getByRole("radio", { name: "Default" })).toBeChecked();
+
+        act(() => {
+            localStorage.setItem(PALETTE_STORAGE_KEY, "ocean");
+            window.dispatchEvent(new StorageEvent("storage", { key: PALETTE_STORAGE_KEY }));
+        });
+
+        expect(screen.getByRole("radio", { name: "Ocean" })).toBeChecked();
+        expect(screen.getByRole("radio", { name: "Default" })).not.toBeChecked();
+        expect(document.documentElement).toHaveAttribute("data-look", "ocean");
     });
 });
 
