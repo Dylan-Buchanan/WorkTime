@@ -1,4 +1,4 @@
-import { DEFAULT_PALETTE, isPaletteId, type PaletteId } from "./palette";
+import { DEFAULT_PALETTE } from "./palette";
 import { THEME_COLOR_BY_RESOLVED_THEME, type ResolvedTheme } from "./themePreference";
 
 /** The attribute `src/index.css` keys the light palette off of. */
@@ -10,13 +10,21 @@ export const LOOK_ATTRIBUTE = "data-look";
 export const THEME_COLOR_META_SELECTOR = 'meta[name="theme-color"]';
 
 /** Browser frame colours: each look's neutral 950. */
-export const THEME_COLOR_BY_LOOK: Record<PaletteId, Record<ResolvedTheme, string>> = {
+export const THEME_COLOR_BY_LOOK: Record<string, Record<ResolvedTheme, string>> = {
     default: THEME_COLOR_BY_RESOLVED_THEME,
     ocean: { dark: "#02141e", light: "#edf9ff" },
     forest: { dark: "#03160c", light: "#eefaf3" },
     ember: { dark: "#1e0c05", light: "#fff4ee" },
     rose: { dark: "#1c0b15", light: "#fff3f9" },
     dusk: { dark: "#2b1713", light: "#fceeeb" },
+    winter: { dark: "#04131f", light: "#eef8ff" },
+    valentines: { dark: "#1d0b12", light: "#fff3f7" },
+    spring: { dark: "#04160b", light: "#effaf2" },
+    summer: { dark: "#181001", light: "#fbf6eb" },
+    fall: { dark: "#1c0e02", light: "#fff5ec" },
+    halloween: { dark: "#130e1f", light: "#f8f5ff" },
+    thanksgiving: { dark: "#1a0f01", light: "#fdf6eb" },
+    christmas: { dark: "#03160c", light: "#eefaf3" },
 };
 
 /**
@@ -27,7 +35,8 @@ export const THEME_COLOR_BY_LOOK: Record<PaletteId, Record<ResolvedTheme, string
  */
 function updateThemeColor(theme: ResolvedTheme, doc: Document): void {
     const attribute = doc.documentElement.getAttribute(LOOK_ATTRIBUTE);
-    const look = isPaletteId(attribute) ? attribute : DEFAULT_PALETTE;
+    const look =
+        attribute && Object.prototype.hasOwnProperty.call(THEME_COLOR_BY_LOOK, attribute) ? attribute : DEFAULT_PALETTE;
     doc.querySelector(THEME_COLOR_META_SELECTOR)?.setAttribute("content", THEME_COLOR_BY_LOOK[look][theme]);
 }
 
@@ -45,7 +54,7 @@ export function applyResolvedTheme(theme: ResolvedTheme, target?: Document): Res
 }
 
 /** Applies a look to the document root. `theme` only picks the frame colour. */
-export function applyLook(look: PaletteId, theme: ResolvedTheme, target?: Document): void {
+export function applyLook(look: string, theme: ResolvedTheme, target?: Document): void {
     const doc = target ?? (typeof document === "undefined" ? undefined : document);
     if (!doc) return;
     doc.documentElement.setAttribute(LOOK_ATTRIBUTE, look);

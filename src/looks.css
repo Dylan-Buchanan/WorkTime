@@ -4,8 +4,8 @@
  *
  * Each look sets six --look-* inputs. The two shared dark/light rules below turn
  * them into the full colour set; a shared rule also sets the timer ring from
- * indigo-400/break-400, and Forest overrides the break scale to sky. See
- * docs/THEME.md.
+ * indigo-400/break-400, and Forest, Spring, and Christmas override the break
+ * scale to sky. See docs/THEME.md.
  *
  * Keep these rules outside any @layer so they win over Tailwind's theme layer.
  * They match any element that carries both data-look and data-theme.
@@ -57,6 +57,84 @@
     --look-second: 285;
     --look-second-c: 0.08;
     --look-shift: 4;
+}
+
+[data-look="winter"] {
+    --look-tint: 244;
+    --look-main: 242;
+    --look-main-c: 0.145;
+    --look-second: 300;
+    --look-second-c: 0.145;
+    --look-shift: -5.6;
+}
+
+[data-look="valentines"] {
+    --look-tint: 355;
+    --look-main: 345;
+    --look-main-c: 0.145;
+    --look-second: 290;
+    --look-second-c: 0.13;
+    --look-shift: -4;
+}
+
+[data-look="spring"] {
+    --look-tint: 155;
+    --look-main: 181;
+    --look-main-c: 0.12;
+    --look-second: 335;
+    --look-second-c: 0.13;
+    --look-shift: -4.4;
+    --color-break-300: var(--color-sky-300);
+    --color-break-400: var(--color-sky-400);
+    --color-break-600: var(--color-sky-600);
+}
+
+[data-look="summer"] {
+    --look-tint: 88;
+    --look-main: 215;
+    --look-main-c: 0.125;
+    --look-second: 305;
+    --look-second-c: 0.13;
+    --look-shift: 4;
+}
+
+[data-look="fall"] {
+    --look-tint: 65;
+    --look-main: 40;
+    --look-main-c: 0.12;
+    --look-second: 328;
+    --look-second-c: 0.13;
+    --look-shift: 4.8;
+}
+
+[data-look="halloween"] {
+    --look-tint: 298;
+    --look-main: 300;
+    --look-main-c: 0.15;
+    --look-second: 195;
+    --look-second-c: 0.10;
+    --look-shift: 6;
+}
+
+[data-look="thanksgiving"] {
+    --look-tint: 78;
+    --look-main: 335;
+    --look-main-c: 0.11;
+    --look-second: 200;
+    --look-second-c: 0.09;
+    --look-shift: 4;
+}
+
+[data-look="christmas"] {
+    --look-tint: 160;
+    --look-main: 155;
+    --look-main-c: 0.13;
+    --look-second: 330;
+    --look-second-c: 0.13;
+    --look-shift: 0;
+    --color-break-300: var(--color-sky-300);
+    --color-break-400: var(--color-sky-400);
+    --color-break-600: var(--color-sky-600);
 }
 
 [data-look]:not([data-look="default"]) {
