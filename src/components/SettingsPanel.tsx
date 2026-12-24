@@ -15,10 +15,9 @@ import {
 } from "../lib/agent";
 import { DEFAULT_START_OF_DAY, isTimeOfDay } from "../lib/settings";
 import { isValidWorkingHours } from "../lib/workingHours";
-import { THEME_PREFERENCE_OPTIONS } from "../lib/theme";
-import { useThemePreference } from "../hooks/useThemePreference";
 import { SOUND_KEYS, type SoundKey } from "../lib/sound";
 import { useSoundPreference } from "../hooks/useSoundPreference";
+import { AppearanceSettings } from "./AppearanceSettings";
 import { Switch } from "./Switch";
 import { TimeOfDayInput } from "./TimeOfDayInput";
 import { ChevronDown, ChevronRight } from "lucide-react";
@@ -46,9 +45,7 @@ export const SettingsPanel: React.FC = () => {
     const [agentSaveMessage, setAgentSaveMessage] = useState("");
     const [expandedSections, setExpandedSections] = useState<Record<string, boolean>>({});
     const toggleSection = (section: string) => setExpandedSections((current) => ({ ...current, [section]: !current[section] }));
-    const { preference: themePreference, resolvedTheme, setPreference: setThemePreference } = useThemePreference();
     const { preference: soundPreference, setPreference: setSoundPreference } = useSoundPreference();
-    const resolvedThemeLabel = THEME_PREFERENCE_OPTIONS.find((option) => option.id === resolvedTheme)?.label ?? "Dark";
     React.useEffect(() => {
         setLocal(s || null);
     }, [s]);
@@ -72,40 +69,11 @@ export const SettingsPanel: React.FC = () => {
             <h3 className="text-[11px] font-semibold uppercase tracking-wide text-neutral-400">
                 Settings
             </h3>
-            {/* Appearance and sound are Surface-local: they stay operable while synced-data editing is locked. */}
-            <section data-surface-local className="pointer-events-auto rounded-md border border-neutral-800 bg-neutral-900/30">
-                <button type="button" aria-expanded={Boolean(expandedSections.appearance)} aria-controls="settings-appearance-content" onClick={() => toggleSection("appearance")} className="flex w-full items-center gap-2 px-2 py-2 text-left text-[11px] font-medium text-neutral-300 hover:bg-neutral-800/40">
-                    {expandedSections.appearance ? <ChevronDown size={14} aria-hidden /> : <ChevronRight size={14} aria-hidden />}
-                    <span>Appearance</span>
-                </button>
-                <div id="settings-appearance-content" hidden={!expandedSections.appearance} className="space-y-2 p-2">
-                    <p className="text-[10px] text-neutral-500 leading-relaxed">
-                        Stored only in this browser or Tauri webview. System follows your device setting and updates live.
-                    </p>
-                    <fieldset className="grid grid-cols-3 gap-1 rounded border border-neutral-700 bg-neutral-950/40 p-1">
-                        <legend className="sr-only">Theme</legend>
-                        {THEME_PREFERENCE_OPTIONS.map((option) => (
-                            <label
-                                key={option.id}
-                                className={`flex cursor-pointer items-center justify-center rounded px-2 py-1.5 text-[10px] font-medium transition-colors focus-within:ring-1 focus-within:ring-indigo-400 ${themePreference === option.id ? "bg-indigo-600 text-white" : "text-neutral-400 hover:bg-neutral-800 hover:text-neutral-100"}`}
-                            >
-                                <input
-                                    type="radio"
-                                    name="theme-preference"
-                                    value={option.id}
-                                    checked={themePreference === option.id}
-                                    onChange={() => { setThemePreference(option.id); play("pressSide"); }}
-                                    className="sr-only"
-                                />
-                                {option.label}
-                            </label>
-                        ))}
-                    </fieldset>
-                    <p role="status" aria-live="polite" className="text-[10px] text-neutral-500">
-                        Current theme: {resolvedThemeLabel}{themePreference === "system" ? " (system)" : ""}
-                    </p>
-                </div>
-            </section>
+            <AppearanceSettings
+                expanded={Boolean(expandedSections.appearance)}
+                onToggle={() => toggleSection("appearance")}
+            />
+            {/* Sound is Surface-local: it stays operable while synced-data editing is locked. */}
             <section data-surface-local className="pointer-events-auto rounded-md border border-neutral-800 bg-neutral-900/30">
                 <button type="button" aria-expanded={Boolean(expandedSections.sound)} aria-controls="settings-sound-content" onClick={() => toggleSection("sound")} className="flex w-full items-center gap-2 px-2 py-2 text-left text-[11px] font-medium text-neutral-300 hover:bg-neutral-800/40">
                     {expandedSections.sound ? <ChevronDown size={14} aria-hidden /> : <ChevronRight size={14} aria-hidden />}
