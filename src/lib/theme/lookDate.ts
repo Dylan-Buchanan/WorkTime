@@ -10,6 +10,17 @@ export function localDay(date: Date): LocalDay {
 }
 
 let lookDay = localDay(new Date());
+let held = false;
+
+export function checkLookDay(): void {
+    if (!held) refreshLookDay();
+}
+
+export function setLookDayHeld(next: boolean): void {
+    held = next;
+    checkLookDay();
+}
+
 const listeners = new Set<() => void>();
 
 /** The date the look uses. It keeps its identity until the date changes. */

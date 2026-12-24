@@ -1,6 +1,7 @@
-import { useEffect, useSyncExternalStore } from "react";
+import { useEffect, useRef, useSyncExternalStore } from "react";
 import {
     applyLook,
+    checkLookDay,
     getLookDay,
     palettePreference,
     resolveLook,
@@ -8,7 +9,8 @@ import {
     seasonalPreference,
     subscribeToLookDay,
 } from "../lib/theme";
-import type { LookId, PaletteId, SeasonalThemeId } from "../lib/theme";
+import type { LookId, SeasonalThemeId } from "../lib/theme";
+import { useMinuteTick } from "./useMinuteTick";
 import { useThemePreference } from "./useThemePreference";
 
 export interface LookState {
@@ -30,10 +32,28 @@ export const useLook = (): LookState => {
     const day = useSyncExternalStore(subscribeToLookDay, getLookDay);
     const look = resolveLook(palette, choice, day);
 
+    const minute = useMinuteTick();
+    useEffect(checkLookDay, [minute]);
+
+    const previous = useRef({ day, look, choice, palette, resolvedTheme });
     useEffect(() => {
-        // issue-310 widens applyLook to every look in parallel; issue-312 removes this cast.
-        applyLook(look as PaletteId, resolvedTheme);
-    }, [look, resolvedTheme]);
+        const last = previous.current;
+        previous.current = { day, look, choice, palette, resolvedTheme };
+        const fade = last.day !== day && last.look !== look && last.choice === choice &&
+            last.palette === palette && last.resolvedTheme === resolvedTheme &&
+            !window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+        const root = document.documentElement;
+        if (fade) root.classList.add("look-fading");
+        applyLook(look, resolvedTheme);
+        if (!fade) return;
+
+        const finish = () => root.classList.remove("look-fading");
+        const timeout = window.setTimeout(finish, 1000);
+        return () => {
+            window.clearTimeout(timeout);
+            finish();
+        };
+    }, [day, look, choice, palette, resolvedTheme]);
 
     return { look, seasonalTheme: resolveSeasonalTheme(choice, day) };
 };
