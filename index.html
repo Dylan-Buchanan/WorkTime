@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="en" data-theme="dark">
+<html lang="en" data-theme="dark" data-look="default">
   <head>
     <meta charset="UTF-8" />
     <link rel="icon" type="image/png" href="/pwa-192x192.png" />
@@ -29,6 +29,51 @@
           if (meta) meta.setAttribute("content", dark ? "#0a0a0a" : "#fafafa");
         } catch (error) {
           // Unavailable storage keeps the static Dark default from <html>.
+        }
+        // The Palette has its own try so a failure cannot stop the theme. The
+        // key and ids mirror src/lib/theme/palette.ts.
+        try {
+          var palette = window.localStorage.getItem("worktime:palette:v1");
+          var known = ["default", "ocean", "forest", "ember", "rose", "dusk"].indexOf(palette) !== -1;
+          document.documentElement.setAttribute("data-look", known ? palette : "default");
+        } catch (error) {
+          // Unavailable storage keeps the static Default Palette from <html>.
+        }
+        // A Seasonal theme replaces the Palette. These rules repeat
+        // src/lib/theme/seasonal.ts on purpose, because this runs before any
+        // module loads. src/lib/theme/bootstrap.test.ts compares the two.
+        try {
+          var choice = JSON.parse(window.localStorage.getItem("worktime:seasonal:v1"));
+          var seasonal = null;
+          if (choice && choice.mode === "pick") {
+            seasonal = choice.picked;
+          } else if (choice && choice.mode === "automatic") {
+            var off = Array.isArray(choice.off) ? choice.off : [];
+            var now = new Date();
+            // Month and day as one number: Oct 15 is 1015.
+            var date = (now.getMonth() + 1) * 100 + now.getDate();
+            var firstWeekday = new Date(Date.UTC(now.getFullYear(), 10, 1)).getUTCDay();
+            var thursday = 22 + ((4 - firstWeekday + 7) % 7);
+            // Occasions in priority order, then the Seasons.
+            var runs = [
+              ["christmas", 1201, 1226],
+              ["thanksgiving", 1100 + thursday - 3, thursday === 28 ? 1201 : 1100 + thursday + 3],
+              ["halloween", 1015, 1031],
+              ["valentines", 208, 214],
+              ["spring", 301, 531],
+              ["summer", 601, 831],
+              ["fall", 901, 1130],
+              ["winter", 1201, 1231],
+              ["winter", 101, 229]
+            ];
+            for (var i = 0; i < runs.length && !seasonal; i++) {
+              if (date >= runs[i][1] && date <= runs[i][2] && off.indexOf(runs[i][0]) === -1) seasonal = runs[i][0];
+            }
+          }
+          var seasonalIds = ["winter", "valentines", "spring", "summer", "fall", "halloween", "thanksgiving", "christmas"];
+          if (seasonalIds.indexOf(seasonal) !== -1) document.documentElement.setAttribute("data-look", seasonal);
+        } catch (error) {
+          // Unavailable storage or an unusable value keeps the Palette.
         }
       })();
     </script>

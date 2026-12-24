@@ -10,11 +10,13 @@ import { TimerPanel } from "./components/TimerPanel";
 import { SettingsPanel } from "./components/SettingsPanel";
 import { useSounds } from "./hooks/useSounds";
 import { useMediaQuery } from "./hooks/useMediaQuery";
+import { useLook } from "./hooks/useLook";
 import { useThemePreference } from "./hooks/useThemePreference";
 import { ProjectManagerProvider, usePM } from "./state/ProjectManagerContext";
 import { HabitProvider } from "./state/HabitContext";
 import { GoalProvider } from "./state/GoalContext";
 import { AppStateProvider } from "./state/AppStateContext";
+import SeasonalThemeController from "./components/SeasonalThemeController";
 import StateSyncBridge from "./state/StateSyncBridge";
 import { SyncProvider, useSync } from "./state/SyncContext";
 import { SyncControls, UnsyncedBanner } from "./components/SyncControls";
@@ -74,10 +76,12 @@ const RouteLoadingFallback: React.FC = () => (
 );
 
 const App: React.FC = () => {
-    // Mount the theme controller above the router so the public auth pages are
-    // themed too. index.html already applied the stored theme before first paint;
-    // this keeps System in sync with the OS and reacts to settings changes.
+    // Mount the theme and look controllers above the router so the public auth
+    // pages are themed too. index.html already applied the stored Colour mode and
+    // look before first paint; these keep System in sync with the OS and react
+    // to changes from settings and other tabs.
     useThemePreference();
+    useLook();
 
     return (
         <BrowserRouter>
@@ -186,6 +190,7 @@ const AuthenticatedShell: React.FC = () => {
                                                 <EnergyProvider>
                                                 <ResumeMemoProvider>
                                                 <StateSyncBridge />
+                                                <SeasonalThemeController />
                                                 <TaskCompletionProvider>
                                                 <div className="flex flex-col h-screen overflow-hidden bg-neutral-950 text-neutral-200 text-xs">
                                                     <TopNav />

@@ -2,10 +2,10 @@ export const THEME_PREFERENCE_STORAGE_KEY = "worktime:theme:v1";
 
 export const SYSTEM_THEME_MEDIA_QUERY = "(prefers-color-scheme: dark)";
 
-/** The stored choice: an explicit palette or the live OS preference. */
+/** The stored Colour mode: an explicit choice or the live OS preference. */
 export type ThemePreference = "light" | "dark" | "system";
 
-/** The palette actually painted; System resolves to one of these. */
+/** The resolved Colour mode actually painted; System resolves to one of these. */
 export type ResolvedTheme = "light" | "dark";
 
 export const DEFAULT_THEME_PREFERENCE: ThemePreference = "dark";
@@ -17,9 +17,9 @@ export const THEME_PREFERENCE_OPTIONS = [
 ] as const satisfies readonly { id: ThemePreference; label: string }[];
 
 /**
- * Browser/PWA chrome colors per resolved theme. The manifest keeps the dark
- * values because Dark is the default; only the live `theme-color` meta follows
- * the user's choice.
+ * Browser/PWA chrome colors per resolved theme in the Default Palette. The
+ * manifest keeps the dark values because Dark is the default; only the live
+ * `theme-color` meta follows the user's choice.
  */
 export const THEME_COLOR_BY_RESOLVED_THEME: Record<ResolvedTheme, string> = {
     light: "#fafafa",
@@ -52,6 +52,9 @@ function readPreference(storage: StorageLike | undefined): ThemePreference {
 }
 
 let inMemoryPreference = readPreference(defaultStorage());
+// While true, storage is missing the latest choice, so reads must not use it.
+let writeFailed = false;
+let failedStorage: StorageLike | undefined;
 const listeners = new Set<ThemePreferenceListener>();
 
 function publish(preference: ThemePreference): ThemePreference {
@@ -62,6 +65,7 @@ function publish(preference: ThemePreference): ThemePreference {
 
 /** Returns the startup-loaded preference and reconciles storage changes. */
 export function getThemePreference(storage: StorageLike | undefined = defaultStorage()): ThemePreference {
+    if (writeFailed && storage === failedStorage) return inMemoryPreference;
     const stored = readPreference(storage);
     if (stored !== inMemoryPreference) inMemoryPreference = stored;
     return inMemoryPreference;
@@ -78,9 +82,14 @@ export function setThemePreference(
     if (!isThemePreference(preference)) throw new Error(`Unsupported theme preference: ${String(preference)}`);
     try {
         storage?.setItem(THEME_PREFERENCE_STORAGE_KEY, preference);
+        // Missing storage keeps nothing, so it counts as a failed write.
+        writeFailed = !storage;
+        failedStorage = undefined;
     } catch {
         // Storage can be blocked or full; the in-memory preference still applies
         // for this session instead of failing the selection.
+        writeFailed = true;
+        failedStorage = storage;
     }
     return publish(preference);
 }
@@ -92,12 +101,29 @@ export function clearThemePreference(storage: StorageLike | undefined = defaultS
     } catch {
         // Nothing else to do; the in-memory preference resets either way.
     }
+    writeFailed = false;
+    failedStorage = undefined;
     return publish(DEFAULT_THEME_PREFERENCE);
 }
 
+/** Another tab changed the preference, or cleared all of storage (null key). */
+function handleStorage(event: StorageEvent): void {
+    if (event.key !== null && event.key !== THEME_PREFERENCE_STORAGE_KEY) return;
+    writeFailed = false;
+    failedStorage = undefined;
+    publish(readPreference(defaultStorage()));
+}
+
+/** Reports changes from this tab and, through `storage` events, other tabs. */
 export function subscribeToThemePreference(listener: ThemePreferenceListener): () => void {
+    if (listeners.size === 0 && typeof window !== "undefined") window.addEventListener("storage", handleStorage);
     listeners.add(listener);
-    return () => listeners.delete(listener);
+    return () => {
+        const removed = listeners.delete(listener);
+        if (removed && listeners.size === 0 && typeof window !== "undefined") {
+            window.removeEventListener("storage", handleStorage);
+        }
+    };
 }
 
 /** System follows the OS; every other choice is already resolved. */
