@@ -76,7 +76,7 @@ const RouteLoadingFallback: React.FC = () => (
 
 const App: React.FC = () => {
     // Mount the theme and look controllers above the router so the public auth
-    // pages are themed too. index.html already applied the stored theme and
+    // pages are themed too. index.html already applied the stored Colour mode and
     // look before first paint; these keep System in sync with the OS and react
     // to changes from settings and other tabs.
     useThemePreference();
