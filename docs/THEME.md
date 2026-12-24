@@ -60,8 +60,8 @@ last for this launch.
 ## Looks
 
 A look recolours the same variables a second time. `src/looks.css` holds one for
-every Palette except Default, which has no rules there and keeps the colours
-above.
+every Palette except Default and every Seasonal theme. Default has no rules there
+and keeps the colours above.
 
 Each look sets six `--look-*` inputs. Two shared rules, one for dark and one for
 light, turn them into the full colour set. A third shared rule sets the timer
@@ -84,10 +84,11 @@ ring, and Forest, Spring, and Christmas override the break scale to `sky`:
   Christmas override all three steps to `sky`. The shared
   `[data-look]:not([data-look="default"])` rule sets `--timer-ring-work` to
   `indigo-400` and `--timer-ring-break` to `break-400`, so the timer follows the
-  main and break accents of the selected Palette. Default keeps the previous fixed
+  main and break accents of the selected look (Palette or Seasonal theme).
+  Default keeps the previous fixed
   `#6366F1` for both rings. These are exceptions to the bullet above on purpose:
   the timer ring must keep its exact historical hex in Default while following a
-  Palette elsewhere, and the break accent gets an explicit override in Forest,
+  look elsewhere, and the break accent gets an explicit override in Forest,
   Spring, and Christmas rather than a hue shift so break stays distinct from the
   shifted status scales.
 - The rules match any element with both `data-look` and `data-theme`, not only
@@ -181,13 +182,28 @@ the bootstrap script are present in the built HTML.
   store's failed writes, subscribers, and other tabs.
 - `src/lib/theme/looks.test.ts` — contrast, colour separation, work/break ring
   separation, and frame colours for every look.
+- `src/lib/theme/seasonal.test.ts` — date rules across every day from 2024 to
+  2040, Occasion priority and clipping, switches, modes, preference parsing, and
+  the look date.
+- `src/lib/theme/seasonalAnnouncements.test.ts` — announcing once per run,
+  underlying Seasons, Thanksgiving clipping, and leaving marks alone outside
+  Automatic.
+- `src/lib/theme/bootstrap.test.ts` — the inline script matches `resolveLook`
+  every day in 2028 and 2030, stored choices, and blocked storage.
 - `src/hooks/useLook.test.tsx` — `data-look` and the frame colour, live and from
-  other tabs.
+  other tabs, Seasonal themes over the Palette, date changes and new choices, and
+  a shared fade that survives a second consumer unmounting.
 - `src/hooks/useThemePreference.test.tsx` — startup application, stored Light,
   immediate flip, live System changes, listener cleanup.
 - `src/components/SettingsPanel.test.tsx` — Appearance section, Colour mode
   options, label, and status, Dark default, apply-on-select, System announcement,
   the six-Palette picker, apply-on-select, and cross-tab storage events.
+- `src/components/AppearanceSettings.test.tsx` — Seasonal settings and note:
+  Automatic switches, Pick one, saving a Palette while a Seasonal theme shows,
+  Use now, a held look date, and cross-tab Palette changes.
+- `src/components/SeasonalThemeController.test.tsx` — holding until Work ends,
+  stops, pauses, or signs out, midnight fade timing, announcements, Hide/Undo,
+  visibility catch-up, reduced motion, and blocked storage.
 - `src/components/TimerPanel.test.tsx` — timer ring tokens for Work, Short break,
   and Long break including paused, and break badge colours.
 - `src/index.css.test.ts` — dark variant wiring, `color-scheme`, full neutral and

@@ -1,6 +1,7 @@
 /*
  * Look layer: recolours the theme-relative variables for every Palette except
- * Default, which keeps the colours in index.css and Tailwind.
+ * Default, and for every Seasonal theme. Default keeps the colours in
+ * index.css and Tailwind.
  *
  * Each look sets six --look-* inputs. The two shared dark/light rules below turn
  * them into the full colour set; a shared rule also sets the timer ring from
