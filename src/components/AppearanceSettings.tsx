@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useSyncExternalStore, useState } from "react";
 import { ChevronDown, ChevronRight } from "lucide-react";
 import {
     PALETTE_IDS,
@@ -27,14 +27,16 @@ export const AppearanceSettings: React.FC<AppearanceSettingsProps> = ({
     onToggle = () => {},
 }) => {
     const { preference: themePreference, resolvedTheme, setPreference: setThemePreference } = useThemePreference();
-    const { look, seasonalTheme } = useLook();
+    const { seasonalTheme } = useLook();
+    const storedPalette = useSyncExternalStore(palettePreference.subscribe, palettePreference.get);
     const { play } = useSounds();
     const [paletteNote, setPaletteNote] = useState<PaletteId | null>(null);
     const resolvedThemeLabel = THEME_PREFERENCE_OPTIONS.find((option) => option.id === resolvedTheme)?.label ?? "Dark";
 
     useEffect(() => {
         if (!expanded || seasonalTheme === null) setPaletteNote(null);
-    }, [expanded, seasonalTheme]);
+        else if (paletteNote !== null && paletteNote !== storedPalette) setPaletteNote(storedPalette);
+    }, [expanded, paletteNote, seasonalTheme, storedPalette]);
 
     const usePaletteNow = () => {
         seasonalPreference.set(withMode(seasonalPreference.get(), "off", getLookDay()));
@@ -86,7 +88,7 @@ export const AppearanceSettings: React.FC<AppearanceSettingsProps> = ({
                                 label={PALETTE_LABELS[palette]}
                                 name="palette-preference"
                                 theme={resolvedTheme}
-                                checked={look === palette}
+                                checked={storedPalette === palette}
                                 onSelect={() => {
                                     palettePreference.set(palette);
                                     play("pressSide");
@@ -95,7 +97,7 @@ export const AppearanceSettings: React.FC<AppearanceSettingsProps> = ({
                             />
                         ))}
                     </div>
-                    {paletteNote && seasonalTheme && (
+                    {paletteNote && paletteNote === storedPalette && seasonalTheme && (
                         <div role="status" aria-live="polite" className="mt-1 space-y-1 rounded border border-neutral-700 bg-neutral-950/40 p-1.5 text-[10px] text-neutral-300">
                             <p>Saved. {SEASONAL_THEME_LABELS[seasonalTheme]} is showing instead of {PALETTE_LABELS[paletteNote]}.</p>
                             <button

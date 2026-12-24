@@ -3,6 +3,7 @@ import {
     SEASONAL_THEME_IDS,
     SEASONAL_THEME_LABELS,
     getLookDay,
+    localDay,
     resolveSeasonalTheme,
     seasonalPreference,
     subscribeToLookDay,
@@ -62,7 +63,7 @@ export const SeasonalThemeSettings: React.FC = () => {
                             name="seasonal-theme-mode"
                             value={option.id}
                             checked={choice.mode === option.id}
-                            onChange={() => apply(withMode(choice, option.id, day))}
+                            onChange={() => apply(withMode(choice, option.id, localDay(new Date())))}
                             className="sr-only"
                         />
                         {option.label}

@@ -1,5 +1,5 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { AppearanceSettings } from "./AppearanceSettings";
 import {
     PALETTE_STORAGE_KEY,
@@ -9,6 +9,7 @@ import {
     palettePreference,
     refreshLookDay,
     seasonalPreference,
+    setLookDayHeld,
 } from "../lib/theme";
 
 const playClip = vi.fn<(src: string) => void>();
@@ -57,6 +58,7 @@ beforeEach(() => {
 afterEach(() => {
     cleanup();
     vi.useRealTimers();
+    setLookDayHeld(false);
     refreshLookDay();
 });
 
@@ -241,5 +243,57 @@ describe("AppearanceSettings Seasonal themes", () => {
         expect(screen.queryByText(/Saved\./)).not.toBeInTheDocument();
         sections = expandAppearance();
         expect(within(sections.group).getByRole("radio", { name: "Automatic" })).toBeChecked();
+    });
+
+    it("picks today's Seasonal theme when a held look date has crossed midnight", () => {
+        setToday(2026, 10, 14);
+        setLookDayHeld(true);
+        render(<AppearanceSettings />);
+        const { group, chooseMode } = expandAppearance();
+
+        setToday(2026, 10, 15);
+        chooseMode("Pick one");
+
+        expect(seasonalPreference.get()).toEqual({ mode: "pick", off: [], picked: "halloween" });
+        expect(within(group).getByRole("radio", { name: "Halloween" })).toBeChecked();
+        expect(document.documentElement).toHaveAttribute("data-look", "halloween");
+    });
+
+    it("keeps the saved Palette swatch checked while a Seasonal theme shows", () => {
+        render(<AppearanceSettings />);
+        const { chooseMode, choosePalette } = expandAppearance();
+        const palettes = screen.getByRole("group", { name: "Your palette" });
+
+        chooseMode("Automatic");
+        expect(document.documentElement).toHaveAttribute("data-look", "winter");
+        expect(within(palettes).getByRole("radio", { name: "Default" })).toBeChecked();
+
+        choosePalette("Ocean");
+        expect(document.documentElement).toHaveAttribute("data-look", "winter");
+        expect(within(palettes).getByRole("radio", { name: "Ocean" })).toBeChecked();
+        expect(within(palettes).getByRole("radio", { name: "Default" })).not.toBeChecked();
+    });
+
+    it("updates the Palette note when another tab changes the saved Palette", () => {
+        render(<AppearanceSettings />);
+        const { chooseMode, choosePalette } = expandAppearance();
+
+        chooseMode("Automatic");
+        choosePalette("Ocean");
+        expect(screen.getByText("Saved. Winter is showing instead of Ocean.")).toBeInTheDocument();
+        expect(screen.getByRole("button", { name: "Use Ocean now" })).toBeInTheDocument();
+
+        localStorage.setItem(PALETTE_STORAGE_KEY, "forest");
+        act(() => void window.dispatchEvent(new StorageEvent("storage", { key: PALETTE_STORAGE_KEY })));
+
+        expect(screen.queryByText(/instead of Ocean/)).not.toBeInTheDocument();
+        expect(screen.queryByRole("button", { name: "Use Ocean now" })).not.toBeInTheDocument();
+        expect(screen.getByText("Saved. Winter is showing instead of Forest.")).toBeInTheDocument();
+        expect(screen.getByRole("button", { name: "Use Forest now" })).toBeInTheDocument();
+        expect(within(screen.getByRole("group", { name: "Your palette" })).getByRole("radio", { name: "Forest" })).toBeChecked();
+
+        fireEvent.click(screen.getByRole("button", { name: "Use Forest now" }));
+        expect(document.documentElement).toHaveAttribute("data-look", "forest");
+        expect(screen.queryByText(/Saved\./)).not.toBeInTheDocument();
     });
 });
