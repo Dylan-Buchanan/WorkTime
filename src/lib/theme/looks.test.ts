@@ -7,12 +7,28 @@ import { PALETTE_IDS, THEME_COLOR_BY_LOOK, isPaletteId } from ".";
 type Vector = [number, number, number];
 
 const css = readFileSync(resolve(process.cwd(), "src/looks.css"), "utf8").replace(/\/\*[\s\S]*?\*\//g, "");
+const tailwindTheme = readFileSync(resolve(process.cwd(), "node_modules/tailwindcss/theme.css"), "utf8");
+const indexCss = readFileSync(resolve(process.cwd(), "src/index.css"), "utf8").replace(/\/\*[\s\S]*?\*\//g, "");
 const rules = [...css.matchAll(/([^{}]+)\{([^{}]*)\}/g)].map(([, selector, body]) => ({
     selector: selector.trim(),
     // Every selector in looks.css is built from attributes only.
     specificity: selector.split("[").length - 1,
     declarations: [...body.matchAll(/(--[\w-]+):\s*([^;]+);/g)].map(([, name, value]) => [name, value.trim()] as const),
 }));
+
+function declarationsOf(block: string): Map<string, string> {
+    return new Map([...block.matchAll(/(--[\w-]+):\s*([^;]+);/g)].map(([, name, value]) => [name, value.trim()]));
+}
+
+const tailwindDefaults = declarationsOf(tailwindTheme.match(/@theme default \{([\s\S]*?)\n\}/)?.[1] ?? "");
+const indexTheme = declarationsOf(indexCss.match(/@theme\s*\{([\s\S]*?)\n\}/)?.[1] ?? "");
+const lightTheme = declarationsOf(indexCss.match(/\[data-theme="light"\]\s*\{([\s\S]*?)\n\}/)?.[1] ?? "");
+
+function themeDefaults(mode: string): Map<string, string> {
+    const variables = new Map([...tailwindDefaults, ...indexTheme]);
+    if (mode === "light") for (const [name, value] of lightTheme) variables.set(name, value);
+    return variables;
+}
 
 // Every look in the file is checked, so looks added later need no change here.
 const looks = [...new Set([...css.matchAll(/\[data-look="([\w-]+)"\]/g)].map((match) => match[1]))].filter(
@@ -113,13 +129,14 @@ describe("looks.css", () => {
         expect(css).not.toContain("@layer");
     });
 
-    it("leaves sky, lime, and fuchsia alone", () => {
-        expect(css).not.toMatch(/--color-(sky|lime|fuchsia)-/);
+    it("leaves sky, lime, and fuchsia scales alone", () => {
+        const declared = rules.flatMap((rule) => rule.declarations.map(([name]) => name));
+        expect(declared.filter((name) => /^--color-(sky|lime|fuchsia)-/.test(name))).toEqual([]);
     });
 });
 
 describe.each(cases)("$look in $mode", ({ look, mode }) => {
-    const variables = variablesFor(look, mode);
+    const variables = new Map([...themeDefaults(mode), ...variablesFor(look, mode)]);
     const rgb = (name: string) => linearRgb(labOf(name, variables));
 
     it("keeps text readable on every surface", () => {
@@ -148,6 +165,10 @@ describe.each(cases)("$look in $mode", ({ look, mode }) => {
             }))
             .filter((result) => result.distance < 0.1);
         expect(failures).toEqual([]);
+    });
+
+    it("keeps work and break rings at least 0.12 apart", () => {
+        expect(distance(labOf("indigo-400", variables), labOf("break-400", variables))).toBeGreaterThanOrEqual(0.12);
     });
 
     it.runIf(isPaletteId(look))("uses its canvas as the browser frame colour", () => {

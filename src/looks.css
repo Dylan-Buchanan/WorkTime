@@ -25,6 +25,9 @@
     --look-second: 300;
     --look-second-c: 0.13;
     --look-shift: -6;
+    --color-break-300: var(--color-sky-300);
+    --color-break-400: var(--color-sky-400);
+    --color-break-600: var(--color-sky-600);
 }
 
 [data-look="ember"] {
@@ -52,6 +55,11 @@
     --look-second: 285;
     --look-second-c: 0.08;
     --look-shift: 4;
+}
+
+[data-look]:not([data-look="default"]) {
+    --timer-ring-work: var(--color-indigo-400);
+    --timer-ring-break: var(--color-break-400);
 }
 
 [data-look]:not([data-look="default"])[data-theme="dark"] {

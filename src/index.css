@@ -8,6 +8,12 @@
    utilities follow the user's choice rather than the OS preference. */
 @custom-variant dark (&:where([data-theme="dark"], [data-theme="dark"] *));
 
+@theme {
+    --color-break-300: var(--color-emerald-300);
+    --color-break-400: var(--color-emerald-400);
+    --color-break-600: var(--color-emerald-600);
+}
+
 html,
 body,
 #root {
@@ -43,6 +49,8 @@ body,
     color-scheme: dark;
     --app-link: #646cff;
     --app-link-hover: #24c8db;
+    --timer-ring-work: #6366F1;
+    --timer-ring-break: #6366F1;
 }
 
 [data-theme="light"] {
@@ -151,6 +159,11 @@ body,
 .theme-static {
     --app-link: #646cff;
     --app-link-hover: #24c8db;
+    --timer-ring-work: #6366F1;
+    --timer-ring-break: #6366F1;
+    --color-break-300: var(--color-emerald-300);
+    --color-break-400: var(--color-emerald-400);
+    --color-break-600: var(--color-emerald-600);
     --color-neutral-50: oklch(98.5% 0 none);
     --color-neutral-100: oklch(97% 0 none);
     --color-neutral-200: oklch(92.2% 0 none);
