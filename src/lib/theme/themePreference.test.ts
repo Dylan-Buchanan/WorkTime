@@ -93,6 +93,21 @@ describe("surface-local theme preference", () => {
         expect(getThemePreference(storage)).toBe("dark");
     });
 
+    it("keeps the in-memory choice when reading window.localStorage throws", () => {
+        const getter = vi.spyOn(window, "localStorage", "get").mockImplementation(() => {
+            throw new DOMException("denied", "SecurityError");
+        });
+        try {
+            expect(() => window.localStorage).toThrow("denied");
+            expect(setThemePreference("light")).toBe("light");
+            expect(getThemePreference()).toBe("light");
+            expect(clearThemePreference()).toBe("dark");
+            expect(getThemePreference()).toBe("dark");
+        } finally {
+            getter.mockRestore();
+        }
+    });
+
     it("clears back to the Dark default", () => {
         const storage = createFakeStorage({ [THEME_PREFERENCE_STORAGE_KEY]: "light" });
         expect(clearThemePreference(storage)).toBe("dark");

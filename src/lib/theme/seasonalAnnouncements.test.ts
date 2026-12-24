@@ -54,6 +54,18 @@ describe("announcementFor", () => {
             .toEqual({ year: 2030, month: 12, day: 1 });
     });
 
+    it.each([
+        { year: 2030, off: [], last: 24 },
+        { year: 2030, off: ["thanksgiving"], last: 30 },
+        { year: 2031, off: [], last: 23 },
+    ] satisfies { year: number; off: SeasonalChoice["off"]; last: number }[])(
+        "names Nov $last as Fall's last day in $year with $off off",
+        ({ year, off, last }) => {
+            expect(announcementFor({ ...automatic, off }, { year, month: 9, day: 1 }, {}).announce)
+                .toEqual({ id: "fall", until: { year, month: 11, day: last } });
+        },
+    );
+
     it.each(["pick", "off"] as const)("leaves marks alone in %s", (mode) => {
         expect(announcementFor({ ...automatic, mode, picked: "fall" }, localDay(new Date()), {}))
             .toEqual({ announce: null, announced: {} });
