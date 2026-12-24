@@ -2,8 +2,10 @@
  * Look layer: recolours the theme-relative variables for every Palette except
  * Default, which keeps the colours in index.css and Tailwind.
  *
- * Each look sets six inputs. The two shared rules below turn them into the full
- * colour set for dark and light. See docs/THEME.md.
+ * Each look sets six --look-* inputs. The two shared dark/light rules below turn
+ * them into the full colour set; a shared rule also sets the timer ring from
+ * indigo-400/break-400, and Forest overrides the break scale to sky. See
+ * docs/THEME.md.
  *
  * Keep these rules outside any @layer so they win over Tailwind's theme layer.
  * They match any element that carries both data-look and data-theme.

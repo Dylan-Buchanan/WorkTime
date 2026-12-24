@@ -47,8 +47,9 @@ A look recolours the same variables a second time. `src/looks.css` holds one for
 every Palette except Default, which has no rules there and keeps the colours
 above.
 
-Each look sets six inputs. Two shared rules, one for dark and one for light, turn
-them into the full colour set:
+Each look sets six `--look-*` inputs. Two shared rules, one for dark and one for
+light, turn them into the full colour set. A third shared rule sets the timer
+ring, and Forest adds its own break-colour override:
 
 | Input | Meaning |
 | --- | --- |
@@ -61,6 +62,17 @@ them into the full colour set:
   `violet`, and status scales above, so every look recolours them. A hex value or
   another scale stays the same in every look. That is right only for colours that
   must not change: Project, habit, and chart colours.
+- **Timer ring and break colours are deliberate exceptions.** The break scale
+  (`--color-break-300`/`400`/`600`) is a separate accent for break chips and the
+  break timer ring: it follows `emerald` by default and Forest overrides all three
+  steps to `sky`. The shared
+  `[data-look]:not([data-look="default"])` rule sets `--timer-ring-work` to
+  `indigo-400` and `--timer-ring-break` to `break-400`, so the timer follows the
+  main and break accents of the selected Palette. Default keeps the previous fixed
+  `#6366F1` for both rings. These are exceptions to the bullet above on purpose:
+  the timer ring must keep its exact historical hex in Default while following a
+  Palette elsewhere, and the break accent gets an explicit Forest override rather
+  than a hue shift so break stays distinct from the shifted status scales.
 - The rules match any element with both `data-look` and `data-theme`, not only
   `<html>`. `default` has no rules, so nesting it inside another look does not
   bring the Default colours back.
@@ -150,13 +162,17 @@ the bootstrap script are present in the built HTML.
   application.
 - `src/lib/theme/palette.test.ts` — Palette defaults and round-trip, and the shared
   store's failed writes, subscribers, and other tabs.
-- `src/lib/theme/looks.test.ts` — contrast, colour separation, and frame colours for
-  every look.
+- `src/lib/theme/looks.test.ts` — contrast, colour separation, work/break ring
+  separation, and frame colours for every look.
 - `src/hooks/useLook.test.tsx` — `data-look` and the frame colour, live and from
   other tabs.
 - `src/hooks/useThemePreference.test.tsx` — startup application, stored Light,
   immediate flip, live System changes, listener cleanup.
-- `src/components/SettingsPanel.test.tsx` — Appearance section, three options,
-  Dark default, apply-on-select, System announcement.
+- `src/components/SettingsPanel.test.tsx` — Appearance section, Colour mode
+  options, label, and status, Dark default, apply-on-select, System announcement,
+  the six-Palette picker, apply-on-select, and cross-tab storage events.
+- `src/components/TimerPanel.test.tsx` — timer ring tokens for Work, Short break,
+  and Long break including paused, and break badge colours.
 - `src/index.css.test.ts` — dark variant wiring, `color-scheme`, full neutral and
-  accent mirroring, `.theme-static` restoration, and the `index.html` bootstrap.
+  accent mirroring, Default timer ring `#6366F1`, `.theme-static` restoration, and
+  the `index.html` bootstrap.
