@@ -50,5 +50,6 @@ None.
 
 ## Notes
 
-- Fall is approved in the prototype and is the quality bar with Winter: `/?variant=A&look=Fall&strength=100`. Spring is there too. Summer is new.
+- **Prototype:** commit `666b17b` on the branch `prototype/issue-170-seasonal-theming`. The branch is only on the maintainer's computer and is not on GitHub, so work from that clone. If `git show 666b17b` fails, stop and ask. Never merge the branch or delete it.
+- Fall is approved in the prototype and is the quality bar with Winter: `/?variant=A&look=Fall&strength=100`. Spring is there too. Summer is new. issue-313 says how to run it.
 - `git show 666b17b:src/components/SeasonalPrototypeScene.tsx` has the drawings.

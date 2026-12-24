@@ -168,5 +168,6 @@ Update `docs/THEME.md` with the look layer, its inputs, and the rule that new co
 
 ## Notes
 
+- **Prototype:** commit `666b17b` on the branch `prototype/issue-170-seasonal-theming`. The branch is only on the maintainer's computer and is not on GitHub, so work from that clone. If `git show 666b17b` fails, stop and ask. Never merge the branch or delete it.
 - The approved prototype is `git show 666b17b:src/components/SeasonalPrototype.tsx` (`palette()`). The numbers above replace its numbers: several failed contrast or looked like warnings.
 - Default misses 4.5:1 in a few places today. Leave it.

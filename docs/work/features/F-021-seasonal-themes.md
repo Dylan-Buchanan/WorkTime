@@ -4,7 +4,7 @@ title: Seasonal themes
 scale: feature
 parent: S-004
 depends_on: [F-020]
-status: draft
+status: ready
 executor: gemini-4-neon-medium
 adrs: []
 ---

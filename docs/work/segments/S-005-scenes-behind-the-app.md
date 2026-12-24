@@ -4,7 +4,7 @@ title: Scenes behind the app
 scale: segment
 parent: M-001
 depends_on: [S-004]
-status: draft
+status: ready
 executor: gemini-4-neon-medium
 adrs: []
 ---

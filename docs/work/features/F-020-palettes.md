@@ -4,7 +4,7 @@ title: Palettes
 scale: feature
 parent: S-004
 depends_on: []
-status: draft
+status: ready
 executor: gemini-4-neon-medium
 adrs: []
 ---
@@ -73,7 +73,7 @@ A **Palette** is more than an accent colour, because most of the app is grey:
 
 - **Tint the greys, not only the accent.** An accent alone would hardly show.
 - **Status colours keep their hue family**, so meaning never moves between looks.
-- **Accents keep away from amber and red.** In the prototype a burnt orange button looked like a warning. Ember is a muted clay for this reason.
+- **Accents keep away from amber and red.** In the prototype (commit `666b17b`) a burnt orange button looked like a warning. Ember is a muted clay for this reason.
 - **The second accent replaces violet.** Violet mostly marks agents, so agent items change colour but stay distinct.
 
 ## Issues

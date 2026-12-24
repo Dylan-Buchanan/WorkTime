@@ -111,5 +111,6 @@ Add the key to the Local storage table in `docs/architecture.md`. Add "Scenes" t
 
 ## Notes
 
+- **Prototype:** commit `666b17b` on the branch `prototype/issue-170-seasonal-theming`. The branch is only on the maintainer's computer and is not on GitHub, so work from that clone. If `git show 666b17b` fails, stop and ask. Never merge the branch or delete it.
 - Start from the approved drawings: `git show 666b17b:src/components/SeasonalPrototypeScene.tsx`, functions `horizon()` and `atmosphere()`. Winter must look at least as good. Rewrite the code for this structure. `frame()` was rejected.
-- To see it running: `git worktree add ../WorkTime-prototype 666b17b`, then open `/?variant=A&look=Winter&strength=100` for Horizon and `variant=C` for Atmosphere.
+- To see it running: `git worktree add ../WorkTime-prototype 666b17b`. There, copy in the main checkout's local env file, run `pnpm install` and `pnpm dev`, sign in, and open `/?variant=A&look=Winter&strength=100` for Horizon and `variant=C` for Atmosphere.

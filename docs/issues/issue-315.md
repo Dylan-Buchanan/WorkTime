@@ -52,6 +52,8 @@ None.
 
 ## Notes
 
-- Halloween is in the prototype: `/?variant=A&look=Halloween&strength=100`. Winter and Fall there are the quality bar.
+- **Prototype:** commit `666b17b` on the branch `prototype/issue-170-seasonal-theming`. The branch is only on the maintainer's computer and is not on GitHub, so work from that clone. If `git show 666b17b` fails, stop and ask. Never merge the branch or delete it.
+- Halloween is in the prototype: `/?variant=A&look=Halloween&strength=100`. Winter and Fall there are the quality bar. issue-313 says how to run it.
+- `git show 666b17b:src/components/SeasonalPrototypeScene.tsx` has the drawings.
 - The prototype's Projects screenshots named Halloween show Winter. Do not use them as a reference.
 - The main accent is purple, so orange belongs in the Scene only.

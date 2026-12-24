@@ -46,4 +46,5 @@ None.
 
 ## Notes
 
+- **Prototype:** commit `666b17b` on the branch `prototype/issue-170-seasonal-theming`. The branch is only on the maintainer's computer and is not on GitHub, so work from that clone. If `git show 666b17b` fails, stop and ask. Never merge the branch or delete it.
 - Spring and Fall motion are approved in the prototype: `movement()` in `git show 666b17b:src/components/SeasonalPrototypeScene.tsx`. Summer is new.

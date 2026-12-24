@@ -4,7 +4,7 @@ title: An app that changes with the year
 scale: milestone
 parent: none
 depends_on: []
-status: draft
+status: ready
 executor: none
 adrs: []
 ---
@@ -60,6 +60,10 @@ Nothing changes for a user who does not ask for it. Every choice belongs to one 
 | ----- | ------- | --------------- |
 | 1 | S-004 | The user picks a **Palette**, and **Seasonal theme** colours follow the calendar |
 | 2 | S-005 | Each **Seasonal theme** has a scene behind the app, with motion on the timer page |
+
+## Prototype
+
+The approved prototype is commit `666b17b` on the local branch `prototype/issue-170-seasonal-theming`. It is not on GitHub. Its Winter and Fall are the quality bar for the completion gate. Never merge it, and keep the branch until this milestone closes.
 
 ## Open Questions
 

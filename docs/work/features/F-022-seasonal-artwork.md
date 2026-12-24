@@ -4,7 +4,7 @@ title: Seasonal artwork
 scale: feature
 parent: S-005
 depends_on: [F-021]
-status: draft
+status: ready
 executor: gemini-4-neon-medium
 adrs: []
 ---
@@ -53,7 +53,7 @@ An **Artwork** setting controls the strength:
 
 ## UI and Behavior Details
 
-- The drawing style is simple, flat, and layered. The prototype's Winter and Fall set the quality bar.
+- The drawing style is simple, flat, and layered. The Winter and Fall in the prototype (commit `666b17b`, see S-005) set the quality bar.
 - **Artwork** (Full, Subtle, Off) sits below the Seasonal themes control and shows only in Automatic or Pick one.
 - **Scene style** (Horizon, Atmosphere) sits below Artwork and shows only when Artwork is not Off.
 

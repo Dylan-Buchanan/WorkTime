@@ -4,7 +4,7 @@ title: Colours that change with the year
 scale: segment
 parent: M-001
 depends_on: []
-status: draft
+status: ready
 executor: gemini-4-neon-medium
 adrs: []
 ---

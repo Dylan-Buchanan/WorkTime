@@ -50,5 +50,6 @@ None.
 
 ## Notes
 
+- **Prototype:** commit `666b17b` on the branch `prototype/issue-170-seasonal-theming`. The branch is only on the maintainer's computer and is not on GitHub, so work from that clone. If `git show 666b17b` fails, stop and ask. Never merge the branch or delete it.
 - Halloween motion is approved in the prototype: `movement()` in `git show 666b17b:src/components/SeasonalPrototypeScene.tsx`.
 - Motion time runs at `speed / 50`, so at speed 100 one motion second is half a real second. R-4 is about real time.

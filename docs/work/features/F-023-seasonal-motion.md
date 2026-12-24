@@ -4,7 +4,7 @@ title: Seasonal motion
 scale: feature
 parent: S-005
 depends_on: [F-022]
-status: draft
+status: ready
 executor: gemini-4-neon-medium
 adrs: []
 ---
@@ -34,7 +34,7 @@ A **Motion** setting offers On (default), Breaks only, and Off:
 | Break running | Livelier | Livelier |
 | Paused, or nothing running | In between | Still |
 
-The prototype settled these levels:
+The prototype (commit `666b17b`, see S-005) settled these levels:
 
 | Level | Speed | Amount |
 | ----- | ----- | ------ |
