@@ -16,6 +16,7 @@ import { ProjectManagerProvider, usePM } from "./state/ProjectManagerContext";
 import { HabitProvider } from "./state/HabitContext";
 import { GoalProvider } from "./state/GoalContext";
 import { AppStateProvider } from "./state/AppStateContext";
+import SeasonalThemeController from "./components/SeasonalThemeController";
 import StateSyncBridge from "./state/StateSyncBridge";
 import { SyncProvider, useSync } from "./state/SyncContext";
 import { SyncControls, UnsyncedBanner } from "./components/SyncControls";
@@ -189,6 +190,7 @@ const AuthenticatedShell: React.FC = () => {
                                                 <EnergyProvider>
                                                 <ResumeMemoProvider>
                                                 <StateSyncBridge />
+                                                <SeasonalThemeController />
                                                 <TaskCompletionProvider>
                                                 <div className="flex flex-col h-screen overflow-hidden bg-neutral-950 text-neutral-200 text-xs">
                                                     <TopNav />

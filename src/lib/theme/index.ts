@@ -38,7 +38,9 @@ export { createSurfacePreference } from "./surfacePreference";
 export type { SurfacePreference, SurfacePreferenceOptions } from "./surfacePreference";
 export { resolveLook } from "./look";
 export type { LookId } from "./look";
-export { getLookDay, refreshLookDay, subscribeToLookDay } from "./lookDate";
+export { announcementFor, announcedPreference } from "./seasonalAnnouncements";
+export type { AnnouncedRuns } from "./seasonalAnnouncements";
+export { checkLookDay, setLookDayHeld, getLookDay, refreshLookDay, subscribeToLookDay } from "./lookDate";
 export {
     SEASONAL_STORAGE_KEY,
     SEASONAL_THEME_IDS,

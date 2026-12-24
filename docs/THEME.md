@@ -39,7 +39,23 @@ records the decision and the conventions so future components stay correct.
    theme whenever either changes. `System` therefore updates live without a
    reload.
 5. `src/hooks/useLook.ts` is mounted next to it in `App.tsx` and applies the
-   Palette to `data-look`.
+   Palette or Seasonal theme to `data-look`.
+
+## Seasonal themes
+
+The inline script in `index.html` repeats the storage keys, theme IDs, local date
+ranges and Occasion priority from `src/lib/theme/` for first paint. Keep both
+implementations in step. The look checks the date every visible minute and on
+return to the page. A running Work period with time left holds the date until
+pause, stop, completion or sign-out. Changing the Seasonal theme choice always
+uses today. Date-driven look changes fade for one second unless motion is reduced.
+
+In Automatic, a visible signed-in tab records each run's start on this Surface
+before announcing it. A choice change in any tab records the result silently.
+An Occasion also marks a Season that started earlier, so Winter can still be
+announced after Christmas. Christmas shortens an overlapping Thanksgiving to
+Nov 30. Hide disables the switch and Undo restores it. If storage fails, marks
+last for this launch.
 
 ## Looks
 
