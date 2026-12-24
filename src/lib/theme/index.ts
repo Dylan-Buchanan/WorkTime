@@ -17,4 +17,22 @@ export type {
     ThemePreference,
     ThemePreferenceStore,
 } from "./themePreference";
-export { THEME_ATTRIBUTE, THEME_COLOR_META_SELECTOR, applyResolvedTheme } from "./applyTheme";
+export {
+    LOOK_ATTRIBUTE,
+    THEME_ATTRIBUTE,
+    THEME_COLOR_BY_LOOK,
+    THEME_COLOR_META_SELECTOR,
+    applyLook,
+    applyResolvedTheme,
+} from "./applyTheme";
+export {
+    DEFAULT_PALETTE,
+    PALETTE_IDS,
+    PALETTE_LABELS,
+    PALETTE_STORAGE_KEY,
+    isPaletteId,
+    palettePreference,
+} from "./palette";
+export type { PaletteId } from "./palette";
+export { createSurfacePreference } from "./surfacePreference";
+export type { SurfacePreference, SurfacePreferenceOptions } from "./surfacePreference";

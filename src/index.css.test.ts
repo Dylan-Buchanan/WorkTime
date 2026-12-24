@@ -2,8 +2,11 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { describe, expect, it } from "vitest";
+import { PALETTE_IDS } from "./lib/theme";
 
 const css = readFileSync(resolve(process.cwd(), "src/index.css"), "utf8");
+const looksCss = readFileSync(resolve(process.cwd(), "src/looks.css"), "utf8");
+const tailwindTheme = readFileSync(resolve(process.cwd(), "node_modules/tailwindcss/theme.css"), "utf8");
 const html = readFileSync(resolve(process.cwd(), "index.html"), "utf8");
 
 function ruleBlock(selectorPattern: RegExp): string {
@@ -69,6 +72,21 @@ describe("theme layer", () => {
         expect(staticBlock).toContain("--color-emerald-950: oklch(26.2% 0.051 172.552)");
     });
 
+    it("loads the looks directly after Tailwind", () => {
+        expect(css).toMatch(/^@import "tailwindcss";\s*@import "\.\/looks\.css";/);
+    });
+
+    it("restores every variable a look changes for artifact-fixed content", () => {
+        // The --look-* inputs only feed the other variables.
+        const names = new Set([...looksCss.matchAll(/^\s*(--(?!look-)[\w-]+):/gm)].map((match) => match[1]));
+        expect(names).toContain("--color-neutral-500");
+        expect(names).toContain("--color-orange-950");
+        for (const name of names) {
+            const original = tailwindTheme.match(new RegExp(`${name}: ([^;]+);`))?.[1];
+            expect(staticBlock).toContain(original ? `${name}: ${original};` : `${name}:`);
+        }
+    });
+
     it("keeps the document canvas and scrollbars on theme-relative variables", () => {
         expect(css).toMatch(/html\s*\{\s*@apply bg-neutral-950;/);
         expect(css).toMatch(/body\s*\{\s*@apply bg-neutral-900 text-neutral-200/);
@@ -92,5 +110,58 @@ describe("theme bootstrap in index.html", () => {
     it("keeps the static dark browser chrome defaults", () => {
         expect(html).toContain('<meta name="theme-color" content="#0a0a0a" />');
         expect(html).toContain("apple-mobile-web-app-capable");
+    });
+});
+
+describe("inline bootstrap script", () => {
+    const script = html.match(/<script>([\s\S]*?)<\/script>/)?.[1] ?? "";
+
+    /** Runs the script text against fakes that start from the static HTML. */
+    function runBootstrap(getItem: (key: string) => string | null) {
+        const root = new Map([["data-theme", "dark"], ["data-look", "default"]]);
+        const meta = new Map([["content", "#0a0a0a"]]);
+        const attributes = (target: Map<string, string>) => ({
+            setAttribute: (name: string, value: string) => void target.set(name, value),
+        });
+        const fakeWindow = { localStorage: { getItem }, matchMedia: () => ({ matches: true }) };
+        const fakeDocument = { documentElement: attributes(root), querySelector: () => attributes(meta) };
+        new Function("window", "document", script)(fakeWindow, fakeDocument);
+        return { look: root.get("data-look"), theme: root.get("data-theme"), color: meta.get("content") };
+    }
+
+    const stored = (values: Record<string, string>) => (key: string) => values[key] ?? null;
+
+    it("starts from the Default Palette in the static HTML", () => {
+        expect(html).toMatch(/<html[^>]*data-look="default"/);
+        expect(html.indexOf("worktime:palette:v1")).toBeLessThan(html.indexOf("/src/main.tsx"));
+    });
+
+    it.each(PALETTE_IDS)("applies %s before first paint and keeps the frame colours", (palette) => {
+        expect(runBootstrap(stored({ "worktime:palette:v1": palette }))).toEqual({
+            look: palette, theme: "dark", color: "#0a0a0a",
+        });
+        expect(runBootstrap(stored({ "worktime:palette:v1": palette, "worktime:theme:v1": "light" }))).toEqual({
+            look: palette, theme: "light", color: "#fafafa",
+        });
+    });
+
+    it("uses Default for a missing or unknown Palette", () => {
+        expect(runBootstrap(stored({})).look).toBe("default");
+        expect(runBootstrap(stored({ "worktime:palette:v1": "neon" })).look).toBe("default");
+    });
+
+    it("keeps the static defaults when storage throws", () => {
+        const blocked = () => { throw new Error("blocked"); };
+        expect(runBootstrap(blocked)).toEqual({ look: "default", theme: "dark", color: "#0a0a0a" });
+    });
+
+    it("reads the Palette and the Colour mode independently", () => {
+        const failing = (blockedKey: string, values: Record<string, string>) => (key: string) => {
+            if (key === blockedKey) throw new Error("blocked");
+            return values[key] ?? null;
+        };
+        const values = { "worktime:palette:v1": "rose", "worktime:theme:v1": "light" };
+        expect(runBootstrap(failing("worktime:palette:v1", values))).toMatchObject({ look: "default", theme: "light" });
+        expect(runBootstrap(failing("worktime:theme:v1", values))).toMatchObject({ look: "rose", theme: "dark" });
     });
 });

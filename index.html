@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="en" data-theme="dark">
+<html lang="en" data-theme="dark" data-look="default">
   <head>
     <meta charset="UTF-8" />
     <link rel="icon" type="image/png" href="/pwa-192x192.png" />
@@ -29,6 +29,15 @@
           if (meta) meta.setAttribute("content", dark ? "#0a0a0a" : "#fafafa");
         } catch (error) {
           // Unavailable storage keeps the static Dark default from <html>.
+        }
+        // The Palette has its own try so a failure cannot stop the theme. The
+        // key and ids mirror src/lib/theme/palette.ts.
+        try {
+          var palette = window.localStorage.getItem("worktime:palette:v1");
+          var known = ["default", "ocean", "forest", "ember", "rose", "dusk"].indexOf(palette) !== -1;
+          document.documentElement.setAttribute("data-look", known ? palette : "default");
+        } catch (error) {
+          // Unavailable storage keeps the static Default Palette from <html>.
         }
       })();
     </script>
