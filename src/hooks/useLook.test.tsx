@@ -18,6 +18,7 @@ let meta: HTMLMetaElement;
 beforeEach(() => {
     root.removeAttribute("data-look");
     root.removeAttribute("data-theme");
+    root.classList.remove("look-fading");
     document.head.querySelector('meta[name="theme-color"]')?.remove();
     meta = document.createElement("meta");
     meta.name = "theme-color";
@@ -110,6 +111,33 @@ describe("useLook", () => {
             localStorage.setItem(SEASONAL_STORAGE_KEY, JSON.stringify({ mode: "automatic", off: [], picked: null }));
             act(() => void window.dispatchEvent(new StorageEvent("storage", { key: SEASONAL_STORAGE_KEY })));
             expect(root).toHaveAttribute("data-look", "halloween");
+        });
+
+        it("keeps a date-driven fade when a second consumer unmounts mid-fade", () => {
+            vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+            setToday(10, 14);
+            refreshLookDay();
+            seasonalPreference.set({ mode: "automatic", off: [], picked: null });
+            const primary = renderHook(() => useLook());
+            const secondary = renderHook(() => useLook());
+            expect(root).toHaveAttribute("data-look", "fall");
+            expect(root).not.toHaveClass("look-fading");
+
+            setToday(10, 15);
+            act(() => refreshLookDay());
+            expect(root).toHaveAttribute("data-look", "halloween");
+            expect(root).toHaveClass("look-fading");
+
+            act(() => palettePreference.set("ocean"));
+            expect(root).toHaveClass("look-fading");
+
+            secondary.unmount();
+            expect(root).toHaveClass("look-fading");
+            act(() => { vi.advanceTimersByTime(999); });
+            expect(root).toHaveClass("look-fading");
+            act(() => { vi.advanceTimersByTime(1); });
+            expect(root).not.toHaveClass("look-fading");
+            primary.unmount();
         });
     });
 });

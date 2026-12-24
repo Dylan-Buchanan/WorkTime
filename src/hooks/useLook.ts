@@ -20,6 +20,41 @@ export interface LookState {
     seasonalTheme: SeasonalThemeId | null;
 }
 
+const LOOK_FADE_CLASS = "look-fading";
+const LOOK_FADE_MS = 1000;
+let fadeTimer: number | undefined;
+let fadeLook: LookId | null = null;
+
+/**
+ * Ends the current fade, if any. The class is global, so one module-level
+ * helper owns it and its timer.
+ */
+function endLookFade(root: HTMLElement): void {
+    if (fadeTimer !== undefined) {
+        window.clearTimeout(fadeTimer);
+        fadeTimer = undefined;
+    }
+    fadeLook = null;
+    root.classList.remove(LOOK_FADE_CLASS);
+}
+
+/**
+ * Starts the one-second fade to `look`, or joins the active fade if another
+ * useLook() instance already started it for the same look. Secondary instances
+ * and their cleanups cannot restart, shorten, or remove another instance's fade.
+ */
+function startLookFade(root: HTMLElement, look: LookId): void {
+    if (fadeLook === look && fadeTimer !== undefined) return;
+    endLookFade(root);
+    fadeLook = look;
+    root.classList.add(LOOK_FADE_CLASS);
+    fadeTimer = window.setTimeout(() => {
+        fadeTimer = undefined;
+        fadeLook = null;
+        root.classList.remove(LOOK_FADE_CLASS);
+    }, LOOK_FADE_MS);
+}
+
 /**
  * Applies this Surface's look (its Palette, or the Seasonal theme covering it)
  * at the document root and follows changes from this tab and others. Applying
@@ -43,16 +78,9 @@ export const useLook = (): LookState => {
             last.palette === palette && last.resolvedTheme === resolvedTheme &&
             !window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
         const root = document.documentElement;
-        if (fade) root.classList.add("look-fading");
+        if (fade) startLookFade(root, look);
+        else if (fadeLook !== look) endLookFade(root);
         applyLook(look, resolvedTheme);
-        if (!fade) return;
-
-        const finish = () => root.classList.remove("look-fading");
-        const timeout = window.setTimeout(finish, 1000);
-        return () => {
-            window.clearTimeout(timeout);
-            finish();
-        };
     }, [day, look, choice, palette, resolvedTheme]);
 
     return { look, seasonalTheme: resolveSeasonalTheme(choice, day) };
