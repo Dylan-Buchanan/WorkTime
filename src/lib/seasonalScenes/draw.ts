@@ -307,3 +307,40 @@ export function waterStreaks(
         oval(ctx, x, top + (shape.bottom(x) - top) * depth, reach, ink, Math.max(0.4, size * 0.014));
     }
 }
+
+/**
+ * A leafless tree standing on (x, y). `size` is about its height. `crooked` runs
+ * from 0 for straight limbs to 1 for twisted ones, and each step of `depth`
+ * doubles the twigs.
+ */
+export function bareTree(ctx: Ctx, x: number, y: number, size: number, ink: string, seed: number, crooked = 0.4, depth = 5): void {
+    ctx.fillStyle = ink;
+    ctx.beginPath();
+    const limb = (fromX: number, fromY: number, angle: number, length: number, thick: number, left: number, key: number) => {
+        const bent = angle + (noise(key) - 0.5) * crooked * 1.8;
+        const elbowX = fromX + Math.cos(angle) * length * 0.5;
+        const elbowY = fromY + Math.sin(angle) * length * 0.5;
+        const toX = elbowX + Math.cos(bent) * length * 0.55;
+        const toY = elbowY + Math.sin(bent) * length * 0.55;
+        const acrossX = -Math.sin(angle) * thick;
+        const acrossY = Math.cos(angle) * thick;
+        const tipX = -Math.sin(bent) * thick * 0.62;
+        const tipY = Math.cos(bent) * thick * 0.62;
+        ctx.moveTo(fromX + acrossX, fromY + acrossY);
+        ctx.quadraticCurveTo(elbowX + acrossX * 0.8, elbowY + acrossY * 0.8, toX + tipX, toY + tipY);
+        ctx.lineTo(toX - tipX, toY - tipY);
+        ctx.quadraticCurveTo(elbowX - acrossX * 0.8, elbowY - acrossY * 0.8, fromX - acrossX, fromY - acrossY);
+        if (left === 0) return;
+        const spread = 0.3 + 0.3 * noise(key + 1) + crooked * 0.2;
+        const lean = (noise(key + 2) - 0.5) * 0.5;
+        limb(toX, toY, bent - spread + lean, length * (0.68 + 0.16 * noise(key + 3)), thick * 0.62, left - 1, key * 2 + 11);
+        limb(toX, toY, bent + spread + lean, length * (0.68 + 0.16 * noise(key + 4)), thick * 0.62, left - 1, key * 2 + 12);
+        // A side branch lower down, so the forks do not look too even.
+        if (left > 2) {
+            const side = noise(key + 5) < 0.5 ? -1 : 1;
+            limb(elbowX, elbowY, angle + side * (0.75 + crooked * 0.3), length * 0.55, thick * 0.42, left - 3, key * 2 + 13);
+        }
+    };
+    limb(x, y + size * 0.01, -Math.PI / 2 + (noise(seed + 6) - 0.5) * crooked * 0.5, size * 0.29, size * 0.034, depth, seed);
+    ctx.fill();
+}

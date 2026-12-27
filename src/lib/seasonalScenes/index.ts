@@ -1,7 +1,11 @@
 import type { SeasonalThemeId } from "../theme";
+import { christmas } from "./christmas";
 import { fall } from "./fall";
+import { halloween } from "./halloween";
 import { spring } from "./spring";
 import { summer } from "./summer";
+import { thanksgiving } from "./thanksgiving";
+import { valentines } from "./valentines";
 import { winter } from "./winter";
 
 export type SceneStyle = "horizon" | "atmosphere";
@@ -17,10 +21,10 @@ export interface SceneDefinition {
 }
 
 /**
- * The Scenes drawn so far. A Seasonal theme without one shows only its colours.
- * Importing this module loads every drawing, so the app imports it on demand.
- * Keep in step with AVAILABLE_SCENES in available.ts until all eight Seasonal
- * themes have a Scene; the backdrop uses that list to decide whether to load
- * this module.
+ * The Scene of each Seasonal theme. Importing this module loads every drawing,
+ * so the app imports it on demand. AVAILABLE_SCENES in available.ts lists the
+ * same Seasonal themes, for the backdrop to decide whether to load this module.
  */
-export const SCENES: Partial<Record<SeasonalThemeId, SceneDefinition>> = { winter, spring, summer, fall };
+export const SCENES: Record<SeasonalThemeId, SceneDefinition> = {
+    winter, valentines, spring, summer, fall, halloween, thanksgiving, christmas,
+};
