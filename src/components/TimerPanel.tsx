@@ -49,6 +49,7 @@ import { ResumeCard } from "./ResumeCard";
 import { AgingTodosBanner } from "./AgingTodosBanner";
 import { EnergyStartRow } from "./energy/EnergyStartRow";
 import { LogEnergyChip } from "./energy/LogEnergyChip";
+import { useScene } from "./seasonal/SeasonalBackdrop";
 
 const PROJECTED_FINISH_RULES = "Fits work around Google Calendar meetings and pet Schedule items, inside your Working hours and each Project's hours. Includes overdue, due today, and no due date. Unfinished tasks at or over estimate count as 1p remaining. Excludes future-due, Blocked, Done, archived, and no-estimate.";
 const MISSING_CALENDAR_READ: CalendarRead<CalendarBusyData> = { data: null, refreshedAt: null, status: "missing", error: null };
@@ -311,6 +312,7 @@ export const TimerPanel: React.FC = () => {
         (cardMemo ? !cardMemo.dismissedAt : cardWeight === "full" &&
             state?.logs.some(log => log.task_id === cardTaskId && !log.was_break) &&
             !(emptyCardDismissal?.taskId === cardTask.id && emptyCardDismissal.at === lastEnter.at));
+    const { full: sceneAtFullStrength } = useScene();
     // The resume card is this Surface's resume note trigger, a Surface-local
     // control: mark its root so it stays operable while synced-data editing is
     // locked. ResumeCard renders that root itself, so it is marked in place.
@@ -669,7 +671,7 @@ export const TimerPanel: React.FC = () => {
 
     return (
         <div className="w-full min-h-full flex">
-            <div className="min-w-0 flex-1 flex flex-col items-center p-4 sm:p-6 text-center select-none relative">
+            <div className={`min-w-0 flex-1 flex flex-col items-center p-4 sm:p-6 text-center select-none relative${sceneAtFullStrength ? " scene-clear-column" : ""}`}>
                 <div ref={timerColumnRef} className="my-auto min-w-0 flex flex-col items-center gap-6 max-w-md w-full">
                     <AgingTodosBanner
                         todos={todoContext?.state.todos}

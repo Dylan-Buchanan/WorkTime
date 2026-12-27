@@ -102,6 +102,47 @@ ring, and Forest, Spring, and Christmas override the break scale to `sky`:
 - `src/lib/theme/looks.test.ts` finds every look in the file and checks its
   contrast and how far apart its accents and status colours are.
 
+## Scenes
+
+A **Seasonal theme** can have a **Scene**, drawn in code behind the signed-in pages.
+A **Palette** never has one. `src/components/seasonal/SeasonalBackdrop.tsx` is the
+layer, and `src/lib/seasonalScenes/` holds the drawings. The drawings load the first
+time a Seasonal theme shows with Artwork on.
+
+**The layer.** The shell in `App.tsx` is `isolate`, and the layer shares a grid cell
+with the page content at `-z-10`. That puts it above the shell's background and below
+everything else. Do not position the page content or give it a z-index: its dialogs
+could then no longer cover the top bar. The layer is `aria-hidden`, ignores the
+pointer, and stays still while a page scrolls.
+
+**Strengths.** Artwork (Full, Subtle, Off) and Scene style (Horizon, Atmosphere) are
+stored together under `worktime:artwork:v1`. They are kept while Seasonal themes is Off.
+
+| Where | Artwork Full | Artwork Subtle |
+| --- | --- | --- |
+| Timer page | Full strength | 24%, along the edges |
+| Other signed-in pages | 24%, along the edges | 24%, along the edges |
+| Any page below 760 px | 24%, in a strip along the bottom 17% | The same strip |
+
+On the timer page the layer starts to the right of the sidebar from 1024 px. At full
+strength the timer column gets `.scene-clear-column`, which covers the Scene behind it
+with the canvas colour and fades out at the sides.
+
+**Changes.** When the look fades because the date changed, the old and new Scenes
+cross-fade over the same second. Every other change is instant.
+
+**Adding a Scene:**
+
+1. Add `src/lib/seasonalScenes/<theme>.ts` with a `SceneDefinition`. Its `drawScene`
+   draws both styles, in light and dark, over the look's canvas colour. Use `winter.ts`
+   as the model.
+2. Use the helpers in `draw.ts`. For variety use `noise(i)`, never `Math.random`, so
+   the drawing comes out the same every time.
+3. Size details from the frame's width and height. Check a wide window and a short
+   strip, such as 390 by 120.
+4. Add it to `SCENES` in `index.ts`. A Seasonal theme missing from `SCENES` shows only
+   its colours.
+
 ## Palette conventions
 
 - **Neutral is a surface ramp, not a literal gray.** Light mode mirrors it
@@ -147,9 +188,13 @@ The Palette is stored the same way under `worktime:palette:v1`.
 write it keeps the choice in memory until a write succeeds or another tab changes
 the key. A missing or unknown value gives Default.
 
-Both preferences are **per surface** and deliberately outside `Settings`,
+Artwork and Scene style share one record under `worktime:artwork:v1`, built on the
+same store in `src/lib/seasonalScenes/artworkPreference.ts`. A missing or unknown field
+gives that field's default.
+
+All of these preferences are **per surface** and deliberately outside `Settings`,
 `settings.data`, the staging store, and every synced key. The [local storage
-rules](architecture.md#local-storage) record both keys as scoped theming
+rules](architecture.md#local-storage) record their keys as scoped theming
 exceptions. The defaults when nothing is stored are **Dark** and the Default
 Palette, so existing users see no change.
 
@@ -201,7 +246,14 @@ the bootstrap script are present in the built HTML.
   the six-Palette picker, apply-on-select, and cross-tab storage events.
 - `src/components/AppearanceSettings.test.tsx` — Seasonal settings and note:
   Automatic switches, Pick one, saving a Palette while a Seasonal theme shows,
-  Use now, a held look date, and cross-tab Palette changes.
+  Use now, a held look date, and cross-tab Palette changes. Also when Artwork and
+  Scene style show, and that their values survive turning Seasonal themes off and on.
+- `src/lib/seasonalScenes/artworkPreference.test.ts` — Artwork and Scene style
+  defaults, round trip, unusable values, and other tabs.
+- `src/components/seasonal/SeasonalBackdrop.test.tsx` — when a Scene shows and how
+  strongly, redraws, cross-fades, loading on demand, and repeatable Winter drawings.
+- `e2e/overlay-geometry.spec.ts` and `e2e/responsive.spec.ts` — overlays above a Scene,
+  and the layer's size, strength, and clear timer column at three widths.
 - `src/components/SeasonalThemeController.test.tsx` — holding until Work ends,
   stops, pauses, or signs out, midnight fade timing, announcements, Hide/Undo,
   visibility catch-up, reduced motion, and blocked storage.

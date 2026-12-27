@@ -1,6 +1,7 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { AppearanceSettings } from "./AppearanceSettings";
+import { ARTWORK_STORAGE_KEY, artworkPreference } from "../lib/seasonalScenes/artworkPreference";
 import {
     PALETTE_STORAGE_KEY,
     SEASONAL_STORAGE_KEY,
@@ -295,5 +296,69 @@ describe("AppearanceSettings Seasonal themes", () => {
         fireEvent.click(screen.getByRole("button", { name: "Use Forest now" }));
         expect(document.documentElement).toHaveAttribute("data-look", "forest");
         expect(screen.queryByText(/Saved\./)).not.toBeInTheDocument();
+    });
+});
+
+describe("AppearanceSettings Artwork", () => {
+    const artwork = () => screen.queryByRole("group", { name: "Artwork" });
+    const sceneStyle = () => screen.queryByRole("group", { name: "Scene style" });
+    const choose = (group: HTMLElement | null, name: string) =>
+        fireEvent.click(within(group!).getByRole("radio", { name }));
+
+    it("shows Artwork unless Seasonal themes is Off, and Scene style unless Artwork is Off", () => {
+        render(<AppearanceSettings />);
+        const { group, chooseMode } = expandAppearance();
+        expect(artwork()).toBeNull();
+        expect(sceneStyle()).toBeNull();
+
+        for (const mode of ["Automatic", "Pick one"]) {
+            chooseMode(mode);
+            expect(group.compareDocumentPosition(artwork()!)).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
+            expect(artwork()!.compareDocumentPosition(sceneStyle()!)).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
+        }
+        expect(within(artwork()!).getByRole("radio", { name: "Full" })).toBeChecked();
+        expect(within(sceneStyle()!).getByRole("radio", { name: "Horizon" })).toBeChecked();
+        // The lock on synced data leaves everything in here alone.
+        expect(artwork()!.closest("[data-surface-local]")).toHaveClass("pointer-events-auto");
+        expect(sceneStyle()!.closest("[data-surface-local]")).toHaveClass("pointer-events-auto");
+
+        choose(artwork(), "Subtle");
+        expect(sceneStyle()).not.toBeNull();
+        choose(artwork(), "Off");
+        expect(artwork()).not.toBeNull();
+        expect(sceneStyle()).toBeNull();
+    });
+
+    it("stores both at once and keeps them when Seasonal themes is turned off and on", () => {
+        render(<AppearanceSettings />);
+        const { chooseMode } = expandAppearance();
+        chooseMode("Automatic");
+        choose(artwork(), "Subtle");
+        expect(playClip).toHaveBeenLastCalledWith(expect.stringContaining("press-sidepanel-button.mp3"));
+        choose(sceneStyle(), "Atmosphere");
+        expect(JSON.parse(localStorage.getItem(ARTWORK_STORAGE_KEY) ?? "{}")).toEqual({
+            artwork: "subtle",
+            sceneStyle: "atmosphere",
+        });
+
+        chooseMode("Off");
+        expect(artwork()).toBeNull();
+        expect(sceneStyle()).toBeNull();
+        chooseMode("Automatic");
+        expect(within(artwork()!).getByRole("radio", { name: "Subtle" })).toBeChecked();
+        expect(within(sceneStyle()!).getByRole("radio", { name: "Atmosphere" })).toBeChecked();
+
+        choose(artwork(), "Off");
+        choose(artwork(), "Full");
+        expect(artworkPreference.get()).toEqual({ artwork: "full", sceneStyle: "atmosphere" });
+    });
+
+    it("follows another tab", () => {
+        render(<AppearanceSettings />);
+        expandAppearance().chooseMode("Automatic");
+        localStorage.setItem(ARTWORK_STORAGE_KEY, JSON.stringify({ artwork: "off", sceneStyle: "atmosphere" }));
+        act(() => void window.dispatchEvent(new StorageEvent("storage", { key: ARTWORK_STORAGE_KEY })));
+        expect(within(artwork()!).getByRole("radio", { name: "Off" })).toBeChecked();
+        expect(sceneStyle()).toBeNull();
     });
 });

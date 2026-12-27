@@ -11,6 +11,12 @@ import {
     withMode,
     type PaletteId,
 } from "../lib/theme";
+import {
+    ARTWORK_OPTIONS,
+    SCENE_STYLE_OPTIONS,
+    artworkPreference,
+    type ArtworkChoice,
+} from "../lib/seasonalScenes/artworkPreference";
 import { useLook } from "../hooks/useLook";
 import { useSounds } from "../hooks/useSounds";
 import { useThemePreference } from "../hooks/useThemePreference";
@@ -22,6 +28,41 @@ export interface AppearanceSettingsProps {
     onToggle?: () => void;
 }
 
+interface ChoiceGroupProps<T extends string> {
+    legend: string;
+    /** Radio group name. */
+    name: string;
+    options: readonly { id: T; label: string }[];
+    value: T;
+    onSelect(id: T): void;
+}
+
+function ChoiceGroup<T extends string>({ legend, name, options, value, onSelect }: ChoiceGroupProps<T>): React.JSX.Element {
+    return (
+        <fieldset className="rounded border border-neutral-700 bg-neutral-950/40 p-1">
+            <legend className="px-1 text-[10px] font-medium text-neutral-400">{legend}</legend>
+            <div className="grid auto-cols-fr grid-flow-col gap-1">
+                {options.map((option) => (
+                    <label
+                        key={option.id}
+                        className={`flex cursor-pointer items-center justify-center rounded px-2 py-1.5 text-[10px] font-medium transition-colors focus-within:ring-1 focus-within:ring-indigo-400 ${value === option.id ? "bg-indigo-600 text-white" : "text-neutral-400 hover:bg-neutral-800 hover:text-neutral-100"}`}
+                    >
+                        <input
+                            type="radio"
+                            name={name}
+                            value={option.id}
+                            checked={value === option.id}
+                            onChange={() => onSelect(option.id)}
+                            className="sr-only"
+                        />
+                        {option.label}
+                    </label>
+                ))}
+            </div>
+        </fieldset>
+    );
+}
+
 export const AppearanceSettings: React.FC<AppearanceSettingsProps> = ({
     expanded = true,
     onToggle = () => {},
@@ -29,6 +70,8 @@ export const AppearanceSettings: React.FC<AppearanceSettingsProps> = ({
     const { preference: themePreference, resolvedTheme, setPreference: setThemePreference } = useThemePreference();
     const { seasonalTheme } = useLook();
     const storedPalette = useSyncExternalStore(palettePreference.subscribe, palettePreference.get);
+    const seasonalMode = useSyncExternalStore(seasonalPreference.subscribe, seasonalPreference.get).mode;
+    const artworkChoice = useSyncExternalStore(artworkPreference.subscribe, artworkPreference.get);
     const { play } = useSounds();
     const [paletteNote, setPaletteNote] = useState<PaletteId | null>(null);
     const resolvedThemeLabel = THEME_PREFERENCE_OPTIONS.find((option) => option.id === resolvedTheme)?.label ?? "Dark";
@@ -44,6 +87,11 @@ export const AppearanceSettings: React.FC<AppearanceSettingsProps> = ({
         setPaletteNote(null);
     };
 
+    const applyArtwork = (change: Partial<ArtworkChoice>) => {
+        artworkPreference.set({ ...artworkPreference.get(), ...change });
+        play("pressSide");
+    };
+
     return (
         <section data-surface-local className="pointer-events-auto rounded-md border border-neutral-800 bg-neutral-900/30">
             <button type="button" aria-expanded={expanded} aria-controls="settings-appearance-content" onClick={onToggle} className="flex w-full items-center gap-2 px-2 py-2 text-left text-[11px] font-medium text-neutral-300 hover:bg-neutral-800/40">
@@ -54,27 +102,13 @@ export const AppearanceSettings: React.FC<AppearanceSettingsProps> = ({
                 <p className="text-[10px] text-neutral-500 leading-relaxed">
                     Stored only in this browser or desktop app. System follows your device setting and updates live.
                 </p>
-                <fieldset className="rounded border border-neutral-700 bg-neutral-950/40 p-1">
-                    <legend className="px-1 text-[10px] font-medium text-neutral-400">Colour mode</legend>
-                    <div className="grid grid-cols-3 gap-1">
-                        {THEME_PREFERENCE_OPTIONS.map((option) => (
-                            <label
-                                key={option.id}
-                                className={`flex cursor-pointer items-center justify-center rounded px-2 py-1.5 text-[10px] font-medium transition-colors focus-within:ring-1 focus-within:ring-indigo-400 ${themePreference === option.id ? "bg-indigo-600 text-white" : "text-neutral-400 hover:bg-neutral-800 hover:text-neutral-100"}`}
-                            >
-                                <input
-                                    type="radio"
-                                    name="theme-preference"
-                                    value={option.id}
-                                    checked={themePreference === option.id}
-                                    onChange={() => { setThemePreference(option.id); play("pressSide"); }}
-                                    className="sr-only"
-                                />
-                                {option.label}
-                            </label>
-                        ))}
-                    </div>
-                </fieldset>
+                <ChoiceGroup
+                    legend="Colour mode"
+                    name="theme-preference"
+                    options={THEME_PREFERENCE_OPTIONS}
+                    value={themePreference}
+                    onSelect={(preference) => { setThemePreference(preference); play("pressSide"); }}
+                />
                 <p role="status" aria-live="polite" className="text-[10px] text-neutral-500">
                     Current colour mode: {resolvedThemeLabel}{themePreference === "system" ? " (system)" : ""}
                 </p>
@@ -111,6 +145,24 @@ export const AppearanceSettings: React.FC<AppearanceSettingsProps> = ({
                     )}
                 </fieldset>
                 <SeasonalThemeSettings />
+                {seasonalMode !== "off" && (
+                    <ChoiceGroup
+                        legend="Artwork"
+                        name="artwork"
+                        options={ARTWORK_OPTIONS}
+                        value={artworkChoice.artwork}
+                        onSelect={(artwork) => applyArtwork({ artwork })}
+                    />
+                )}
+                {seasonalMode !== "off" && artworkChoice.artwork !== "off" && (
+                    <ChoiceGroup
+                        legend="Scene style"
+                        name="scene-style"
+                        options={SCENE_STYLE_OPTIONS}
+                        value={artworkChoice.sceneStyle}
+                        onSelect={(sceneStyle) => applyArtwork({ sceneStyle })}
+                    />
+                )}
             </div>
         </section>
     );
