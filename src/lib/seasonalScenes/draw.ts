@@ -437,6 +437,30 @@ export function fallingPieces(ctx: Ctx, { width, height, time, amount }: Motion,
     }
 }
 
+/** Snowflakes that drift sideways as they fall. `count` is how many show at full amount. */
+export function fallingSnow(ctx: Ctx, { width, height, time, amount }: Motion, count: number, ink: string): void {
+    const shown = count * amount;
+    for (let i = 0; i < shown; i++) {
+        const x = width * noise(i) + 26 * Math.sin(i + time * 0.53);
+        // Each flake wraps just outside the frame.
+        const fallen = (noise(i + 80) + time * (0.022 + 0.038 * noise(i + 40))) % 1;
+        oval(ctx, x, fallen * (height + 32) - 16, 1 + 2.8 * noise(i + 20), fade(ink, 0.73 * Math.min(1, shown - i)));
+    }
+}
+
+/**
+ * How bright a twinkling light is, from 0 to 1. Each seed has its own pace and
+ * starting point. A fade takes at least 4.2 seconds of motion each way, which is
+ * over two real seconds at speed 100.
+ */
+export function twinkle(time: number, seed: number): number {
+    const fadeSeconds = 4.2 + 3 * noise(seed);
+    return 0.5 - 0.5 * Math.cos(Math.PI * (time / fadeSeconds + 2 * noise(seed + 500)));
+}
+
+/** The strength of motion that has no pieces to count, such as fog. It stays visible at the Work level. */
+export const strengthOf = (amount: number) => Math.sqrt(amount);
+
 /**
  * A leafless tree standing on (x, y). `size` is about its height. `crooked` runs
  * from 0 for straight limbs to 1 for twisted ones, and each step of `depth`

@@ -1,5 +1,5 @@
-import type { SceneDefinition, SceneFrame } from ".";
-import { bareTree, fade, glow, line, noise, oval, polygon, ridge, softBand, unitOf, verticalFade } from "./draw";
+import type { MotionFrame, SceneDefinition, SceneFrame } from ".";
+import { bareTree, fade, fallingPieces, glow, line, noise, oval, polygon, ridge, softBand, strengthOf, unitOf, verticalFade } from "./draw";
 
 type Ctx = CanvasRenderingContext2D;
 
@@ -28,6 +28,7 @@ const DARK = {
     window: "#ffd584",
     stalks: ["#8a6235", "#a87a3d", "#c4934a", "#dcae5e"],
     ears: ["#a87a3d", "#c4934a", "#e0b05c", "#f3cd80"],
+    leaves: ["#e0803c", "#e9b95a", "#b5523a"],
 };
 
 const LIGHT: typeof DARK = {
@@ -55,6 +56,7 @@ const LIGHT: typeof DARK = {
     window: "#ffe9ae",
     stalks: ["#c9984e", "#d2a354", "#dcae5a", "#e5b95f"],
     ears: ["#d9aa5b", "#e6bd68", "#f1cd7c", "#fbe09a"],
+    leaves: ["#c9693c", "#d9973a", "#a9554a"],
 };
 
 export interface WheatStalk {
@@ -95,28 +97,28 @@ export function thanksgivingWheat(frame: SceneFrame): WheatStalk[] {
     return stalks;
 }
 
-/** One stalk. `sway` moves its ear sideways, in pixels, and leaves its foot in place. */
-export function drawWheatStalk(ctx: Ctx, stalk: WheatStalk, light: boolean, sway = 0): void {
-    const inks = light ? LIGHT : DARK;
-    const { x, y, height, row } = stalk;
-    const lean = stalk.lean + sway;
+/** Where the ear of a stalk starts and ends. `sway` moves its tip and neck sideways, in pixels. */
+function earOf({ x, y, height, lean }: WheatStalk, sway: number) {
+    const across = lean + sway;
+    const [neckX, neckY, tipX, tipY] = [x + across * 0.6, y - height * 0.72, x + across * 1.5, y - height];
+    return { neckX, neckY, tipX, tipY, angle: Math.atan2(tipY - neckY, tipX - neckX) };
+}
+
+function traceStem(ctx: Ctx, stalk: WheatStalk, sway: number): void {
+    const { x, y, height } = stalk;
+    const { neckX, neckY } = earOf(stalk, sway);
     const thick = height * 0.013;
-    const neckX = x + lean * 0.6;
-    const neckY = y - height * 0.72;
-    const tipX = x + lean * 1.5;
-    const tipY = y - height;
-    ctx.fillStyle = inks.stalks[row];
-    ctx.beginPath();
     ctx.moveTo(x - thick, y);
     ctx.quadraticCurveTo(x - thick, y - height * 0.4, neckX - thick * 0.7, neckY);
     ctx.lineTo(neckX + thick * 0.7, neckY);
     ctx.quadraticCurveTo(x + thick, y - height * 0.4, x + thick, y);
-    ctx.fill();
+}
 
-    // Pairs of grains up the ear, then one at the tip.
-    const angle = Math.atan2(tipY - neckY, tipX - neckX);
-    const grain = height * 0.052;
-    ctx.fillStyle = inks.ears[row];
+/** Pairs of grains up the ear, then one at the tip. */
+function drawEar(ctx: Ctx, stalk: WheatStalk, ink: string, sway: number): void {
+    const { neckX, neckY, tipX, tipY, angle } = earOf(stalk, sway);
+    const grain = stalk.height * 0.052;
+    ctx.fillStyle = ink;
     ctx.beginPath();
     for (let i = 0; i < 4; i++) {
         const along = i / 4;
@@ -131,6 +133,16 @@ export function drawWheatStalk(ctx: Ctx, stalk: WheatStalk, light: boolean, sway
     ctx.moveTo(tipX + Math.cos(angle) * grain, tipY + Math.sin(angle) * grain);
     ctx.ellipse(tipX, tipY, grain, grain * 0.4, angle, 0, Math.PI * 2);
     ctx.fill();
+}
+
+/** One stalk. `sway` moves its ear sideways, in pixels, and leaves its foot in place. */
+export function drawWheatStalk(ctx: Ctx, stalk: WheatStalk, light: boolean, sway = 0): void {
+    const inks = light ? LIGHT : DARK;
+    ctx.fillStyle = inks.stalks[stalk.row];
+    ctx.beginPath();
+    traceStem(ctx, stalk, sway);
+    ctx.fill();
+    drawEar(ctx, stalk, inks.ears[stalk.row], sway);
 }
 
 function drawSky(ctx: Ctx, { width: w, height: h, light }: SceneFrame, inks: typeof DARK, sunX: number, sunY: number, unit: number) {
@@ -204,7 +216,8 @@ function drawBale(ctx: Ctx, x: number, y: number, size: number, inks: typeof DAR
     }
 }
 
-function drawHorizon(ctx: Ctx, frame: SceneFrame): void {
+/** Everything in the Horizon behind the stalks of wheat. */
+function drawFarm(ctx: Ctx, frame: SceneFrame): void {
     const { width: w, height: h, light } = frame;
     const inks = light ? LIGHT : DARK;
     const unit = unitOf(frame);
@@ -258,7 +271,11 @@ function drawHorizon(ctx: Ctx, frame: SceneFrame): void {
         const down = noise(i + 48000);
         oval(ctx, x, edge(x) + (down * 34 - 3) * unit, (0.9 + down * 0.7) * unit, inks.ears[i % 3], (3.5 + down * 3) * unit, 0.25);
     }
-    for (const stalk of thanksgivingWheat(frame)) drawWheatStalk(ctx, stalk, light);
+}
+
+function drawHorizon(ctx: Ctx, frame: SceneFrame): void {
+    drawFarm(ctx, frame);
+    for (const stalk of thanksgivingWheat(frame)) drawWheatStalk(ctx, stalk, frame.light);
 }
 
 function drawAtmosphere(ctx: Ctx, frame: SceneFrame): void {
@@ -284,9 +301,99 @@ function drawAtmosphere(ctx: Ctx, frame: SceneFrame): void {
     });
 }
 
+/** The top of the band that holds all the wheat, as a part of the height. The farm is opaque from here down. */
+const WHEAT_BAND = 0.8;
+
+/** The image of an ear, in parts of the height of its stalk: its size, and how far down the neck is. */
+const EAR = { width: 0.2, height: 0.44, neck: 0.36 };
+
+interface WheatLayers {
+    key: string;
+    /** The farm behind the wheat, from `top` down. It covers the still wheat. */
+    farm: HTMLCanvasElement;
+    top: number;
+    /** One upright ear for each row, as tall as the tallest there. */
+    ears: { image: HTMLCanvasElement; height: number }[];
+}
+
+let wheatLayers: WheatLayers | null = null;
+
+/** The parts of the swaying wheat that stay the same, kept until the frame changes. */
+function wheatLayersFor(frame: SceneFrame, stalks: WheatStalk[]): WheatLayers | null {
+    const { width: w, height: h, light } = frame;
+    // The same pixels as the canvas of the Scene, so nothing blurs.
+    const ratio = Math.min(window.devicePixelRatio || 1, 2);
+    const key = `${w} ${h} ${ratio} ${light}`;
+    if (wheatLayers?.key === key) return wheatLayers;
+
+    const [wide, tall] = [Math.round(w * ratio), Math.round(h * ratio)];
+    const top = Math.floor(tall * WHEAT_BAND);
+    const farm = document.createElement("canvas");
+    farm.width = wide;
+    farm.height = tall - top;
+    const farmCtx = farm.getContext("2d");
+    if (!farmCtx) return null;
+    farmCtx.translate(0, -top);
+    farmCtx.scale(wide / w, tall / h);
+    drawFarm(farmCtx, frame);
+
+    const ears = Array.from({ length: WHEAT_ROWS }, (_, row) => {
+        const height = Math.max(...stalks.filter((stalk) => stalk.row === row).map((stalk) => stalk.height));
+        const image = document.createElement("canvas");
+        image.width = Math.ceil(height * EAR.width * ratio);
+        image.height = Math.ceil(height * EAR.height * ratio);
+        const ctx = image.getContext("2d");
+        ctx?.scale(image.width / (height * EAR.width), image.height / (height * EAR.height));
+        // The neck stands at the middle of the image, EAR.neck from its top.
+        const upright = { x: (height * EAR.width) / 2, y: height * (EAR.neck + 0.72), height, lean: 0, row };
+        if (ctx) drawEar(ctx, upright, (light ? LIGHT : DARK).ears[row], 0);
+        return { image, height };
+    });
+    wheatLayers = { key, farm, top: (top / tall) * h, ears };
+    return wheatLayers;
+}
+
+/** How far the wind moves an ear, in pixels. It runs through the field in slow waves from left to right. */
+function windOn({ x, height, row }: WheatStalk, { width, time, amount }: MotionFrame): number {
+    const across = x / width;
+    const wind = 0.75 * Math.sin(across * 11 - time * 0.8 + row * 0.5) + 0.25 * Math.sin(across * 29 - time * 1.3 + row);
+    return height * 0.11 * strengthOf(amount) * wind;
+}
+
+function drawSwayingWheat(ctx: Ctx, frame: MotionFrame): void {
+    const stalks = thanksgivingWheat(frame);
+    const layers = wheatLayersFor(frame, stalks);
+    if (!layers) return;
+    ctx.drawImage(layers.farm, 0, layers.top, frame.width, frame.height - layers.top);
+    const inks = frame.light ? LIGHT : DARK;
+    layers.ears.forEach(({ image, height: imageOf }, row) => {
+        const swaying = stalks.filter((stalk) => stalk.row === row).map((stalk) => ({ stalk, sway: windOn(stalk, frame) }));
+        ctx.fillStyle = inks.stalks[row];
+        for (const { stalk, sway } of swaying) {
+            ctx.beginPath();
+            traceStem(ctx, stalk, sway);
+            ctx.fill();
+        }
+        // Filling the grains of every ear in every frame is too slow, so each ear is an image.
+        for (const { stalk, sway } of swaying) {
+            const { neckX, neckY, tipX, tipY, angle } = earOf(stalk, sway);
+            ctx.save();
+            ctx.translate(neckX, neckY);
+            ctx.rotate(angle + Math.PI / 2);
+            ctx.scale(stalk.height / imageOf, Math.hypot(tipX - neckX, tipY - neckY) / (imageOf * 0.28));
+            ctx.drawImage(image, (-imageOf * EAR.width) / 2, -imageOf * EAR.neck, imageOf * EAR.width, imageOf * EAR.height);
+            ctx.restore();
+        }
+    });
+}
+
 export const thanksgiving: SceneDefinition = {
     drawScene(ctx, style, frame) {
         if (style === "horizon") drawHorizon(ctx, frame);
         else drawAtmosphere(ctx, frame);
+    },
+    drawMotion(ctx, style, frame) {
+        if (style === "horizon") drawSwayingWheat(ctx, frame);
+        fallingPieces(ctx, frame, { count: 14, size: 10, inks: (frame.light ? LIGHT : DARK).leaves, seed: 41000 });
     },
 };
