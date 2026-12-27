@@ -38,7 +38,7 @@ export function polygon(ctx: Ctx, points: readonly number[], fill: Fill): void {
     ctx.fill();
 }
 
-export function line(ctx: Ctx, points: readonly number[], ink: string, width: number): void {
+export function line(ctx: Ctx, points: readonly number[], ink: Fill, width: number): void {
     ctx.strokeStyle = ink;
     ctx.lineWidth = width;
     ctx.beginPath();
@@ -272,6 +272,9 @@ export function softWaterShape({ width, height }: Size, level: number): WaterSha
     };
 }
 
+/** How far into soft water its ink reaches full strength, as a part of its depth. */
+const SOFT_EDGE = 0.6;
+
 /** Fills soft water from clear at its far edge to `ink` further in. Shaded in columns, as softBand is. */
 export function softWater(ctx: Ctx, { width, height }: Size, shape: WaterShape, ink: string, opacity: number): void {
     const layer = document.createElement("canvas");
@@ -285,7 +288,7 @@ export function softWater(ctx: Ctx, { width, height }: Size, shape: WaterShape, 
         const x = ((column + 0.5) / layer.width) * width;
         const top = shape.top(x) * toY;
         const bottom = shape.bottom(x) * toY;
-        const gradient = water.createLinearGradient(0, top, 0, top + (bottom - top) * 0.6);
+        const gradient = water.createLinearGradient(0, top, 0, top + (bottom - top) * SOFT_EDGE);
         for (let i = 0; i <= stops; i++) {
             gradient.addColorStop(i / stops, fade(ink, opacity * (0.5 - 0.5 * Math.cos((Math.PI * i) / stops))));
         }
@@ -305,6 +308,132 @@ export function waterStreaks(
         const top = shape.top(x);
         const reach = size * (0.35 + 0.65 * depth) * (0.4 + 0.6 * noise(seed + i + 2000)) * 0.5;
         oval(ctx, x, top + (shape.bottom(x) - top) * depth, reach, ink, Math.max(0.4, size * 0.014));
+    }
+}
+
+/** What a moving helper needs from a MotionFrame. */
+type Motion = Size & { time: number; amount: number };
+
+/** The path of the water from one side of the frame to the other, in the same steps as `ridge`. */
+export function traceWater(ctx: Ctx, { width }: Size, { top, bottom }: WaterShape): void {
+    const steps = 160;
+    ctx.beginPath();
+    ctx.moveTo(0, top(0));
+    for (let i = 1; i <= steps; i++) ctx.lineTo((width * i) / steps, top((width * i) / steps));
+    for (let i = steps; i >= 0; i--) ctx.lineTo((width * i) / steps, bottom((width * i) / steps));
+    ctx.closePath();
+}
+
+export interface WaterLights {
+    /** How many show at full amount. */
+    count: number;
+    /** Half the length of the longest light, and half its thickness. */
+    reach: number;
+    thick: number;
+    /** Frame widths travelled in one second of motion. */
+    speed: number;
+    /** The part of the water they lie in, from 0 at the far edge to 1 at the near edge. */
+    depth: readonly [from: number, to: number];
+    ink: string;
+    opacity: number;
+    /** How much of its opacity a light slowly loses and regains, from 0 to 1. */
+    shimmer: number;
+    /** Blurred lights, for an Atmosphere. */
+    soft?: boolean;
+    seed: number;
+}
+
+/**
+ * Lights that travel along the water and follow its shape. Each has its own
+ * speed and wraps outside the frame, so the flow has no seam or visible loop.
+ */
+export function waterLights(
+    ctx: Ctx, { width, time, amount }: Motion, shape: WaterShape,
+    { count, reach, thick, speed, depth, ink, opacity, shimmer, soft, seed }: WaterLights,
+): void {
+    const shown = count * amount;
+    for (let i = 0; i < shown; i++) {
+        const half = reach * (0.35 + 0.65 * noise(seed + i + 200));
+        const travelled = (noise(seed + i) + time * speed * (0.7 + 0.6 * noise(seed + i + 400))) % 1;
+        const x = travelled * (width + half * 2) - half;
+        const down = depth[0] + (depth[1] - depth[0]) * noise(seed + i + 600);
+        const yAt = (at: number) => shape.top(at) + (shape.bottom(at) - shape.top(at)) * down;
+        const angle = Math.atan2(yAt(x + 1) - yAt(x - 1), 2);
+        const strength = opacity * Math.min(1, shown - i) * (1 - shimmer * (0.5 + 0.5 * Math.sin(time * 0.9 + i * 2.4)));
+        if (!soft) {
+            oval(ctx, x, yAt(x), half, fade(ink, strength), thick, angle);
+            continue;
+        }
+        ctx.save();
+        ctx.translate(x, yAt(x));
+        ctx.rotate(angle);
+        ctx.scale(1, thick / half);
+        glow(ctx, 0, 0, half, fade(ink, strength));
+        ctx.restore();
+    }
+}
+
+let risingLayer: HTMLCanvasElement | null = null;
+
+/**
+ * Lifts the edge of still soft water by `rise` pixels at x. It draws only what
+ * the higher water adds, so with no rise the still water shows as it is. Give
+ * it the shape, ink, and opacity that `softWater` had.
+ */
+export function risingWater(
+    ctx: Ctx, { width, height }: Size, still: WaterShape, rise: (x: number) => number, ink: string, opacity: number,
+): void {
+    // The water is smooth, so a tiny layer is enough. It is drawn every frame.
+    const cells = 96;
+    const layer = risingLayer ??= document.createElement("canvas");
+    // Setting the size also clears the layer.
+    layer.width = cells;
+    layer.height = cells;
+    const water = layer.getContext("2d");
+    if (!water) return;
+    const alphaAt = (y: number, top: number, bottom: number) => {
+        const depth = Math.min(1, Math.max(0, (y - top) / ((bottom - top) * SOFT_EDGE)));
+        return opacity * (0.5 - 0.5 * Math.cos(Math.PI * depth));
+    };
+    const stops = 10;
+    for (let column = 0; column < cells; column++) {
+        const x = ((column + 0.5) / cells) * width;
+        const top = still.top(x);
+        const bottom = still.bottom(x);
+        const from = top - rise(x);
+        const to = top + (bottom - top) * SOFT_EDGE;
+        const gradient = water.createLinearGradient(0, (from / height) * cells, 0, (to / height) * cells);
+        for (let i = 0; i <= stops; i++) {
+            const y = from + ((to - from) * i) / stops;
+            const under = alphaAt(y, top, bottom);
+            // Over the still water, this comes to the opacity of the risen water.
+            gradient.addColorStop(i / stops, fade(ink, (alphaAt(y, from, bottom) - under) / (1 - under)));
+        }
+        water.fillStyle = gradient;
+        water.fillRect(column, (from / height) * cells, 1, ((to - from) / height) * cells);
+    }
+    ctx.drawImage(layer, 0, 0, width, height);
+}
+
+export interface FallingPieces {
+    /** How many show at full amount. */
+    count: number;
+    /** Half the length of a piece, up to 16. */
+    size: number;
+    inks: readonly string[];
+    seed: number;
+}
+
+/** Petals or leaves that turn and sway as they fall. */
+export function fallingPieces(ctx: Ctx, { width, height, time, amount }: Motion, { count, size, inks, seed }: FallingPieces): void {
+    const shown = count * amount;
+    for (let i = 0; i < shown; i++) {
+        const x = width * noise(seed + i) + 26 * Math.sin(i + time * 0.53);
+        // Each piece wraps just outside the frame.
+        const fallen = (noise(seed + i + 200) + time * (0.022 + 0.038 * noise(seed + i + 400))) % 1;
+        // A piece looks thin when it turns its edge to the viewer.
+        const thick = 2 + 3 * Math.abs(Math.sin(i + time));
+        oval(ctx, x, fallen * (height + 32) - 16, size, fade(inks[i % inks.length], Math.min(1, shown - i)), thick, i + time);
     }
 }
 

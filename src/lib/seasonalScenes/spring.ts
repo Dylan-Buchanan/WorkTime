@@ -1,7 +1,7 @@
-import type { SceneDefinition, SceneFrame } from ".";
+import type { MotionFrame, SceneDefinition, SceneFrame } from ".";
 import {
-    cloud, fade, glow, grassTuft, leafyTree, noise, oval, ridge, softBand, softWater, softWaterShape, unitOf, verticalFade,
-    waterStreaks, type WaterShape,
+    cloud, fade, fallingPieces, glow, grassTuft, leafyTree, noise, oval, ridge, risingWater, softBand, softWater,
+    softWaterShape, traceWater, unitOf, verticalFade, waterLights, waterStreaks, type WaterShape,
 } from "./draw";
 
 type Ctx = CanvasRenderingContext2D;
@@ -64,6 +64,12 @@ export function springStream({ width: w, height: h }: SceneFrame): WaterShape {
 
 /** The soft band of water along the bottom of the Atmosphere. */
 export const springSoftWater = (frame: SceneFrame): WaterShape => softWaterShape(frame, 0.8);
+
+/** The ink and opacity of the soft water. */
+const softWaterInk = (light: boolean): [ink: string, opacity: number] => light ? ["#6cc3cc", 0.75] : ["#2f8794", 0.8];
+
+/** The two trees on the near bank, as x, y, size, and seed. Their trunks stand in front of the stream. */
+const NEAR_TREES = [[0.045, 0.985, 300, 870], [0.965, 0.98, 265, 900]] as const;
 
 function drawSky(ctx: Ctx, { width: w, height: h, light }: SceneFrame, inks: typeof DARK, sunX: number, sunY: number, unit: number) {
     ctx.fillStyle = verticalFade(ctx, 0, h * 0.72, fade(inks.sky, 0), fade(inks.sky, light ? 0.6 : 0.42));
@@ -137,7 +143,7 @@ function drawHorizon(ctx: Ctx, frame: SceneFrame): void {
     ridge(ctx, frame, stream.bottom, verticalFade(ctx, h * 0.93, h, inks.bank, inks.bankLow));
 
     for (const [x, y, size, seed] of [
-        [0.165, 0.862, 125, 810], [0.885, 0.858, 135, 840], [0.045, 0.985, 300, 870], [0.965, 0.98, 265, 900],
+        [0.165, 0.862, 125, 810], [0.885, 0.858, 135, 840], ...NEAR_TREES,
     ]) {
         floweringTree(ctx, w * x, h * y, size * unit, inks, seed, w * x < sunX);
     }
@@ -157,9 +163,9 @@ function drawHorizon(ctx: Ctx, frame: SceneFrame): void {
 
 function drawAtmosphere(ctx: Ctx, frame: SceneFrame): void {
     const { width: w, height: h, light } = frame;
-    const [mint, teal, deep, blossom, cream, water] = light
-        ? ["#94dec4", "#7cc9b4", "#69b7a8", "#ffafc4", "#fff1c0", "#6cc3cc"]
-        : ["#69b79d", "#388b83", "#1f6470", "#ff9bb6", "#fff1c0", "#2f8794"];
+    const [mint, teal, deep, blossom, cream] = light
+        ? ["#94dec4", "#7cc9b4", "#69b7a8", "#ffafc4", "#fff1c0"]
+        : ["#69b79d", "#388b83", "#1f6470", "#ff9bb6", "#fff1c0"];
     const reach = Math.hypot(w, h);
 
     glow(ctx, w * 0.08, h * 0.12, reach * 0.38, fade(cream, light ? 0.75 : 0.22));
@@ -177,12 +183,51 @@ function drawAtmosphere(ctx: Ctx, frame: SceneFrame): void {
             -w * 0.1, h * (y + 0.06), w * 0.3, h * (y - swing), w * 0.68, h * (y + swing), w * 1.1, h * (y - 0.05),
         ], h * (0.26 + i * 0.025), ink, opacity);
     });
-    softWater(ctx, frame, springSoftWater(frame), water, light ? 0.75 : 0.8);
+    softWater(ctx, frame, springSoftWater(frame), ...softWaterInk(light));
+}
+
+/** Streaks of light that run along the stream. */
+function drawStream(ctx: Ctx, frame: MotionFrame): void {
+    const { width: w, light } = frame;
+    const unit = unitOf(frame);
+    const stream = springStream(frame);
+    ctx.save();
+    traceWater(ctx, frame, stream);
+    // Leave out the trunks in front of the stream.
+    for (const [x, , size] of NEAR_TREES) {
+        const half = size * 0.032 * unit;
+        ctx.rect(w * x - half, 0, half * 2, frame.height);
+    }
+    ctx.clip("evenodd");
+    // The near edge of the water is behind the grass.
+    waterLights(ctx, frame, stream, {
+        count: 64, reach: 44 * unit, thick: Math.max(0.5, 1.3 * unit), speed: 0.043, depth: [0.08, 0.72],
+        ink: light ? LIGHT.streak : DARK.streak, opacity: light ? 0.85 : 0.6, shimmer: 0.4, seed: 9000,
+    });
+    ctx.restore();
+}
+
+/** Soft water with low swells and blurred lights that drift the same way. */
+function drawSoftStream(ctx: Ctx, frame: MotionFrame): void {
+    const { width: w, height: h, light, time, amount } = frame;
+    const water = springSoftWater(frame);
+    const rise = (x: number) => h * 0.045 * amount
+        * (0.5 - 0.3 * Math.cos((x / w) * 9 - time * 0.6) - 0.2 * Math.cos((x / w) * 5 - time * 0.37));
+    risingWater(ctx, frame, water, rise, ...softWaterInk(light));
+    waterLights(ctx, frame, water, {
+        count: 22, reach: w * 0.13, thick: h * 0.016, speed: 0.03, depth: [0.25, 0.9],
+        ink: light ? LIGHT.streak : DARK.streak, opacity: light ? 0.7 : 0.4, shimmer: 0.7, soft: true, seed: 9000,
+    });
 }
 
 export const spring: SceneDefinition = {
     drawScene(ctx, style, frame) {
         if (style === "horizon") drawHorizon(ctx, frame);
         else drawAtmosphere(ctx, frame);
+    },
+    drawMotion(ctx, style, frame) {
+        if (style === "horizon") drawStream(ctx, frame);
+        else drawSoftStream(ctx, frame);
+        fallingPieces(ctx, frame, { count: 14, size: 6, inks: [frame.light ? LIGHT.blossom : DARK.blossomLit], seed: 9900 });
     },
 };

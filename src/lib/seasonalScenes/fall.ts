@@ -1,5 +1,5 @@
 import type { SceneDefinition, SceneFrame } from ".";
-import { fade, glow, leafyTree, line, noise, oval, polygon, ridge, softBand, unitOf, verticalFade } from "./draw";
+import { fade, fallingPieces, glow, leafyTree, line, noise, oval, polygon, ridge, softBand, unitOf, verticalFade } from "./draw";
 
 type Ctx = CanvasRenderingContext2D;
 
@@ -187,5 +187,10 @@ export const fall: SceneDefinition = {
     drawScene(ctx, style, frame) {
         if (style === "horizon") drawHorizon(ctx, frame);
         else drawAtmosphere(ctx, frame);
+    },
+    /** Falling leaves, the same in both styles. */
+    drawMotion(ctx, _style, frame) {
+        const { leaf, leafLit, gold } = frame.light ? LIGHT : DARK;
+        fallingPieces(ctx, frame, { count: 36, size: 10, inks: [leafLit, gold, leaf], seed: 13000 });
     },
 };
