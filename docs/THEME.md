@@ -106,8 +106,9 @@ ring, and Forest, Spring, and Christmas override the break scale to `sky`:
 
 A **Seasonal theme** can have a **Scene**, drawn in code behind the signed-in pages.
 A **Palette** never has one. `src/components/seasonal/SeasonalBackdrop.tsx` is the
-layer, and `src/lib/seasonalScenes/` holds the drawings. The drawings load the first
-time a Seasonal theme shows with Artwork on.
+layer, and `src/lib/seasonalScenes/` holds the drawings. The drawings load the
+first time a Seasonal theme that has a Scene shows with Artwork set to Full or
+Subtle. Artwork Off draws nothing and does not load the drawings.
 
 **The layer.** The shell in `App.tsx` is `isolate`, and the layer shares a grid cell
 with the page content at `-z-10`. That puts it above the shell's background and below
@@ -140,8 +141,10 @@ cross-fade over the same second. Every other change is instant.
    the drawing comes out the same every time.
 3. Size details from the frame's width and height. Check a wide window and a short
    strip, such as 390 by 120.
-4. Add it to `SCENES` in `index.ts`. A Seasonal theme missing from `SCENES` shows only
-   its colours.
+4. Add it to `SCENES` in `index.ts` and to `AVAILABLE_SCENES` in `available.ts`. A
+   Seasonal theme missing from `SCENES` shows only its colours, and one missing
+   from `AVAILABLE_SCENES` never loads its drawing. Keep both in step until all
+   eight Scenes exist, then replace the list with a `theme !== null` check.
 
 ## Palette conventions
 

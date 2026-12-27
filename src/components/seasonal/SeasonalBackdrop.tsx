@@ -3,16 +3,11 @@ import { useLocation } from "react-router-dom";
 import { useLook } from "../../hooks/useLook";
 import { useThemePreference } from "../../hooks/useThemePreference";
 import type { SceneDefinition, SceneStyle } from "../../lib/seasonalScenes";
+import { AVAILABLE_SCENES } from "../../lib/seasonalScenes/available";
 import { artworkPreference } from "../../lib/seasonalScenes/artworkPreference";
 import type { SeasonalThemeId } from "../../lib/theme";
 
 type SceneModule = typeof import("./SeasonalSceneCanvas");
-
-/**
- * Seasonal themes that have a drawing in the lazy scene module. Keep in step
- * with SCENES, so a drawing-less Seasonal theme never fetches that module.
- */
-const AVAILABLE_SCENES: ReadonlySet<SeasonalThemeId> = new Set<SeasonalThemeId>(["winter"]);
 
 // The drawings load the first time a Seasonal theme with one shows, then stay.
 let sceneModule: SceneModule | null = null;
