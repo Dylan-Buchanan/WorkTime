@@ -1,7 +1,7 @@
-import type { SceneDefinition, SceneFrame } from ".";
+import type { MotionFrame, SceneDefinition, SceneFrame } from ".";
 import {
-    cloud, fade, glow, grassTuft, line, noise, oval, ridge, softBand, softWater, softWaterShape, unitOf, verticalFade,
-    waterStreaks, type WaterShape,
+    cloud, fade, glow, grassTuft, line, noise, oval, ridge, risingWater, softBand, softWater, softWaterShape, traceWater,
+    unitOf, verticalFade, waterLights, waterStreaks, type WaterShape,
 } from "./draw";
 
 type Ctx = CanvasRenderingContext2D;
@@ -71,6 +71,19 @@ export function summerSea({ width: w, height: h }: SceneFrame): WaterShape {
 /** The soft band of water along the bottom of the Atmosphere. */
 export const summerSoftWater = (frame: SceneFrame): WaterShape => softWaterShape(frame, 0.72);
 
+/** The ink and opacity of the soft water. */
+const softWaterInk = (light: boolean): [ink: string, opacity: number] => light ? ["#45b0c6", 0.85] : ["#1f7f9c", 0.85];
+
+/** How far a dune has risen at x, from 0 in the middle to 1 at the sides. It starts `from` the middle. */
+function duneRise(x: number, w: number, from: number): number {
+    const t = Math.max(0, (Math.abs((2 * x) / w - 1) - from) / (1 - from));
+    return t * t * (3 - 2 * t);
+}
+
+/** The top of the back dunes, which hide the shore at both sides. */
+const backDune = ({ width: w, height: h }: SceneFrame) => (x: number) =>
+    h * (1.01 - 0.2 * duneRise(x, w, 0.4) + 0.008 * Math.sin((x / w) * 23));
+
 function drawSky(ctx: Ctx, { width: w, height: h, light }: SceneFrame, inks: typeof DARK, sunX: number, sunY: number, unit: number) {
     ctx.fillStyle = verticalFade(ctx, 0, h * 0.6, fade(inks.sky, light ? 0.25 : 0), fade(inks.sky, light ? 0.75 : 0.6));
     ctx.fillRect(0, 0, w, h * 0.61);
@@ -131,13 +144,9 @@ function drawSea(ctx: Ctx, frame: SceneFrame, inks: typeof DARK, sunX: number, u
 /** Dunes that rise towards both sides, with grass along the top. */
 function drawDunes(ctx: Ctx, frame: SceneFrame, inks: typeof DARK, unit: number) {
     const { width: w, height: h } = frame;
-    const rise = (x: number, from: number) => {
-        const t = Math.max(0, (Math.abs((2 * x) / w - 1) - from) / (1 - from));
-        return t * t * (3 - 2 * t);
-    };
     const layers = [
-        { top: (x: number) => h * (1.01 - 0.2 * rise(x, 0.4) + 0.008 * Math.sin((x / w) * 23)), fill: [inks.duneBack, inks.duneBackLow], grass: inks.grassBack, size: 44, step: 9, from: 0.62 },
-        { top: (x: number) => h * (1.03 - 0.145 * rise(x, 0.46) + 0.008 * Math.sin((x / w) * 17 + 2)), fill: [inks.dune, inks.duneLow], grass: inks.grass, size: 74, step: 12, from: 0.66 },
+        { top: backDune(frame), fill: [inks.duneBack, inks.duneBackLow], grass: inks.grassBack, size: 44, step: 9, from: 0.62 },
+        { top: (x: number) => h * (1.03 - 0.145 * duneRise(x, w, 0.46) + 0.008 * Math.sin((x / w) * 17 + 2)), fill: [inks.dune, inks.duneLow], grass: inks.grass, size: 74, step: 12, from: 0.66 },
     ];
     layers.forEach(({ top, fill, grass, size, step, from }, layer) => {
         const tufts = Math.min(220, Math.round(w / (step * unit)));
@@ -181,9 +190,9 @@ function drawHorizon(ctx: Ctx, frame: SceneFrame): void {
 
 function drawAtmosphere(ctx: Ctx, frame: SceneFrame): void {
     const { width: w, height: h, light } = frame;
-    const [aqua, blue, sand, coral, water] = light
-        ? ["#a5e3ea", "#7fd0de", "#ffe3a1", "#ffc09c", "#45b0c6"]
-        : ["#4fb3c8", "#1f7f9c", "#e8c388", "#ffa27c", "#1f7f9c"];
+    const [aqua, blue, sand, coral] = light
+        ? ["#a5e3ea", "#7fd0de", "#ffe3a1", "#ffc09c"]
+        : ["#4fb3c8", "#1f7f9c", "#e8c388", "#ffa27c"];
     const reach = Math.hypot(w, h);
 
     glow(ctx, w * 0.08, h * 0.3, reach * 0.42, fade(aqua, light ? 0.75 : 0.4));
@@ -200,12 +209,90 @@ function drawAtmosphere(ctx: Ctx, frame: SceneFrame): void {
             -w * 0.1, h * (y + 0.08), w * 0.3, h * (y + 0.12), w * 0.65, h * (y - 0.12), w * 1.1, h * (y - 0.03),
         ], h * 0.24, ink, opacity);
     });
-    softWater(ctx, frame, summerSoftWater(frame), water, 0.85);
+    softWater(ctx, frame, summerSoftWater(frame), ...softWaterInk(light));
+}
+
+/** The part of a wave's life that it spends on its way to the shore. The rest is on the sand. */
+const ARRIVES = 0.6;
+
+/** Waves that roll in, run up the wet sand, and slide back, each with a thin line of foam. */
+function drawWaves(ctx: Ctx, frame: MotionFrame): void {
+    const { width: w, height: h, light, time, amount } = frame;
+    const inks = light ? LIGHT : DARK;
+    const unit = unitOf(frame);
+    const sea = summerSea(frame);
+    const dune = backDune(frame);
+    const strength = Math.min(1, amount * 2);
+    const steps = 160;
+    const waves = 3;
+
+    for (let i = 0; i < waves; i++) {
+        const age = time / 24 + i / waves;
+        const life = age % 1;
+        // No two waves are quite the same. A new one starts out clear.
+        const seed = Math.floor(age) * waves + i + 9500;
+        const ashore = Math.max(0, (life - ARRIVES) / (1 - ARRIVES));
+        const away = 0.17 * Math.max(0, 1 - life / ARRIVES);
+        const run = (0.008 + 0.02 * amount) * (0.7 + 0.3 * noise(seed)) * Math.sin(Math.PI * ashore);
+        const bend = noise(seed + 500) * 6;
+        const edge = (x: number) => sea.bottom(x)
+            - h * (away * (1 + 0.05 * Math.sin((x / w) * 21 + bend)) - run * (1 + 0.25 * Math.sin((x / w) * 16 + bend)));
+
+        // Waves pass behind the dunes and their grass, so they fade before them.
+        const across = (ink: string, opacity: number) => {
+            const gradient = ctx.createLinearGradient(0, 0, w, 0);
+            for (let stop = 0; stop <= 32; stop++) {
+                const x = (w * stop) / 32;
+                const open = Math.min(1, Math.max(0, (dune(x) - edge(x)) / (h * 0.035) - 0.3));
+                gradient.addColorStop(stop / 32, fade(ink, opacity * open));
+            }
+            return gradient;
+        };
+
+        if (run > 0) {
+            // It covers the still line of foam, and is gone when the wave is back there.
+            const sheet: WaterShape = { top: (x) => sea.bottom(x) - h * 0.009, bottom: edge };
+            traceWater(ctx, frame, sheet);
+            ctx.fillStyle = across(inks.seaNear, strength * 0.85 * Math.min(1, Math.sin(Math.PI * ashore) * 2));
+            ctx.fill();
+        }
+        const points: number[] = [];
+        for (let step = 0; step <= steps; step++) points.push((w * step) / steps, edge((w * step) / steps));
+        const foam = Math.min(1, life * 4) * Math.min(1, (1 - life) * 5);
+        line(ctx, points, across(inks.foam, strength * foam * (light ? 0.95 : 0.8)), (0.8 + 2 * Math.min(1, life / ARRIVES)) * unit);
+    }
+}
+
+function drawSeaMotion(ctx: Ctx, frame: MotionFrame): void {
+    const unit = unitOf(frame);
+    // Above the grass at the sides.
+    waterLights(ctx, frame, summerSea(frame), {
+        count: 90, reach: 13 * unit, thick: Math.max(0.5, 1.2 * unit), speed: 0.004, depth: [0.03, 0.55],
+        ink: frame.light ? LIGHT.sun : DARK.sun, opacity: 0.9, shimmer: 1, seed: 9000,
+    });
+    drawWaves(ctx, frame);
+}
+
+/** Soft water that rises above its still edge and sinks back to it, with blurred glints. */
+function drawSoftSea(ctx: Ctx, frame: MotionFrame): void {
+    const { width: w, height: h, light, time, amount } = frame;
+    const water = summerSoftWater(frame);
+    const rise = (x: number) => h * 0.09 * amount
+        * (0.5 - 0.38 * Math.cos(time * 0.5 + (x / w) * 1.4) - 0.12 * Math.cos(time * 0.31 - (x / w) * 5));
+    risingWater(ctx, frame, water, rise, ...softWaterInk(light));
+    waterLights(ctx, frame, water, {
+        count: 20, reach: w * 0.07, thick: h * 0.014, speed: 0.006, depth: [0.25, 0.9],
+        ink: light ? LIGHT.sun : DARK.sun, opacity: light ? 0.75 : 0.45, shimmer: 1, soft: true, seed: 9000,
+    });
 }
 
 export const summer: SceneDefinition = {
     drawScene(ctx, style, frame) {
         if (style === "horizon") drawHorizon(ctx, frame);
         else drawAtmosphere(ctx, frame);
+    },
+    drawMotion(ctx, style, frame) {
+        if (style === "horizon") drawSeaMotion(ctx, frame);
+        else drawSoftSea(ctx, frame);
     },
 };
