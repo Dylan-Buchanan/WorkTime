@@ -1,7 +1,7 @@
 import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { SCENES, type SceneStyle } from "../../lib/seasonalScenes";
+import { SCENES, type SceneDefinition, type SceneStyle } from "../../lib/seasonalScenes";
 import { AVAILABLE_SCENES } from "../../lib/seasonalScenes/available";
 import { artworkPreference, type Artwork } from "../../lib/seasonalScenes/artworkPreference";
 import {
@@ -13,7 +13,7 @@ import {
 } from "../../lib/theme";
 import { SeasonalBackdrop, useScene } from "./SeasonalBackdrop";
 
-const winter = SCENES.winter!;
+const winter = SCENES.winter;
 let size = { width: 800, height: 600 };
 let resize: (() => void)[] = [];
 
@@ -104,8 +104,8 @@ describe("SeasonalBackdrop", () => {
     });
 
     it("renders nothing for a Seasonal theme with no drawing", async () => {
-        const { winter: drawing } = SCENES;
-        delete SCENES.winter;
+        const drawings: Partial<Record<SeasonalThemeId, SceneDefinition>> = SCENES;
+        delete drawings.winter;
         try {
             pick("winter");
             renderAt();
@@ -113,7 +113,7 @@ describe("SeasonalBackdrop", () => {
             expect(screen.queryByTestId("seasonal-backdrop")).toBeNull();
             expect(screen.getByRole("status")).toHaveTextContent("no column");
         } finally {
-            SCENES.winter = drawing;
+            drawings.winter = winter;
         }
     });
 
@@ -172,16 +172,9 @@ describe("SeasonalBackdrop", () => {
         );
 
         beforeEach(() => {
-            SCENES.valentines = { drawScene: () => {} };
-            AVAILABLE_SCENES.add("valentines");
             vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
             vi.setSystemTime(new Date(2027, 1, 7, 12));
             refreshLookDay();
-        });
-
-        afterEach(() => {
-            delete SCENES.valentines;
-            AVAILABLE_SCENES.delete("valentines");
         });
 
         it("cross-fades for the second a date change fades", async () => {
@@ -242,6 +235,9 @@ describe("loading the drawings", () => {
         try {
             const fresh = await import("./SeasonalBackdrop");
             const theme = await import("../../lib/theme");
+            // Every Seasonal theme has a drawing, so take one off this fresh copy of the list.
+            const available = await import("../../lib/seasonalScenes/available");
+            expect(available.AVAILABLE_SCENES.delete("valentines")).toBe(true);
             const view = render(<MemoryRouter><fresh.SeasonalBackdrop /></MemoryRouter>);
             act(() => theme.seasonalPreference.set({ mode: "pick", off: [], picked: "valentines" }));
             await act(async () => void await new Promise((resolve) => setTimeout(resolve, 0)));
