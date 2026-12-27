@@ -8,7 +8,13 @@ import type { SeasonalThemeId } from "../../lib/theme";
 
 type SceneModule = typeof import("./SeasonalSceneCanvas");
 
-// The drawings load the first time a Seasonal theme needs one, then stay.
+/**
+ * Seasonal themes that have a drawing in the lazy scene module. Keep in step
+ * with SCENES, so a drawing-less Seasonal theme never fetches that module.
+ */
+const AVAILABLE_SCENES: ReadonlySet<SeasonalThemeId> = new Set<SeasonalThemeId>(["winter"]);
+
+// The drawings load the first time a Seasonal theme with one shows, then stay.
 let sceneModule: SceneModule | null = null;
 let loading = false;
 const moduleListeners = new Set<() => void>();
@@ -31,6 +37,11 @@ function loadSceneModule(): void {
 function subscribeToSceneModule(listener: () => void): () => void {
     moduleListeners.add(listener);
     return () => void moduleListeners.delete(listener);
+}
+
+function hasDrawing(theme: SeasonalThemeId | null, loaded: SceneModule | null): boolean {
+    if (theme === null) return false;
+    return loaded ? Boolean(loaded.SCENES[theme]) : AVAILABLE_SCENES.has(theme);
 }
 
 /** As long as the `look-fading` transition and the `scene-fade` animations in index.css. */
@@ -79,7 +90,8 @@ export function useScene(): SceneState {
         return () => window.clearTimeout(timer);
     }, [shown]);
 
-    const wanted = artwork !== "off" && (shown.theme !== null || shown.leaving !== null);
+    const wanted = artwork !== "off"
+        && (hasDrawing(shown.theme, loaded) || hasDrawing(shown.leaving, loaded));
     useEffect(() => {
         if (wanted) loadSceneModule();
     }, [wanted, shown.theme]);
