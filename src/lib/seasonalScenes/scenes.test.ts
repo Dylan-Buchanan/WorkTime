@@ -44,7 +44,8 @@ function recordMotion(scene: SceneDefinition, style: SceneStyle, frame: MotionFr
 /** What a real canvas would reject or silently skip. */
 function isBroken([name, ...args]: Call): boolean {
     return args.some((arg) => (typeof arg === "number" && !Number.isFinite(arg)) || arg === undefined
-        || (typeof arg === "string" && arg !== "evenodd" && !/^#([0-9a-f]{6}|[0-9a-f]{8})$/.test(arg)))
+        || (typeof arg === "string" && !(arg === "evenodd" && (name === "clip" || name === "fill"))
+            && !/^#([0-9a-f]{6}|[0-9a-f]{8})$/.test(arg)))
         || (name === "ellipse" && (Number(args[2]) < 0 || Number(args[3]) < 0));
 }
 
