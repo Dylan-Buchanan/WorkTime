@@ -80,7 +80,7 @@ Keep these Surface-local keys outside sync, `Settings`, and the staging store.
 | Appearance preference | `worktime:theme:v1` | `src/lib/theme/` |
 | **Palette** | `worktime:palette:v1` | `src/lib/theme/palette.ts` |
 | **Seasonal theme** choice | `worktime:seasonal:v1` | `src/lib/theme/seasonal.ts` |
-| Artwork and **Scene** style | `worktime:artwork:v1` | `src/lib/seasonalScenes/artworkPreference.ts` |
+| Artwork, **Scene** style, and Motion | `worktime:artwork:v1` | `src/lib/seasonalScenes/artworkPreference.ts` |
 | **Seasonal theme** announcement dates | `worktime:seasonal-announced:v1` | `src/lib/theme/seasonalAnnouncements.ts` |
 | Resume note | `worktime:resume:v1` | `src/lib/resume/` |
 | Sound preference | `worktime:sound:v1` | `src/lib/sound/` |
