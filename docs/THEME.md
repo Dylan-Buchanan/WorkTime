@@ -180,7 +180,9 @@ React. One step is at most 0.05 seconds.
 2. Work out every position from `time` and `noise(i)`, and keep no state. `time` already
    includes the speed: `time += dt * speed / 50`.
 3. Show the full number of pieces times `amount`, and fade the last one by the part left
-   over, so pieces do not pop in and out. `fallingSnow` in `draw.ts` is the model.
+   over, so pieces do not pop in and out. `fallingSnow` in `draw.ts` is the model. The
+   same file shares `fallingPieces` (petals or leaves), `risingWater` (soft water), and
+   `twinkle` (twinkling lights).
 4. Let pieces wrap outside the frame. Keep the average under 4 ms a frame at 1440 by 900
    with a pixel ratio of 2, at the break level.
 
