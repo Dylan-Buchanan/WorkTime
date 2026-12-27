@@ -2,6 +2,7 @@ import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { SCENES, type SceneStyle } from "../../lib/seasonalScenes";
+import { AVAILABLE_SCENES } from "../../lib/seasonalScenes/available";
 import { artworkPreference, type Artwork } from "../../lib/seasonalScenes/artworkPreference";
 import {
     palettePreference,
@@ -82,6 +83,10 @@ afterEach(() => {
 });
 
 describe("SeasonalBackdrop", () => {
+    it("keeps AVAILABLE_SCENES in step with SCENES", () => {
+        expect([...AVAILABLE_SCENES].sort()).toEqual(Object.keys(SCENES).sort());
+    });
+
     it.each<[string, () => void]>([
         ["a Palette", () => palettePreference.set("ocean")],
         ["Artwork Off", () => { pick("winter"); setArtwork("off"); }],
@@ -168,12 +173,16 @@ describe("SeasonalBackdrop", () => {
 
         beforeEach(() => {
             SCENES.valentines = { drawScene: () => {} };
+            AVAILABLE_SCENES.add("valentines");
             vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
             vi.setSystemTime(new Date(2027, 1, 7, 12));
             refreshLookDay();
         });
 
-        afterEach(() => void delete SCENES.valentines);
+        afterEach(() => {
+            delete SCENES.valentines;
+            AVAILABLE_SCENES.delete("valentines");
+        });
 
         it("cross-fades for the second a date change fades", async () => {
             seasonalPreference.set({ mode: "automatic", off: [], picked: null });

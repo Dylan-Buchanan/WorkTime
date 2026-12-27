@@ -16,5 +16,8 @@ export interface SceneDefinition {
 /**
  * The Scenes drawn so far. A Seasonal theme without one shows only its colours.
  * Importing this module loads every drawing, so the app imports it on demand.
+ * Keep in step with AVAILABLE_SCENES in available.ts until all eight Seasonal
+ * themes have a Scene; the backdrop uses that list to decide whether to load
+ * this module.
  */
 export const SCENES: Partial<Record<SeasonalThemeId, SceneDefinition>> = { winter };
