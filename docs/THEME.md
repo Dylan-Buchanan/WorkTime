@@ -297,7 +297,9 @@ the bootstrap script are present in the built HTML.
 - `src/lib/seasonalScenes/motionLevel.test.ts` — the Motion level for every timer state
   and setting.
 - `src/lib/seasonalScenes/scenes.test.ts` — every Scene in both styles and Colour modes at
-  several sizes, repeatable drawings, and the shapes and details that motion follows.
+  several sizes, repeatable drawings, `drawMotion` for all eight Scenes, the shapes and
+  details that motion follows, and the light `twinkle` helper at least two real seconds
+  per fade at speed 100.
 - `src/components/seasonal/SeasonalBackdrop.test.tsx` — when a Scene shows and how
   strongly, redraws, cross-fades, loading on demand, and repeatable Winter drawings. Also when
   motion draws, its easing, frame rate, and return from a hidden page, and Winter's snow.
