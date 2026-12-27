@@ -223,6 +223,32 @@ describe("SeasonalBackdrop", () => {
 });
 
 describe("loading the drawings", () => {
+    it("does not load them for a Seasonal theme with no drawing", async () => {
+        vi.resetModules();
+        const loaded = vi.fn();
+        vi.doMock("./SeasonalSceneCanvas", async (importOriginal) => {
+            loaded();
+            return await importOriginal<typeof import("./SeasonalSceneCanvas")>();
+        });
+        try {
+            const fresh = await import("./SeasonalBackdrop");
+            const theme = await import("../../lib/theme");
+            const view = render(<MemoryRouter><fresh.SeasonalBackdrop /></MemoryRouter>);
+            act(() => theme.seasonalPreference.set({ mode: "pick", off: [], picked: "valentines" }));
+            await act(async () => void await new Promise((resolve) => setTimeout(resolve, 0)));
+            expect(loaded).not.toHaveBeenCalled();
+            expect(view.queryByTestId("seasonal-backdrop")).toBeNull();
+
+            act(() => theme.seasonalPreference.set({ mode: "pick", off: [], picked: "winter" }));
+            await waitFor(() => expect(view.queryByTestId("seasonal-backdrop")).not.toBeNull());
+            expect(loaded).toHaveBeenCalledOnce();
+            view.unmount();
+        } finally {
+            vi.doUnmock("./SeasonalSceneCanvas");
+            vi.resetModules();
+        }
+    });
+
     it("waits until a Seasonal theme needs them", async () => {
         vi.resetModules();
         const loaded = vi.fn();
