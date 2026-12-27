@@ -16,8 +16,20 @@ export interface SceneFrame {
     light: boolean;
 }
 
+export interface MotionFrame extends SceneFrame {
+    /** Seconds of motion so far, already scaled by speed: time += dt * speed / 50. */
+    time: number;
+    /** 0 to 1. Scales how many pieces show, and fades the last one in and out. */
+    amount: number;
+}
+
 export interface SceneDefinition {
     drawScene(ctx: CanvasRenderingContext2D, style: SceneStyle, frame: SceneFrame): void;
+    /**
+     * The pieces that move over the still Scene, on a cleared canvas of their
+     * own. Work out every position from `time` and `noise`, and keep no state.
+     */
+    drawMotion?(ctx: CanvasRenderingContext2D, style: SceneStyle, frame: MotionFrame): void;
 }
 
 /**

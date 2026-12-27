@@ -1,5 +1,6 @@
 import { createSurfacePreference } from "../theme";
 import type { SceneStyle } from ".";
+import type { MotionSetting } from "./motionLevel";
 
 export const ARTWORK_STORAGE_KEY = "worktime:artwork:v1";
 
@@ -8,6 +9,7 @@ export type Artwork = "full" | "subtle" | "off";
 export interface ArtworkChoice {
     artwork: Artwork;
     sceneStyle: SceneStyle;
+    motion: MotionSetting;
 }
 
 export const ARTWORK_OPTIONS: readonly { id: Artwork; label: string }[] = [
@@ -21,7 +23,13 @@ export const SCENE_STYLE_OPTIONS: readonly { id: SceneStyle; label: string }[] =
     { id: "atmosphere", label: "Atmosphere" },
 ];
 
-export const DEFAULT_ARTWORK_CHOICE: ArtworkChoice = { artwork: "full", sceneStyle: "horizon" };
+export const MOTION_OPTIONS: readonly { id: MotionSetting; label: string }[] = [
+    { id: "on", label: "On" },
+    { id: "breaks", label: "Breaks only" },
+    { id: "off", label: "Off" },
+];
+
+export const DEFAULT_ARTWORK_CHOICE: ArtworkChoice = { artwork: "full", sceneStyle: "horizon", motion: "on" };
 
 /** Each field falls back on its own, so a field added later keeps the stored ones. */
 function parseChoice(raw: string): ArtworkChoice | null {
@@ -32,10 +40,11 @@ function parseChoice(raw: string): ArtworkChoice | null {
         return null;
     }
     if (!value || typeof value !== "object") return null;
-    const { artwork, sceneStyle } = value;
+    const { artwork, sceneStyle, motion } = value;
     return {
         artwork: ARTWORK_OPTIONS.find(({ id }) => id === artwork)?.id ?? DEFAULT_ARTWORK_CHOICE.artwork,
         sceneStyle: SCENE_STYLE_OPTIONS.find(({ id }) => id === sceneStyle)?.id ?? DEFAULT_ARTWORK_CHOICE.sceneStyle,
+        motion: MOTION_OPTIONS.find(({ id }) => id === motion)?.id ?? DEFAULT_ARTWORK_CHOICE.motion,
     };
 }
 
