@@ -1,4 +1,4 @@
-import React, { useEffect, useSyncExternalStore, useState } from "react";
+import React, { useEffect, useId, useSyncExternalStore, useState } from "react";
 import { ChevronDown, ChevronRight } from "lucide-react";
 import {
     PALETTE_IDS,
@@ -13,11 +13,13 @@ import {
 } from "../lib/theme";
 import {
     ARTWORK_OPTIONS,
+    MOTION_OPTIONS,
     SCENE_STYLE_OPTIONS,
     artworkPreference,
     type ArtworkChoice,
 } from "../lib/seasonalScenes/artworkPreference";
 import { useLook } from "../hooks/useLook";
+import { useMediaQuery } from "../hooks/useMediaQuery";
 import { useSounds } from "../hooks/useSounds";
 import { useThemePreference } from "../hooks/useThemePreference";
 import { LookSwatch } from "./LookSwatch";
@@ -35,13 +37,20 @@ interface ChoiceGroupProps<T extends string> {
     options: readonly { id: T; label: string }[];
     value: T;
     onSelect(id: T): void;
+    /** Why the group cannot be used now. It disables the group and shows below it. */
+    disabledReason?: string | null;
 }
 
-function ChoiceGroup<T extends string>({ legend, name, options, value, onSelect }: ChoiceGroupProps<T>): React.JSX.Element {
+function ChoiceGroup<T extends string>({ legend, name, options, value, onSelect, disabledReason }: ChoiceGroupProps<T>): React.JSX.Element {
+    const reasonId = useId();
     return (
-        <fieldset className="rounded border border-neutral-700 bg-neutral-950/40 p-1">
+        <fieldset
+            disabled={Boolean(disabledReason)}
+            aria-describedby={disabledReason ? reasonId : undefined}
+            className="group rounded border border-neutral-700 bg-neutral-950/40 p-1"
+        >
             <legend className="px-1 text-[10px] font-medium text-neutral-400">{legend}</legend>
-            <div className="grid auto-cols-fr grid-flow-col gap-1">
+            <div className="grid auto-cols-fr grid-flow-col gap-1 group-disabled:pointer-events-none group-disabled:opacity-50">
                 {options.map((option) => (
                     <label
                         key={option.id}
@@ -59,6 +68,7 @@ function ChoiceGroup<T extends string>({ legend, name, options, value, onSelect 
                     </label>
                 ))}
             </div>
+            {disabledReason && <p id={reasonId} className="px-1 pt-1 text-[10px] text-neutral-400">{disabledReason}</p>}
         </fieldset>
     );
 }
@@ -72,6 +82,7 @@ export const AppearanceSettings: React.FC<AppearanceSettingsProps> = ({
     const storedPalette = useSyncExternalStore(palettePreference.subscribe, palettePreference.get);
     const seasonalMode = useSyncExternalStore(seasonalPreference.subscribe, seasonalPreference.get).mode;
     const artworkChoice = useSyncExternalStore(artworkPreference.subscribe, artworkPreference.get);
+    const reducedMotion = useMediaQuery("(prefers-reduced-motion: reduce)");
     const { play } = useSounds();
     const [paletteNote, setPaletteNote] = useState<PaletteId | null>(null);
     const resolvedThemeLabel = THEME_PREFERENCE_OPTIONS.find((option) => option.id === resolvedTheme)?.label ?? "Dark";
@@ -161,6 +172,17 @@ export const AppearanceSettings: React.FC<AppearanceSettingsProps> = ({
                         options={SCENE_STYLE_OPTIONS}
                         value={artworkChoice.sceneStyle}
                         onSelect={(sceneStyle) => applyArtwork({ sceneStyle })}
+                    />
+                )}
+                {seasonalMode !== "off" && (
+                    <ChoiceGroup
+                        legend="Motion"
+                        name="scene-motion"
+                        options={MOTION_OPTIONS}
+                        value={artworkChoice.motion}
+                        onSelect={(motion) => applyArtwork({ motion })}
+                        disabledReason={reducedMotion ? "Your device is set to reduce motion"
+                            : artworkChoice.artwork !== "full" ? "Needs Artwork set to Full" : null}
                     />
                 )}
             </div>

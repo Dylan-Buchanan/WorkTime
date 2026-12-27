@@ -1,11 +1,14 @@
-import React, { useEffect, useState, useSyncExternalStore } from "react";
+import React, { Fragment, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 import { useLocation } from "react-router-dom";
 import { useLook } from "../../hooks/useLook";
+import { useMediaQuery } from "../../hooks/useMediaQuery";
 import { useThemePreference } from "../../hooks/useThemePreference";
 import type { SceneDefinition, SceneStyle } from "../../lib/seasonalScenes";
 import { AVAILABLE_SCENES } from "../../lib/seasonalScenes/available";
 import { artworkPreference } from "../../lib/seasonalScenes/artworkPreference";
+import { STILL, motionLevel, type MotionLevel } from "../../lib/seasonalScenes/motionLevel";
 import type { SeasonalThemeId } from "../../lib/theme";
+import { useAppState } from "../../state/AppStateContext";
 
 type SceneModule = typeof import("./SeasonalSceneCanvas");
 
@@ -103,6 +106,135 @@ export function useScene(): SceneState {
     return { layers, sceneStyle, full: artwork === "full" && layers.length > 0 };
 }
 
+/** At most 30 drawings a second, on a screen of any rate. */
+const FRAME_MS = 1000 / 30;
+/** The longest step in seconds, so motion never jumps after a pause in drawing. */
+const MAX_STEP = 0.05;
+const MAX_PIXEL_RATIO = 2;
+/** Windows below 760 px show 28% as many pieces, in the strip that index.css sets up. */
+const NARROW_QUERY = "(width < 760px)";
+const NARROW_SHARE = 0.28;
+/** Below this amount, just under the Work level, all pieces fade together. */
+const FADE_BELOW = 18;
+/** On the way to still, an amount too faint to see. */
+const GONE_BELOW = 1;
+
+interface SceneMotionProps {
+    definition: SceneDefinition;
+    sceneStyle: SceneStyle;
+    light: boolean;
+    className: string;
+}
+
+/**
+ * The moving pieces of one Scene, on a canvas over its still drawing. The loop
+ * keeps everything in refs, so drawing a frame never renders React.
+ */
+const SceneMotion: React.FC<SceneMotionProps> = ({ definition, sceneStyle, light, className }) => {
+    const { state, remainingMs } = useAppState();
+    const { motion } = useSyncExternalStore(artworkPreference.subscribe, artworkPreference.get);
+    const share = useMediaQuery(NARROW_QUERY) ? NARROW_SHARE : 1;
+    const target = motionLevel(motion, state?.timer ?? null, remainingMs());
+
+    const ref = useRef<HTMLCanvasElement | null>(null);
+    const latest = useRef({ definition, sceneStyle, light, share, target });
+    const level = useRef<MotionLevel>(STILL);
+    const time = useRef(0);
+    const wake = useRef(() => {});
+
+    useLayoutEffect(() => {
+        latest.current = { definition, sceneStyle, light, share, target };
+    });
+
+    useLayoutEffect(() => {
+        const canvas = ref.current;
+        const ctx = canvas?.getContext("2d");
+        if (!canvas || !ctx) return;
+        let frame = 0;
+        let last: number | null = null;
+        let due = 0;
+        let width = 0;
+        let height = 0;
+        let fitted = "";
+
+        const paint = () => {
+            if (width === 0 || height === 0) return;
+            const { definition, sceneStyle, light, share } = latest.current;
+            const { amount } = level.current;
+            ctx.clearRect(0, 0, width, height);
+            canvas.style.opacity = String(Math.min(1, amount / FADE_BELOW));
+            if (amount > 0) {
+                definition.drawMotion?.(ctx, sceneStyle, { width, height, light, time: time.current, amount: (amount / 100) * share });
+            }
+        };
+        const fit = () => {
+            const ratio = Math.min(window.devicePixelRatio || 1, MAX_PIXEL_RATIO);
+            const size = `${canvas.clientWidth} ${canvas.clientHeight} ${ratio}`;
+            if (size === fitted) return;
+            fitted = size;
+            width = canvas.clientWidth;
+            height = canvas.clientHeight;
+            // Setting the size also clears the canvas and resets its transform.
+            canvas.width = Math.round(width * ratio);
+            canvas.height = Math.round(height * ratio);
+            if (width > 0 && height > 0) ctx.scale(canvas.width / width, canvas.height / height);
+            paint();
+        };
+        const stop = () => {
+            cancelAnimationFrame(frame);
+            frame = 0;
+        };
+        const step = (now: number) => {
+            frame = requestAnimationFrame(step);
+            // Screens tick a little early or late, so allow 2 ms.
+            if (now < due - 2) return;
+            due = due + FRAME_MS < now ? now + FRAME_MS : due + FRAME_MS;
+            const dt = last === null ? 0 : Math.min(MAX_STEP, (now - last) / 1000);
+            last = now;
+
+            const { target } = latest.current;
+            const ease = (from: number, to: number) => from + (to - from) * dt * 3;
+            level.current = { speed: ease(level.current.speed, target.speed), amount: ease(level.current.amount, target.amount) };
+            if (target.amount === 0 && level.current.amount < GONE_BELOW) {
+                level.current = STILL;
+                stop();
+            }
+            time.current += (dt * level.current.speed) / 50;
+            paint();
+        };
+        wake.current = () => {
+            const still = latest.current.target.amount === 0 && level.current.amount === 0;
+            if (frame !== 0 || still || document.hidden) return;
+            last = null;
+            due = 0;
+            frame = requestAnimationFrame(step);
+        };
+        const followVisibility = () => {
+            if (document.hidden) stop();
+            else wake.current();
+        };
+
+        fit();
+        wake.current();
+        const observer = new ResizeObserver(fit);
+        observer.observe(canvas);
+        // A move to a screen with another pixel ratio may keep the size.
+        window.addEventListener("resize", fit);
+        document.addEventListener("visibilitychange", followVisibility);
+        return () => {
+            stop();
+            wake.current = () => {};
+            observer.disconnect();
+            window.removeEventListener("resize", fit);
+            document.removeEventListener("visibilitychange", followVisibility);
+        };
+    }, []);
+
+    useEffect(() => wake.current(), [target]);
+
+    return <canvas ref={ref} data-testid="scene-motion" className={`absolute inset-0 h-full w-full ${className}`} />;
+};
+
 const FADE_CLASSES = { in: "scene-fade-in", out: "scene-fade-out" };
 
 /**
@@ -113,6 +245,7 @@ const FADE_CLASSES = { in: "scene-fade-in", out: "scene-fade-out" };
 export const SeasonalBackdrop: React.FC = () => {
     const { layers, sceneStyle, full } = useScene();
     const { resolvedTheme } = useThemePreference();
+    const reducedMotion = useMediaQuery("(prefers-reduced-motion: reduce)");
     const onTimerPage = useLocation().pathname === "/";
     if (!sceneModule || layers.length === 0) return null;
 
@@ -128,15 +261,20 @@ export const SeasonalBackdrop: React.FC = () => {
                 onTimerPage ? "lg:ml-72" : ""
             }`}
         >
-            {layers.map(({ theme, definition, fade }) => (
-                <SeasonalSceneCanvas
-                    key={theme}
-                    definition={definition}
-                    sceneStyle={sceneStyle}
-                    light={resolvedTheme === "light"}
-                    className={fade ? FADE_CLASSES[fade] : ""}
-                />
-            ))}
+            {layers.map(({ theme, definition, fade }) => {
+                const scene = {
+                    definition,
+                    sceneStyle,
+                    light: resolvedTheme === "light",
+                    className: fade ? FADE_CLASSES[fade] : "",
+                };
+                return (
+                    <Fragment key={theme}>
+                        <SeasonalSceneCanvas {...scene} />
+                        {strength === "full" && !reducedMotion && definition.drawMotion && <SceneMotion {...scene} />}
+                    </Fragment>
+                );
+            })}
         </div>
     );
 };
