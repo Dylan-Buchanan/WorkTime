@@ -38,7 +38,9 @@ async function openSurface(
 }
 
 async function expectScene(page: Page, scene: boolean) {
-    await expect(page.locator(`${BACKDROP} canvas`)).toHaveCount(scene ? 1 : 0);
+    await expect(page.locator(`${BACKDROP} canvas:not([data-testid])`)).toHaveCount(scene ? 1 : 0);
+    const motion = scene && new URL(page.url()).pathname === "/";
+    await expect(page.locator(`${BACKDROP} canvas[data-testid="scene-motion"]`)).toHaveCount(motion ? 1 : 0);
 }
 
 /**

@@ -134,7 +134,8 @@ test.describe("Responsive layout", () => {
                 ));
                 await page.goto("/");
                 const backdrop = page.getByTestId("seasonal-backdrop");
-                await expect(backdrop.locator("canvas")).toHaveCount(1);
+                await expect(backdrop.locator("canvas:not([data-testid])")).toHaveCount(1);
+                await expect(backdrop.locator('canvas[data-testid="scene-motion"]')).toHaveCount(1);
                 const column = page.locator(".scene-clear-column");
                 const main = page.locator("main");
                 const details = page.locator("#timer-task-details-panel");
