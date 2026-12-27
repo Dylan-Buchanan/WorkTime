@@ -1,5 +1,5 @@
-import type { SceneDefinition, SceneFrame } from ".";
-import { fade, glow, line, noise, oval, pine, polygon, ridge, softBand, unitOf, verticalFade } from "./draw";
+import type { MotionFrame, SceneDefinition, SceneFrame } from ".";
+import { fade, fallingSnow, glow, line, noise, oval, pine, polygon, ridge, softBand, strengthOf, twinkle, unitOf, verticalFade } from "./draw";
 
 type Ctx = CanvasRenderingContext2D;
 
@@ -25,6 +25,8 @@ const DARK = {
     window: "#ffd27a",
     cord: "#0a231d",
     lights: ["#ffd27a", "#ff7f9d", "#f4fbff", "#8ff0c4"],
+    shine: "#fff3cf",
+    flake: "#ffffff",
 };
 
 const LIGHT: typeof DARK = {
@@ -49,6 +51,8 @@ const LIGHT: typeof DARK = {
     window: "#ffd98c",
     cord: "#1b4a3c",
     lights: ["#ffc24f", "#d8587e", "#fffdf2", "#7fe0b8"],
+    shine: "#ffffff",
+    flake: "#7fb8a8",
 };
 
 interface Spot {
@@ -172,6 +176,22 @@ const windowsOf = ({ x, y, size, wide, tall }: House): VillageWindow[] =>
 /** Every lit window in the village. A few stand behind a nearer house. */
 export function christmasWindows(frame: SceneFrame): VillageWindow[] {
     return villageHouses(frame).flatMap(windowsOf);
+}
+
+/** The windows that no nearer house and no village pine covers. */
+function openWindows(frame: SceneFrame): VillageWindow[] {
+    const houses = villageHouses(frame);
+    const [pineInFront] = litPines(frame);
+    return houses.flatMap((house, i) => windowsOf(house).filter(({ x, y }) => {
+        const behindPine = y < pineInFront.y
+            && Math.abs(x - pineInFront.x) < 0.27 * (pineInFront.size - (pineInFront.y - y));
+        return !behindPine && !houses.slice(i + 1).some((near) => {
+            const up = (near.y - y) / near.size;
+            const peak = near.tall + near.wide * 0.52;
+            const half = (near.wide / 2) * Math.min(1, (peak - up) / (peak - near.tall));
+            return up > -4 && Math.abs(x - near.x) / near.size < half;
+        });
+    }));
 }
 
 function drawHouse(ctx: Ctx, house: House, inks: typeof DARK) {
@@ -319,9 +339,38 @@ function drawAtmosphere(ctx: Ctx, frame: SceneFrame): void {
     for (const { x, y, radius, ink, opacity } of christmasGlows(frame)) glow(ctx, x, y, radius, fade(ink, opacity));
 }
 
+/**
+ * Lights the still bulbs and windows further, then lets them settle back. The
+ * still Scene shows below, so this only ever adds light.
+ */
+function drawTwinkles(ctx: Ctx, frame: MotionFrame): void {
+    const { light, time, amount } = frame;
+    const inks = light ? LIGHT : DARK;
+    const strength = strengthOf(amount);
+    christmasLightStrings(frame).flatMap(({ lights }) => lights).forEach(({ x, y, radius, ink }, i) => {
+        const brightness = twinkle(time, i + 57000) * strength;
+        glow(ctx, x, y, radius * 6.5, fade(inks.lights[ink], 0.75 * brightness));
+        oval(ctx, x, y, radius, fade(inks.shine, 0.85 * brightness));
+    });
+    openWindows(frame).forEach(({ x, y, height }, i) => {
+        glow(ctx, x, y, height * 2.2, fade(inks.window, 0.75 * twinkle(time, i + 58000) * strength));
+    });
+}
+
+function drawGlowMotion(ctx: Ctx, frame: MotionFrame): void {
+    christmasGlows(frame).forEach(({ x, y, radius, ink, opacity }, i) => {
+        glow(ctx, x, y, radius, fade(ink, opacity * twinkle(frame.time, i + 59000) * strengthOf(frame.amount)));
+    });
+}
+
 export const christmas: SceneDefinition = {
     drawScene(ctx, style, frame) {
         if (style === "horizon") drawHorizon(ctx, frame);
         else drawAtmosphere(ctx, frame);
+    },
+    drawMotion(ctx, style, frame) {
+        if (style === "horizon") drawTwinkles(ctx, frame);
+        else drawGlowMotion(ctx, frame);
+        fallingSnow(ctx, frame, 80, (frame.light ? LIGHT : DARK).flake);
     },
 };

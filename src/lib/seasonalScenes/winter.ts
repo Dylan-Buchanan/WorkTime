@@ -1,5 +1,5 @@
-import type { MotionFrame, SceneDefinition, SceneFrame } from ".";
-import { fade, glow, line, noise, oval, pine, polygon, ridge, softBand, verticalFade } from "./draw";
+import type { SceneDefinition, SceneFrame } from ".";
+import { fade, fallingSnow, glow, line, noise, oval, pine, polygon, ridge, softBand, verticalFade } from "./draw";
 
 type Ctx = CanvasRenderingContext2D;
 
@@ -217,22 +217,11 @@ function drawAtmosphere(ctx: Ctx, frame: SceneFrame): void {
     });
 }
 
-/** Falling snow, 160 flakes at full amount. It is the same in both styles. */
-function drawSnow(ctx: Ctx, { width, height, light, time, amount }: MotionFrame): void {
-    const count = 160 * amount;
-    const ink = light ? LIGHT.star : DARK.star;
-    for (let i = 0; i < count; i++) {
-        const x = width * noise(i) + 26 * Math.sin(i + time * 0.53);
-        // Each flake wraps just outside the frame.
-        const fallen = (noise(i + 80) + time * (0.022 + 0.038 * noise(i + 40))) % 1;
-        oval(ctx, x, fallen * (height + 32) - 16, 1 + 2.8 * noise(i + 20), fade(ink, 0.73 * Math.min(1, count - i)));
-    }
-}
-
 export const winter: SceneDefinition = {
     drawScene(ctx, style, frame) {
         if (style === "horizon") drawHorizon(ctx, frame);
         else drawAtmosphere(ctx, frame);
     },
-    drawMotion: (ctx, _style, frame) => drawSnow(ctx, frame),
+    // The snow is the same in both styles.
+    drawMotion: (ctx, _style, frame) => fallingSnow(ctx, frame, 160, (frame.light ? LIGHT : DARK).star),
 };

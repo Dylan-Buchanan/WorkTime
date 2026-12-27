@@ -1,5 +1,5 @@
-import type { SceneDefinition, SceneFrame } from ".";
-import { bareTree, fade, glow, line, noise, oval, polygon, ridge, softBand, unitOf, verticalFade } from "./draw";
+import type { MotionFrame, SceneDefinition, SceneFrame } from ".";
+import { bareTree, fade, glow, line, noise, oval, polygon, ridge, softBand, strengthOf, unitOf, verticalFade } from "./draw";
 
 type Ctx = CanvasRenderingContext2D;
 
@@ -234,9 +234,49 @@ function drawAtmosphere(ctx: Ctx, frame: SceneFrame): void {
     });
 }
 
+const FOG_BANKS = 9;
+
+/** Wide, flat banks of fog that drift from side to side near the ground. */
+function drawFog(ctx: Ctx, { width: w, height: h, light, time, amount }: MotionFrame): void {
+    const ink = fade((light ? LIGHT : DARK).mist, (light ? 0.6 : 0.4) * strengthOf(amount));
+    for (let i = 0; i < FOG_BANKS; i++) {
+        ctx.save();
+        ctx.translate(w * (noise(i) + 0.25 * Math.sin(time * 0.12 + i)), h * (0.54 + 0.4 * noise(i + 43)));
+        ctx.scale(1, 0.16);
+        glow(ctx, 0, 0, w * 0.34, ink);
+        ctx.restore();
+    }
+}
+
+/** Seconds of motion from one bat to the next, and for one to cross the frame. */
+const BAT_EVERY = 21;
+const BAT_CROSSES = 11;
+
+function drawBat(ctx: Ctx, frame: MotionFrame): void {
+    const { width: w, height: h, light, time } = frame;
+    const flown = (time % BAT_EVERY) / BAT_CROSSES;
+    if (flown >= 1) return;
+    const size = Math.max(0.5, unitOf(frame));
+    // It starts and ends with its wings outside the frame.
+    const x = w + 24 * size - (w + 48 * size) * flown;
+    const y = h * (0.46 - 0.26 * Math.sin(Math.PI * flown)) + 14 * size * Math.sin(flown * 22);
+    const flap = 9 * Math.sin(time * 11);
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.scale(size, size);
+    polygon(ctx, [
+        0, 6, -10, 0, -22, flap, -15, -8 + flap, -4, -4, -2, -8, 2, -4, 14, -8 + flap, 22, flap, 9, 0,
+    ], (light ? LIGHT : DARK).tree);
+    ctx.restore();
+}
+
 export const halloween: SceneDefinition = {
     drawScene(ctx, style, frame) {
         if (style === "horizon") drawHorizon(ctx, frame);
         else drawAtmosphere(ctx, frame);
+    },
+    drawMotion(ctx, _style, frame) {
+        drawFog(ctx, frame);
+        drawBat(ctx, frame);
     },
 };

@@ -1,4 +1,4 @@
-import type { SceneDefinition, SceneFrame } from ".";
+import type { MotionFrame, SceneDefinition, SceneFrame } from ".";
 import { fade, glow, leafyTree, noise, oval, ovals, polygon, ridge, softBand, unitOf, verticalFade } from "./draw";
 
 type Ctx = CanvasRenderingContext2D;
@@ -25,6 +25,7 @@ const DARK = {
     paleShade: "#a95b84",
     paleLit: "#ffd6d8",
     trunk: "#2b1029",
+    hearts: ["#ffd6d8", "#ff8fb0", "#ffa9c2"],
 };
 
 const LIGHT: typeof DARK = {
@@ -49,6 +50,7 @@ const LIGHT: typeof DARK = {
     paleShade: "#ea91ad",
     paleLit: "#fff0ee",
     trunk: "#6d2f55",
+    hearts: ["#d9638e", "#f0668f", "#bd5c86"],
 };
 
 function drawSky(ctx: Ctx, { width: w, height: h, light }: SceneFrame, inks: typeof DARK, moonX: number, moonY: number, unit: number) {
@@ -201,9 +203,36 @@ function drawAtmosphere(ctx: Ctx, frame: SceneFrame): void {
     });
 }
 
+const HEARTS = 12;
+
+/** Small hearts that drift upwards, and fade before they reach the top. */
+function drawHearts(ctx: Ctx, { width, height, light, time, amount }: MotionFrame): void {
+    const { hearts } = light ? LIGHT : DARK;
+    const shown = HEARTS * amount;
+    for (let i = 0; i < shown; i++) {
+        const seed = i + 21000;
+        const size = 7 + 5 * noise(seed + 100);
+        // A heart is clear at both ends of its way, so its return does not show.
+        const risen = (noise(seed + 200) + time * (0.018 + 0.022 * noise(seed + 300))) % 1;
+        const opacity = 0.9 * Math.min(1, risen * 8, (1 - risen) * 2.5) * Math.min(1, shown - i);
+        ctx.save();
+        ctx.translate(width * noise(seed) + 22 * Math.sin(i * 2 + time * 0.5), height * (1.02 - 0.95 * risen));
+        ctx.rotate(0.25 * Math.sin(i + time * 0.6));
+        ctx.scale(size, size);
+        ctx.fillStyle = fade(hearts[i % hearts.length], opacity);
+        ctx.beginPath();
+        ctx.moveTo(0, 0.95);
+        ctx.bezierCurveTo(-1.5, -0.1, -0.85, -1.2, 0, -0.45);
+        ctx.bezierCurveTo(0.85, -1.2, 1.5, -0.1, 0, 0.95);
+        ctx.fill();
+        ctx.restore();
+    }
+}
+
 export const valentines: SceneDefinition = {
     drawScene(ctx, style, frame) {
         if (style === "horizon") drawHorizon(ctx, frame);
         else drawAtmosphere(ctx, frame);
     },
+    drawMotion: (ctx, _style, frame) => drawHearts(ctx, frame),
 };
