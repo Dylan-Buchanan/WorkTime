@@ -58,7 +58,7 @@ Nothing changes for a user who does not ask for it. Every choice belongs to one 
 
 | Order | Segment | Goal (one line) |
 | ----- | ------- | --------------- |
-| 1 | S-004 | The user picks a **Palette**, and **Seasonal theme** colours follow the calendar |
+| 1 | S-004 ✓ | The user picks a **Palette**, and **Seasonal theme** colours follow the calendar |
 | 2 | S-005 | Each **Seasonal theme** has a scene behind the app, with motion on the timer page |
 
 ## Prototype
