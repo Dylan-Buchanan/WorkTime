@@ -166,3 +166,144 @@ export function softBand(
     }
     ctx.drawImage(layer, 0, 0, frameWidth, frameHeight);
 }
+
+type Size = { width: number; height: number };
+
+/** Scenes are composed at 1100 by 790. Details scale with the frame, up to a limit. */
+export const unitOf = ({ width, height }: Size) => Math.min(width / 1100, height / 790, 1.6);
+
+/** Each is x, y, x radius, y radius. They fill as one shape, so a see-through ink does not show overlaps. */
+export function ovals(ctx: Ctx, shapes: readonly (readonly [number, number, number, number])[], fill: Fill): void {
+    ctx.fillStyle = fill;
+    ctx.beginPath();
+    for (const [x, y, rx, ry] of shapes) {
+        ctx.moveTo(x + rx, y);
+        ctx.ellipse(x, y, rx, ry, 0, 0, TAU);
+    }
+    ctx.fill();
+}
+
+/** A flat-bottomed cloud, `size` wide, with its base at y. */
+export function cloud(ctx: Ctx, x: number, y: number, size: number, fill: Fill, seed: number): void {
+    const puffs = Array.from({ length: 7 }, (_, i) => {
+        const across = (i - 3) / 3;
+        const radius = size * (0.07 + 0.09 * (1 - across * across) + 0.035 * noise(seed + i));
+        return [x + across * size * 0.38, y - radius * 0.75, radius, radius * 0.74] as const;
+    });
+    ovals(ctx, [...puffs, [x, y - size * 0.045, size * 0.52, size * 0.05]], fill);
+}
+
+export interface LeafyInks {
+    crown: string;
+    trunk: string;
+    /** The side away from the light. Give this and `lit` for a tree seen up close. */
+    shade?: string;
+    lit?: string;
+}
+
+/** A round-crowned tree standing on (x, y). `size` is its height. */
+export function leafyTree(
+    ctx: Ctx, x: number, y: number, size: number, { crown, trunk, shade, lit }: LeafyInks, seed: number, litRight = true,
+): void {
+    const near = shade !== undefined;
+    const count = near ? 17 : 6;
+    const side = litRight ? 1 : -1;
+    const puffs = Array.from({ length: count }, (_, i) => {
+        const out = Math.sqrt((i + 0.4) / count);
+        const angle = i * 2.4 + noise(seed) * TAU;
+        return {
+            x: Math.cos(angle) * out * 27,
+            y: -65 + Math.sin(angle) * out * 21,
+            r: (near ? 9 : 13) + noise(seed + i + 1) * 6,
+        };
+    });
+    const pass = (from: typeof puffs, shift: number, grow: number) =>
+        from.map((puff) => [puff.x + side * shift, puff.y - shift * 1.2, puff.r * grow, puff.r * grow * 0.92] as const);
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.scale(size / 100, size / 100);
+    if (shade) ovals(ctx, pass(puffs, 0, 1.05), shade);
+    polygon(ctx, [-4, 1, -2.2, -22, -2, -58, 2, -58, 2.4, -22, 4.5, 1], trunk);
+    if (near) {
+        polygon(ctx, [-2, -30, -17, -56, -15, -57, 1, -38], trunk);
+        polygon(ctx, [2, -34, 15, -60, 17, -59, 2, -26], trunk);
+    }
+    // Up close, the lower branches stay in view.
+    ovals(ctx, pass(near ? puffs.filter((puff) => puff.y < -56 || Math.abs(puff.x) > 17) : puffs, near ? 2 : 0, near ? 0.86 : 1), crown);
+    if (lit) ovals(ctx, pass(puffs.filter((puff) => puff.x * side - (puff.y + 65) > 3), 4, 0.64), lit);
+    ctx.restore();
+}
+
+/** Blades of grass growing from (x, y). `size` is the height of the tallest. */
+export function grassTuft(ctx: Ctx, x: number, y: number, size: number, blades: number, ink: string, seed: number): void {
+    ctx.fillStyle = ink;
+    ctx.beginPath();
+    for (let i = 0; i < blades; i++) {
+        const spread = (i + 0.5) / blades - 0.5 + (noise(seed + i) - 0.5) * 0.2;
+        const tall = size * (0.55 + 0.45 * noise(seed + i + 50)) * (1 - Math.abs(spread) * 0.6);
+        const foot = x + spread * size * 0.35;
+        const tip = foot + spread * size * 0.9 + size * 0.08;
+        const thick = size * 0.022;
+        // The outer blades stand a little higher, so the tuft has a round foot.
+        const base = y - spread * spread * size * 0.35;
+        ctx.moveTo(foot - thick, base);
+        ctx.quadraticCurveTo(foot - thick, y - tall * 0.65, tip, y - tall);
+        ctx.quadraticCurveTo(foot + thick * 1.5, y - tall * 0.6, foot + thick, base);
+    }
+    ctx.fill();
+}
+
+/**
+ * Where the water in a Scene lies. The still drawing and any motion on top must
+ * both use the same shape, so they line up at every size.
+ */
+export interface WaterShape {
+    /** The far edge of the water at x. */
+    top(x: number): number;
+    /** The near edge of the water at x. */
+    bottom(x: number): number;
+}
+
+/** The soft water along the bottom of an Atmosphere. `level` is its edge, as a part of the height. */
+export function softWaterShape({ width, height }: Size, level: number): WaterShape {
+    return {
+        top: (x) => height * (level + 0.022 * Math.sin((x / width) * 7 + 0.6) + 0.01 * Math.sin((x / width) * 15)),
+        bottom: () => height,
+    };
+}
+
+/** Fills soft water from clear at its far edge to `ink` further in. Shaded in columns, as softBand is. */
+export function softWater(ctx: Ctx, { width, height }: Size, shape: WaterShape, ink: string, opacity: number): void {
+    const layer = document.createElement("canvas");
+    layer.width = Math.ceil(width / 4);
+    layer.height = Math.ceil(height / 4);
+    const water = layer.getContext("2d");
+    if (!water) return;
+    const toY = layer.height / height;
+    const stops = 8;
+    for (let column = 0; column < layer.width; column++) {
+        const x = ((column + 0.5) / layer.width) * width;
+        const top = shape.top(x) * toY;
+        const bottom = shape.bottom(x) * toY;
+        const gradient = water.createLinearGradient(0, top, 0, top + (bottom - top) * 0.6);
+        for (let i = 0; i <= stops; i++) {
+            gradient.addColorStop(i / stops, fade(ink, opacity * (0.5 - 0.5 * Math.cos((Math.PI * i) / stops))));
+        }
+        water.fillStyle = gradient;
+        water.fillRect(column, top, 1, bottom - top);
+    }
+    ctx.drawImage(layer, 0, 0, width, height);
+}
+
+/** Thin streaks of light lying on the water, longer towards the near edge. `size` is the longest. */
+export function waterStreaks(
+    ctx: Ctx, { width }: Size, shape: WaterShape, count: number, size: number, ink: string, seed: number,
+): void {
+    for (let i = 0; i < count; i++) {
+        const x = ((i + noise(seed + i)) / count) * width;
+        const depth = 0.1 + 0.8 * noise(seed + i + 1000);
+        const top = shape.top(x);
+        const reach = size * (0.35 + 0.65 * depth) * (0.4 + 0.6 * noise(seed + i + 2000)) * 0.5;
+        oval(ctx, x, top + (shape.bottom(x) - top) * depth, reach, ink, Math.max(0.4, size * 0.014));
+    }
+}
