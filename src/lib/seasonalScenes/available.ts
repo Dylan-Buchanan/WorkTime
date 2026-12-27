@@ -6,4 +6,4 @@ import type { SeasonalThemeId } from "../theme";
  * drawing-less Seasonal theme never fetches that module. Once every Seasonal
  * theme has a Scene, remove this list in favour of a theme !== null check.
  */
-export const AVAILABLE_SCENES: Set<SeasonalThemeId> = new Set<SeasonalThemeId>(["winter"]);
+export const AVAILABLE_SCENES: Set<SeasonalThemeId> = new Set<SeasonalThemeId>(["winter", "spring", "summer", "fall"]);

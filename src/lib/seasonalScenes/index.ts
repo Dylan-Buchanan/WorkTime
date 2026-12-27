@@ -1,4 +1,7 @@
 import type { SeasonalThemeId } from "../theme";
+import { fall } from "./fall";
+import { spring } from "./spring";
+import { summer } from "./summer";
 import { winter } from "./winter";
 
 export type SceneStyle = "horizon" | "atmosphere";
@@ -20,4 +23,4 @@ export interface SceneDefinition {
  * themes have a Scene; the backdrop uses that list to decide whether to load
  * this module.
  */
-export const SCENES: Partial<Record<SeasonalThemeId, SceneDefinition>> = { winter };
+export const SCENES: Partial<Record<SeasonalThemeId, SceneDefinition>> = { winter, spring, summer, fall };
