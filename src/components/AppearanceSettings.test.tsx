@@ -1,6 +1,7 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { AppearanceSettings } from "./AppearanceSettings";
+import { ARTWORK_STORAGE_KEY, artworkPreference } from "../lib/seasonalScenes/artworkPreference";
 import {
     PALETTE_STORAGE_KEY,
     SEASONAL_STORAGE_KEY,
@@ -295,5 +296,163 @@ describe("AppearanceSettings Seasonal themes", () => {
         fireEvent.click(screen.getByRole("button", { name: "Use Forest now" }));
         expect(document.documentElement).toHaveAttribute("data-look", "forest");
         expect(screen.queryByText(/Saved\./)).not.toBeInTheDocument();
+    });
+});
+
+describe("AppearanceSettings Artwork", () => {
+    const artwork = () => screen.queryByRole("group", { name: "Artwork" });
+    const sceneStyle = () => screen.queryByRole("group", { name: "Scene style" });
+    const choose = (group: HTMLElement | null, name: string) =>
+        fireEvent.click(within(group!).getByRole("radio", { name }));
+
+    it("shows Artwork unless Seasonal themes is Off, and Scene style unless Artwork is Off", () => {
+        render(<AppearanceSettings />);
+        const { group, chooseMode } = expandAppearance();
+        expect(artwork()).toBeNull();
+        expect(sceneStyle()).toBeNull();
+
+        for (const mode of ["Automatic", "Pick one"]) {
+            chooseMode(mode);
+            expect(group.compareDocumentPosition(artwork()!)).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
+            expect(artwork()!.compareDocumentPosition(sceneStyle()!)).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
+        }
+        expect(within(artwork()!).getByRole("radio", { name: "Full" })).toBeChecked();
+        expect(within(sceneStyle()!).getByRole("radio", { name: "Horizon" })).toBeChecked();
+        // The lock on synced data leaves everything in here alone.
+        expect(artwork()!.closest("[data-surface-local]")).toHaveClass("pointer-events-auto");
+        expect(sceneStyle()!.closest("[data-surface-local]")).toHaveClass("pointer-events-auto");
+
+        choose(artwork(), "Subtle");
+        expect(sceneStyle()).not.toBeNull();
+        choose(artwork(), "Off");
+        expect(artwork()).not.toBeNull();
+        expect(sceneStyle()).toBeNull();
+    });
+
+    it("stores both at once and keeps them when Seasonal themes is turned off and on", () => {
+        render(<AppearanceSettings />);
+        const { chooseMode } = expandAppearance();
+        chooseMode("Automatic");
+        choose(artwork(), "Subtle");
+        expect(playClip).toHaveBeenLastCalledWith(expect.stringContaining("press-sidepanel-button.mp3"));
+        choose(sceneStyle(), "Atmosphere");
+        expect(JSON.parse(localStorage.getItem(ARTWORK_STORAGE_KEY) ?? "{}")).toEqual({
+            artwork: "subtle",
+            sceneStyle: "atmosphere",
+            motion: "on",
+        });
+
+        chooseMode("Off");
+        expect(artwork()).toBeNull();
+        expect(sceneStyle()).toBeNull();
+        chooseMode("Automatic");
+        expect(within(artwork()!).getByRole("radio", { name: "Subtle" })).toBeChecked();
+        expect(within(sceneStyle()!).getByRole("radio", { name: "Atmosphere" })).toBeChecked();
+
+        choose(artwork(), "Off");
+        choose(artwork(), "Full");
+        expect(artworkPreference.get()).toEqual({ artwork: "full", sceneStyle: "atmosphere", motion: "on" });
+    });
+
+    it("follows another tab", () => {
+        render(<AppearanceSettings />);
+        expandAppearance().chooseMode("Automatic");
+        localStorage.setItem(ARTWORK_STORAGE_KEY, JSON.stringify({ artwork: "off", sceneStyle: "atmosphere" }));
+        act(() => void window.dispatchEvent(new StorageEvent("storage", { key: ARTWORK_STORAGE_KEY })));
+        expect(within(artwork()!).getByRole("radio", { name: "Off" })).toBeChecked();
+        expect(sceneStyle()).toBeNull();
+    });
+});
+
+describe("AppearanceSettings Motion", () => {
+    const group = (name: string) => screen.queryByRole("group", { name });
+    const motion = () => group("Motion");
+    const choose = (name: string, option: string) =>
+        fireEvent.click(within(group(name)!).getByRole("radio", { name: option }));
+    const checked = () => within(motion()!).getAllByRole<HTMLInputElement>("radio").find((radio) => radio.checked)?.value;
+
+    /** Lets a test turn the device's reduced motion on and off. */
+    function deviceMotion(reduced: boolean) {
+        const original = window.matchMedia.bind(window);
+        const listeners = new Set<(event: MediaQueryListEvent) => void>();
+        vi.spyOn(window, "matchMedia").mockImplementation((query) => query.includes("prefers-reduced-motion") ? {
+            ...original(query),
+            matches: reduced,
+            addEventListener: (_: string, listener: unknown) => void listeners.add(listener as never),
+            removeEventListener: (_: string, listener: unknown) => void listeners.delete(listener as never),
+        } : original(query));
+        return (next: boolean) => act(() => {
+            reduced = next;
+            listeners.forEach((listener) => listener({ matches: next } as MediaQueryListEvent));
+        });
+    }
+
+    it("shows below Scene style unless Seasonal themes is Off, and starts On", () => {
+        render(<AppearanceSettings />);
+        const { chooseMode } = expandAppearance();
+        expect(motion()).toBeNull();
+
+        for (const mode of ["Automatic", "Pick one"]) {
+            chooseMode(mode);
+            expect(group("Scene style")!.compareDocumentPosition(motion()!)).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
+        }
+        expect(within(motion()!).getAllByRole("radio").map((radio) => radio.parentElement?.textContent))
+            .toEqual(["On", "Breaks only", "Off"]);
+        expect(checked()).toBe("on");
+        expect(motion()).toBeEnabled();
+        expect(motion()).not.toHaveAccessibleDescription();
+
+        chooseMode("Off");
+        expect(motion()).toBeNull();
+    });
+
+    it("stores the choice with Artwork and Scene style", () => {
+        render(<AppearanceSettings />);
+        expandAppearance().chooseMode("Automatic");
+        choose("Scene style", "Atmosphere");
+        choose("Motion", "Breaks only");
+        expect(playClip).toHaveBeenLastCalledWith(expect.stringContaining("press-sidepanel-button.mp3"));
+        expect(checked()).toBe("breaks");
+        expect(JSON.parse(localStorage.getItem(ARTWORK_STORAGE_KEY) ?? "{}")).toEqual({
+            artwork: "full",
+            sceneStyle: "atmosphere",
+            motion: "breaks",
+        });
+    });
+
+    it("needs Artwork Full, and keeps the choice without it", () => {
+        render(<AppearanceSettings />);
+        expandAppearance().chooseMode("Automatic");
+        choose("Motion", "Breaks only");
+
+        for (const artwork of ["Subtle", "Off"]) {
+            choose("Artwork", artwork);
+            expect(motion()).toBeDisabled();
+            expect(motion()).toHaveAccessibleDescription("Needs Artwork set to Full");
+            expect(checked()).toBe("breaks");
+        }
+        choose("Artwork", "Full");
+        expect(motion()).toBeEnabled();
+        expect(screen.queryByText("Needs Artwork set to Full")).toBeNull();
+        expect(artworkPreference.get().motion).toBe("breaks");
+    });
+
+    it("follows the device's reduced motion live, ahead of Artwork, and keeps the choice", () => {
+        const setReduced = deviceMotion(true);
+        artworkPreference.set({ artwork: "subtle", sceneStyle: "horizon", motion: "breaks" });
+        render(<AppearanceSettings />);
+        expandAppearance().chooseMode("Automatic");
+        expect(motion()).toBeDisabled();
+        expect(motion()).toHaveAccessibleDescription("Your device is set to reduce motion");
+        expect(screen.queryByText("Needs Artwork set to Full")).toBeNull();
+
+        choose("Artwork", "Full");
+        expect(motion()).toBeDisabled();
+        setReduced(false);
+        expect(motion()).toBeEnabled();
+        expect(checked()).toBe("breaks");
+        setReduced(true);
+        expect(motion()).toHaveAccessibleDescription("Your device is set to reduce motion");
+        expect(artworkPreference.get().motion).toBe("breaks");
     });
 });

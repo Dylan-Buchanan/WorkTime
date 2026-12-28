@@ -17,6 +17,7 @@ import { HabitProvider } from "./state/HabitContext";
 import { GoalProvider } from "./state/GoalContext";
 import { AppStateProvider } from "./state/AppStateContext";
 import SeasonalThemeController from "./components/SeasonalThemeController";
+import { SeasonalBackdrop } from "./components/seasonal/SeasonalBackdrop";
 import StateSyncBridge from "./state/StateSyncBridge";
 import { SyncProvider, useSync } from "./state/SyncContext";
 import { SyncControls, UnsyncedBanner } from "./components/SyncControls";
@@ -192,10 +193,15 @@ const AuthenticatedShell: React.FC = () => {
                                                 <StateSyncBridge />
                                                 <SeasonalThemeController />
                                                 <TaskCompletionProvider>
-                                                <div className="flex flex-col h-screen overflow-hidden bg-neutral-950 text-neutral-200 text-xs">
+                                                <div className="isolate flex flex-col h-screen overflow-hidden bg-neutral-950 text-neutral-200 text-xs">
                                                     <TopNav />
                                                     <UnsyncedBanner />
-                                                    <SyncLockedContent><Outlet /></SyncLockedContent>
+                                                    {/* The Scene and the page share one cell. Keep the page unpositioned and
+                                                        without a z-index, or its dialogs could not cover the top bar. */}
+                                                    <div className="grid min-h-0 flex-1 grid-cols-[minmax(0,1fr)] grid-rows-[minmax(0,1fr)]">
+                                                        <SeasonalBackdrop />
+                                                        <SyncLockedContent><Outlet /></SyncLockedContent>
+                                                    </div>
                                                 </div>
                                                 </TaskCompletionProvider>
                                                 </ResumeMemoProvider>
@@ -280,7 +286,7 @@ const SyncLockedContent: React.FC<{ children: React.ReactNode }> = ({ children }
             data-testid="synced-content"
             aria-disabled={lockActive ? true : undefined}
             aria-busy={lockActive ? true : undefined}
-            className={`flex-1 min-h-0 outline-none${lockActive ? " pointer-events-none select-none" : ""}`}
+            className={`col-start-1 row-start-1 min-h-0 outline-none${lockActive ? " pointer-events-none select-none" : ""}`}
         >
             {children}
         </div>

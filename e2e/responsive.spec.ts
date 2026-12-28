@@ -1,5 +1,5 @@
 import { expect, test, type Page } from "@playwright/test";
-import { openApp } from "./helpers";
+import { baseState, openApp, taskFixture } from "./helpers";
 
 const MOBILE_VIEWPORT = { width: 375, height: 700 };
 
@@ -116,6 +116,92 @@ test.describe("Responsive layout", () => {
                 expect(box!.x + box!.width).toBeLessThanOrEqual(MOBILE_VIEWPORT.width + 1);
             }
             await expect(page.getByRole("button", { name: /Sync data/ })).toBeVisible();
+        } finally {
+            await app.cleanup();
+        }
+    });
+
+    for (const width of [390, 800, 1440]) {
+        test(`a Scene adds no overflow on the timer page at ${width}px`, async ({ browser }) => {
+            const taskId = "00000000-0000-4000-8000-000000000313";
+            const seed = baseState({ active_task: taskId, tasks: { [taskId]: taskFixture(taskId, "Scene task") } });
+            const app = await openApp(browser, seed, undefined, { viewport: { width, height: 900 } });
+            const page = app.page;
+            try {
+                await app.context.addInitScript(() => localStorage.setItem(
+                    "worktime:seasonal:v1",
+                    JSON.stringify({ mode: "pick", off: [], picked: "winter" }),
+                ));
+                await page.goto("/");
+                const backdrop = page.getByTestId("seasonal-backdrop");
+                await expect(backdrop.locator("canvas:not([data-testid])")).toHaveCount(1);
+                await expect(backdrop.locator('canvas[data-testid="scene-motion"]')).toHaveCount(1);
+                const column = page.locator(".scene-clear-column");
+                const main = page.locator("main");
+                const details = page.locator("#timer-task-details-panel");
+
+                const expectLayout = async () => {
+                    await expectNoHorizontalOverflow(page);
+                    expect(await main.evaluate((element) => element.scrollWidth - element.clientWidth)).toBeLessThanOrEqual(0);
+                    const box = (await backdrop.boundingBox())!;
+                    const style = await backdrop.evaluate((element) => {
+                        const { opacity, maskImage } = getComputedStyle(element);
+                        return { opacity: Number(opacity), masked: maskImage !== "none" };
+                    });
+                    expect(box.x).toBe(width >= 1024 ? 288 : 0);
+                    expect(box.x + box.width).toBe(width);
+                    expect(box.y + box.height).toBeCloseTo(900, 0);
+                    const cleared = await column.evaluate((element) => getComputedStyle(element).backgroundImage !== "none");
+                    if (width < 760) {
+                        expect(style).toEqual({ opacity: 0.24, masked: true });
+                        expect(box.height).toBeLessThan(900 * 0.17 + 1);
+                        expect(cleared).toBe(false);
+                    } else {
+                        expect(style).toEqual({ opacity: 1, masked: false });
+                        expect(cleared).toBe(true);
+                    }
+                };
+
+                await expectLayout();
+                const closed = (await column.boundingBox())!;
+                await page.getByRole("button", { name: "Task Details" }).click();
+                await expect(details).toHaveAttribute("aria-hidden", "false");
+                await expectLayout();
+                const open = (await column.boundingBox())!;
+                // From 768px the panel takes room beside the column, which moves with it.
+                expect(Math.round(closed.width - open.width)).toBe(width >= 768 ? 320 : 0);
+            } finally {
+                await app.cleanup();
+            }
+        });
+    }
+
+    test("a Scene is faint along the edges away from a full-strength timer page", async ({ browser }) => {
+        const app = await openApp(browser, undefined, undefined, { viewport: { width: 1440, height: 900 } });
+        const page = app.page;
+        try {
+            await app.context.addInitScript(() => {
+                localStorage.setItem("worktime:seasonal:v1", JSON.stringify({ mode: "pick", off: [], picked: "winter" }));
+            });
+            const backdrop = page.getByTestId("seasonal-backdrop");
+            const expectFaint = async () => {
+                await expect(backdrop).toHaveCSS("opacity", "0.24");
+                await expect(backdrop).toHaveCSS("mask-image", /linear-gradient/);
+            };
+            await page.goto("/habits");
+            await expectFaint();
+            expect((await backdrop.boundingBox())!.x).toBe(0);
+
+            await page.getByRole("link", { name: "Timer" }).click();
+            await expect(backdrop).toHaveCSS("opacity", "1");
+            await page.getByRole("button", { name: "Appearance" }).click();
+            // The radios are visually hidden inside their labels.
+            const artwork = page.getByRole("group", { name: "Artwork" });
+            await artwork.getByText("Subtle").click();
+            await expectFaint();
+            await expect(page.locator(".scene-clear-column")).toHaveCount(0);
+            await artwork.getByText("Off").click();
+            await expect(backdrop).toHaveCount(0);
         } finally {
             await app.cleanup();
         }

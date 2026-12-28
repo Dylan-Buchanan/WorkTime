@@ -102,6 +102,90 @@ ring, and Forest, Spring, and Christmas override the break scale to `sky`:
 - `src/lib/theme/looks.test.ts` finds every look in the file and checks its
   contrast and how far apart its accents and status colours are.
 
+## Scenes
+
+A **Seasonal theme** can have a **Scene**, drawn in code behind the signed-in pages.
+A **Palette** never has one. `src/components/seasonal/SeasonalBackdrop.tsx` is the
+layer, and `src/lib/seasonalScenes/` holds the drawings. The drawings load the
+first time a Seasonal theme that has a Scene shows with Artwork set to Full or
+Subtle. Artwork Off draws nothing and does not load the drawings.
+
+**The layer.** The shell in `App.tsx` is `isolate`, and the layer shares a grid cell
+with the page content at `-z-10`. That puts it above the shell's background and below
+everything else. Do not position the page content or give it a z-index: its dialogs
+could then no longer cover the top bar. The layer is `aria-hidden`, ignores the
+pointer, and stays still while a page scrolls.
+
+**Strengths.** Artwork (Full, Subtle, Off), Scene style (Horizon, Atmosphere), and
+Motion are stored together under `worktime:artwork:v1`. They are kept while Seasonal
+themes is Off.
+
+| Where | Artwork Full | Artwork Subtle |
+| --- | --- | --- |
+| Timer page | Full strength | 24%, along the edges |
+| Other signed-in pages | 24%, along the edges | 24%, along the edges |
+| Any page below 760 px | 24%, in a strip along the bottom 17% | The same strip |
+
+On the timer page the layer starts to the right of the sidebar from 1024 px. At full
+strength the timer column gets `.scene-clear-column`, which covers the Scene behind it
+with the canvas colour and fades out at the sides.
+
+**Changes.** When the look fades because the date changed, the old and new Scenes
+cross-fade over the same second. Every other change is instant.
+
+**Adding a Scene:**
+
+1. Add `src/lib/seasonalScenes/<theme>.ts` with a `SceneDefinition`. Its `drawScene`
+   draws both styles, in light and dark, over the look's canvas colour. Use `winter.ts`
+   as the model.
+2. Use the helpers in `draw.ts`. For variety use `noise(i)`, never `Math.random`, so
+   the drawing comes out the same every time.
+3. Size details from the frame's width and height. Check a wide window and a short
+   strip, such as 390 by 120.
+4. Add it to `SCENES` in `index.ts` and to `AVAILABLE_SCENES` in `available.ts`, and
+   keep both in step. All eight Seasonal themes are in both now. `AVAILABLE_SCENES` is
+   the lightweight check the backdrop makes before it loads the drawings, so a Seasonal
+   theme missing from it never loads its drawing.
+
+## Motion
+
+On the timer page a Scene can move over its still drawing. `motionLevel()` in
+`src/lib/seasonalScenes/motionLevel.ts` picks the level from the timer and the Motion
+setting. Off is always still.
+
+| Timer | On (default) | Breaks only |
+| --- | --- | --- |
+| Work period running, with time left | speed 18, amount 19 | Still |
+| Short break or Long break running, with time left | speed 72, amount 78 | speed 72, amount 78 |
+| Paused, finished, or no timer | speed 48, amount 55 | Still |
+
+A new level eases in over about a second. Going still fades the pieces out over the
+same time, and then drawing stops. Windows below 760 px use 28% of the amount, inside
+the strip along the bottom.
+
+**When it stops.** Motion needs the timer page, Artwork Full, and a Scene with
+`drawMotion`. The device's reduced-motion setting always wins and applies live. In
+Settings, Motion is then disabled and says why, and the stored choice stays. Drawing
+also stops while the page is hidden, and continues from where it was.
+
+**How it draws.** `SceneMotion` in `SeasonalBackdrop.tsx` puts a second canvas over the
+still one, inside the same layer, so the mask and `.scene-clear-column` cover it too. It
+draws at most 30 times a second and keeps its state in refs, so a frame never renders
+React. One step is at most 0.05 seconds.
+
+**Adding motion to a Scene:**
+
+1. Add `drawMotion` to its `SceneDefinition`. The canvas is already cleared. Draw only
+   the pieces that move, for both styles, in light and dark.
+2. Work out every position from `time` and `noise(i)`, and keep no state. `time` already
+   includes the speed: `time += dt * speed / 50`.
+3. Show the full number of pieces times `amount`, and fade the last one by the part left
+   over, so pieces do not pop in and out. `fallingSnow` in `draw.ts` is the model. The
+   same file shares `fallingPieces` (petals or leaves), `risingWater` (soft water), and
+   `twinkle` (twinkling lights).
+4. Let pieces wrap outside the frame. Keep the average under 4 ms a frame at 1440 by 900
+   with a pixel ratio of 2, at the break level.
+
 ## Palette conventions
 
 - **Neutral is a surface ramp, not a literal gray.** Light mode mirrors it
@@ -147,9 +231,13 @@ The Palette is stored the same way under `worktime:palette:v1`.
 write it keeps the choice in memory until a write succeeds or another tab changes
 the key. A missing or unknown value gives Default.
 
-Both preferences are **per surface** and deliberately outside `Settings`,
+Artwork, Scene style, and Motion share one record under `worktime:artwork:v1`, built on the
+same store in `src/lib/seasonalScenes/artworkPreference.ts`. A missing or unknown field
+gives that field's default.
+
+All of these preferences are **per surface** and deliberately outside `Settings`,
 `settings.data`, the staging store, and every synced key. The [local storage
-rules](architecture.md#local-storage) record both keys as scoped theming
+rules](architecture.md#local-storage) record their keys as scoped theming
 exceptions. The defaults when nothing is stored are **Dark** and the Default
 Palette, so existing users see no change.
 
@@ -201,7 +289,22 @@ the bootstrap script are present in the built HTML.
   the six-Palette picker, apply-on-select, and cross-tab storage events.
 - `src/components/AppearanceSettings.test.tsx` — Seasonal settings and note:
   Automatic switches, Pick one, saving a Palette while a Seasonal theme shows,
-  Use now, a held look date, and cross-tab Palette changes.
+  Use now, a held look date, and cross-tab Palette changes. Also when Artwork and
+  Scene style show, that their values survive turning Seasonal themes off and on, and
+  when Motion shows and why it is disabled.
+- `src/lib/seasonalScenes/artworkPreference.test.ts` — Artwork, Scene style, and Motion
+  defaults, round trip, unusable values, and other tabs.
+- `src/lib/seasonalScenes/motionLevel.test.ts` — the Motion level for every timer state
+  and setting.
+- `src/lib/seasonalScenes/scenes.test.ts` — every Scene in both styles and Colour modes at
+  several sizes, repeatable drawings, `drawMotion` for all eight Scenes, the shapes and
+  details that motion follows, and the light `twinkle` helper at least two real seconds
+  per fade at speed 100.
+- `src/components/seasonal/SeasonalBackdrop.test.tsx` — when a Scene shows and how
+  strongly, redraws, cross-fades, loading on demand, and repeatable Winter drawings. Also when
+  motion draws, its easing, frame rate, and return from a hidden page, and Winter's snow.
+- `e2e/overlay-geometry.spec.ts` and `e2e/responsive.spec.ts` — overlays above a Scene,
+  and the layer's size, strength, and clear timer column at three widths.
 - `src/components/SeasonalThemeController.test.tsx` — holding until Work ends,
   stops, pauses, or signs out, midnight fade timing, announcements, Hide/Undo,
   visibility catch-up, reduced motion, and blocked storage.
